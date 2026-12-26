@@ -96,7 +96,7 @@ pub async fn run_turn(req: TurnRequest, tx: UnboundedSender<AgentEvent>) {
 
 /// Folders under `$HOME` where installers put programs. An app started from a
 /// menu does not see what a shell adds to `PATH`.
-fn home_bins(home: &std::path::Path) -> Vec<PathBuf> {
+pub(crate) fn home_bins(home: &std::path::Path) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = [".local/bin", ".grok/bin", ".pi/agent/bin", ".opencode/bin", ".claude/local", ".cargo/bin", ".bun/bin", ".npm-global/bin", ".volta/bin", ".local/share/pnpm", ".asdf/shims", ".local/share/mise/shims"]
         .iter()
         .map(|rel| home.join(rel))

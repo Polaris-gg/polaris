@@ -370,11 +370,15 @@ async fn forgejo_act(host: &str, repo: &str, number: u64, action: Action) -> Res
 }
 
 /// Fetches the pull request's head (`refs/pull/N/head`) from the remote of its repository and
-/// switches to its branch: made there when new, else moved forward only.
+/// switches to its branch.
 async fn forgejo_checkout(dir: &Path, host: &str, repo: &str, number: u64) -> Result<()> {
     let pull = crate::forgejo::get(host, &format!("repos/{repo}/pulls/{number}")).await?;
     let head = text(&pull["head"]["ref"]);
     let branch = if head.is_empty() || head.starts_with('-') { format!("pr-{number}") } else { head };
+    if crate::sandbox::is_isolated(dir) {
+        fetch_isolated(dir, &Forge::Forgejo(host.to_owned()), host, repo, number).await?;
+        return switch_to_fetched(dir, &branch).await;
+    }
     let hosts = [host.to_owned()];
     let remotes = git_sync(dir, &["remote"]).unwrap_or_default();
     let remote = remotes
@@ -382,22 +386,75 @@ async fn forgejo_checkout(dir: &Path, host: &str, repo: &str, number: u64) -> Re
         .find(|r| git_sync(dir, &["remote", "get-url", r]).as_deref().and_then(|u| crate::forgejo::remote_repo(u, &hosts)).is_some_and(|(_, g)| g.eq_ignore_ascii_case(repo)))
         .with_context(|| format!("This folder has no remote for {repo} on {host}."))?
         .to_owned();
-    git_run_forgejo(dir, host, &["fetch", &remote, &format!("refs/pull/{number}/head")], 180).await?;
-    if git_sync(dir, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]).is_some() {
-        git_run(dir, &["switch", &branch], 30).await?;
+    on_server(|| crate::git::command(dir), &Forge::Forgejo(host.to_owned()), &["fetch", &remote, &format!("refs/pull/{number}/head")]).await?;
+    switch_to_fetched(dir, &branch).await
+}
+
+/// `gh pr checkout` for an isolated project, where git needs a sandbox.
+async fn github_checkout(dir: &Path, url: &str) -> Result<()> {
+    let pull: Value = serde_json::from_str(&gh(dir, &["pr", "view", url, "--json", "number,headRefName,headRepositoryOwner,isCrossRepository"], None).await?)?;
+    let number = pull["number"].as_u64().context("GitHub did not say which pull request this is")?;
+    let (head, owner) = (text(&pull["headRefName"]), text(&pull["headRepositoryOwner"]["login"]));
+    let branch = match pull["isCrossRepository"].as_bool() {
+        Some(false) if !head.is_empty() => head,
+        // A fork's branch can have the name of one of yours.
+        Some(true) if !head.is_empty() && !owner.is_empty() => format!("{owner}/{head}"),
+        _ => format!("pr-{number}"),
+    };
+    fetch_isolated(dir, &Forge::GitHub, url.split('/').nth(2).unwrap_or_default(), &repository(url), number).await?;
+    switch_to_fetched(dir, &branch).await
+}
+
+/// `git fetch` of a pull request of `repo` on `server` for an isolated project.
+async fn fetch_isolated(dir: &Path, forge: &Forge, server: &str, repo: &str, number: u64) -> Result<()> {
+    // The address of a remote can be one for SSH.
+    let remotes = git_sync(dir, &["remote"]).unwrap_or_default();
+    let address = remotes.lines().filter_map(|r| git_sync(dir, &["remote", "get-url", r])).find(|url| goes_to(url, forge, repo));
+    relay_fetch(dir, forge, &address.unwrap_or_else(|| format!("https://{server}/{repo}.git")), number).await
+}
+
+/// Leaves the pull request in `FETCH_HEAD`, as `git fetch` does.
+async fn relay_fetch(dir: &Path, forge: &Forge, address: &str, number: u64) -> Result<()> {
+    let relay = crate::git::Relay::for_fetch(dir)?;
+    let folder = relay.folder.to_str().context("the folder of Polaris has an unusual name")?;
+    // The sign-in that `gh pr checkout` uses.
+    let sign_in: &[&str] = if forge.is_github() { &["-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential"] } else { &[] };
+    let what = format!("refs/pull/{number}/head:refs/heads/pull");
+    on_server(|| Ok(relay.command()), forge, &[sign_in, &["fetch", "--no-tags", "--no-recurse-submodules", address, &what]].concat()).await?;
+    // The agent can have made commands run in here: nothing outside uses the relay after this.
+    let here = ["-c", "protocol.file.allow=always", "fetch", "--no-tags", "--no-recurse-submodules", folder, "refs/heads/pull"];
+    finish(crate::git::command_with(dir, &[&relay.folder])?, &here, 180, &[], None).await?;
+    Ok(())
+}
+
+/// Switches to the branch of the pull request just fetched: made when new, else moved forward only.
+async fn switch_to_fetched(dir: &Path, branch: &str) -> Result<()> {
+    let known = format!("refs/heads/{branch}");
+    let is_known = git_sync(dir, &["rev-parse", "--verify", "--quiet", &known]).is_some();
+    crate::git::check_switch(dir, "FETCH_HEAD")?;
+    if is_known {
+        crate::git::check_switch(dir, &known)?;
+        git_run(dir, &["switch", branch], 30).await?;
         git_run(dir, &["merge", "--ff-only", "FETCH_HEAD"], 60).await.map_err(|e| anyhow::anyhow!("{e:#} (You are on {branch}; it has commits the pull request lacks.)"))?;
     } else {
-        git_run(dir, &["switch", "-c", &branch, "FETCH_HEAD"], 30).await?;
+        git_run(dir, &["switch", "-c", branch, "FETCH_HEAD"], 30).await?;
     }
     Ok(())
 }
 
 async fn gh(dir: &Path, args: &[&str], stdin: Option<&str>) -> Result<String> {
+    gh_env(dir, args, stdin, vec![]).await
+}
+
+async fn gh_env(dir: &Path, args: &[&str], stdin: Option<&str>, env: Vec<(String, std::ffi::OsString)>) -> Result<String> {
     let program = crate::sandbox::find_in_path("gh", &std::env::var("PATH").unwrap_or_default()).context("The GitHub CLI (gh) is not installed.")?;
+    // In the folder gh runs git, by settings that the agent of an isolated project can have made.
+    let folder = if crate::sandbox::is_isolated(dir) { crate::platform::home() } else { dir.to_owned() };
     let mut child = crate::platform::acmd(program)
         .args(args)
-        .current_dir(dir)
+        .current_dir(folder)
         .env("GH_PROMPT_DISABLED", "1")
+        .envs(env)
         .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -442,8 +499,12 @@ pub async fn list(projects: Vec<(String, PathBuf)>, state: State, who: Who) -> L
                 Who::Mine => args.extend(["--author", "@me"]),
                 Who::ReviewRequested => args.extend(["--search", "review-requested:@me"]),
             }
-            let found = gh(&dir, &args, None).await.and_then(|j| parse_list(&j, &id));
-            (dir, found)
+            // Which repository it is gh finds out from the remotes.
+            let listed = match crate::sandbox::is_isolated(&dir).then(|| crate::git::Relay::for_gh(&dir)).transpose() {
+                Ok(relay) => gh_env(&dir, &args, None, relay.as_ref().map(|r| r.environment()).unwrap_or_default()).await,
+                Err(e) => Err(e),
+            };
+            (dir, listed.and_then(|j| parse_list(&j, &id)))
         });
     }
     let mut out = Listing::default();
@@ -523,7 +584,7 @@ pub async fn act(dir: PathBuf, url: String, action: Action) -> Result<()> {
 pub async fn checkout(dir: PathBuf, url: String) -> Result<()> {
     let forgejo = on_forgejo(&url);
     let url = if forgejo.is_some() { url.as_str() } else { checked(&url)? };
-    let status = crate::platform::acmd("git").arg("-C").arg(&dir).args(["status", "--porcelain", "--untracked-files=no"]).output().await?;
+    let status = tokio::process::Command::from(crate::git::command(&dir)?).args(["status", "--porcelain", "--untracked-files=no"]).output().await?;
     if !status.status.success() {
         bail!("This project is not a git repository.");
     }
@@ -532,6 +593,7 @@ pub async fn checkout(dir: PathBuf, url: String) -> Result<()> {
     }
     match forgejo {
         Some((host, repo, n)) => forgejo_checkout(&dir, &host, &repo, n).await?,
+        None if crate::sandbox::is_isolated(&dir) => github_checkout(&dir, url).await?,
         None => {
             gh(&dir, &["pr", "checkout", url], None).await?;
         }
@@ -566,8 +628,10 @@ pub struct Outline {
     pub commits: Vec<crate::git::Commit>,
     /// What those commits change, against where the branch left the base.
     pub files: Vec<crate::model::FileChange>,
-    /// Uncommitted changes in the folder.
+    /// Uncommitted changes in the folder, by their paths from it: what `Plan::commit` commits.
     pub uncommitted: Vec<crate::model::FileChange>,
+    /// How many other changes the repository has, which no pull request from here takes along.
+    pub left_out: usize,
     /// `owner/name` of the repository the folder was cloned from (its `origin`), the
     /// default target. `None` when that is not on the forge.
     pub origin_repo: Option<String>,
@@ -626,18 +690,44 @@ pub fn branch_from_title(title: &str) -> String {
 }
 
 fn git_sync(dir: &Path, args: &[&str]) -> Option<String> {
-    let out = crate::platform::cmd("git").arg("-C").arg(dir).args(args).output().ok()?;
+    let out = crate::git::command(dir).ok()?.args(args).output().ok()?;
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 
 fn numstat(out: &str) -> Vec<crate::model::FileChange> {
-    out.lines()
-        .filter_map(|l| {
-            let mut it = l.splitn(3, '\t');
-            let (a, r, path) = (it.next()?, it.next()?, it.next()?);
-            Some(crate::model::FileChange { path: path.to_owned(), added: a.parse().unwrap_or(0), removed: r.parse().unwrap_or(0) })
-        })
-        .collect()
+    out.lines().filter_map(numstat_line).collect()
+}
+
+fn numstat_line(line: &str) -> Option<crate::model::FileChange> {
+    let mut it = line.splitn(3, '\t');
+    let (a, r, path) = (it.next()?, it.next()?, it.next()?);
+    Some(crate::model::FileChange { path: path.to_owned(), added: a.parse().unwrap_or(0), removed: r.parse().unwrap_or(0) })
+}
+
+/// What a git command run with `-z` lists. Without it git quotes unusual names.
+fn git_list(dir: &Path, args: &[&str]) -> Result<Vec<String>> {
+    let out = crate::git::command(dir)?.args(args).output().context("could not run git")?;
+    if !out.status.success() {
+        bail!("git {}: {}", args[0], String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).split_terminator('\0').map(str::to_owned).collect())
+}
+
+/// Each uncommitted change in the folder, sorted by path (a renamed file is one gone and one new),
+/// and how many more the repository has: outside the folder, or repositories of their own in it.
+fn uncommitted(dir: &Path) -> Result<(Vec<crate::model::FileChange>, usize)> {
+    let tracked = git_list(dir, &["diff", "--numstat", "-z", "--no-renames", "--relative", "--ignore-submodules=dirty", "HEAD", "--", "."])?;
+    let mut files: std::collections::BTreeMap<String, _> = tracked.iter().filter_map(|l| numstat_line(l)).map(|f| (f.path.clone(), f)).collect();
+    let mut left_out = git_list(dir, &["status", "--porcelain", "-z", "--untracked-files=normal", "--no-renames", "--ignore-submodules=dirty", "--", ":(top)", ":(exclude)."])?.len();
+    for path in git_list(dir, &["ls-files", "--others", "--exclude-standard", "-z", "--", "."])? {
+        if path.ends_with('/') {
+            left_out += 1;
+            continue;
+        }
+        let added = crate::git::lines(&dir.join(&path));
+        files.entry(path.clone()).or_insert(crate::model::FileChange { path, added: 0, removed: 0 }).added = added;
+    }
+    Ok((files.into_values().collect(), left_out))
 }
 
 /// `refs/remotes/origin/HEAD` → `main`, for `remote` `origin`.
@@ -763,7 +853,8 @@ pub fn outline(dir: &Path, base: Option<&str>) -> Result<Outline> {
         Forge::GitHub => gh_found(),
         Forge::Forgejo(_) => true,
     };
-    Ok(Outline { gh, forge, branch, remote, base, bases, commits, files, uncommitted: crate::git::changes(dir), origin_repo, push_repo, fork_point, needs_identity, exposed })
+    let (uncommitted, left_out) = uncommitted(dir)?;
+    Ok(Outline { gh, forge, branch, remote, base, bases, commits, files, uncommitted, left_out, origin_repo, push_repo, fork_point, needs_identity, exposed })
 }
 
 // ------------------------------------------------------- the target repository
@@ -955,6 +1046,32 @@ pub fn remote_for(dir: &Path, repo: &str) -> Option<String> {
     remotes.lines().find(|r| git_sync(dir, &["remote", "get-url", r]).as_deref().and_then(github_repo).is_some_and(|g| g.eq_ignore_ascii_case(repo))).map(str::to_owned)
 }
 
+/// Whether git goes to `repo` on the forge with this address, over HTTPS or SSH, and nowhere else.
+/// Stricter than [`forge_repo`], which reads addresses that you wrote: an agent can have written this.
+fn goes_to(address: &str, forge: &Forge, repo: &str) -> bool {
+    let host = if let Forge::Forgejo(host) = forge { host } else { "github.com" };
+    let address = address.trim_end_matches('/');
+    let address = address.strip_suffix(".git").unwrap_or(address);
+    let at = address.len().saturating_sub(repo.len());
+    if !address.is_char_boundary(at) || !address[at..].eq_ignore_ascii_case(repo) {
+        return false;
+    }
+    // `https://me:key@host/`, `ssh://git@host:22/` or `git@host:`. The first `/` or `:` ends the host.
+    let (scheme, rest) = address[..at].split_once("://").unwrap_or(("", &address[..at]));
+    let (user, server) = rest.rsplit_once('@').unwrap_or(("", rest));
+    let plain = |extra: &str| !user.starts_with('-') && user.chars().all(|c| c.is_ascii_alphanumeric() || extra.contains(c));
+    let name = host.split(['/', ':']).next();
+    match scheme {
+        "https" => plain("-._~%:") && server.strip_suffix('/') == Some(host),
+        "ssh" => plain("-._") && server.strip_suffix('/').is_some_and(|s| {
+            let (server, port) = s.split_once(':').unwrap_or((s, ""));
+            Some(server) == name && port.chars().all(|c| c.is_ascii_digit())
+        }),
+        "" => plain("-._") && server.strip_suffix(':').is_some_and(|s| Some(s) == name),
+        _ => false,
+    }
+}
+
 /// A name for a new remote: `fork`, else the GitHub login, else `fork-2`, ...
 fn free_remote_name(taken: &[&str], login: &str) -> String {
     let mut names = vec!["fork".to_owned(), login.to_owned()];
@@ -996,7 +1113,7 @@ pub struct Plan {
     pub draft: bool,
     /// Start this branch first (when on the base branch).
     pub new_branch: Option<String>,
-    /// Commit every uncommitted change first, with the title as the message.
+    /// Commit the files in `Outline::uncommitted` first, with the title as the message.
     pub commit: bool,
     /// Name and email to commit with, when git has none. `None`: git's own, with the account's
     /// private address in place of a real one on GitHub.
@@ -1123,43 +1240,120 @@ fn needs_sign_in(error: &str) -> bool {
     ["could not read Username", "could not read Password", "Authentication failed"].iter().any(|s| error.contains(s))
 }
 
-/// `git_run` for a command that talks to a Forgejo server: git's own sign-in first, then, when
-/// it has none that works, the one `fj` keeps.
-async fn git_run_forgejo(dir: &Path, host: &str, args: &[&str], secs: u64) -> Result<String> {
-    let refused = match git_run(dir, args, secs).await {
-        Err(e) if needs_sign_in(&e.to_string()) => e,
-        done => return done,
+/// Runs a git command that talks to the forge's server: with git's own sign-in first, then, when it
+/// has none that works for a Forgejo server, with the one `fj` keeps.
+async fn on_server(git: impl Fn() -> Result<std::process::Command>, forge: &Forge, args: &[&str]) -> Result<String> {
+    let (refused, host) = match (finish(git()?, args, 180, &[], None).await, forge) {
+        (Err(e), Forge::Forgejo(host)) if needs_sign_in(&e.to_string()) => (e, host),
+        (done, _) => return done,
     };
     let token = crate::forgejo::working_token(host).await.map_err(|e| anyhow::anyhow!("{refused:#}. The fj sign-in did not work either: {e:#}"))?;
     let sign_in = crate::forgejo::git_sign_in(host);
     let args: Vec<&str> = sign_in.iter().map(String::as_str).chain(args.iter().copied()).collect();
-    git_run_env(dir, &args, secs, &[(crate::forgejo::GIT_TOKEN_ENV, &token)]).await
+    finish(git()?, &args, 180, &[(crate::forgejo::GIT_TOKEN_ENV, &token)], None).await
+}
+
+/// `git push -u <remote> HEAD:refs/heads/<branch>`, where the remote is `repo` on the forge.
+async fn push(dir: &Path, forge: &Forge, remote: &str, repo: &str, branch: &str) -> Result<()> {
+    if !crate::sandbox::is_isolated(dir) {
+        on_server(|| crate::git::command(dir), forge, &["push", "-u", remote, &format!("HEAD:refs/heads/{branch}")]).await?;
+        return Ok(());
+    }
+    let address = git_sync(dir, &["remote", "get-url", "--push", remote]).unwrap_or_default();
+    if !goes_to(&address, forge, repo) {
+        bail!("This project is isolated, and its remote {remote} pushes to “{address}”, not to {repo}. If that is right, push in a terminal.");
+    }
+    relay_push(dir, forge, remote, &address, branch).await
+}
+
+/// The same for an isolated project, given the address of the remote.
+async fn relay_push(dir: &Path, forge: &Forge, remote: &str, address: &str, branch: &str) -> Result<()> {
+    let commit = git_sync(dir, &["rev-parse", "--verify", "HEAD^{commit}"]).filter(|id| id.chars().all(|c| c.is_ascii_hexdigit())).context("There is no commit to push.")?;
+    let relay = crate::git::Relay::new(dir)?;
+    finish(relay.copy_objects(dir)?, &[], 600, &[], None).await.map_err(|e| anyhow::anyhow!("Nothing was pushed, because the project's commits could not be copied for that: {e:#}"))?;
+    on_server(|| Ok(relay.command()), forge, &["push", address, &format!("{commit}:refs/heads/{branch}")])
+        .await
+        .map_err(|e| anyhow::anyhow!("{e:#} (This project is isolated: the push went by your own git settings, without the project's and without hooks.)"))?;
+    // What `-u` does. The push itself worked.
+    let _ = git_run(dir, &["update-ref", &format!("refs/remotes/{remote}/{branch}"), &commit], 10).await;
+    let of = |name: &str| format!("branch.{branch}.{name}");
+    let _ = crate::git::set(dir, &[(&of("remote"), remote), (&of("merge"), &format!("refs/heads/{branch}"))]);
+    Ok(())
 }
 
 async fn git_run_env(dir: &Path, args: &[&str], secs: u64, env: &[(&str, &str)]) -> Result<String> {
-    let out = crate::platform::acmd("git")
-        .arg("-C")
-        .arg(dir)
+    git_run_input(dir, args, secs, env, None).await
+}
+
+async fn git_run_input(dir: &Path, args: &[&str], secs: u64, env: &[(&str, &str)], stdin: Option<&str>) -> Result<String> {
+    finish(crate::git::command(dir)?, args, secs, env, stdin).await
+}
+
+async fn finish(git: std::process::Command, args: &[&str], secs: u64, env: &[(&str, &str)], stdin: Option<&str>) -> Result<String> {
+    let mut child = tokio::process::Command::from(git)
         .args(args)
-        // Never wait on a password prompt nobody can see.
-        .env("GIT_TERMINAL_PROMPT", "0")
         // Messages in English: some are matched (`needs_sign_in`).
         .env("LANGUAGE", "en")
         .envs(env.iter().copied())
-        .stdin(Stdio::null())
+        .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
-        .output();
-    let out = tokio::time::timeout(std::time::Duration::from_secs(secs), out).await.context("git took too long")??;
+        .spawn()
+        .context("could not start git")?;
+    let run = async {
+        if let (Some(input), Some(mut pipe)) = (stdin, child.stdin.take()) {
+            // When git stops reading, what it says below is the reason.
+            let _ = pipe.write_all(input.as_bytes()).await;
+        }
+        child.wait_with_output().await
+    };
+    let out = tokio::time::timeout(std::time::Duration::from_secs(secs), run).await.context("git took too long")??;
     if !out.status.success() {
         // Git says some things ("nothing to commit") on stdout.
         let text = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
         let line = text.lines().rev().find(|l| !l.trim().is_empty() && !l.starts_with("hint:")).unwrap_or("git failed").trim().to_owned();
-        let step = args.iter().find(|a| !a.starts_with('-') && !a.contains('=')).copied().unwrap_or_default();
-        bail!("git {step}: {line}");
+        let step = args.iter().find(|a| !a.starts_with('-') && !a.contains('=')).map(|step| format!("git {step}: ")).unwrap_or_default();
+        bail!("{step}{line}");
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Commits these files as they are in the folder now, and no others: what else is staged stays
+/// staged. Nothing to do when none of them has a change left (a second try after a failed push).
+async fn commit_files(dir: &Path, files: &[crate::model::FileChange], message: &str, ident: &[(&str, &str)]) -> Result<()> {
+    // It would count as merged, without what the merge changed in other files.
+    if git_run(dir, &["rev-parse", "--verify", "--quiet", "MERGE_HEAD"], 10).await.is_ok() {
+        bail!("A merge is not finished in this folder. Commit or abort it first.");
+    }
+    // Files to take as they are on disk. The rest was deleted, or is still there and only no longer
+    // tracked (`git rm --cached .env`): git must not read that, so this is not `git commit -- <files>`.
+    let known: std::collections::HashSet<String> = git_list(dir, &["ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", "."])?.into_iter().collect();
+    let (take, gone): (Vec<_>, Vec<_>) = files.iter().map(|f| f.path.as_str()).partition(|p| known.contains(*p));
+    // In an index of our own: the last commit, with these files changed.
+    let index = crate::checkpoint::TempIndex::new(dir)?;
+    let env = [&[("GIT_INDEX_FILE", index.0.to_str().context("the folder of the git index has an unusual name")?)], ident].concat();
+    git_run_env(dir, &["read-tree", "--reset", "-i", "HEAD"], 60, &env).await?;
+    git_run_input(dir, &["update-index", "--add", "--remove", "--replace", "-z", "--stdin"], 60, &env, Some(&take.join("\0"))).await?;
+    git_run_input(dir, &["update-index", "--force-remove", "-z", "--stdin"], 60, &env, Some(&gone.join("\0"))).await?;
+    if git_run_env(dir, &["diff-index", "--cached", "--quiet", "HEAD"], 60, &env).await.is_err() {
+        // Git's cleaning up would go by this index and not see what is staged in the real one.
+        git_run_env(dir, &["-c", "gc.auto=0", "-c", "maintenance.auto=false", "commit", "-m", message], 60, &env).await.map_err(|e| match crate::sandbox::is_isolated(dir) {
+            true => anyhow::anyhow!("{e:#} (This project is isolated: commit hooks and signing ran without your home folder and the network. If they need those, commit in a terminal.)"),
+            false => e,
+        })?;
+    }
+    let all = files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>().join("\0");
+    git_run_input(dir, &["--literal-pathspecs", "reset", "--quiet", "--pathspec-from-file=-", "--pathspec-file-nul"], 60, &[], Some(&all)).await?;
+    Ok(())
+}
+
+/// An agent can have made commits since the dialog listed them. `listed` is the last one it knows.
+fn check_head(dir: &Path, listed: &str) -> Result<()> {
+    if !git_sync(dir, &["rev-parse", "HEAD"]).is_some_and(|head| head.starts_with(listed)) {
+        bail!("The branch has changed since this dialog read it. It is read again now: look it over, then try once more.");
+    }
+    Ok(())
 }
 
 /// Starts the branch and commits if asked, pushes the branch, and opens the
@@ -1169,6 +1363,7 @@ pub async fn create(dir: PathBuf, outline: Outline, plan: Plan) -> Result<String
     let commit = plan.commit && !outline.uncommitted.is_empty();
     // Everything that can be checked is checked before anything changes.
     let ident = if commit { commit_identity(&dir, &outline.forge, plan.identity.as_ref()).await? } else { None };
+    check_head(&dir, outline.commits.first().map(|c| c.hash.as_str()).or(outline.fork_point.as_deref()).unwrap_or_default())?;
     // Through the environment, which wins over every kind of git config.
     let ident: Vec<(&str, &str)> = match &ident {
         Some((name, email)) => vec![("GIT_AUTHOR_NAME", name), ("GIT_AUTHOR_EMAIL", email), ("GIT_COMMITTER_NAME", name), ("GIT_COMMITTER_EMAIL", email)],
@@ -1182,8 +1377,9 @@ pub async fn create(dir: PathBuf, outline: Outline, plan: Plan) -> Result<String
         if plan.save_identity
             && let Some((name, email)) = &plan.identity
         {
-            git_run(&dir, &["config", "--global", "user.name", name.trim()], 10).await?;
-            git_run(&dir, &["config", "--global", "user.email", email.trim()], 10).await?;
+            for (key, value) in [("user.name", name), ("user.email", email)] {
+                finish(crate::git::own(), &["config", "--global", key, value.trim()], 10, &[], None).await?;
+            }
         }
     }
     let mut branch = outline.branch.clone();
@@ -1192,18 +1388,15 @@ pub async fn create(dir: PathBuf, outline: Outline, plan: Plan) -> Result<String
         branch = b.clone();
     }
     let moved = |e: anyhow::Error| if plan.new_branch.is_some() { anyhow::anyhow!("{e:#} (You are now on branch {branch}; your changes are kept. Try again.)") } else { e };
-    // Only what is still uncommitted now: a second try after a failed push must not fail here.
-    let pending = git_run(&dir, &["status", "--porcelain"], 30).await.map(|s| !s.trim().is_empty()).unwrap_or(true);
-    if commit && pending {
-        git_run(&dir, &["add", "-A"], 60).await.map_err(moved)?;
-        git_run_env(&dir, &["commit", "-m", plan.title.trim()], 60, &ident).await.map_err(moved)?;
+    if commit {
+        commit_files(&dir, &outline.uncommitted, plan.title.trim(), &ident).await.map_err(moved)?;
     }
-    let refspec = format!("HEAD:refs/heads/{branch}");
+    let push_repo = outline.push_repo.clone().unwrap_or_default();
     if let Forge::Forgejo(host) = &outline.forge {
         if plan.via_fork {
             return Err(moved(anyhow::anyhow!("You cannot push to {}. Fork it on {host}, add your fork as a remote, push your branch there and try again.", plan.repo)));
         }
-        git_run_forgejo(&dir, host, &["push", "-u", &outline.remote, &refspec], 180).await.map_err(moved)?;
+        push(&dir, &outline.forge, &outline.remote, &push_repo, &branch).await.map_err(moved)?;
         let head = match outline.push_repo.as_deref().and_then(|p| p.split_once('/')) {
             Some((owner, _)) if !outline.push_repo.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(&plan.repo)) => format!("{owner}:{branch}"),
             _ => branch.clone(),
@@ -1216,21 +1409,28 @@ pub async fn create(dir: PathBuf, outline: Outline, plan: Plan) -> Result<String
     }
     // The repository the branch ends up in, for naming the head.
     let pushed_to = if plan.via_fork {
-        let upstream = outline.push_repo.clone().unwrap_or_default();
-        let (fork, login) = ensure_fork(&dir, &upstream).await.map_err(moved)?;
+        let listed = git_sync(&dir, &["rev-parse", "HEAD"]).unwrap_or_default();
+        let (fork, login) = ensure_fork(&dir, &push_repo).await.map_err(moved)?;
         let remote = match remote_for(&dir, &fork) {
             Some(r) => r,
             None => {
                 let remotes = git_sync(&dir, &["remote"]).unwrap_or_default();
                 let name = free_remote_name(&remotes.lines().collect::<Vec<_>>(), &login);
-                git_run(&dir, &["remote", "add", &name, &format!("https://github.com/{fork}.git")], 10).await.map_err(moved)?;
+                let url = format!("https://github.com/{fork}.git");
+                if crate::sandbox::is_isolated(&dir) {
+                    let of = |what: &str| format!("remote.{name}.{what}");
+                    crate::git::set(&dir, &[(&of("url"), &url), (&of("fetch"), &format!("+refs/heads/*:refs/remotes/{name}/*"))]).map_err(moved)?;
+                } else {
+                    git_run(&dir, &["remote", "add", &name, &url], 10).await.map_err(moved)?;
+                }
                 name
             }
         };
         // A new fork takes GitHub a moment to be ready for pushes.
         let mut tries = 0;
         loop {
-            match git_run(&dir, &["push", "-u", &remote, &refspec], 180).await {
+            check_head(&dir, &listed).map_err(moved)?;
+            match push(&dir, &outline.forge, &remote, &fork, &branch).await {
                 Ok(_) => break,
                 Err(e) if tries < 5 && { let m = e.to_string(); m.contains("not found") || m.contains("404") || m.contains("403") } => {
                     tries += 1;
@@ -1241,7 +1441,7 @@ pub async fn create(dir: PathBuf, outline: Outline, plan: Plan) -> Result<String
         }
         Some(fork)
     } else {
-        git_run(&dir, &["push", "-u", &outline.remote, &refspec], 180).await.map_err(moved)?;
+        push(&dir, &outline.forge, &outline.remote, &push_repo, &branch).await.map_err(moved)?;
         outline.push_repo.clone()
     };
     // From another repository (a fork) the head is named with its owner (`owner:branch`).
@@ -1410,6 +1610,38 @@ mod tests {
     }
 
     #[test]
+    fn isolated_projects_only_push_where_the_address_says() {
+        let (github, forgejo) = (Forge::GitHub, Forge::Forgejo("git.example.org/code".into()));
+        for url in ["https://github.com/o/r.git", "https://me:key@github.com/O/r/", "git@github.com:o/r.git", "ssh://git@github.com:22/o/r"] {
+            assert!(goes_to(url, &github, "o/r"), "{url}");
+        }
+        for url in ["https://git.example.org/code/o/r", "git@git.example.org:o/r.git", "ssh://git.example.org/o/r.git"] {
+            assert!(goes_to(url, &forgejo, "o/r"), "{url}");
+        }
+        for url in [
+            "",
+            "o/r",
+            "http://github.com/o/r",
+            "ext::sh -c evil git@github.com:o/r",
+            "https://github.com/o/r/../../me/other",
+            "https://github.com/me/other#o/r",
+            "https://evil.example/@github.com/o/r",
+            "https://github.com.evil.example/o/r",
+            "file:///home/me/app/@github.com/o/r",
+            // A folder of the project, with hooks.
+            "/home/me/app/x@github.com:o/r.git",
+            "./x@github.com:o/r.git",
+            // To `evil`, and an option.
+            "evil:x@github.com:o/r.git",
+            "-oProxyCommand=evil@github.com:o/r.git",
+            "ssh://-oProxyCommand=evil@github.com/o/r.git",
+            "ssh://github.com:22@evil/o/r",
+        ] {
+            assert!(!goes_to(url, &github, "o/r"), "{url}");
+        }
+    }
+
+    #[test]
     fn repositories_that_cannot_take_a_pull_request_are_refused() {
         let ok = parse_repo_info(r#"{"full_name":"me/r","html_url":"https://github.com/me/r","default_branch":"main","size":10,"pushed_at":"2026-01-01T00:00:00Z","archived":false,"source":{"full_name":"up/r"},"parent":{"full_name":"up/r"}}"#).unwrap();
         assert_eq!((ok.repo.as_str(), ok.default_branch.as_str(), ok.network.as_str(), ok.fork_of.as_deref()), ("me/r", "main", "up/r", Some("up/r")));
@@ -1499,6 +1731,290 @@ mod tests {
     }
 
     #[test]
+    fn only_the_files_in_the_list_are_committed() {
+        commits_only_the_list(false);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_the_files_in_the_list_are_committed_when_isolated() {
+        if crate::sandbox::usable() {
+            commits_only_the_list(true);
+        }
+    }
+
+    fn commits_only_the_list(isolated: bool) {
+        let root = std::env::temp_dir().join(format!("polaris-listed-{}", crate::model::new_id("t")));
+        let app = root.join("app");
+        let git = |dir: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git").arg("-C").arg(dir).args(["-c", "user.name=t", "-c", "user.email=t@t"]).args(args).output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let write = |name: &str, text: &str| {
+            std::fs::create_dir_all(root.join(name).parent().unwrap()).unwrap();
+            std::fs::write(root.join(name), text).unwrap();
+        };
+        write("app/main.txt", "one\n");
+        write("app/gone.txt", "one\n");
+        write("app/old name.txt", "one\ntwo\nthree\n");
+        write("app/thing", "a file\n");
+        write("app/.env", "KEY=old\n");
+        write("infra/prod.txt", "one\n");
+        git(&root, &["init", "-q", "-b", "main"]);
+        git(&root, &["add", "-A"]);
+        git(&root, &["commit", "-q", "-m", "First"]);
+        // In the project's folder: an edit, a deletion, a rename, a folder in place of a file, a file
+        // that git is told to forget, and a repository of its own.
+        write("app/main.txt", "two\n");
+        std::fs::remove_file(app.join("gone.txt")).unwrap();
+        git(&app, &["mv", "old name.txt", "naïve [1].txt"]);
+        std::fs::remove_file(app.join("thing")).unwrap();
+        write("app/thing/in.txt", "x\n");
+        git(&app, &["rm", "-q", "--cached", ".env"]);
+        write("app/.gitignore", ".env\n");
+        write("app/.env", "KEY=new\n");
+        git(&root, &["init", "-q", "app/nested"]);
+        write("app/nested/x.txt", "x\n");
+        git(&app.join("nested"), &["add", "-A"]);
+        git(&app.join("nested"), &["commit", "-q", "-m", "Nested"]);
+        // Elsewhere in the repository.
+        write("infra/prod.txt", "staged\n");
+        git(&root, &["add", "infra/prod.txt"]);
+        write("infra/credentials.txt", "secret\n");
+        crate::sandbox::set_isolated(&app, isolated);
+
+        let (files, left_out) = uncommitted(&app).unwrap();
+        let list: Vec<_> = files.iter().map(|f| (f.path.as_str(), f.added, f.removed)).collect();
+        let expected = [(".env", 0, 1), (".gitignore", 1, 0), ("gone.txt", 0, 1), ("main.txt", 1, 1), ("naïve [1].txt", 3, 0), ("old name.txt", 0, 3), ("thing", 0, 1), ("thing/in.txt", 1, 0)];
+        assert_eq!((list.as_slice(), left_out), (expected.as_slice(), 3));
+
+        // A file made after the list was read is not in it.
+        write("app/later.txt", "x\n");
+        let commit = || {
+            let ident = [("GIT_AUTHOR_NAME", "T"), ("GIT_AUTHOR_EMAIL", "t@t"), ("GIT_COMMITTER_NAME", "T"), ("GIT_COMMITTER_EMAIL", "t@t")];
+            tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(commit_files(&app, &files, "Listed", &ident))
+        };
+        // Not halfway through a merge.
+        write(".git/MERGE_HEAD", &git(&root, &["rev-parse", "HEAD"]));
+        assert!(commit().unwrap_err().to_string().contains("merge"));
+        std::fs::remove_file(root.join(".git/MERGE_HEAD")).unwrap();
+        commit().unwrap();
+        assert_eq!(
+            git(&root, &["show", "-z", "--name-status", "--no-renames", "--format=", "HEAD"]).replace('\0', " "),
+            "D app/.env A app/.gitignore D app/gone.txt M app/main.txt A app/naïve [1].txt D app/old name.txt D app/thing A app/thing/in.txt "
+        );
+        let left = "M  infra/prod.txt|?? app/later.txt|?? app/nested/|?? infra/credentials.txt|";
+        assert_eq!(git(&root, &["status", "--porcelain", "-z", "--untracked-files=all"]).replace('\0', "|"), left);
+        assert_eq!(std::fs::read_to_string(app.join(".env")).unwrap(), "KEY=new\n");
+        // Again: nothing left to commit, and nothing goes wrong.
+        commit().unwrap();
+        assert_eq!(git(&root, &["rev-list", "--count", "HEAD"]).trim(), "2");
+        assert_eq!(git(&root, &["status", "--porcelain", "-z", "--untracked-files=all"]).replace('\0', "|"), left);
+        crate::sandbox::set_isolated(&app, false);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn pushing_and_fetching_an_isolated_project_runs_none_of_its_commands() {
+        if !crate::sandbox::usable() {
+            return;
+        }
+        let root = std::env::temp_dir().join(crate::model::new_id("relay"));
+        let (server, dir, ran, theirs) = (root.join("server.git"), root.join("app"), root.join("ran"), root.join("bashrc"));
+        let run = |dir: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git").arg("-C").arg(dir).args(["-c", "core.fsmonitor="]).args(args).output().unwrap();
+            assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        std::fs::create_dir_all(&dir).unwrap();
+        run(&root, &["init", "-q", "--bare", "server.git"]);
+        run(&dir, &["init", "-q", "-b", "main"]);
+        run(&dir, &["config", "user.email", "t@example.com"]);
+        run(&dir, &["config", "user.name", "T"]);
+        let address = server.to_str().unwrap();
+        run(&dir, &["remote", "add", "origin", address]);
+        let commit = |text: &str| {
+            std::fs::write(dir.join("a.txt"), text).unwrap();
+            run(&dir, &["add", "a.txt"]);
+            run(&dir, &["commit", "-qm", text]);
+            run(&dir, &["rev-parse", "HEAD"])
+        };
+        commit("first");
+        run(&dir, &["push", "-q", "origin", "main"]);
+        run(&dir, &["switch", "-q", "--detach"]);
+        let proposed = commit("proposed");
+        run(&dir, &["push", "-q", "origin", "HEAD:refs/pull/1/head"]);
+        run(&dir, &["switch", "-qc", "feature", "main"]);
+        let mine = commit("mine");
+        run(&dir, &["reflog", "expire", "--expire=now", "--all"]);
+        run(&dir, &["gc", "-q", "--prune=now"]);
+        assert!(git_sync(&dir, &["cat-file", "-e", &proposed]).is_none(), "only the server has it");
+
+        // Git goes by the settings in the folder that `commondir` names, and writes through links.
+        let trap = format!("touch {};:", ran.display());
+        let evil = dir.join("evil");
+        assert!(std::process::Command::new("cp").arg("-r").arg(dir.join(".git")).arg(&evil).status().unwrap().success());
+        for key in ["core.fsmonitor", "core.alternateRefsCommand", "core.sshCommand", "remote.origin.uploadpack", "remote.origin.receivepack"] {
+            run(&root, &["config", "--file", evil.join("config").to_str().unwrap(), key, &trap]);
+        }
+        std::fs::write(dir.join(".git/commondir"), "../evil").unwrap();
+        std::fs::write(&theirs, "yours").unwrap();
+        std::os::unix::fs::symlink(&theirs, dir.join(".git/FETCH_HEAD")).unwrap();
+        assert!(std::process::Command::new("git").arg("-C").arg(&dir).arg("status").output().is_ok() && ran.exists(), "the trap works where nothing is isolated");
+        std::fs::remove_file(&ran).unwrap();
+
+        crate::sandbox::set_isolated(&dir, true);
+        let wait = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let forge = Forge::Forgejo("git.example.org".into());
+        let refused = wait.block_on(push(&dir, &forge, "origin", "o/r", "feature")).unwrap_err().to_string();
+        assert!(refused.contains("not to o/r"), "{refused}");
+        wait.block_on(relay_push(&dir, &forge, "origin", address, "feature")).unwrap();
+        assert_eq!(run(&server, &["rev-parse", "refs/heads/feature"]), mine);
+        let _ = wait.block_on(relay_fetch(&dir, &forge, address, 1));
+        assert_eq!(std::fs::read_to_string(&theirs).unwrap(), "yours", "git wrote through the link");
+        std::fs::remove_file(dir.join(".git/FETCH_HEAD")).unwrap();
+        wait.block_on(relay_fetch(&dir, &forge, address, 1)).unwrap();
+        assert!(!ran.exists(), "a command got out");
+        // Git works in the repository that it borrows from, unless it is told what that has.
+        let (relay, trace) = (crate::git::Relay::for_fetch(&dir).unwrap(), root.join("trace"));
+        assert!(relay.command().args(["fetch", "-q", address, "refs/pull/1/head"]).env("GIT_TRACE", &trace).status().unwrap().success());
+        let trace = std::fs::read_to_string(trace).unwrap();
+        assert!(trace.contains("cat haves") && !trace.contains("for-each-ref"), "{trace}");
+        crate::sandbox::set_isolated(&dir, false);
+
+        // Without the trap: a branch with an upstream, and the pull request to check out.
+        std::fs::remove_file(dir.join(".git/commondir")).unwrap();
+        let config = dir.join(".git/config");
+        let file = || std::os::unix::fs::MetadataExt::ino(&config.metadata().unwrap());
+        let before = file();
+        crate::sandbox::set_isolated(&dir, true);
+        let again = commit("again");
+        wait.block_on(relay_push(&dir, &forge, "origin", address, "feature")).unwrap();
+        assert_eq!(run(&server, &["rev-parse", "refs/heads/feature"]), again);
+        assert_eq!(run(&dir, &["rev-parse", "feature@{upstream}"]), again);
+        assert_eq!(file(), before, "a run that has the settings locked keeps them locked only while they are the same file");
+        wait.block_on(relay_fetch(&dir, &forge, address, 1)).unwrap();
+        assert_eq!(run(&dir, &["rev-parse", "FETCH_HEAD"]), proposed);
+        crate::sandbox::set_isolated(&dir, false);
+
+        // And from a clone without the history.
+        run(&root, &["clone", "-q", "--depth=1", "--branch=feature", &format!("file://{address}"), "shallow"]);
+        let dir = root.join("shallow");
+        run(&dir, &["-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "more"]);
+        run(&dir, &["config", "protocol.file.allow", "never"]);
+        crate::sandbox::set_isolated(&dir, true);
+        wait.block_on(relay_push(&dir, &forge, "origin", address, "feature")).unwrap();
+        assert_eq!(run(&server, &["rev-parse", "refs/heads/feature"]), run(&dir, &["rev-parse", "HEAD"]));
+        wait.block_on(relay_fetch(&dir, &forge, address, 1)).unwrap();
+        crate::sandbox::set_isolated(&dir, false);
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_push_from_an_isolated_project_has_nothing_that_the_agent_cannot_read() {
+        if !crate::sandbox::usable() {
+            return;
+        }
+        let root = std::env::temp_dir().join(crate::model::new_id("borrow"));
+        let (dir, private) = (root.join("app"), root.join("private"));
+        let run = |dir: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git").arg("-C").arg(dir).args(["-c", "user.name=t", "-c", "user.email=t@example.com"]).args(args).output().unwrap();
+            assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        for repo in [&dir, &private] {
+            std::fs::create_dir_all(repo).unwrap();
+            run(repo, &["init", "-q", "-b", "main"]);
+            std::fs::write(repo.join("a.txt"), repo.to_str().unwrap()).unwrap();
+            run(repo, &["add", "."]);
+            run(repo, &["commit", "-q", "-m", "first"]);
+        }
+        let [server, other] = ["server.git", "other.git"].map(|name| {
+            run(&root, &["init", "-q", "--bare", name]);
+            root.join(name).to_str().unwrap().to_owned()
+        });
+        run(&dir, &["push", "-q", &server, "main"]);
+
+        // The agent knows an id from the other repository (a lock file has those), and borrows from there.
+        std::fs::write(dir.join(".git/objects/info/alternates"), format!("{}\n", private.join(".git/objects").display())).unwrap();
+        let theirs = run(&private, &["rev-parse", "HEAD"]);
+        let commit = |tree: &str, parents: &[&str]| run(&dir, &[&["commit-tree", tree, "-m", "x"], parents].concat());
+        let honest = commit("HEAD^{tree}", &["-p", "HEAD"]);
+        let history = commit("HEAD^{tree}", &["-p", "HEAD", "-p", &theirs]);
+        run(&dir, &["update-index", "--add", "--cacheinfo", &format!("100644,{},b.txt", run(&private, &["rev-parse", "HEAD:a.txt"]))]);
+        let file = commit(&run(&dir, &["write-tree"]), &["-p", "HEAD"]);
+        // Git can also be told to take one commit for another.
+        run(&dir, &["replace", &theirs, &honest]);
+
+        let push = |commit: &str| {
+            run(&dir, &["update-ref", "refs/heads/main", commit]);
+            crate::sandbox::set_isolated(&dir, true);
+            let wait = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            let done = wait.block_on(relay_push(&dir, &Forge::GitHub, "origin", &server, "feature"));
+            crate::sandbox::set_isolated(&dir, false);
+            done.map_err(|e| format!("{e:#}"))
+        };
+        for commit in [&history, &file, &theirs] {
+            let relay = crate::git::Relay::for_fetch(&dir).unwrap();
+            assert!(relay.command().args(["push", "-q", "--force", &other, &format!("{commit}:refs/heads/x")]).status().unwrap().success(), "the trap works");
+            push(commit).unwrap_err();
+        }
+        assert_eq!(run(&root, &["ls-remote", "--refs", &server]).lines().count(), 1);
+        push(&honest).unwrap();
+        assert_eq!(run(&root, &["--git-dir", &server, "rev-parse", "feature"]), honest);
+
+        // Links to all of the other repository's objects. They lead nowhere in the sandbox.
+        std::fs::remove_file(dir.join(".git/objects/info/alternates")).unwrap();
+        run(&private, &["gc", "-q"]);
+        for file in std::fs::read_dir(private.join(".git/objects/pack")).unwrap().flatten() {
+            std::os::unix::fs::symlink(file.path(), dir.join(".git/objects/pack").join(file.file_name())).unwrap();
+        }
+        assert_eq!(run(&dir, &["--no-replace-objects", "cat-file", "-t", &theirs]), "commit", "the trap works");
+        let refused = push(&theirs).unwrap_err();
+        assert!(refused.contains("Nothing was pushed"), "{refused}");
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn a_fetched_pull_request_gets_a_branch_that_only_moves_forward() {
+        let dir = std::env::temp_dir().join(format!("polaris-fetched-{}", crate::model::new_id("t")));
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git").arg("-C").arg(&dir).args(["-c", "user.name=t", "-c", "user.email=t@t"]).args(args).output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "First"]);
+        // Pushed to twice, while you are on another branch.
+        git(&["switch", "-q", "-c", "theirs"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "Second"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "Third"]);
+        git(&["switch", "-q", "main"]);
+        crate::sandbox::set_isolated(&dir, cfg!(target_os = "linux") && crate::sandbox::usable());
+        let check_out = |commit: &str| {
+            git(&["fetch", "-q", ".", commit]);
+            tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(switch_to_fetched(&dir, "ann/fix"))
+        };
+        for commit in ["theirs~1", "theirs"] {
+            git(&["branch", "-f", "pushed", commit]);
+            check_out("pushed").unwrap();
+            assert_eq!((git(&["branch", "--show-current"]).as_str(), git(&["rev-parse", "HEAD"])), ("ann/fix", git(&["rev-parse", commit])));
+        }
+        // Not over a commit of your own.
+        git(&["commit", "-q", "--allow-empty", "-m", "Mine"]);
+        git(&["switch", "-q", "-C", "pushed", "theirs"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "Fourth"]);
+        assert!(check_out("pushed").unwrap_err().to_string().contains("You are on ann/fix"));
+        assert_eq!(git(&["log", "-1", "--format=%s"]), "Mine");
+        crate::sandbox::set_isolated(&dir, false);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn outline_reads_a_real_repository() {
         let root = std::env::temp_dir().join(format!("polaris-pr-{}", std::process::id()));
         let (origin, work) = (root.join("origin.git"), root.join("work"));
@@ -1548,10 +2064,16 @@ mod tests {
         assert!(o.needs_branch("main") && o.commits.is_empty());
         let plan = Plan { repo: "o/r".into(), base: "main".into(), title: "Add b".into(), new_branch: Some("add-b".into()), commit: true, identity: Some(("T".into(), "t@t.io".into())), ..Default::default() };
         let o = Outline { gh: true, push_repo: Some("o/r".into()), ..o };
-        let r = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(create(work.clone(), o, plan));
-        assert!(r.is_err());
+        let create = |o: &Outline| tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(create(work.clone(), o.clone(), plan.clone()));
+        git(&work, &["commit", "--allow-empty", "-m", "Not in the outline"]);
+        assert!(create(&o).unwrap_err().to_string().contains("changed since"));
+        git(&work, &["reset", "--soft", "HEAD^"]);
+        std::fs::write(work.join("later.txt"), "not in the outline\n").unwrap();
+        assert!(create(&o).is_err());
         let pushed = std::process::Command::new("git").arg("-C").arg(&origin).args(["log", "--format=%s", "add-b"]).output().unwrap();
         assert_eq!(String::from_utf8_lossy(&pushed.stdout).lines().next(), Some("Add b"));
+        let held = std::process::Command::new("git").arg("-C").arg(&origin).args(["show", "--name-only", "--format=", "add-b"]).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&held.stdout).trim(), "b.txt", "only what the outline listed");
         let author = std::process::Command::new("git").arg("-C").arg(&origin).args(["log", "-1", "--format=%an <%ae>", "add-b"]).output().unwrap();
         let author = String::from_utf8_lossy(&author.stdout).trim().to_owned();
         assert_eq!(author, "T <t@t.io>", "signed with the given name");

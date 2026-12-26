@@ -127,7 +127,7 @@ pub async fn install(lines: UnboundedSender<String>) -> Result<PathBuf> {
     let mut c = crate::platform::acmd(&cargo);
     c.args(["build", "--release", "--locked", "-p", "polaris-app"]).current_dir(dir.join("rust")).env("POLARIS_COMMIT", &commit);
     if let Some(bin) = cargo.parent() {
-        let path = std::env::var_os("PATH").unwrap_or_default();
+        let path = crate::sandbox::safe_path().map(Into::into).or_else(|| std::env::var_os("PATH")).unwrap_or_default();
         c.env("PATH", std::env::join_paths(std::iter::once(bin.to_path_buf()).chain(std::env::split_paths(&path))).unwrap_or(path));
     }
     crate::setup::stream_for(c, &lines, BUILD_LIMIT).await?;
@@ -162,9 +162,20 @@ fn replace(new: &Path, exe: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Starts the new program with the same arguments. The caller then quits.
+/// Starts the new program with the same arguments, in the same folder (`polaris .` means that one).
+/// The caller has saved, and then quits.
 pub fn restart(exe: &Path) -> Result<()> {
-    crate::platform::cmd(exe).args(std::env::args_os().skip(1)).spawn().context("could not start the new Polaris")?;
+    crate::instance::release();
+    let mut new = crate::platform::cmd(exe);
+    if let Ok(here) = std::env::current_dir() {
+        new.current_dir(here);
+    }
+    let started = new.args(std::env::args_os().skip(1)).spawn();
+    if started.is_err() {
+        // This window goes on.
+        let _ = crate::instance::claim(None);
+    }
+    started.context("could not start the new Polaris")?;
     Ok(())
 }
 

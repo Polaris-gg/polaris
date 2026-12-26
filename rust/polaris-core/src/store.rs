@@ -1,11 +1,13 @@
 use crate::model::*;
 use anyhow::{Context, Result};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 /// Polaris's data folder: `$POLARIS_HOME`, else `~/.polaris`.
 pub fn home_dir() -> PathBuf {
     if let Some(p) = std::env::var_os("POLARIS_HOME") {
-        return PathBuf::from(p);
+        // The programs that get paths in it start in another folder.
+        return std::path::absolute(&p).unwrap_or_else(|_| p.into());
     }
     crate::platform::home().join(".polaris")
 }
@@ -53,10 +55,28 @@ impl Store {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => State::default(),
             Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
         };
-        Ok(Self { path, state })
+        let store = Self { path, state };
+        store.note_isolation();
+        Ok(store)
+    }
+
+    /// Tells [`crate::sandbox`] which folders on this computer agents work isolated in.
+    fn note_isolation(&self) {
+        let local = || self.state.projects.iter().filter(|p| p.remote.is_none());
+        let of: HashMap<&str, bool> = local().map(|p| (p.id.as_str(), p.isolated)).collect();
+        let worktrees = self.state.threads.iter().filter_map(|t| Some((t.worktree.as_ref()?.path.as_path(), *of.get(t.project_id.as_str())?)));
+        let mut folders: HashMap<&Path, bool> = HashMap::new();
+        for (dir, isolated) in local().map(|p| (p.path.as_path(), p.isolated)).chain(worktrees) {
+            *folders.entry(dir).or_default() |= isolated;
+        }
+        for (dir, isolated) in folders {
+            // Agents do not run where it is refused.
+            crate::sandbox::set_isolated(dir, isolated && crate::sandbox::check_folder(dir).is_ok());
+        }
     }
 
     pub fn save(&self) -> Result<()> {
+        self.note_isolation();
         if let Some(dir) = self.path.parent() {
             private_dir(dir)?;
         }
@@ -67,12 +87,17 @@ impl Store {
     }
 
     pub fn add_project(&mut self, path: &Path) -> Result<String> {
+        let id = self.put_project(path)?;
+        self.save()?;
+        Ok(id)
+    }
+
+    /// `add_project` without saving, for adding several.
+    pub(crate) fn put_project(&mut self, path: &Path) -> Result<String> {
         let path = path.canonicalize().with_context(|| format!("{}", path.display()))?;
         if let Some(existing) = self.state.projects.iter_mut().find(|p| p.path == path) {
             existing.hidden = false;
-            let id = existing.id.clone();
-            self.save()?;
-            return Ok(id);
+            return Ok(existing.id.clone());
         }
         let name = path
             .file_name()
@@ -89,7 +114,6 @@ impl Store {
             created_at: now_secs(),
             computer: false,
         });
-        self.save()?;
         Ok(id)
     }
 
@@ -171,7 +195,10 @@ impl Store {
         }
         if !keep_projects {
             for p in old.projects.iter().filter(|p| p.remote.is_none() && p.path.join(".git").exists()) {
-                let _ = crate::platform::cmd("git").arg("-C").arg(&p.path).args(["worktree", "prune"]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+                // Through `git::command`: an isolated project's git runs in its sandbox.
+                if let Ok(mut git) = crate::git::command(&p.path) {
+                    let _ = git.args(["worktree", "prune"]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+                }
             }
         }
         self.save()?;
@@ -218,6 +245,9 @@ impl Store {
 
     pub fn set_sandbox(&mut self, id: &str, on: bool) -> Result<()> {
         if let Some(p) = self.project_mut(id) {
+            if on {
+                crate::sandbox::check_folder(&p.path)?;
+            }
             p.isolated = on;
         }
         self.save()
@@ -411,6 +441,27 @@ mod tests {
         s.delete_thread(&lead).unwrap();
         assert!(s.thread_mut(&b).is_none(), "deleting the thread deletes its agents");
         assert!(s.thread_mut(&other).is_some());
+    }
+
+    #[test]
+    fn the_sandbox_knows_which_folders_are_isolated() {
+        use crate::sandbox::is_isolated;
+        let (dir, proj, tree) = (tmp("iso"), tmp("iso-proj"), tmp("iso-tree"));
+        std::fs::create_dir(proj.join("sub")).unwrap();
+        let mut s = Store::open(dir.join("s.json")).unwrap();
+        let p = s.add_project(&proj).unwrap();
+        let t = s.add_thread(&p, ProviderKind::Claude).unwrap();
+        s.thread_mut(&t).unwrap().worktree = Some(crate::model::WorktreeRef { path: tree.clone(), branch: "feature".into(), base: None });
+        assert!(!is_isolated(&proj));
+        s.set_sandbox(&p, true).unwrap();
+        assert!(is_isolated(&proj) && is_isolated(&proj.join("sub")) && is_isolated(&tree));
+        s.set_sandbox(&p, false).unwrap();
+        assert!(!is_isolated(&proj) && !is_isolated(&tree));
+
+        // Isolated, an agent there could still change everything you have.
+        let computer = s.computer_project().unwrap();
+        assert!(s.set_sandbox(&computer, true).is_err());
+        assert!(!s.project_mut(&computer).unwrap().isolated);
     }
 
     #[test]
