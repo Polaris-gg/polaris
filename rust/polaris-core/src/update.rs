@@ -127,7 +127,7 @@ pub async fn install(lines: UnboundedSender<String>) -> Result<PathBuf> {
     let mut c = crate::platform::acmd(&cargo);
     c.args(["build", "--release", "--locked", "-p", "polaris-app"]).current_dir(dir.join("rust")).env("POLARIS_COMMIT", &commit);
     if let Some(bin) = cargo.parent() {
-        let path = std::env::var_os("PATH").unwrap_or_default();
+        let path = crate::sandbox::safe_path().map(Into::into).or_else(|| std::env::var_os("PATH")).unwrap_or_default();
         c.env("PATH", std::env::join_paths(std::iter::once(bin.to_path_buf()).chain(std::env::split_paths(&path))).unwrap_or(path));
     }
     crate::setup::stream_for(c, &lines, BUILD_LIMIT).await?;

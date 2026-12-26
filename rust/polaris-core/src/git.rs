@@ -44,7 +44,7 @@ pub(crate) fn own() -> Command {
 /// settings, remotes, hooks or references.
 pub(crate) struct Relay {
     pub(crate) folder: PathBuf,
-    settings: Vec<String>,
+    settings: Vec<[String; 2]>,
 }
 
 impl Relay {
@@ -66,10 +66,7 @@ impl Relay {
         if ends.symlink_metadata().is_ok_and(|m| m.is_file()) {
             std::fs::copy(ends, relay.folder.join("shallow"))?;
         }
-        // Those of your own settings that count only in some folders (`includeIf`), as in this one.
-        let yours = |git: Command| -> Result<BTreeSet<String>> { Ok(settings(git)?.into_iter().filter(|[scope, ..]| scope == "global").map(|[_, file, ..]| file).collect()) };
-        let more = &yours(command(dir)?)? - &yours(relay.command())?;
-        relay.settings = more.iter().filter_map(|file| Some(format!("include.path={}", file.strip_prefix("file:")?))).collect();
+        relay.settings = your_settings(command(dir)?)?;
         Ok(relay)
     }
 
@@ -80,8 +77,19 @@ impl Relay {
         // The commits that the project has. Without this git asks for them in its repository, by the
         // settings there. It adds the path to that, which is for `:`.
         c.args(["-c", "core.alternateRefsCommand=cat haves; :", "-c", "core.hooksPath=/dev/null"]).args(NO_TIDYING);
-        c.args(self.settings.iter().flat_map(|s| ["-c", s]));
+        // By value: some of yours count only for certain folders, as the project's.
+        c.env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_COUNT", self.settings.len().to_string());
+        for (n, [key, value]) in self.settings.iter().enumerate() {
+            c.env(format!("GIT_CONFIG_KEY_{n}"), key).env(format!("GIT_CONFIG_VALUE_{n}"), value);
+        }
         c
+    }
+
+    /// The same in a sandbox, where it finds only objects that the agent can read.
+    pub(crate) fn inside(&self, dir: &Path) -> Result<Command> {
+        let mut c = crate::sandbox::tool(dir, "git", &[&self.folder])?;
+        c.arg("--git-dir").arg(&self.folder);
+        Ok(c)
     }
 }
 
@@ -96,6 +104,9 @@ impl Drop for Relay {
 pub(crate) fn set(dir: &Path, settings: &[(&str, &str)]) -> Result<()> {
     const SCRIPT: &str = r#"set -e; file=$1; shift; cd /tmp; cp "$file" new; while [ $# != 0 ]; do git config --file new --replace-all "$1" "$2"; shift 2; done; cat new > "$file""#;
     let file = repository(dir).context("This folder is not a git repository.")?.1.join("config");
+    if !file.symlink_metadata().is_ok_and(|m| m.is_file()) {
+        bail!("{} is not a file of its own", file.display());
+    }
     let mut c = crate::sandbox::tool(dir, "sh", &[&file])?;
     let out = c.args(["-c", SCRIPT, "sh"]).arg(&file).args(settings.iter().flat_map(|(key, value)| [key, value])).output().context("could not run git")?;
     if !out.status.success() {
@@ -139,19 +150,22 @@ pub(crate) fn repository(dir: &Path) -> Option<(PathBuf, PathBuf)> {
     top.ancestors().skip(1).any(around).then_some((top, git))
 }
 
-/// Every setting a git goes by: whose it is (`global`, `local`, ...), its file, key and value.
-fn settings(mut git: Command) -> Result<Vec<[String; 4]>> {
-    let out = git.args(["config", "--list", "--show-scope", "--show-origin", "-z"]).output().context("could not run git")?;
+/// Your own settings that a git goes by, in order: keys and values. What the project's repository
+/// sets is not among them, nor what the system does.
+fn your_settings(mut git: Command) -> Result<Vec<[String; 2]>> {
+    let out = git.args(["config", "--list", "--show-scope", "-z"]).output().context("could not run git")?;
     if !out.status.success() {
         bail!("git config: {}", String::from_utf8_lossy(&out.stderr).trim());
     }
     let text = String::from_utf8_lossy(&out.stdout);
     let parts: Vec<&str> = text.split_terminator('\0').collect();
-    let entry = |[scope, origin, setting]: &[&str; 3]| {
-        let (key, value) = setting.split_once('\n').unwrap_or((setting, ""));
-        [scope, origin, key, value].map(str::to_owned)
+    let yours = |[scope, setting]: &[&str; 2]| {
+        // A key alone means yes. What another file adds is listed itself.
+        let (key, value) = setting.split_once('\n').unwrap_or((setting, "true"));
+        let counts = ["global", "command"].contains(scope) && !key.starts_with("include");
+        counts.then(|| [key, value].map(str::to_owned))
     };
-    Ok(parts.as_chunks().0.iter().map(entry).collect())
+    Ok(parts.as_chunks().0.iter().filter_map(yours).collect())
 }
 
 /// Your own git settings files, with those they include (some only for certain folders) and the files
@@ -234,10 +248,18 @@ pub fn snapshot(dir: &Path) -> HashMap<String, (usize, usize)> {
         }
     }
     for path in git(dir, &["ls-files", "--others", "--exclude-standard"]).unwrap_or_default().lines() {
-        let lines = std::fs::read_to_string(dir.join(path)).map(|t| t.lines().count()).unwrap_or(0);
-        m.insert(path.to_owned(), (lines, 0));
+        m.insert(path.to_owned(), (lines(&dir.join(path)), 0));
     }
     m
+}
+
+/// How many lines a new file adds. A link adds one, as in git: what it leads to can be endless.
+pub(crate) fn lines(file: &Path) -> usize {
+    match file.symlink_metadata() {
+        Ok(m) if m.is_file() => std::fs::read_to_string(file).map_or(0, |t| t.lines().count()),
+        Ok(m) if m.is_symlink() => 1,
+        _ => 0,
+    }
 }
 
 /// Files whose change differs between two snapshots, sorted by path.
@@ -258,16 +280,27 @@ pub fn delta(before: &HashMap<String, (usize, usize)>, after: &HashMap<String, (
     out
 }
 
+/// The text of a file that git listed. Agents get it too, so it must not be a private one: a link can
+/// lead there, and in an isolated project the agent can make git list any path.
+fn contents(dir: &Path, path: &str) -> Option<String> {
+    let file = dir.join(path);
+    if !file.symlink_metadata().is_ok_and(|m| m.is_file()) {
+        return None;
+    }
+    if !crate::sandbox::is_isolated(dir) {
+        return std::fs::read_to_string(file).ok();
+    }
+    let out = crate::sandbox::tool(dir, "cat", &[]).ok()?.arg("--").arg(file).output().ok()?;
+    out.status.success().then(|| String::from_utf8(out.stdout).ok())?
+}
+
 /// Unified diff text of the given files against HEAD (untracked files shown as additions).
 pub fn diff_text(dir: &Path, files: &[FileChange]) -> String {
     let mut out = String::new();
     for f in files {
         let d = git(dir, &["diff", "HEAD", "--", &f.path]).unwrap_or_default();
         if d.is_empty() {
-            let file = dir.join(&f.path);
-            // Not through a link: it can lead to a private file, and agents get this text too.
-            let t = file.symlink_metadata().is_ok_and(|m| m.is_file()).then(|| std::fs::read_to_string(file));
-            if let Some(Ok(t)) = t {
+            if let Some(t) = contents(dir, &f.path) {
                 out.push_str(&format!("+++ {}\n", f.path));
                 for l in t.lines() {
                     out.push('+');
@@ -318,11 +351,26 @@ pub fn branches(dir: &Path) -> Vec<String> {
         .collect()
 }
 
+/// Refuses to switch to `target` when that changes files outside the folder of an isolated project. Git
+/// in its sandbox cannot write those, but it would go on without and report no failure.
+pub(crate) fn check_switch(dir: &Path, target: &str) -> Result<()> {
+    if !crate::sandbox::is_isolated(dir) || repository(dir).is_none_or(|(top, _)| top == dir) {
+        return Ok(());
+    }
+    let out = command(dir)?.args(["diff", "--quiet", "HEAD", target, "--", ":(top)", ":(exclude)."]).output().context("could not run git")?;
+    match out.status.code() {
+        Some(0) => Ok(()),
+        Some(1) => bail!("That also changes files outside this project's folder, which Polaris leaves alone while the project is isolated. Switch in a terminal instead."),
+        _ => bail!("git diff: {}", String::from_utf8_lossy(&out.stderr).trim()),
+    }
+}
+
 /// Switches to a local branch. Git refuses when uncommitted work would be overwritten; its message is returned.
 pub fn switch(dir: &Path, branch: &str) -> Result<(), String> {
     if !branches(dir).iter().any(|b| b == branch) {
         return Err(format!("No local branch named {branch}."));
     }
+    check_switch(dir, &format!("refs/heads/{branch}")).map_err(|e| format!("{e:#}"))?;
     let out = command(dir).map_err(|e| format!("{e:#}"))?.args(["switch", "--no-guess", branch]).output().map_err(|e| format!("git: {e}"))?;
     if out.status.success() { Ok(()) } else { Err(String::from_utf8_lossy(&out.stderr).trim().to_owned()) }
 }
@@ -409,6 +457,25 @@ mod tests {
             assert_eq!(found.iter().filter(|f| f.starts_with(&home)).count(), 4, "{found:?}");
         }
         std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn your_settings_come_in_order_and_without_the_projects() {
+        let dir = std::env::temp_dir().join(crate::model::new_id("git"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |name: &str, text: &str| std::fs::write(dir.join(name), text).unwrap();
+        // The more specific file comes last, and first by its name.
+        write("yours", "[core]\n\tsshCommand = any\n[includeIf \"onbranch:m*\"]\n\tpath = work\n[includeIf \"onbranch:main\"]\n\tpath = app\n[includeIf \"onbranch:x\"]\n\tpath = gone\n");
+        write("work", "[core]\n\tsshCommand = work\n[some]\n\tswitch\n");
+        write("app", "[core]\n\tsshCommand = app\n");
+        assert!(own().args(["init", "-q", "-b", "main"]).arg(&dir).status().unwrap().success());
+        assert!(own().arg("-C").arg(&dir).args(["config", "core.sshCommand", "theirs"]).status().unwrap().success());
+        let mut git = own();
+        git.arg("-C").arg(&dir).env("GIT_CONFIG_GLOBAL", dir.join("yours"));
+        let found = your_settings(git).unwrap();
+        let found: Vec<_> = found.iter().map(|[key, value]| (key.as_str(), value.as_str())).collect();
+        assert_eq!(found, [("core.sshcommand", "any"), ("core.sshcommand", "work"), ("some.switch", "true"), ("core.sshcommand", "app")]);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

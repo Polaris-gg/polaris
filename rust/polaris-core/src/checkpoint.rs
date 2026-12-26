@@ -239,11 +239,14 @@ fn put_back(dir: &Path, commit: &str, target: &Paths, index: &TempIndex, held: &
     // Not `git clean`: it goes by the `.gitignore` just put back, so it would also take files that
     // were ignored until now, such as an `.env` made since. The backup has none of those.
     let new = paths(dir, &["ls-files", "--others", "--exclude-standard", "-z", "--", "."], env)?;
+    let new: Vec<PathBuf> = new.intersection(held).map(|path| crate::platform::git_path(dir, path)).collect();
+    if crate::sandbox::is_isolated(dir) {
+        return remove_in_sandbox(dir, &new);
+    }
     let mut stuck = None;
-    for path in new.intersection(held) {
-        let file = crate::platform::git_path(dir, path);
+    for file in new {
         if let Err(e) = std::fs::remove_file(&file) {
-            stuck.get_or_insert(format!("could not remove {}: {e}", String::from_utf8_lossy(path)));
+            stuck.get_or_insert(format!("could not remove {}: {e}", file.strip_prefix(dir).unwrap_or(&file).display()));
         }
         // Folders left empty go too.
         file.ancestors().skip(1).take_while(|d| *d != dir && std::fs::remove_dir(d).is_ok()).for_each(drop);
@@ -252,6 +255,19 @@ fn put_back(dir: &Path, commit: &str, target: &Paths, index: &TempIndex, held: &
         Some(why) => bail!(why),
         None => Ok(()),
     }
+}
+
+/// The same in an isolated project, where the agent can have made git list any path.
+fn remove_in_sandbox(dir: &Path, files: &[PathBuf]) -> Result<()> {
+    const SCRIPT: &str = r#"for f; do rm -f -- "$f" || bad=1; rmdir -p -- "${f%/*}" 2> /dev/null; done; exit ${bad:-0}"#;
+    // As many as fit on a command line.
+    for some in files.chunks(200) {
+        let out = crate::sandbox::tool(dir, "sh", &[])?.args(["-c", SCRIPT, "sh"]).args(some).output().context("could not remove the new files")?;
+        if !out.status.success() {
+            bail!("could not remove every new file: {}", String::from_utf8_lossy(&out.stderr).trim());
+        }
+    }
+    Ok(())
 }
 
 /// Removes checkpoints (those missing are fine).

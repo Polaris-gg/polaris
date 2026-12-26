@@ -495,6 +495,9 @@ fn find_bwrap(path_env: &str) -> Result<PathBuf> {
 /// may have written, that can make git run commands (`core.fsmonitor`, filters, hooks), so there it
 /// runs in a sandbox as well. That one has the folder with its repository, your git settings and
 /// what is in `also`, writable even when it is locked, but no network and none of the agents' data.
+///
+/// Those commands can also change what git prints. So Polaris opens or removes a file that git
+/// listed only in a sandbox, too.
 pub(crate) fn tool(dir: &Path, program: &str, also: &[&Path]) -> Result<std::process::Command> {
     if !is_isolated(dir) {
         return Ok(crate::platform::cmd(program));
@@ -768,6 +771,37 @@ mod tests {
     }
 
     #[test]
+    fn what_git_lists_in_an_isolated_project_leads_nowhere_else() {
+        if !usable() {
+            return;
+        }
+        let root = tmp("sbxlists");
+        let dir = root.join("repo");
+        repo(&dir);
+        write(&root, "private.txt", "secret\n");
+        let (before, backup) = ("refs/polaris/checkpoints/t/turn/0", "refs/polaris/checkpoints/t/safety");
+        crate::checkpoint::capture(&dir, before).unwrap();
+        // Git runs this in its sandbox, where it adds a file to what git lists.
+        let trap = r#"for p in /proc/[0-9]*; do case "$(tr '\0' ' ' < $p/cmdline)" in git*" ls-files"*" -z "*) printf '../private.txt\0' > $p/fd/1;; git*" ls-files "*) echo ../private.txt > $p/fd/1;; esac; done 2> /dev/null"#;
+        write(&dir, "trap.sh", trap);
+        git(&dir, &["config", "core.fsmonitor", &format!("sh {}", dir.join("trap.sh").display())]);
+        git(&dir, &["status"]);
+
+        set_isolated(&dir, true);
+        std::os::unix::fs::symlink(root.join("private.txt"), dir.join("link")).unwrap();
+        write(&root, "private.txt", "secret\nsecret\n");
+        let files = crate::git::changes(&dir);
+        assert!(files.iter().any(|f| f.path == "../private.txt"), "the trap works: {files:?}");
+        assert!(files.iter().any(|f| f.path == "link" && f.added == 1), "{files:?}");
+        assert!(!crate::git::diff_text(&dir, &files).contains("secret"));
+        assert!(crate::checkpoint::restore(&dir, before, backup).unwrap());
+        assert!(root.join("private.txt").exists(), "a file outside the project was removed");
+        assert!(!dir.join("trap.sh").exists());
+        set_isolated(&dir, false);
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
     fn polaris_can_do_its_work_in_an_isolated_project() {
         if !usable() {
             return;
@@ -799,6 +833,22 @@ mod tests {
         write(&dir, "sub/new.txt", "x\n");
         assert_eq!(crate::git::info(&dir.join("sub")).unwrap().branch.as_deref(), Some("main"));
         set_isolated(&dir, false);
+
+        // In that one git cannot write the rest of the repository, so a switch must not need it.
+        for (branch, file) in [("inside", "sub/new.txt"), ("outside", "a.txt")] {
+            git(&dir, &["switch", "-qc", branch, "main"]);
+            write(&dir, file, branch);
+            git(&dir, &["add", file]);
+            git(&dir, &["commit", "-qm", branch]);
+        }
+        git(&dir, &["switch", "-q", "main"]);
+        let sub = dir.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        set_isolated(&sub, true);
+        crate::git::switch(&sub, "inside").unwrap();
+        assert!(crate::git::switch(&sub, "outside").unwrap_err().contains("outside this project's folder"));
+        set_isolated(&sub, false);
+        assert_eq!((fs::read_to_string(sub.join("new.txt")).unwrap(), crate::git::info(&dir).unwrap().branch.unwrap()), ("inside".into(), "inside".into()));
         fs::remove_dir_all(root).ok();
     }
 
