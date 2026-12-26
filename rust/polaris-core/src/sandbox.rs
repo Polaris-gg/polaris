@@ -759,14 +759,18 @@ mod tests {
         assert!(ran.exists(), "the trap works where nothing is isolated");
         fs::remove_file(&ran).unwrap();
 
-        set_isolated(&dir, true);
-        crate::git::info(&dir).unwrap();
-        crate::git::changes(&dir);
-        crate::checkpoint::capture(&dir, "refs/polaris/checkpoints/t/turn/0").unwrap();
-        crate::pulls::outline(&dir, None).unwrap_err();
-        assert!(crate::worktree::dirty(&dir));
-        assert!(!ran.exists(), "a command got out");
-        set_isolated(&dir, false);
+        // As the project itself, and as a repository in the project's folder.
+        for project in [&dir, &root] {
+            set_isolated(project, true);
+            assert_eq!(crate::pulls::repos_in(project), [dir.clone()]);
+            crate::git::info(&dir).unwrap();
+            crate::git::changes(&dir);
+            crate::checkpoint::capture(&dir, "refs/polaris/checkpoints/t/turn/0").unwrap();
+            crate::pulls::outline(&dir, None).unwrap_err();
+            assert!(crate::worktree::dirty(&dir));
+            assert!(!ran.exists(), "a command got out");
+            set_isolated(project, false);
+        }
         fs::remove_dir_all(root).ok();
     }
 
