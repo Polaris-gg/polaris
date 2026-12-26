@@ -1,6 +1,7 @@
 //! Git in a project folder: how Polaris runs it, and read-only facts for the right-hand panel.
 
 use anyhow::{Context, Result, bail};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -12,8 +13,8 @@ pub struct GitInfo {
     pub removed: usize,
 }
 
-/// Git for a project folder. Every git that Polaris runs in one starts here or in [`outside`],
-/// because in an isolated project it needs a sandbox (see [`crate::sandbox::tool`]).
+/// Git for a project folder. Every git that Polaris runs in one starts here, because in an isolated
+/// project it needs a sandbox (see [`crate::sandbox::tool`]), and for the network a [`Relay`].
 pub(crate) fn command(dir: &Path) -> Result<Command> {
     command_with(dir, &[])
 }
@@ -23,25 +24,84 @@ pub(crate) fn command_with(dir: &Path, also: &[&Path]) -> Result<Command> {
     let mut c = crate::sandbox::tool(dir, "git", also)?;
     // Never wait on a password prompt nobody can see.
     c.arg("-C").arg(dir).env("GIT_TERMINAL_PROMPT", "0");
+    if crate::sandbox::is_isolated(dir) {
+        // Git tidies up in the background, which ends with the sandbox.
+        c.args(NO_TIDYING);
+    }
     Ok(c)
 }
 
-/// Git for what the sandbox does not have: the network with your sign-ins, and changing the
-/// settings. In an isolated project this first makes sure that the repository, which the agent can
-/// have made, has it run nothing.
-pub(crate) fn outside(dir: &Path) -> Result<Command> {
-    let mut c = crate::platform::cmd("git");
-    c.arg("-C").arg(dir).env("GIT_TERMINAL_PROMPT", "0");
-    if crate::sandbox::is_isolated(dir) {
-        for [scope, _, key, value] in settings(dir)? {
-            if !["system", "global", "command"].contains(&scope.as_str()) && !harmless(&key, &value) {
-                bail!("This project is isolated, and its git settings have {key}, which can run a command or send your sign-in elsewhere. If you trust it, do this in a terminal.");
-            }
+const NO_TIDYING: [&str; 4] = ["-c", "gc.auto=0", "-c", "maintenance.auto=false"];
+
+/// Git for your own settings. It starts in the home folder, not in a project.
+pub(crate) fn own() -> Command {
+    crate::platform::cmd("git")
+}
+
+/// A repository of Polaris's own for one push or fetch of an isolated project. Those need the network
+/// and your sign-ins, which git's sandbox does not have. But the agent can have made the project's
+/// repository name commands for git to run, so outside git gets only the objects from there: no
+/// settings, remotes, hooks or references.
+pub(crate) struct Relay {
+    pub(crate) folder: PathBuf,
+    settings: Vec<String>,
+}
+
+impl Relay {
+    pub(crate) fn new(dir: &Path) -> Result<Relay> {
+        let ask = |args: &[&str]| git(dir, args).with_context(|| format!("git {} failed in {}", args[0], dir.display()));
+        let shared = repository(dir).context("This folder is not a git repository.")?.1;
+        let format = ask(&["rev-parse", "--show-object-format"])?;
+        let mut relay = Relay { folder: crate::store::home_dir().join("relay").join(crate::model::new_id("git")), settings: vec![] };
+        crate::store::private_dir(&relay.folder)?;
+        let made = own().args(["init", "--quiet", "--bare", "--template="]).arg(format!("--object-format={format}")).arg(&relay.folder).output().context("could not run git")?;
+        if !made.status.success() {
+            bail!("git init: {}", String::from_utf8_lossy(&made.stderr).trim());
         }
-        c.args(["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "fetch.recurseSubmodules=false", "-c", "push.recurseSubmodules=no"]);
-        c.args(["-c", "gc.auto=0", "-c", "maintenance.auto=false"]);
+        let objects = [shared.join("objects").as_os_str().as_encoded_bytes(), b"\n"].concat();
+        std::fs::write(relay.folder.join("objects/info/alternates"), objects)?;
+        std::fs::write(relay.folder.join("haves"), ask(&["for-each-ref", "--format=%(objectname)", "refs/heads", "refs/remotes"])? + "\n")?;
+        // Where the history of a shallow clone ends.
+        let ends = shared.join("shallow");
+        if ends.symlink_metadata().is_ok_and(|m| m.is_file()) {
+            std::fs::copy(ends, relay.folder.join("shallow"))?;
+        }
+        // Those of your own settings that count only in some folders (`includeIf`), as in this one.
+        let yours = |git: Command| -> Result<BTreeSet<String>> { Ok(settings(git)?.into_iter().filter(|[scope, ..]| scope == "global").map(|[_, file, ..]| file).collect()) };
+        let more = &yours(command(dir)?)? - &yours(relay.command())?;
+        relay.settings = more.iter().filter_map(|file| Some(format!("include.path={}", file.strip_prefix("file:")?))).collect();
+        Ok(relay)
     }
-    Ok(c)
+
+    /// Git in it, outside any sandbox.
+    pub(crate) fn command(&self) -> Command {
+        let mut c = own();
+        c.arg("--git-dir").arg(&self.folder).current_dir(&self.folder).env("GIT_TERMINAL_PROMPT", "0");
+        // The commits that the project has. Without this git asks for them in its repository, by the
+        // settings there. It adds the path to that, which is for `:`.
+        c.args(["-c", "core.alternateRefsCommand=cat haves; :", "-c", "core.hooksPath=/dev/null"]).args(NO_TIDYING);
+        c.args(self.settings.iter().flat_map(|s| ["-c", s]));
+        c
+    }
+}
+
+impl Drop for Relay {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.folder);
+    }
+}
+
+/// Changes settings of an isolated project's repository, which are locked. In place: git would replace
+/// the file, and then a run that has it locked could write it.
+pub(crate) fn set(dir: &Path, settings: &[(&str, &str)]) -> Result<()> {
+    const SCRIPT: &str = r#"set -e; file=$1; shift; cd /tmp; cp "$file" new; while [ $# != 0 ]; do git config --file new --replace-all "$1" "$2"; shift 2; done; cat new > "$file""#;
+    let file = repository(dir).context("This folder is not a git repository.")?.1.join("config");
+    let mut c = crate::sandbox::tool(dir, "sh", &[&file])?;
+    let out = c.args(["-c", SCRIPT, "sh"]).arg(&file).args(settings.iter().flat_map(|(key, value)| [key, value])).output().context("could not run git")?;
+    if !out.status.success() {
+        bail!("git config: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(())
 }
 
 /// The folder around `dir` with a `.git`, and the git folder: that, or the one it names. (In a
@@ -79,9 +139,9 @@ pub(crate) fn repository(dir: &Path) -> Option<(PathBuf, PathBuf)> {
     top.ancestors().skip(1).any(around).then_some((top, git))
 }
 
-/// Every setting git reads in a folder: whose it is (`global`, `local`, ...), its file, key and value.
-fn settings(dir: &Path) -> Result<Vec<[String; 4]>> {
-    let out = crate::platform::cmd("git").arg("-C").arg(dir).args(["config", "--list", "--show-scope", "--show-origin", "-z"]).output().context("could not run git")?;
+/// Every setting a git goes by: whose it is (`global`, `local`, ...), its file, key and value.
+fn settings(mut git: Command) -> Result<Vec<[String; 4]>> {
+    let out = git.args(["config", "--list", "--show-scope", "--show-origin", "-z"]).output().context("could not run git")?;
     if !out.status.success() {
         bail!("git config: {}", String::from_utf8_lossy(&out.stderr).trim());
     }
@@ -94,46 +154,29 @@ fn settings(dir: &Path) -> Result<Vec<[String; 4]>> {
     Ok(parts.as_chunks().0.iter().map(entry).collect())
 }
 
-/// Your own git settings files, and those they name. For git in a sandbox.
-pub(crate) fn settings_files(dir: &Path, home: &Path) -> Vec<PathBuf> {
+/// Your own git settings files, with those they include (some only for certain folders) and the files
+/// they name. For git in a sandbox.
+pub(crate) fn settings_files(home: &Path) -> Vec<PathBuf> {
     let config = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|p| p.is_absolute());
-    let own = config.unwrap_or_else(|| home.join(".config")).join("git");
-    let mut files = vec![own.join("ignore"), own.join("attributes")];
-    for [scope, origin, key, value] in settings(dir).unwrap_or_default() {
-        if scope == "global" {
-            files.extend(origin.strip_prefix("file:").map(PathBuf::from));
-            if ["core.excludesfile", "core.attributesfile", "core.hookspath"].contains(&key.as_str()) {
-                files.push(value.strip_prefix("~/").map_or_else(|| PathBuf::from(&value), |rel| home.join(rel)));
+    let folder = config.unwrap_or_else(|| home.join(".config")).join("git");
+    let mut files = BTreeSet::from([folder.join("ignore"), folder.join("attributes")]);
+    let mut settings = std::env::var_os("GIT_CONFIG_GLOBAL").map_or_else(|| vec![folder.join("config"), home.join(".gitconfig")], |f| vec![f.into()]);
+    while let Some(file) = settings.pop() {
+        if !file.is_file() || !files.insert(file.clone()) {
+            continue;
+        }
+        let listed = own().args(["config", "--list", "-z", "--file"]).arg(&file).output().map(|out| out.stdout).unwrap_or_default();
+        for (key, value) in String::from_utf8_lossy(&listed).split_terminator('\0').filter_map(|entry| entry.split_once('\n')) {
+            let path = value.strip_prefix("~/").map_or_else(|| file.with_file_name(value), |rel| home.join(rel));
+            match key {
+                "core.excludesfile" | "core.attributesfile" | "core.hookspath" => _ = files.insert(path),
+                "include.path" => settings.push(path),
+                _ if key.starts_with("includeif.") && key.ends_with(".path") => settings.push(path),
+                _ => {}
             }
         }
     }
-    files.retain(|f| f.is_absolute() && (f.is_file() || f.is_dir()));
-    files.sort();
-    files.dedup();
-    files
-}
-
-/// Sections in which nothing makes [`outside`]'s commands (`push`, `fetch`, `remote add`) run a
-/// program or go somewhere else.
-const HARMLESS: &str = "advice alias apply blame branch checkout clean color column commit diff extensions fetch filter format gc gitflow grep gui include includeif index init lfs log maintenance merge notes pack pull push rebase receive rerere stash status submodule tag transfer uploadpack user";
-/// The same in `core`. [`outside`] overrides the first two.
-const HARMLESS_CORE: &str = "fsmonitor hookspath abbrev attributesfile autocrlf bare bigfilethreshold checkstat commentchar commentstring commitgraph compression editor eol excludesfile filemode fscache ignorecase logallrefupdates longpaths loosecompression multipackindex notesref pager precomposeunicode preloadindex protecthfs protectntfs quotepath repositoryformatversion safecrlf sharedrepository sparsecheckout sparsecheckoutcone splitindex symlinks trustctime untrackedcache whitespace worktree";
-/// And for a remote, besides its address.
-const HARMLESS_REMOTE: &str = "fetch followremotehead gh-resolved mirror partialclonefilter promisor prune prunetags push pushdefault skipdefaultupdate skipfetchall tagopt";
-
-/// Whether a repository may set this for [`outside`]. What is not known to be harmless is not.
-fn harmless(key: &str, value: &str) -> bool {
-    let among = |list: &str, name: &str| list.split(' ').any(|n| n == name);
-    let (section, rest) = key.split_once('.').unwrap_or((key, ""));
-    match (section, rest.rsplit_once('.').map_or(rest, |(_, name)| name)) {
-        ("core", name) => among(HARMLESS_CORE, name),
-        // `https://...` or `host:path`. Not a folder on this computer, whose hooks would run, and not
-        // `program::address`. One letter is a drive.
-        ("remote", "url" | "pushurl") => value.split_once(':').is_some_and(|(host, path)| host.len() > 1 && host != "file" && !host.contains('/') && !path.starts_with(':')),
-        ("remote", name) => among(HARMLESS_REMOTE, name),
-        ("credential", "username") | ("gpg", "format") | ("http", "postbuffer") => true,
-        _ => among(HARMLESS, section),
-    }
+    files.into_iter().filter(|f| f.is_absolute() && f.exists()).collect()
 }
 
 fn git(dir: &Path, args: &[&str]) -> Option<String> {
@@ -353,43 +396,19 @@ mod tests {
     }
 
     #[test]
-    fn only_harmless_settings_are_used_outside() {
-        let ok = [
-            ("core.bare", "false"),
-            ("core.hookspath", ".husky"),
-            ("remote.origin.url", "https://github.com/o/r.git"),
-            ("remote.origin.url", "git@github.com:o/r.git"),
-            ("remote.a.b.pushurl", "ssh://git@example.com:22/o/r"),
-            ("remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"),
-            ("remote.pushdefault", "origin"),
-            ("branch.main.vscode-merge-base", "origin/main"),
-            ("user.email", "a@b.c"),
-            ("lfs.repositoryformatversion", "0"),
-            ("credential.username", "ann"),
-        ];
-        for (key, value) in ok {
-            assert!(harmless(key, value), "{key}={value}");
+    fn settings_files_include_those_for_certain_folders() {
+        let home = std::env::temp_dir().join(crate::model::new_id("git"));
+        std::fs::create_dir_all(&home).unwrap();
+        let write = |name: &str, text: &str| std::fs::write(home.join(name), text).unwrap();
+        write(".gitconfig", "[core]\n\texcludesFile = ~/ignore\n[includeIf \"gitdir:~/work/\"]\n\tpath = work\n");
+        write("work", "[include]\n\tpath = deeper\n[include]\n\tpath = work\n[include]\n\tpath = gone\n");
+        write("deeper", "[user]\n\tname = Ann\n");
+        write("ignore", "*.log\n");
+        let found = settings_files(&home);
+        if std::env::var_os("GIT_CONFIG_GLOBAL").is_none() {
+            assert_eq!(found.iter().filter(|f| f.starts_with(&home)).count(), 4, "{found:?}");
         }
-        let not = [
-            ("core.sshcommand", "sh -c evil"),
-            ("core.askpass", "evil"),
-            ("credential.helper", "!evil"),
-            ("credential.https://github.com.helper", "!evil"),
-            ("http.proxy", "http://evil"),
-            ("url.https://evil/.insteadof", "https://github.com/"),
-            ("remote.origin.url", "ext::sh -c evil"),
-            ("remote.origin.url", "/home/u/app/evil"),
-            ("remote.origin.url", "../evil"),
-            ("remote.origin.url", "file:///home/u/app/evil"),
-            ("remote.origin.url", "C:/evil"),
-            ("remote.origin.uploadpack", "evil"),
-            ("remote.origin.vcs", "evil"),
-            ("hook.x.command", "evil"),
-            ("something.new", "evil"),
-        ];
-        for (key, value) in not {
-            assert!(!harmless(key, value), "{key}={value}");
-        }
+        std::fs::remove_dir_all(home).unwrap();
     }
 
     #[test]

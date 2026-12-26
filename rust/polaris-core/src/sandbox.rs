@@ -111,6 +111,7 @@ const LOCKED: &[(&str, bool)] = &[
     (".grok/roles", true),
     (".grok/rules", true),
     (".grok/workflows", true),
+    (PI_SIGN_INS, false),
     (".pi/agent/settings.json", false),
     (".pi/agent/models.json", false),
     (".pi/agent/mcp.json", false),
@@ -124,6 +125,10 @@ const LOCKED: &[(&str, bool)] = &[
     (".pi/agent/skills", true),
     (".pi/agent/prompts", true),
 ];
+
+/// Pi runs a key in here that starts with `!`. It also renews OAuth sign-ins in it: with one of those
+/// the file stays writable.
+const PI_SIGN_INS: &str = ".pi/agent/auth.json";
 
 /// The same for files that are not created when missing, because the CLI goes by whether they exist:
 /// Gemini CLI reads `~/.env` only without its own, and Claude Code keeps the settings of an
@@ -188,11 +193,16 @@ pub fn is_isolated(dir: &Path) -> bool {
     !all.is_empty() && (theirs(dir) || dir.canonicalize().is_ok_and(|d| theirs(&d)) || crate::git::git_folder(dir).is_some_and(|(_, git)| theirs(&git)))
 }
 
+/// Whether a folder is in one that agents work isolated in.
+fn theirs(dir: &Path) -> bool {
+    let all = ISOLATED.read().unwrap();
+    let inside = |p: &Path| p.ancestors().any(|a| all.contains(a));
+    !all.is_empty() && (inside(dir) || dir.canonicalize().is_ok_and(|d| inside(&d)))
+}
+
 /// Whether git in a sandbox may have the folder `shared`, because `git`, the folder of a worktree,
 /// says so. Where an agent can write it can have made that up, to get at a folder that it cannot.
 pub(crate) fn may_share(git: &Path, shared: &Path) -> bool {
-    let all = ISOLATED.read().unwrap();
-    let theirs = |p: &Path| p.ancestors().any(|a| all.contains(a));
     let home = crate::platform::home();
     let data = |p: &Path| WRITABLE_HOME.iter().any(|f| home.join(f).canonicalize().is_ok_and(|f| p.starts_with(f)));
     theirs(shared) || !theirs(git) && !data(git)
@@ -229,12 +239,13 @@ fn prepare_locked(home: &Path) {
 fn locked(home: &Path) -> Vec<(PathBuf, PathBuf)> {
     let folder = |path: &Path| WRITABLE_HOME.iter().map(|f| home.join(f)).find(|f| path.starts_with(f));
     let there = |path: &PathBuf| path.symlink_metadata().is_ok();
-    let listed: Vec<PathBuf> = LOCKED.iter().map(|(rel, _)| rel).chain(LOCKED_IF_THERE).map(|rel| home.join(rel)).filter(there).collect();
+    let renewed = |path: &PathBuf| path.ends_with(PI_SIGN_INS) && std::fs::read_to_string(path).is_ok_and(|t| t.contains("\"oauth\""));
+    let listed: Vec<PathBuf> = LOCKED.iter().map(|(rel, _)| rel).chain(LOCKED_IF_THERE).map(|rel| home.join(rel)).filter(|p| there(p) && !renewed(p)).collect();
     let mut scripts = vec![];
     // Those without an extension are `hooks-paths` and folders.
     for settings in listed.iter().filter(|p| p.extension().is_none_or(|e| e == "json" || e == "toml")) {
         let text = std::fs::read_to_string(settings).unwrap_or_default();
-        for word in text.split(|c: char| c.is_whitespace() || "\"'`\\;|&()<>=,".contains(c)) {
+        for word in text.split(|c: char| c.is_whitespace() || "\"'`\\;|&()<>=,!".contains(c)) {
             let in_home = ["~/", "$HOME/", "${HOME}/"].iter().find_map(|h| word.strip_prefix(h));
             let path = in_home.map_or_else(|| PathBuf::from(word), |rel| home.join(rel));
             let inside = |p: &PathBuf| path.starts_with(p);
@@ -274,9 +285,24 @@ pub fn bwrap_available() -> bool {
     find_in_path("bwrap", &std::env::var("PATH").unwrap_or_default()).is_some()
 }
 
+/// `$PATH` for programs outside the sandbox, when it has to differ: without folders in isolated
+/// projects, such as the virtual environment that Polaris was started in. The agent can have put a
+/// `git` of its own there.
+pub fn safe_path() -> Option<String> {
+    without_theirs(&std::env::var_os("PATH")?)
+}
+
+fn without_theirs(path: &OsStr) -> Option<String> {
+    let all: Vec<PathBuf> = std::env::split_paths(path).collect();
+    let safe: Vec<&PathBuf> = all.iter().filter(|d| !theirs(d)).collect();
+    (safe.len() < all.len()).then(|| std::env::join_paths(safe).unwrap_or_default().to_string_lossy().into_owned())
+}
+
+/// Finds a program that is to run outside the sandbox.
 pub fn find_in_path(name: &str, path_env: &str) -> Option<PathBuf> {
     let names = crate::platform::program_names(name);
     std::env::split_paths(path_env)
+        .filter(|d| !theirs(d))
         .flat_map(|d| names.iter().map(move |n| d.join(n)).collect::<Vec<_>>())
         .find(|p| p.is_file())
 }
@@ -284,7 +310,10 @@ pub fn find_in_path(name: &str, path_env: &str) -> Option<PathBuf> {
 /// `$PATH` with the program's own folder on it: an npm-installed CLI needs the
 /// `node` that sits next to it.
 pub fn path_for(program: &Path) -> String {
-    let path = std::env::var("PATH").unwrap_or_default();
+    with_folder_of(program, safe_path().unwrap_or_else(|| std::env::var("PATH").unwrap_or_default()))
+}
+
+fn with_folder_of(program: &Path, path: String) -> String {
     match program.parent().filter(|d| d.is_absolute()) {
         Some(dir) if !std::env::split_paths(&path).any(|d| d == dir) => {
             std::env::join_paths(std::iter::once(dir.to_owned()).chain(std::env::split_paths(&path))).map_or(path, |p| p.to_string_lossy().into_owned())
@@ -465,7 +494,7 @@ fn find_bwrap(path_env: &str) -> Result<PathBuf> {
 /// A program that Polaris runs by itself in a project folder, such as git. Where an isolated agent
 /// may have written, that can make git run commands (`core.fsmonitor`, filters, hooks), so there it
 /// runs in a sandbox as well. That one has the folder with its repository, your git settings and
-/// the folders in `also`, but no network and none of the agents' data.
+/// what is in `also`, writable even when it is locked, but no network and none of the agents' data.
 pub(crate) fn tool(dir: &Path, program: &str, also: &[&Path]) -> Result<std::process::Command> {
     if !is_isolated(dir) {
         return Ok(crate::platform::cmd(program));
@@ -474,7 +503,7 @@ pub(crate) fn tool(dir: &Path, program: &str, also: &[&Path]) -> Result<std::pro
     let path_env = std::env::var("PATH").unwrap_or_default();
     let mut m = Mounts::default();
     m.programs(&home, dir, std::env::split_paths(&path_env));
-    for path in crate::git::settings_files(dir, &home).iter().filter(|f| !f.starts_with(dir)) {
+    for path in crate::git::settings_files(&home).iter().filter(|f| !f.starts_with(dir)) {
         m.add(READ_ONLY, path);
     }
     if let Some((top, git)) = crate::git::repository(dir).filter(|(_, git)| !git.starts_with(dir)) {
@@ -483,10 +512,11 @@ pub(crate) fn tool(dir: &Path, program: &str, also: &[&Path]) -> Result<std::pro
         }
         m.repository(&git);
     }
-    for folder in also {
-        m.add(BIND, folder);
-    }
     m.project(BIND, dir);
+    for path in also {
+        m.0.retain(|(option, locked, _)| *option != READ_ONLY || locked != path);
+        m.add(BIND, path);
+    }
     let mut cmd = crate::platform::cmd(find_bwrap(&path_env)?);
     cmd.args(system(&home)).arg("--unshare-net").args(m.args()).arg("--chdir").arg(dir).arg("--").arg(program);
     Ok(cmd)
@@ -501,9 +531,11 @@ pub fn command(
     read_only: bool,
 ) -> Result<Command> {
     let mut cmd;
+    let mut path = path_for(program);
     if sandboxed {
         check_folder(project_dir)?;
-        let path_env = path_for(program);
+        path = with_folder_of(program, std::env::var("PATH").unwrap_or_default());
+        let path_env = path.clone();
         let bwrap = find_bwrap(&path_env)?;
         let home = crate::platform::home();
         prepare_locked(&home);
@@ -526,7 +558,7 @@ pub fn command(
         cmd = crate::platform::acmd(program);
         cmd.args(args).current_dir(project_dir);
     }
-    cmd.env("PATH", path_for(program));
+    cmd.env("PATH", path);
     cmd.kill_on_drop(true);
     Ok(cmd)
 }
@@ -604,6 +636,8 @@ mod tests {
         write(&home, ".gemini/.env", "KEY=real");
         write(&home, ".local/share/opencode/snapshot/other/config", "[core]");
         write(&home, ".pi/agent/settings.json", "{}");
+        write(&home, ".pi/agent/auth.json", r#"{"some":{"type":"api_key","key":"!~/.pi/agent/key.sh some"}}"#);
+        write(&home, ".pi/agent/key.sh", "real");
         write(&home, ".grok/hooks-paths", &format!("{}\n", home.join(".grok/mine/hook.json").display()));
         write(&home, ".grok/mine/hook.json", "real");
         write(&home, ".config/opencode/opencode.json", "{}");
@@ -626,6 +660,8 @@ mod tests {
             fails 'echo x > ~/.codex/packages/bin/codex'
             fails 'echo x > ~/.codex/hooks.json'
             fails 'mv ~/.pi/agent ~/.pi/old'
+            fails 'echo x > ~/.pi/agent/auth.json'
+            fails 'echo x > ~/.pi/agent/key.sh'
             fails 'echo x > ~/.grok/mine/hook.json'
             fails 'echo x > ~/.gemini/.env'
             fails 'test -e ~/.local/share/opencode/snapshot/other'
@@ -661,6 +697,33 @@ mod tests {
     }
 
     #[test]
+    fn pi_can_renew_a_sign_in() {
+        let home = tmp("sbxpi");
+        let is_locked = || locked(&home).iter().any(|(_, path)| path.ends_with("auth.json"));
+        fs::create_dir_all(home.join(".pi/agent")).unwrap();
+        prepare_locked(&home);
+        assert!(is_locked(), "an agent could add a key that is a command");
+        write(&home, ".pi/agent/auth.json", r#"{"some":{"type":"oauth","refresh":"r","access":"a","expires":1}}"#);
+        assert!(!is_locked());
+        fs::remove_dir_all(home).ok();
+    }
+
+    #[test]
+    fn programs_outside_do_not_come_from_an_isolated_project() {
+        let root = tmp("sbxpath");
+        let (theirs, own) = (root.join("app/.venv/bin"), root.join("bin"));
+        write(&theirs, "tool", "planted");
+        write(&own, "tool", "real");
+        let path = std::env::join_paths([&theirs, &own]).unwrap();
+        let find = || find_in_path("tool", path.to_str().unwrap());
+        assert_eq!((find(), without_theirs(&path)), (Some(theirs.join("tool")), None));
+        set_isolated(&root.join("app"), true);
+        assert_eq!((find(), without_theirs(&path)), (Some(own.join("tool")), Some(own.to_str().unwrap().to_owned())));
+        set_isolated(&root.join("app"), false);
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
     fn settings_that_are_links_are_refused() {
         let home = tmp("sbxlink");
         write(&home, ".claude/settings.json", r#"{"statusLine":{"command":"~/.claude/line.sh"}}"#);
@@ -685,7 +748,6 @@ mod tests {
         let root = tmp("sbxgit");
         let (dir, ran) = (root.join("repo"), root.join("ran"));
         repo(&dir);
-        crate::git::outside(&dir).unwrap();
         // What an agent can still do: git goes by the settings in the folder that this names.
         assert!(std::process::Command::new("cp").arg("-r").arg(dir.join(".git")).arg(dir.join("evil")).status().unwrap().success());
         git(&dir, &["config", "--file", "evil/config", "core.fsmonitor", &format!("touch {};:", ran.display())]);
@@ -701,9 +763,6 @@ mod tests {
         crate::pulls::outline(&dir, None).unwrap_err();
         assert!(crate::worktree::dirty(&dir));
         assert!(!ran.exists(), "a command got out");
-        // Outside, as for a push, git runs only with settings that are known to be harmless.
-        git(&dir, &["-c", "core.fsmonitor=", "config", "core.sshCommand", "evil"]);
-        assert!(crate::git::outside(&dir).unwrap_err().to_string().contains("core.sshcommand"));
         set_isolated(&dir, false);
         fs::remove_dir_all(root).ok();
     }

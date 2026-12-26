@@ -18,6 +18,9 @@ pub fn cmd(program: impl AsRef<OsStr>) -> Command {
     if home.is_dir() {
         c.current_dir(home);
     }
+    if let Some(path) = crate::sandbox::safe_path() {
+        c.env("PATH", path);
+    }
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(&mut c, NO_WINDOW);
     c
