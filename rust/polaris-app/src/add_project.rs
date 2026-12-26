@@ -1,4 +1,6 @@
-//! The "Add project" dialog: open a folder, create one, or clone from a host.
+//! The "Add project" dialog: open a folder, create one, or clone from a host. New and
+//! cloned projects go in Polaris's projects folder (`clone::projects_root`) as
+//! `<name>-#<n>`; _Change_ picks another folder for this one project only.
 
 use crate::app::*;
 use crate::icons::icon;
@@ -8,6 +10,7 @@ use iced::widget::{button, column, container, mouse_area, row, space, stack};
 use crate::uifont::text;
 use iced::{Alignment, Background, Border, Color, Length, Shadow, Vector};
 use polaris_core::clone::Host;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AddSource {
@@ -30,17 +33,37 @@ impl AddSource {
 pub struct AddProject {
     pub source: Option<AddSource>,
     pub input: String,
-    pub dest: String,
+    /// The folder new projects go in: the projects folder until _Change_ picks another.
+    pub dest: PathBuf,
+    /// The projects folder, shown again by _Use the Polaris folder_.
+    pub root: PathBuf,
     pub busy: bool,
     pub error: Option<String>,
 }
 
 impl AddProject {
-    pub fn new() -> Self {
-        let home = polaris_core::platform::home().to_string_lossy().into_owned();
-        let polaris = format!("{home}/polaris");
-        let dest = if std::path::Path::new(&polaris).is_dir() { polaris } else { home };
-        Self { source: None, input: String::new(), dest, busy: false, error: None }
+    /// Always opens on the projects folder, whatever was picked last time.
+    pub fn new(root: PathBuf) -> Self {
+        Self { source: None, input: String::new(), dest: root.clone(), root, busy: false, error: None }
+    }
+
+    /// The folder the project will get, once something is typed.
+    pub fn target(&self) -> Option<PathBuf> {
+        let name = match self.source? {
+            AddSource::Folder => return None,
+            AddSource::New => self.input.trim().to_owned(),
+            AddSource::Clone(h) => polaris_core::clone::clone_url(h, &self.input).ok().map(|u| polaris_core::clone::dir_name(&u))?,
+        };
+        polaris_core::clone::numbered_dest(&self.dest, &name).ok()
+    }
+}
+
+/// A path with the home folder written as `~`.
+pub fn tilde(p: &Path) -> String {
+    let home = polaris_core::platform::home();
+    match p.strip_prefix(&home) {
+        Ok(rest) if !home.as_os_str().is_empty() => Path::new("~").join(rest).display().to_string(),
+        _ => p.display().to_string(),
     }
 }
 
@@ -146,13 +169,18 @@ impl App {
                     );
                 } else {
                     col = col.push(label(if matches!(src, AddSource::New) { "Create in" } else { "Clone into" }));
-                    col = col.push(
-                        row![
-                            field(t, "~/projects", &a.dest, Msg::AddDest, |i| i.width(Length::Fill)),
-                            button(text("Browse…").size(t.s(12.0))).on_press(Msg::AddBrowse).padding([9, 12]).flat(Some(t.accent), t.border, t.foreground, 8.0),
-                        ]
-                        .spacing(8),
-                    );
+                    let shown = a.target().unwrap_or_else(|| a.dest.join("…"));
+                    let mut place = row![
+                        icon("folder", t.s(13.0), t.muted_foreground),
+                        text(tilde(&shown)).size(t.s(13.0)).width(Length::Fill).wrapping(crate::uifont::Wrapping::None),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center);
+                    if a.dest != a.root {
+                        place = place.push(button(text("Use the Polaris folder").size(t.s(12.0))).on_press(Msg::AddDest(a.root.clone())).padding([6, 10]).flat(None, t.accent, t.muted_foreground, 8.0));
+                    }
+                    place = place.push(button(text("Change…").size(t.s(12.0))).on_press(Msg::AddBrowse).padding([6, 12]).flat(Some(t.accent), t.border, t.foreground, 8.0));
+                    col = col.push(container(place).padding([4, 10]).style(move |_| surface(t.input, crate::theme::edge(t.card, t.input), 10.0)));
                 }
                 if let Some(e) = &a.error {
                     col = col.push(text(e.clone()).size(t.s(12.0)).color(t.error));
