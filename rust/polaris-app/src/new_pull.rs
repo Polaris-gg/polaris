@@ -423,6 +423,7 @@ impl App {
             }
             NewPullMsg::Create => {
                 let busy_project = self.new_pull.as_ref().is_some_and(|np| self.running.keys().any(|tid| self.thread(tid).is_some_and(|t| t.project_id == np.project_id)));
+                let isolated = self.new_pull.as_ref().and_then(|np| self.project(&np.project_id)).is_some_and(|p| p.isolated);
                 let dir = self.new_pull.as_ref().and_then(|np| self.new_pull_dir(&np.project_id));
                 let Some(np) = &mut self.new_pull else { return Task::none() };
                 let (Some(Ok(outline)), Some(dir)) = (np.outline.clone(), dir) else { return Task::none() };
@@ -435,8 +436,9 @@ impl App {
                     np.error = Some(e);
                     return Task::none();
                 }
-                if busy_project && (plan.commit || plan.new_branch.is_some()) {
-                    np.error = Some("An agent is working in this project: wait for it before committing or switching branches.".into());
+                // Pushing runs outside the sandbox: what is checked for that must not change meanwhile.
+                if busy_project && (plan.commit || plan.new_branch.is_some() || isolated) {
+                    np.error = Some("An agent is working in this project: wait for it before you commit, switch branches or, when the project is isolated, push.".into());
                     return Task::none();
                 }
                 np.busy = true;

@@ -14,7 +14,12 @@ pub struct Worktree {
 }
 
 fn git(dir: &Path, args: &[&str]) -> Result<String> {
-    let out = crate::platform::cmd("git").arg("-C").arg(dir).args(args).env("GIT_TERMINAL_PROMPT", "0").output().context("could not run git")?;
+    git_with(dir, &[], args)
+}
+
+/// The same for a command that writes in the folders `also` too.
+fn git_with(dir: &Path, also: &[&Path], args: &[&str]) -> Result<String> {
+    let out = crate::git::command_with(dir, also)?.args(args).output().context("could not run git")?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         bail!("{}", err.lines().find(|l| !l.trim().is_empty()).unwrap_or("git failed").trim());
@@ -75,7 +80,7 @@ pub fn create(repo: &Path, root: &Path, name: &str, base: Option<&str>) -> Resul
     if let Some(base) = base.filter(|b| !b.trim().is_empty()) {
         args.push(base);
     }
-    git(repo, &args)?;
+    git_with(repo, &[&parent], &args)?;
     Ok(Worktree { path, branch })
 }
 
@@ -85,10 +90,11 @@ pub fn remove(repo: &Path, path: &Path, force: bool) -> Result<()> {
         bail!("This worktree has uncommitted changes. Commit or discard them first.");
     }
     let p = path.to_string_lossy().into_owned();
+    let around: Vec<&Path> = path.parent().into_iter().collect();
     if force {
-        git(repo, &["worktree", "remove", "--force", &p])?;
+        git_with(repo, &around, &["worktree", "remove", "--force", &p])?;
     } else {
-        git(repo, &["worktree", "remove", &p])?;
+        git_with(repo, &around, &["worktree", "remove", &p])?;
     }
     Ok(())
 }

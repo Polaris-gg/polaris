@@ -31,8 +31,7 @@ pub fn turn_ref(thread_id: &str, turn: usize) -> String {
 }
 
 fn git(dir: &Path, args: &[&str], index: Option<&Path>) -> Result<Output> {
-    let mut c = crate::platform::cmd("git");
-    c.arg("-C").arg(dir).env("GIT_TERMINAL_PROMPT", "0");
+    let mut c = crate::git::command(dir)?;
     if let Some(index) = index {
         // `git add` passes over files outside a sparse checkout, also when they are there.
         c.args(["-c", "core.sparseCheckout=false"]).env("GIT_INDEX_FILE", index);
@@ -64,8 +63,8 @@ fn update_index<'a>(dir: &Path, flag: &str, paths: impl Iterator<Item = &'a [u8]
     if input.is_empty() {
         return Ok(());
     }
-    let mut c = crate::platform::cmd("git");
-    c.arg("-C").arg(dir).args(["update-index", flag, "-z", "--stdin"]).env("GIT_INDEX_FILE", index);
+    let mut c = crate::git::command(dir)?;
+    c.args(["update-index", flag, "-z", "--stdin"]).env("GIT_INDEX_FILE", index);
     let mut child = c.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().context("could not run git update-index")?;
     // Git stops reading when it fails; its own message says more than the broken pipe.
     let sent = std::io::Write::write_all(&mut child.stdin.take().unwrap(), &input);
@@ -88,7 +87,20 @@ impl TempIndex {
     pub(crate) fn new(dir: &Path) -> Result<TempIndex> {
         let real = ok(dir, &["rev-parse", "--git-path", "index"], None)?;
         let real = if Path::new(&real).is_absolute() { PathBuf::from(real) } else { dir.join(real) };
-        let copy = TempIndex(std::env::temp_dir().join(format!("polaris-index-{}-{}", std::process::id(), crate::model::new_id("ix"))));
+        let name = format!("polaris-index-{}-{}", std::process::id(), crate::model::new_id("ix"));
+        if crate::sandbox::is_isolated(dir) {
+            // Git in a sandbox does not see the usual folder. The copy is made in one too: the agent
+            // can have put a link to a private file here.
+            let copy = TempIndex(real.with_file_name(name));
+            if real.exists() {
+                let out = crate::sandbox::tool(dir, "cp", &[])?.arg("-p").arg(&real).arg(&copy.0).output()?;
+                if !out.status.success() {
+                    bail!("could not copy the index: {}", String::from_utf8_lossy(&out.stderr).trim());
+                }
+            }
+            return Ok(copy);
+        }
+        let copy = TempIndex(std::env::temp_dir().join(name));
         if real.exists() {
             std::fs::copy(&real, &copy.0).context("could not copy the index")?;
             // Git looks again at files changed in the second the index was written, so that time
@@ -140,9 +152,7 @@ fn record(dir: &Path, checkpoint: &str, target: &Paths) -> Result<(TempIndex, Pa
     }
     // A commit needs an author; do not depend on the user's config having one.
     let commit = {
-        let out = crate::platform::cmd("git")
-            .arg("-C")
-            .arg(dir)
+        let out = crate::git::command(dir)?
             .args(["commit-tree", &tree, "-m", &format!("polaris checkpoint {checkpoint}")])
             .env("GIT_AUTHOR_NAME", "Polaris")
             .env("GIT_AUTHOR_EMAIL", "polaris@localhost")

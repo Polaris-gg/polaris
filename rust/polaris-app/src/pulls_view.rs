@@ -182,6 +182,12 @@ impl App {
             }
             PrMsg::Checkout => {
                 let (Some(dir), Some(url)) = (self.pull_dir(), self.prs.pick.clone()) else { return Task::none() };
+                // Fetching runs outside the sandbox: what is checked for that must not change meanwhile.
+                let project = self.picked_pull().and_then(|p| self.project(&p.project_id));
+                if project.is_some_and(|p| p.isolated && !self.running_in(&p.id).is_empty()) {
+                    self.prs.note = Some(Err("An agent is working in this isolated project: wait for it first.".into()));
+                    return Task::none();
+                }
                 self.prs.busy = true;
                 let id = url.clone();
                 return Task::perform(async move { pulls::checkout(dir, url).await.map(|()| "Checked out in the project folder.").map_err(|e| format!("{e:#}")) }, move |r| Msg::Pr(PrMsg::Done(id.clone(), r)));

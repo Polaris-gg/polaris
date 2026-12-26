@@ -9,10 +9,15 @@ use std::process::Command;
 #[cfg(windows)]
 const NO_WINDOW: u32 = 0x0800_0000;
 
-/// `std::process::Command::new`, without a console window on Windows.
+/// `std::process::Command::new`, without a console window on Windows. The program starts in the home
+/// folder, as from a menu: after `polaris .` Polaris's own folder is a project, and the agents'
+/// programs load settings and plugins from where they start, which an isolated agent can have written.
 pub fn cmd(program: impl AsRef<OsStr>) -> Command {
-    #[allow(unused_mut)]
     let mut c = Command::new(program);
+    let home = home();
+    if home.is_dir() {
+        c.current_dir(home);
+    }
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(&mut c, NO_WINDOW);
     c
@@ -425,6 +430,12 @@ pub fn open_terminal(dir: &std::path::Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn programs_do_not_start_in_the_folder_polaris_was_started_in() {
+        assert_eq!(cmd("git").get_current_dir(), Some(home().as_path()));
+        assert_eq!(acmd("git").as_std().get_current_dir(), Some(home().as_path()));
+    }
 
     #[test]
     fn linux_folders_never_go_to_xdg_open_first() {

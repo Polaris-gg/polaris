@@ -82,7 +82,8 @@ pub fn expand_home(p: &str) -> PathBuf {
     match p.strip_prefix("~/") {
         Some(rest) => crate::platform::home().join(rest),
         None if p == "~" => crate::platform::home(),
-        None => PathBuf::from(p),
+        // Git starts in another folder than Polaris.
+        None => std::path::absolute(p).unwrap_or_else(|_| PathBuf::from(p)),
     }
 }
 
