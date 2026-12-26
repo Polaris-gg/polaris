@@ -78,7 +78,7 @@ fn main() -> iced::Result {
         std::process::exit(code);
     }
     match polaris_core::instance::claim(std::env::args_os().nth(1).as_deref().map(std::path::Path::new)) {
-        Ok(true) => {}
+        Ok(true) => polaris_core::git::remove_relays(),
         Ok(false) => {
             println!("Polaris is already running: see its window.");
             return Ok(());

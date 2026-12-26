@@ -205,7 +205,10 @@ pub async fn run(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>) -> Result<
         && let Some(AgentEvent::Context { used: Some(used), .. }) = step_context(&latest["tokens"])
     {
         let model = &latest["model"];
-        let window = model_window(&program, &req.project_dir, model).await;
+        // This runs outside the sandbox, so not in the folder of an isolated project: OpenCode would
+        // load the plugins there.
+        let dir = if req.sandbox { crate::platform::home() } else { req.project_dir.clone() };
+        let window = model_window(&program, &dir, model).await;
         let _ = tx.send(AgentEvent::OpenCodeContext { used: step_used.unwrap_or(used), window, cache_hit });
     }
     Ok(())
