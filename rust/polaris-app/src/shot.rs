@@ -12,7 +12,7 @@ use std::time::Duration;
 pub fn boot() -> Option<Task<Msg>> {
     std::env::var_os("POLARIS_SHOT")?;
     let ms = std::env::var("POLARIS_SHOT_DELAY").ok().and_then(|v| v.parse().ok()).unwrap_or(2500);
-    // POLARIS_SHOT_POPUP=model|effort|access|usage|project|fresh|pull|pull-ai opens that pop-up or dialog first.
+    // POLARIS_SHOT_POPUP=model|effort|access|usage|project|fresh|add|pull|pull-ai opens that pop-up or dialog first.
     let popup = match std::env::var("POLARIS_SHOT_POPUP").as_deref() {
         Ok("model") => Some(crate::app::PopupKind::Tune),
         Ok("effort") => Some(crate::app::PopupKind::Tune),
@@ -23,6 +23,8 @@ pub fn boot() -> Option<Task<Msg>> {
         _ => None,
     };
     let fresh = std::env::var("POLARIS_SHOT_POPUP").as_deref() == Ok("fresh");
+    // add: the Add project dialog, creating a folder named "site".
+    let add = std::env::var("POLARIS_SHOT_POPUP").as_deref() == Ok("add");
     let pull = std::env::var("POLARIS_SHOT_POPUP").as_deref() == Ok("pull");
     let pull_ai = std::env::var("POLARIS_SHOT_POPUP").as_deref() == Ok("pull-ai");
     let open = match popup {
@@ -32,6 +34,9 @@ pub fn boot() -> Option<Task<Msg>> {
             Task::perform(tokio::time::sleep(Duration::from_millis(600)), |_| Msg::NewPull(crate::new_pull::NewPullMsg::Open(None))),
             Task::perform(tokio::time::sleep(Duration::from_millis(6000)), |_| Msg::NewPull(crate::new_pull::NewPullMsg::Describe)),
         ]),
+        None if add => Task::perform(tokio::time::sleep(Duration::from_millis(600)), |_| Msg::OpenAdd)
+            .chain(Task::done(Msg::AddPick(Some(crate::add_project::AddSource::New))))
+            .chain(Task::done(Msg::AddInput("site".into()))),
         None if fresh => Task::perform(tokio::time::sleep(Duration::from_millis(600)), |_| Msg::FreshOpen),
         Some(k) => Task::perform(tokio::time::sleep(Duration::from_millis(600)), move |_| Msg::OpenPopup(k)),
         None => Task::none(),

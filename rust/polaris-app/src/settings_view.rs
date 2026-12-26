@@ -112,6 +112,7 @@ impl App {
                     toggle("Isolate new projects", "Run agents in a sandbox that can only write to the project folder.", st.isolate_new_projects, Flag::IsolateNew),
                 ]
             ),
+            self.projects_card(t),
             card(
                 t,
                 Some("Organization"),
@@ -128,6 +129,51 @@ impl App {
             card(t, Some("Confirmations"), vec![toggle("Confirm before deleting a project", "Ask before removing a project and its threads.", st.confirm_delete, Flag::ConfirmDelete)]),
             card(t, Some("About"), vec![setting_row(t, "Polaris Rust", concat!("Version ", env!("CARGO_PKG_VERSION")), space().into())]),
         ]
+    }
+
+    /// Where new projects go, and moving the active ones there.
+    fn projects_card(&self, t: Tokens) -> El<'_> {
+        use polaris_core::clone::{IN_DOCUMENTS, IN_HOME, projects_root};
+        let root = self.projects_root();
+        let places: Vec<crate::tasks::Choice> = [IN_DOCUMENTS, IN_HOME].iter().map(|p| crate::tasks::Choice((*p).to_owned(), crate::add_project::tilde(&projects_root(p)))).collect();
+        let current = places.iter().find(|c| projects_root(&c.0) == root).cloned();
+        let candidates = self.import_candidates();
+        let names: Vec<&str> = candidates.iter().map(|p| p.name.as_str()).collect();
+        let (desc, control): (String, El<'_>) = if candidates.is_empty() {
+            ("Every project with active threads is already there. Settled projects stay where they are.".into(), space().into())
+        } else if self.import_armed {
+            (
+                format!(
+                    "Moves {} into {} as name-#n, so nothing is copied. Polaris follows them; tools and terminals open in the old folders do not. Claude threads in them may not resume their old session.",
+                    names.join(", "),
+                    crate::add_project::tilde(&root)
+                ),
+                row![
+                    button(text("Cancel").size(t.s(12.0))).on_press(Msg::ImportArm(false)).padding([6, 12]).flat(None, t.accent, t.foreground, 8.0),
+                    button(text(format!("Move {}", candidates.len())).size(t.s(12.0)).color(t.primary_foreground)).on_press(Msg::ImportActive).padding([6, 12]).flat(Some(t.primary), t.primary_hover, t.primary_foreground, 8.0),
+                ]
+                .spacing(6)
+                .into(),
+            )
+        } else {
+            (
+                format!("{} {} active threads and {} outside the projects folder. Settled projects stay where they are.", names.join(", "), if candidates.len() == 1 { "has" } else { "have" }, if candidates.len() == 1 { "is" } else { "are" }),
+                button(text("Import…").size(t.s(12.0))).on_press(Msg::ImportArm(true)).padding([6, 12]).flat(Some(t.accent), t.border, t.foreground, 8.0),
+            )
+        };
+        card(
+            t,
+            Some("Projects"),
+            vec![
+                setting_row(
+                    t,
+                    "Projects folder",
+                    "Where new and cloned projects go, as name-#1, name-#2, …",
+                    ghost_pick(t, places, current, |c: crate::tasks::Choice| Msg::SetProjectsIn(c.0)).into(),
+                ),
+                setting_row(t, "Import active projects", &desc, control),
+            ],
+        )
     }
 
     /// The three color schemes, each drawn as a miniature of the app.
@@ -399,7 +445,37 @@ impl App {
                 "Bring in projects and threads from other Polaris instances, T3 Code and OpenCode.",
                 small_button(t, "Open", Msg::GoImport, false),
             )]
-        )]
+        ), self.wipe_card(t)]
+    }
+
+    /// Wiping Polaris's data, with or without the projects.
+    fn wipe_card(&self, t: Tokens) -> El<'_> {
+        let modes: Vec<crate::tasks::Choice> = vec![
+            crate::tasks::Choice("keep".into(), "Keep projects".into()),
+            crate::tasks::Choice("all".into(), "Everything".into()),
+        ];
+        let picked = modes[if self.wipe_keep { 0 } else { 1 }].clone();
+        let what = if self.wipe_keep {
+            "Settings, docs, tasks, usage history, SnapShots and caches go. Projects and threads stay."
+        } else {
+            "Everything goes: settings, projects, threads, attachments, worktrees, docs and caches."
+        };
+        let (desc, control): (String, El<'_>) = if self.wipe_armed {
+            (
+                "This cannot be undone. Polaris restarts afterwards. Project folders on disk are never touched.".into(),
+                row![small_button(t, "Cancel", Msg::WipeArm(false), false), small_button(t, "Wipe and restart", Msg::Wipe, true)].spacing(6).into(),
+            )
+        } else {
+            ("Project folders on disk are never touched.".into(), small_button(t, "Wipe…", Msg::WipeArm(true), true))
+        };
+        card(
+            t,
+            Some("Wipe Polaris data"),
+            vec![
+                setting_row(t, "What to wipe", what, ghost_pick(t, modes, Some(picked), |c: crate::tasks::Choice| Msg::WipeKeep(c.0 == "keep")).into()),
+                setting_row(t, "Wipe data", &desc, control),
+            ],
+        )
     }
 }
 

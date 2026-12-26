@@ -593,6 +593,7 @@ impl App {
         let content: Column<'a, Msg> = match &menu.mode {
             Menu::Main => column![
                 item("New thread".into(), Msg::NewThread(id.clone()), false),
+                item("Duplicate in a new thread".into(), Msg::DuplicateProject(id.clone()), false),
                 item("Rename…".into(), Msg::MenuMode(Menu::Rename(p.name.clone())), false),
                 sep(),
                 item(if p.isolated { "Turn isolation off".into() } else { "Isolate this project".into() }, Msg::Isolate(id.clone(), !p.isolated), false),

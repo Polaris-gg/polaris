@@ -117,6 +117,95 @@ impl Store {
         Ok(id)
     }
 
+    /// Moves a project's folder into `root` as `<name>-#<n>` and points Polaris at it there:
+    /// the project, any other project inside that folder, and worktrees inside it. A rename,
+    /// so nothing is copied and the folder must be on the same drive as `root`. Returns the
+    /// new folder.
+    pub fn move_project_into(&mut self, id: &str, root: &Path) -> Result<PathBuf> {
+        let p = self.state.projects.iter().find(|p| p.id == id).context("no such project")?;
+        anyhow::ensure!(p.remote.is_none() && !p.computer, "{} is not a folder on this computer", p.name);
+        let old = p.path.clone();
+        anyhow::ensure!(old.is_dir(), "{} is gone", old.display());
+        std::fs::create_dir_all(root).with_context(|| format!("cannot create {}", root.display()))?;
+        let root = root.canonicalize()?;
+        anyhow::ensure!(!old.starts_with(&root), "{} is already in {}", p.name, root.display());
+        anyhow::ensure!(!root.starts_with(&old), "{} holds the projects folder", p.name);
+        let dest = crate::clone::numbered_dest(&root, &p.name)?;
+        std::fs::rename(&old, &dest).map_err(|e| {
+            if e.raw_os_error() == Some(18) {
+                // EXDEV: another drive or file system.
+                anyhow::anyhow!("{} is on another drive than {}: move it by hand", old.display(), root.display())
+            } else {
+                anyhow::anyhow!("cannot move {}: {e}", old.display())
+            }
+        })?;
+        let moved = |path: &mut PathBuf| {
+            if let Ok(rest) = path.strip_prefix(&old) {
+                *path = if rest.as_os_str().is_empty() { dest.clone() } else { dest.join(rest) };
+            }
+        };
+        for q in &mut self.state.projects {
+            moved(&mut q.path);
+            if q.id == id {
+                q.name = dest.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            }
+        }
+        for t in &mut self.state.threads {
+            if let Some(w) = &mut t.worktree {
+                moved(&mut w.path);
+            }
+        }
+        self.save()?;
+        Ok(dest)
+    }
+
+    /// Wipes Polaris's data: the state (every setting, project, thread, doc, task and usage
+    /// record) and what Polaris keeps beside it in its data folder (attachments, fonts,
+    /// backgrounds and banners, SnapShots, the price list, the update checkout, the agents'
+    /// worktrees, Orbie's preferences). With `keep_projects` the projects and their threads
+    /// stay, with the attachments and worktrees they use. Only those names are removed,
+    /// so a data folder shared with other files keeps them; project folders are never
+    /// touched, and git forgets the removed worktrees (`git worktree prune`).
+    pub fn wipe(&mut self, keep_projects: bool) -> Result<()> {
+        let old = std::mem::take(&mut self.state);
+        if keep_projects {
+            self.state.projects = old.projects.clone();
+            self.state.threads = old.threads;
+        }
+        let Some(dir) = self.path.parent().map(Path::to_owned) else { return self.save() };
+        let exe = std::env::current_exe().ok().and_then(|e| e.canonicalize().ok());
+        let mut failed = vec![];
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let ours = matches!(name.as_str(), "attachments" | "fonts" | "model-prices.json" | "source" | "worktrees" | "snapshots" | "star.preferences")
+                || name.starts_with("banner-")
+                || name.starts_with("background.")
+                || name.ends_with(".json.tmp");
+            let kept = keep_projects && matches!(name.as_str(), "attachments" | "worktrees");
+            let path = entry.path();
+            // Never the folder the running Polaris was started from (a build in `source`).
+            let running = exe.as_ref().is_some_and(|e| path.canonicalize().is_ok_and(|p| e.starts_with(p)));
+            if !ours || kept || running {
+                continue;
+            }
+            let r = if entry.file_type().is_ok_and(|t| t.is_dir()) { std::fs::remove_dir_all(&path) } else { std::fs::remove_file(&path) };
+            if let Err(e) = r {
+                failed.push(format!("{name}: {e}"));
+            }
+        }
+        if !keep_projects {
+            for p in old.projects.iter().filter(|p| p.remote.is_none() && p.path.join(".git").exists()) {
+                // Through `git::command`: an isolated project's git runs in its sandbox.
+                if let Ok(mut git) = crate::git::command(&p.path) {
+                    let _ = git.args(["worktree", "prune"]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+                }
+            }
+        }
+        self.save()?;
+        anyhow::ensure!(failed.is_empty(), "Some data could not be removed: {}", failed.join("; "));
+        Ok(())
+    }
+
     pub fn add_remote_project(&mut self, host_id: &str, dir: &str) -> Result<String> {
         crate::remote::check_dir(dir)?;
         let dir = if dir.len() > 1 { dir.trim_end_matches('/') } else { dir };
@@ -265,6 +354,64 @@ mod tests {
         assert!(s.state.projects.is_empty() && s.state.threads.is_empty());
         assert!(s.thread_mut(&t).is_none());
         assert!(proj.exists(), "deleting never touches the folder");
+    }
+
+    #[test]
+    fn projects_move_into_the_projects_folder() {
+        let dir = tmp("move");
+        let work = tmp("move-work");
+        let root = tmp("move-root");
+        std::fs::create_dir_all(work.join("app/inner")).unwrap();
+        std::fs::write(work.join("app/inner/f.txt"), "x").unwrap();
+        let mut s = Store::open(dir.join("s.json")).unwrap();
+        let app = s.add_project(&work.join("app")).unwrap();
+        let inner = s.add_project(&work.join("app/inner")).unwrap();
+        let t = s.add_thread(&app, ProviderKind::Claude).unwrap();
+        let wt = work.join("app/.wt");
+        s.thread_mut(&t).unwrap().worktree = Some(WorktreeRef { path: wt, branch: "b".into(), base: None });
+        let dest = s.move_project_into(&app, &root).unwrap();
+        let root = root.canonicalize().unwrap();
+        assert_eq!(dest, root.join("app-#1"));
+        assert!(dest.join("inner/f.txt").exists() && !work.join("app").exists());
+        let path = |id: &str| s.state.projects.iter().find(|p| p.id == id).unwrap().path.clone();
+        assert_eq!((path(&app), path(&inner)), (dest.clone(), dest.join("inner")));
+        assert_eq!(s.state.projects.iter().find(|p| p.id == app).unwrap().name, "app-#1");
+        assert_eq!(s.thread_mut(&t).unwrap().worktree.as_ref().unwrap().path, dest.join(".wt"));
+        assert!(s.move_project_into(&app, &root).is_err(), "already there");
+        assert_eq!(Store::open(dir.join("s.json")).unwrap().state.projects[0].path, dest, "saved");
+    }
+
+    #[test]
+    fn wiping_keeps_projects_only_when_asked_and_only_touches_polaris_files() {
+        let dir = tmp("wipe");
+        let proj = tmp("wipe-proj");
+        std::fs::write(proj.join("code.rs"), "x").unwrap();
+        for d in ["attachments", "fonts", "worktrees", "source", "snapshots"] {
+            std::fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        for f in ["model-prices.json", "banner-1.png", "background.jpg", "star.preferences", "notes.txt"] {
+            std::fs::write(dir.join(f), "x").unwrap();
+        }
+        let mut s = Store::open(dir.join("rust-state.json")).unwrap();
+        let p = s.add_project(&proj).unwrap();
+        s.add_thread(&p, ProviderKind::Claude).unwrap();
+        s.state.settings.calm = true;
+        s.save().unwrap();
+
+        s.wipe(true).unwrap();
+        let after = Store::open(dir.join("rust-state.json")).unwrap();
+        assert_eq!((after.state.projects.len(), after.state.threads.len(), after.state.settings.calm), (1, 1, false));
+        assert!(dir.join("attachments").exists() && dir.join("worktrees").exists());
+        for gone in ["fonts", "source", "snapshots", "model-prices.json", "banner-1.png", "background.jpg", "star.preferences"] {
+            assert!(!dir.join(gone).exists(), "{gone} stays");
+        }
+
+        s.wipe(false).unwrap();
+        let after = Store::open(dir.join("rust-state.json")).unwrap();
+        assert!(after.state.projects.is_empty() && after.state.threads.is_empty());
+        assert!(!dir.join("attachments").exists() && !dir.join("worktrees").exists());
+        assert!(dir.join("notes.txt").exists(), "files that are not Polaris's stay");
+        assert!(proj.join("code.rs").exists(), "project folders are never touched");
     }
 
     #[test]

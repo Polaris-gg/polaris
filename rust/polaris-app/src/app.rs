@@ -271,6 +271,10 @@ pub enum Msg {
     /// Copy a reply or a code block to the clipboard.
     CopyText(String),
     OpenFolder(String),
+    /// Copy a project's folder to a new numbered folder and open a thread there.
+    DuplicateProject(String),
+    /// The copy is made (or not); the project it came from.
+    Duplicated(String, Result<PathBuf, String>),
     /// A terminal in a project's folder.
     OpenTerminal(String),
     LinkClicked(markdown::Uri),
@@ -295,6 +299,18 @@ pub enum Msg {
     SetScheme(Scheme),
     SystemTheme(iced::theme::Mode),
     SetAutoSettle(u32),
+    /// Where the projects folder is (`clone::IN_DOCUMENTS` or `clone::IN_HOME`).
+    SetProjectsIn(String),
+    /// Show or hide the confirmation for moving active projects into the projects folder.
+    ImportArm(bool),
+    /// Move them.
+    ImportActive,
+    /// What a wipe keeps: the projects and their threads, or nothing.
+    WipeKeep(bool),
+    /// Show or hide the wipe's confirmation.
+    WipeArm(bool),
+    /// Wipe Polaris's data and start again.
+    Wipe,
     UsageTab(crate::pages::UsageTab),
     UsageDays(u32),
     ImportTab(crate::pages::ImportTab),
@@ -354,7 +370,7 @@ pub enum Msg {
     NewPull(crate::new_pull::NewPullMsg),
     AddPick(Option<AddSource>),
     AddInput(String),
-    AddDest(String),
+    AddDest(PathBuf),
     AddBrowse,
     AddBrowsed(Option<PathBuf>),
     AddSubmit,
@@ -582,6 +598,11 @@ pub struct App {
     pub hour: u32,
     pub search: String,
     pub path_open: bool,
+    /// Settings is asking whether to move the active projects into the projects folder.
+    pub import_armed: bool,
+    /// Settings → Storage: a wipe keeps the projects (the default) or takes everything.
+    pub wipe_keep: bool,
+    pub wipe_armed: bool,
     pub git: HashMap<String, GitInfo>,
     pub providers: ProviderInfo,
     /// The text last copied with a Copy button (that button shows "Copied").
@@ -749,6 +770,9 @@ impl App {
             hour: local_hour(),
             search: String::new(),
             path_open: false,
+            import_armed: false,
+            wipe_keep: true,
+            wipe_armed: false,
             git: HashMap::new(),
             providers: vec![],
             bwrap: polaris_core::sandbox::bwrap_available(),
@@ -797,6 +821,7 @@ impl App {
             Ok("usage") => app.page = Page::Usage,
             Ok("appearance") => app.page = Page::Settings(Section::Appearance),
             Ok("general") => app.page = Page::Settings(Section::General),
+            Ok("storage") => app.page = Page::Settings(Section::Storage),
             Ok("tools") => app.page = Page::Tools,
             Ok("menu") => {
                 // The oldest thread settled, the newest with its snooze menu open.
@@ -1517,7 +1542,7 @@ impl App {
             Msg::OpenAdd => {
                 self.menu = None;
                 self.popup = None;
-                self.add = Some(AddProject::new());
+                self.add = Some(AddProject::new(self.projects_root()));
             }
             Msg::CloseAdd => self.add = None,
             Msg::NewPull(m) => return self.new_pull_update(m),
@@ -1545,7 +1570,7 @@ impl App {
                     if a.source == Some(AddSource::Folder) {
                         a.input = p.to_string_lossy().into_owned();
                     } else {
-                        a.dest = p.to_string_lossy().into_owned();
+                        a.dest = p;
                     }
                 }
             }
@@ -1557,7 +1582,7 @@ impl App {
                     return Task::none();
                 }
                 let input = a.input.clone();
-                let parent = polaris_core::clone::expand_home(&a.dest);
+                let parent = a.dest.clone();
                 a.error = None;
                 match src {
                     AddSource::Folder => {
@@ -1813,6 +1838,39 @@ impl App {
                     return iced::clipboard::write(path);
                 }
             }
+            Msg::DuplicateProject(id) => {
+                self.menu = None;
+                match self.project(&id) {
+                    Some(p) if p.remote.is_some() || p.computer => self.notice = Some("Only a project folder on this computer can be duplicated.".into()),
+                    Some(p) => {
+                        let (src, name, root) = (p.path.clone(), p.name.clone(), self.projects_root());
+                        self.notice = Some(format!("Copying {name}…"));
+                        return Task::perform(async move { polaris_core::clone::duplicate(src, root, name).await.map_err(|e| format!("{e:#}")) }, move |r| Msg::Duplicated(id.clone(), r));
+                    }
+                    None => {}
+                }
+            }
+            Msg::Duplicated(from, Err(e)) => {
+                let name = self.project(&from).map(|p| p.name.clone()).unwrap_or_default();
+                self.notice = Some(format!("Could not duplicate {name}: {e}"));
+            }
+            Msg::Duplicated(from, Ok(path)) => {
+                let isolated = self.project(&from).is_some_and(|p| p.isolated);
+                match self.store.add_project(&path) {
+                    Ok(id) => {
+                        // The copy keeps the original's isolation, whatever new projects get.
+                        if let Some(p) = self.store.state.projects.iter_mut().find(|p| p.id == id) {
+                            p.isolated = isolated;
+                        }
+                        self.page = Page::Chat;
+                        self.active_thread = self.store.add_thread(&id, self.provider).ok();
+                        self.notice = None;
+                        self.persist();
+                        return self.refresh_git();
+                    }
+                    Err(e) => self.notice = Some(format!("Could not add the copy: {e:#}")),
+                }
+            }
             Msg::OpenFolder(id) => {
                 self.menu = None;
                 match self.project(&id) {
@@ -2018,6 +2076,60 @@ impl App {
                 self.store.state.settings.auto_settle_days = days;
                 let r = self.store.save();
                 self.report(r);
+            }
+            Msg::SetProjectsIn(place) => {
+                self.store.state.settings.projects_in = place;
+                self.import_armed = false;
+                let r = self.store.save();
+                self.report(r);
+            }
+            Msg::ImportArm(on) => self.import_armed = on,
+            Msg::WipeKeep(keep) => (self.wipe_keep, self.wipe_armed) = (keep, false),
+            Msg::WipeArm(on) => self.wipe_armed = on,
+            Msg::Wipe => {
+                self.wipe_armed = false;
+                if !self.running.is_empty() {
+                    self.notice = Some("An agent is still working. Wipe when it has finished.".into());
+                    return Task::none();
+                }
+                if let Err(e) = self.store.wipe(self.wipe_keep) {
+                    self.notice = Some(format!("{e:#}"));
+                    return Task::none();
+                }
+                // Start over in a fresh window: nothing loaded from the old data stays in memory.
+                return match std::env::current_exe().map_err(anyhow::Error::from).and_then(|exe| polaris_core::update::restart(&exe)) {
+                    Ok(()) => iced::exit(),
+                    Err(e) => {
+                        self.notice = Some(format!("Wiped. Restart Polaris to finish: {e:#}"));
+                        Task::none()
+                    }
+                };
+            }
+            Msg::ImportActive => {
+                self.import_armed = false;
+                let root = self.projects_root();
+                let ids: Vec<String> = self.import_candidates().iter().map(|p| p.id.clone()).collect();
+                let (mut moved, mut failed) = (vec![], vec![]);
+                for id in ids {
+                    let Some(p) = self.project(&id) else { continue };
+                    let (name, path) = (p.name.clone(), p.path.clone());
+                    // An agent at work in it (or in a project inside it) keeps its folder.
+                    let busy = self.running.keys().filter_map(|tid| self.thread(tid)).filter_map(|t| self.project(&t.project_id)).any(|q| q.path.starts_with(&path));
+                    if busy {
+                        failed.push(format!("{name}: an agent is working in it"));
+                        continue;
+                    }
+                    match self.store.move_project_into(&id, &root) {
+                        Ok(dest) => moved.push(dest.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or(name)),
+                        Err(e) => failed.push(format!("{e:#}")),
+                    }
+                }
+                let mut note = if moved.is_empty() { String::new() } else { format!("Moved into {}: {}.", crate::add_project::tilde(&root), moved.join(", ")) };
+                if !failed.is_empty() {
+                    note = format!("{note} Not moved: {}", failed.join("; ")).trim().to_owned();
+                }
+                self.notice = (!note.is_empty()).then_some(note);
+                return self.refresh_git();
             }
             Msg::DeleteThread(id) => {
                 self.thread_menu = None;
@@ -2268,6 +2380,29 @@ impl App {
         }
         let r = self.store.save();
         self.report(r);
+    }
+
+    /// Polaris's projects folder, where new projects go.
+    pub fn projects_root(&self) -> PathBuf {
+        polaris_core::clone::projects_root(&self.settings().projects_in)
+    }
+
+    /// The projects _Import active projects_ moves: on this computer, shown, with a thread
+    /// that is not settled, and not in the projects folder yet. One inside another that
+    /// moves goes along with it, so it is not listed itself.
+    pub fn import_candidates(&self) -> Vec<&Project> {
+        let root = self.projects_root();
+        let root = root.canonicalize().unwrap_or(root);
+        let now = now_secs();
+        let active = |p: &Project| self.store.state.threads.iter().any(|t| t.project_id == p.id && self.place(t, now) != polaris_core::settle::Place::Settled);
+        let picked: Vec<&Project> = self
+            .store
+            .state
+            .projects
+            .iter()
+            .filter(|p| !p.computer && p.remote.is_none() && !p.hidden && !p.path.starts_with(&root) && !root.starts_with(&p.path) && p.path.is_dir() && active(p))
+            .collect();
+        picked.iter().filter(|p| !picked.iter().any(|q| q.id != p.id && p.path.starts_with(&q.path) && p.path != q.path)).copied().collect()
     }
 
     /// Where a thread belongs right now.

@@ -744,15 +744,26 @@ const REPO_DEPTH: usize = 3;
 /// At most this many repositories are offered.
 const REPO_MAX: usize = 40;
 
-/// The git repositories a pull request from `dir` can come from: `dir` itself when it is
-/// inside one, else every repository in the folders under it (a project folder that holds
-/// one or more checkouts), nearest first, then by path. Hidden folders and build or
-/// dependency folders are skipped, and nothing inside a repository is searched. Reads the
-/// file system only; blocking.
+/// The git repositories a pull request from `dir` can come from, and nothing else: `dir`
+/// itself when it is in one, and every repository in the folders under it (a project folder
+/// that holds one or more checkouts), nearest first, then by path. `dir` comes first unless
+/// it has no remote to push to and others were found (a project folder made with `git init`
+/// that the real checkouts were cloned into). Hidden folders and build or dependency folders
+/// are skipped, and nothing inside a found repository is searched. Blocking.
 pub fn repos_in(dir: &Path) -> Vec<PathBuf> {
+    let mut found = repos_below(dir);
     if dir.ancestors().any(|d| d.join(".git").exists()) {
-        return vec![dir.to_owned()];
+        let pushable = git_sync(dir, &["remote"]).is_some_and(|r| !r.is_empty());
+        if pushable || found.is_empty() {
+            found.insert(0, dir.to_owned());
+        } else {
+            found.push(dir.to_owned());
+        }
     }
+    found
+}
+
+fn repos_below(dir: &Path) -> Vec<PathBuf> {
     let skip = |name: &str| name.starts_with('.') || matches!(name, "node_modules" | "target" | "vendor" | "build" | "dist" | "__pycache__");
     let mut found = vec![];
     let mut level = vec![dir.to_owned()];
@@ -1522,10 +1533,17 @@ mod tests {
         std::fs::create_dir_all(root.join("libs/wt")).unwrap();
         std::fs::write(root.join("libs/wt/.git"), "gitdir: elsewhere").unwrap();
         assert_eq!(repos_in(&root), [root.join("app"), root.join("libs/core"), root.join("libs/wt")]);
-        // Inside a repository, that repository is the only one.
-        assert_eq!(repos_in(&root.join("app")), [root.join("app")]);
+        // A repository holding another: both, the one with no remote last.
+        assert_eq!(repos_in(&root.join("app")), [root.join("app/inner"), root.join("app")]);
         assert_eq!(repos_in(&root.join("app/inner")), [root.join("app/inner")]);
         assert!(repos_in(&root.join("docs")).is_empty());
+        // One that can push comes first.
+        let real = root.join("real");
+        std::fs::create_dir_all(real.join("sub/.git")).unwrap();
+        let git = |args: &[&str]| assert!(crate::platform::cmd("git").arg("-C").arg(&real).args(args).output().unwrap().status.success());
+        git(&["init", "-q"]);
+        git(&["remote", "add", "origin", "https://example.com/o/r.git"]);
+        assert_eq!(repos_in(&real), [real.clone(), real.join("sub")]);
         std::fs::remove_dir_all(&root).ok();
     }
 
