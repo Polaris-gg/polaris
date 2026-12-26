@@ -497,7 +497,7 @@ fn find_bwrap(path_env: &str) -> Result<PathBuf> {
 /// what is in `also`, writable even when it is locked, but no network and none of the agents' data.
 ///
 /// Those commands can also change what git prints. So Polaris opens or removes a file that git
-/// listed only in a sandbox, too.
+/// listed only in a sandbox, too, except to count its lines.
 pub(crate) fn tool(dir: &Path, program: &str, also: &[&Path]) -> Result<std::process::Command> {
     if !is_isolated(dir) {
         return Ok(crate::platform::cmd(program));
@@ -844,6 +844,7 @@ mod tests {
         git(&dir, &["switch", "-q", "main"]);
         let sub = dir.join("sub");
         fs::create_dir_all(&sub).unwrap();
+        git(&dir, &["config", "diff.relative", "true"]);
         set_isolated(&sub, true);
         crate::git::switch(&sub, "inside").unwrap();
         assert!(crate::git::switch(&sub, "outside").unwrap_err().contains("outside this project's folder"));

@@ -2,6 +2,8 @@
 
 use anyhow::{Context, Result, bail};
 use std::collections::BTreeSet;
+use std::ffi::OsString;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -38,58 +40,102 @@ pub(crate) fn own() -> Command {
     crate::platform::cmd("git")
 }
 
-/// A repository of Polaris's own for one push or fetch of an isolated project. Those need the network
-/// and your sign-ins, which git's sandbox does not have. But the agent can have made the project's
-/// repository name commands for git to run, so outside git gets only the objects from there: no
-/// settings, remotes, hooks or references.
+/// A repository of Polaris's own for one push or fetch of an isolated project, or for `gh`. Those need
+/// the network and your sign-ins, which git's sandbox does not have. But the agent can have made the
+/// project's repository name commands for git to run, so outside git gets none of its settings, hooks
+/// and references.
 pub(crate) struct Relay {
     pub(crate) folder: PathBuf,
     settings: Vec<[String; 2]>,
 }
 
+fn relays() -> PathBuf {
+    // Tests stay out of the folder of a Polaris that is in use.
+    if cfg!(test) { std::env::temp_dir().join("polaris-relay") } else { crate::store::home_dir().join("relay") }
+}
+
+/// Removes what is left of pushes and fetches that were cut short. Not while another Polaris runs.
+pub fn remove_relays() {
+    let _ = std::fs::remove_dir_all(relays());
+}
+
 impl Relay {
+    /// An empty one that goes by your own settings.
     pub(crate) fn new(dir: &Path) -> Result<Relay> {
-        let ask = |args: &[&str]| git(dir, args).with_context(|| format!("git {} failed in {}", args[0], dir.display()));
-        let shared = repository(dir).context("This folder is not a git repository.")?.1;
-        let format = ask(&["rev-parse", "--show-object-format"])?;
-        let mut relay = Relay { folder: crate::store::home_dir().join("relay").join(crate::model::new_id("git")), settings: vec![] };
+        let format = git(dir, &["rev-parse", "--show-object-format"]).context("This folder is not a git repository.")?;
+        let mut relay = Relay { folder: relays().join(crate::model::new_id("git")), settings: vec![] };
         crate::store::private_dir(&relay.folder)?;
         let made = own().args(["init", "--quiet", "--bare", "--template="]).arg(format!("--object-format={format}")).arg(&relay.folder).output().context("could not run git")?;
         if !made.status.success() {
             bail!("git init: {}", String::from_utf8_lossy(&made.stderr).trim());
         }
+        relay.settings = your_settings(command(dir)?)?;
+        Ok(relay)
+    }
+
+    /// One for a fetch: with the commits that the project has, so that only what is new is fetched.
+    pub(crate) fn for_fetch(dir: &Path) -> Result<Relay> {
+        let relay = Relay::new(dir)?;
+        let shared = repository(dir).context("This folder is not a git repository.")?.1;
         let objects = [shared.join("objects").as_os_str().as_encoded_bytes(), b"\n"].concat();
         std::fs::write(relay.folder.join("objects/info/alternates"), objects)?;
-        std::fs::write(relay.folder.join("haves"), ask(&["for-each-ref", "--format=%(objectname)", "refs/heads", "refs/remotes"])? + "\n")?;
+        let commits = git(dir, &["for-each-ref", "--format=%(objectname)", "refs/heads", "refs/remotes"]).context("could not read the branches")?;
+        std::fs::write(relay.folder.join("haves"), commits + "\n")?;
         // Where the history of a shallow clone ends.
         let ends = shared.join("shallow");
         if ends.symlink_metadata().is_ok_and(|m| m.is_file()) {
             std::fs::copy(ends, relay.folder.join("shallow"))?;
         }
-        relay.settings = your_settings(command(dir)?)?;
         Ok(relay)
+    }
+
+    /// One for `gh`, with the project's remotes: it asks git for them to find the repository.
+    pub(crate) fn for_gh(dir: &Path) -> Result<Relay> {
+        let mut relay = Relay::new(dir)?;
+        // It also asks ssh about their servers, and your ssh settings can put such a name in a command.
+        let plain = |url: &str| url.chars().all(|c| c.is_ascii_alphanumeric() || "-._~:/@%+".contains(c)) && !url.split(['/', ':', '@']).any(|part| part.starts_with('-'));
+        for line in git(dir, &["remote", "-v"]).unwrap_or_default().lines() {
+            if let Some((name, url)) = line.split_once(" (fetch)").and_then(|(remote, _)| remote.split_once('\t')).filter(|(_, url)| plain(url)) {
+                relay.settings.push([format!("remote.{name}.url"), url.to_owned()]);
+            }
+        }
+        // What `gh repo set-default` picked.
+        for line in git(dir, &["config", "--get-regexp", r"^remote\..*\.gh-resolved$"]).unwrap_or_default().lines() {
+            if let Some((key, value)) = line.split_once(' ').filter(|(key, _)| key.starts_with("remote.") && key.ends_with(".gh-resolved")) {
+                relay.settings.push([key.to_owned(), value.to_owned()]);
+            }
+        }
+        Ok(relay)
+    }
+
+    /// Copies all of the project's objects into it, for a push. The agent can have made the repository
+    /// borrow the objects of another one, or link to them, and it cannot read that one itself. So the
+    /// copying is done in the sandbox, and git outside looks nowhere else.
+    pub(crate) fn copy_objects(&self, dir: &Path) -> Result<Command> {
+        const SCRIPT: &str = r#"bad=0; cp -rL "$1/objects/." "$2/objects" || bad=1; chmod -R u+w "$2/objects"; rm -f "$2/objects/info/alternates" || bad=1
+            if [ -f "$1/shallow" ]; then cp "$1/shallow" "$2" || bad=1; fi; exit $bad"#;
+        let shared = repository(dir).context("This folder is not a git repository.")?.1;
+        let mut c = crate::sandbox::tool(dir, "sh", &[&self.folder])?;
+        c.args(["-c", SCRIPT, "sh"]).args([&shared, &self.folder]);
+        Ok(c)
+    }
+
+    /// What makes git use it, for a program that runs git by itself.
+    pub(crate) fn environment(&self) -> Vec<(String, OsString)> {
+        // Your settings by value: some of them count only for certain folders, as the project's.
+        let fixed = [("GIT_DIR", self.folder.clone().into()), ("GIT_CONFIG_GLOBAL", "/dev/null".into()), ("GIT_CONFIG_COUNT", self.settings.len().to_string().into())];
+        let settings = self.settings.iter().enumerate().flat_map(|(n, [key, value])| [(format!("GIT_CONFIG_KEY_{n}"), key.into()), (format!("GIT_CONFIG_VALUE_{n}"), value.into())]);
+        fixed.map(|(name, value)| (name.to_owned(), value)).into_iter().chain(settings).collect()
     }
 
     /// Git in it, outside any sandbox.
     pub(crate) fn command(&self) -> Command {
         let mut c = own();
-        c.arg("--git-dir").arg(&self.folder).current_dir(&self.folder).env("GIT_TERMINAL_PROMPT", "0");
+        c.current_dir(&self.folder).envs(self.environment()).env("GIT_TERMINAL_PROMPT", "0");
         // The commits that the project has. Without this git asks for them in its repository, by the
         // settings there. It adds the path to that, which is for `:`.
         c.args(["-c", "core.alternateRefsCommand=cat haves; :", "-c", "core.hooksPath=/dev/null"]).args(NO_TIDYING);
-        // By value: some of yours count only for certain folders, as the project's.
-        c.env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_COUNT", self.settings.len().to_string());
-        for (n, [key, value]) in self.settings.iter().enumerate() {
-            c.env(format!("GIT_CONFIG_KEY_{n}"), key).env(format!("GIT_CONFIG_VALUE_{n}"), value);
-        }
         c
-    }
-
-    /// The same in a sandbox, where it finds only objects that the agent can read.
-    pub(crate) fn inside(&self, dir: &Path) -> Result<Command> {
-        let mut c = crate::sandbox::tool(dir, "git", &[&self.folder])?;
-        c.arg("--git-dir").arg(&self.folder);
-        Ok(c)
     }
 }
 
@@ -253,10 +299,17 @@ pub fn snapshot(dir: &Path) -> HashMap<String, (usize, usize)> {
     m
 }
 
-/// How many lines a new file adds. A link adds one, as in git: what it leads to can be endless.
+/// How many lines a new file adds. A link adds one, as in git: what it leads to can be endless. A very
+/// large file counts as none, like one that is not text.
 pub(crate) fn lines(file: &Path) -> usize {
+    const MOST: u64 = 32 << 20;
+    let read = || {
+        let mut text = String::new();
+        std::fs::File::open(file)?.take(MOST + 1).read_to_string(&mut text)?;
+        std::io::Result::Ok(text)
+    };
     match file.symlink_metadata() {
-        Ok(m) if m.is_file() => std::fs::read_to_string(file).map_or(0, |t| t.lines().count()),
+        Ok(m) if m.is_file() => read().ok().filter(|text| text.len() as u64 <= MOST).map_or(0, |text| text.lines().count()),
         Ok(m) if m.is_symlink() => 1,
         _ => 0,
     }
@@ -357,11 +410,12 @@ pub(crate) fn check_switch(dir: &Path, target: &str) -> Result<()> {
     if !crate::sandbox::is_isolated(dir) || repository(dir).is_none_or(|(top, _)| top == dir) {
         return Ok(());
     }
-    let out = command(dir)?.args(["diff", "--quiet", "HEAD", target, "--", ":(top)", ":(exclude)."]).output().context("could not run git")?;
+    // Not `git diff`, which goes by your settings (`diff.relative`).
+    let out = command(dir)?.args(["diff-tree", "-r", "--quiet", "HEAD", target, "--", ":(top)", ":(exclude)."]).output().context("could not run git")?;
     match out.status.code() {
         Some(0) => Ok(()),
         Some(1) => bail!("That also changes files outside this project's folder, which Polaris leaves alone while the project is isolated. Switch in a terminal instead."),
-        _ => bail!("git diff: {}", String::from_utf8_lossy(&out.stderr).trim()),
+        _ => bail!("git diff-tree: {}", String::from_utf8_lossy(&out.stderr).trim()),
     }
 }
 
@@ -475,6 +529,44 @@ mod tests {
         let found = your_settings(git).unwrap();
         let found: Vec<_> = found.iter().map(|[key, value]| (key.as_str(), value.as_str())).collect();
         assert_eq!(found, [("core.sshcommand", "any"), ("core.sshcommand", "work"), ("some.switch", "true"), ("core.sshcommand", "app")]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn gh_gets_the_remotes_of_a_project_and_none_of_its_other_settings() {
+        let dir = tmp();
+        let git = |args: &[&str]| assert!(own().arg("-C").arg(&dir).args(args).status().unwrap().success(), "git {args:?}");
+        git(&["init", "-q"]);
+        git(&["remote", "add", "origin", "https://me%40work:key@git.example.org/me/app.git"]);
+        git(&["remote", "add", "work", "git@work-alias:me/app.git"]);
+        // Names that a shell or ssh would take for something else.
+        git(&["remote", "add", "shell", "ssh://git@$(touch${IFS}x)/o/r"]);
+        git(&["remote", "add", "option", "ssh://-Fconfig/o/r"]);
+        git(&["config", "remote.origin.gh-resolved", "up/app"]);
+        git(&["config", "core.sshCommand", "theirs"]);
+
+        let relay = Relay::for_gh(&dir).unwrap();
+        let ask = |args: &[&str]| String::from_utf8(crate::platform::cmd("git").args(args).envs(relay.environment()).output().unwrap().stdout).unwrap();
+        // The two that gh runs.
+        let remotes = ask(&["remote", "-v"]);
+        let remotes: Vec<_> = remotes.lines().filter(|l| l.ends_with(" (fetch)")).collect();
+        assert_eq!(remotes, ["origin\thttps://me%40work:key@git.example.org/me/app.git (fetch)", "work\tgit@work-alias:me/app.git (fetch)"]);
+        assert_eq!(ask(&["config", "--get-regexp", r"^remote\..*\.gh-resolved$"]), "remote.origin.gh-resolved up/app\n");
+        assert_ne!(ask(&["config", "core.sshCommand"]), "theirs\n");
+        let folder = relay.folder.clone();
+        drop(relay);
+        assert!(!folder.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_very_large_new_file_is_not_read_for_its_lines() {
+        let dir = tmp();
+        let file = dir.join("new.txt");
+        std::fs::write(&file, "one\ntwo").unwrap();
+        assert_eq!(lines(&file), 2);
+        std::fs::File::options().write(true).open(&file).unwrap().set_len(33 << 20).unwrap();
+        assert_eq!(lines(&file), 0);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
