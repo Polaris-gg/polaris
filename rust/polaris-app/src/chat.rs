@@ -1295,7 +1295,8 @@ impl App {
 
         let mut all = Column::new();
         // What sits on the composer's top edge: the messages queued behind the running turn,
-        // then the usage limit, or that the thread is put away.
+        // then what the agent waits for, or else its list of steps; then the usage limit, or
+        // that the thread is put away.
         if let Some(queue) = self.queue_banner(t, thread, running) {
             all = all.push(queue);
         }
@@ -1305,6 +1306,8 @@ impl App {
             all = all.push(question);
         } else if let Some(plan) = self.plan_banner(t, thread) {
             all = all.push(plan);
+        } else if let Some(tasks) = self.tasks_banner(t, thread, running, width) {
+            all = all.push(tasks);
         }
         if !running && self.out_of_usage() {
             all = all.push(self.limit_bar(t, thread));
@@ -1372,6 +1375,83 @@ impl App {
         // The pet stands on this edge, at its right end: the title keeps clear of its feet.
         words = words.push(space().width(if self.pet_perches() { t.s(58.0) } else { 0.0 }));
         Some(banner_strip(t, words.into()))
+    }
+
+    /// The agent's list of steps on the composer's top edge while its turn runs
+    /// (`ComposerTasksBadge.tsx`): a line that names the step worked on and counts those done.
+    /// A click unfolds the whole list, with how long each step took. `width`: the chat column's.
+    fn tasks_banner<'a>(&'a self, t: Tokens, thread: &'a Thread, running: bool, width: f32) -> Option<El<'a>> {
+        use polaris_core::todo::{MAX_SEGMENTS, Status};
+        let list = self.todos.get(&thread.id).filter(|_| running)?;
+        let progress = list.progress()?;
+        let steps = list.steps();
+        let open = self.tasks_open.as_deref() == Some(thread.id.as_str());
+        let (muted, size) = (t.muted_foreground, t.s(12.0));
+        let title = row![
+            container(icon("list-todo", size, muted)).center_x(t.s(28.0)),
+            text("Tasks").size(size).color(muted).wrapping(Wrapping::None),
+            fit(progress.step, size).font(uifont::medium()).color(fade(t.foreground, 0.8)).width(Length::Fill),
+        ]
+        .spacing(4)
+        .align_y(Alignment::Center)
+        .width(Length::Fill);
+        let said = format!("{}/{}", progress.done, progress.total);
+        // As wide as the icon's column at least (`ComposerBanner.Count`).
+        let short = said.len() <= 4;
+        let count = text(said).size(size).font(uifont::medium()).color(if progress.done >= progress.total { t.success } else { muted }).wrapping(Wrapping::None);
+        let mut actions = row![if short { container(count).center_x(t.s(28.0)) } else { container(count) }].spacing(4).align_y(Alignment::Center);
+        // A bar for each step, where there is room for them and they are few enough to tell
+        // apart (`TaskSegments`, from 560 px of strip).
+        if (2..=MAX_SEGMENTS).contains(&steps.len()) && width - t.s(44.0) >= t.s(560.0) {
+            let bars = steps.iter().map(|step| -> El<'a> {
+                let ink = match step.status {
+                    Status::Completed => t.success,
+                    Status::Running => t.primary,
+                    Status::Pending => fade(muted, 0.25),
+                };
+                container(space()).width(Length::Fill).height(3).style(move |_| surface(ink, Color::TRANSPARENT, 1.5)).into()
+            });
+            actions = actions.push(Row::with_children(bars).spacing(2).width(t.s(80.0)).align_y(Alignment::Center));
+        }
+        actions = actions.push(container(icon(if open { "chevron-down" } else { "chevron-up" }, t.s(14.0), muted)).center(t.s(24.0)));
+        // The pet stands on the topmost strip's edge, at its right end: the count keeps clear
+        // of its feet.
+        let feet = space().width(if self.pet_perches() && thread.queued.is_empty() { t.s(58.0) } else { 0.0 });
+        let head = quiet(container(row![title, actions, feet].spacing(4).align_y(Alignment::Center)).center_y(t.s(24.0)).width(Length::Fill), Msg::ToggleTasks, Color::TRANSPARENT, 6.0);
+        let mut all = Column::new().push(head);
+        if open {
+            // `max-h-[min(24rem,40dvh)]`: a long list scrolls, and its rows then keep clear of
+            // the scrollbar.
+            let most = t.s(384.0).min(self.window.height * 0.4);
+            let scrolls = steps.len() as f32 * t.s(25.0) > most;
+            let mut rows = Column::new().spacing(1);
+            for step in steps {
+                let (ink, words) = match step.status {
+                    Status::Completed => (t.success, fade(muted, 0.55)),
+                    Status::Running => (t.primary, fade(t.foreground, 0.9)),
+                    Status::Pending => (fade(muted, 0.4), fade(muted, 0.7)),
+                };
+                let line = row![
+                    container(icon(task_mark(step.status), size, ink)).center_x(t.s(28.0)).center_y(t.s(16.0)),
+                    text(step.text.as_str()).size(size).line_height(16.0 / 12.0).color(words).width(Length::Fill).wrapping(Wrapping::WordOrGlyph),
+                    container(text(task_time(step.took_ms, step.status)).size(t.s(10.0)).line_height(1.6).color(fade(muted, 0.45)).wrapping(Wrapping::None)).width(t.s(48.0)).align_x(Alignment::End),
+                ]
+                .spacing(4);
+                rows = rows.push(container(line).padding(Padding { top: 4.0, right: if scrolls { 16.0 } else { 8.0 }, bottom: 4.0, left: 0.0 }).width(Length::Fill));
+            }
+            let bar = iced::widget::scrollable::Scrollbar::new().width(4).scroller_width(4);
+            all = all.push(container(iced::widget::scrollable(rows).direction(iced::widget::scrollable::Direction::Vertical(bar)).height(Length::Shrink)).max_height(most));
+        }
+        let bg = Color { a: t.card.a * 0.8, ..t.card };
+        let edge = if t.dark { Color { a: 0.07, ..Color::WHITE } } else { t.border };
+        // The folded line stands a little higher than a notice does (`density="comfortable"`).
+        let pad = if open { 4.0 } else { 5.0 };
+        let strip = container(all).padding(Padding { top: pad, right: 4.0, bottom: pad, left: 4.0 }).width(Length::Fill).style(move |_| container::Style {
+            background: Some(Background::Color(bg)),
+            border: Border { color: crate::theme::edge(t.background, edge), width: 1.0, radius: iced::border::top(16.0) },
+            ..Default::default()
+        });
+        Some(container(strip).padding([0, 22]).into())
     }
 
     /// The messages that wait behind the running turn, on the composer's top edge
@@ -1559,6 +1639,25 @@ impl App {
         };
         let go = ui::btn("Continue").icon("play").ghost().small().on(Msg::ContinueAfterLimit).el(t);
         self.banner(t, "gauge", t.warning, "Usage limit reached".into(), note, Some(go))
+    }
+}
+
+/// The mark before a step of the agent's list of steps (`ComposerTasksContent`).
+fn task_mark(status: polaris_core::todo::Status) -> &'static str {
+    use polaris_core::todo::Status;
+    match status {
+        Status::Completed => "check",
+        Status::Running => "circle-dot",
+        Status::Pending => "circle",
+    }
+}
+
+/// What the end of a step's line says: how long the step took, or that it is worked on.
+fn task_time(took_ms: Option<u64>, status: polaris_core::todo::Status) -> String {
+    match (took_ms, status) {
+        (Some(ms), _) => polaris_core::todo::took(ms),
+        (None, polaris_core::todo::Status::Running) => "now".to_owned(),
+        (None, _) => String::new(),
     }
 }
 
@@ -2180,6 +2279,20 @@ impl<'a, 'b: 'a> markdown::Viewer<'a, Msg> for CopyViewer<'b> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_step_of_the_agents_list_has_its_mark_and_its_time() {
+        use polaris_core::todo::Status::*;
+        // A misspelt name would show as a dot.
+        for name in ["list-todo", task_mark(Completed), task_mark(Running), task_mark(Pending)] {
+            assert!(crate::icons::known(name), "no icon named {name}");
+        }
+        assert_eq!(task_time(Some(3_200), Completed), "3.2s");
+        assert_eq!(task_time(None, Running), "now");
+        assert_eq!(task_time(None, Pending), "");
+        // Completed in the same moment it was written: no time to tell.
+        assert_eq!(task_time(None, Completed), "");
+    }
 
     fn tool(name: &str) -> Message {
         Message::Tool { id: String::new(), name: name.into(), summary: String::new(), output: None, is_error: false }

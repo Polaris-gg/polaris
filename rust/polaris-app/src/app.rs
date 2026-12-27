@@ -619,6 +619,8 @@ pub enum Msg {
     Queue(QueueMsg),
     Question(QuestionMsg),
     Plan(PlanMsg),
+    /// Folds and unfolds the agent's list of steps over the composer.
+    ToggleTasks,
     SetFollowUp(polaris_core::model::FollowUp),
     /// Shows what a subagent did in the panel at the right: the thread it is of, and its id.
     OpenSubagent(String, String),
@@ -778,6 +780,11 @@ pub struct App {
     pub plan_save: Option<PlanSave>,
     /// The plans of threads as Markdown, in the order of `Thread::plans`: parsed when they change.
     pub plan_md: HashMap<String, Vec<crate::chat::PlanMd>>,
+    /// What each thread's agent wrote to its list of steps (`todo.rs`): the composer shows it
+    /// while the turn runs. Not kept when the app closes.
+    pub todos: HashMap<String, polaris_core::todo::List>,
+    /// The thread whose list of steps is unfolded over the composer.
+    pub tasks_open: Option<String>,
     /// What the user allowed for the session, by thread: later turns start with it. Not kept
     /// when the app closes.
     pub allowed: HashMap<String, Vec<String>>,
@@ -979,6 +986,8 @@ impl App {
             plan_menu: None,
             plan_save: None,
             plan_md: HashMap::new(),
+            todos: HashMap::new(),
+            tasks_open: None,
             allowed: HashMap::new(),
             sub_open: None,
             sub_md: Vec::new(),
@@ -1814,6 +1823,9 @@ impl App {
                     _ => id,
                 };
                 self.markdown_for(&id);
+                if self.active_thread.as_ref() != Some(&id) {
+                    self.tasks_open = None;
+                }
                 self.active_thread = Some(id);
                 self.menu = None;
                 self.page = Page::Chat;
@@ -2417,6 +2429,7 @@ impl App {
                     }
                     self.md.remove(t);
                     self.plan_md.remove(t);
+                    self.todos.remove(t);
                 }
                 if self.active_thread.as_ref().is_some_and(|a| doomed.contains(a)) {
                     self.active_thread = None;
@@ -2794,6 +2807,7 @@ impl App {
                     }
                     self.md.remove(g);
                     self.plan_md.remove(g);
+                    self.todos.remove(g);
                     self.crew_tab.retain(|_, tab| tab != g);
                 }
                 if self.active_thread.as_ref().is_some_and(|a| gone.contains(a)) {
@@ -2818,6 +2832,7 @@ impl App {
             Msg::Queue(msg) => return self.queue_update(msg),
             Msg::Question(msg) => return self.question_update(msg),
             Msg::Plan(msg) => return self.plan_update(msg),
+            Msg::ToggleTasks => self.tasks_open = self.active_thread.clone().filter(|id| self.tasks_open.as_ref() != Some(id)),
             Msg::Answer(thread_id, id, decision) => {
                 self.popup = None;
                 let answer = polaris_core::provider::Answer { id: id.clone(), decision, answers: vec![] };
@@ -3341,6 +3356,13 @@ impl App {
         self.sync_questions(thread_id);
     }
 
+    /// Folds the list of steps over a thread's composer, if it is the unfolded one.
+    fn fold_tasks(&mut self, thread_id: &str) {
+        if self.tasks_open.as_deref() == Some(thread_id) {
+            self.tasks_open = None;
+        }
+    }
+
     /// What a thread's agent waits for from the user, as the lists of threads tell it: leave
     /// to act comes before questions (`resolveThreadStatusPill`).
     pub fn waits_for(&self, thread_id: &str) -> Option<crate::sidebar::Status> {
@@ -3690,6 +3712,12 @@ impl App {
         // agent again: what the stopped one asked is gone with it.
         self.forget_asks(&thread_id);
         let (answer_tx, answers) = polaris_core::provider::Answers::channel();
+        // The list of steps over the composer is the running turn's own: the last turn's
+        // goes out of sight, folded.
+        if let Some(list) = self.todos.get_mut(&thread_id) {
+            list.begin();
+        }
+        self.fold_tasks(&thread_id);
         self.answer_tx.insert(thread_id.clone(), answer_tx);
         let req = TurnRequest {
             provider: thread.provider,
@@ -3981,7 +4009,21 @@ impl App {
             AgentEvent::Ask(ask) => {
                 self.asks.entry(thread_id.to_owned()).or_default().push(ask.clone());
                 self.sync_questions(thread_id);
+                // What is asked takes the place of the list of steps, which comes back folded.
+                self.fold_tasks(thread_id);
                 return;
+            }
+            // Neither is the agent's list of steps: the composer shows it while the turn runs.
+            AgentEvent::Todo(op) => {
+                self.todos.entry(thread_id.to_owned()).or_default().apply(op.clone(), now_ms());
+                return;
+            }
+            // A task gets its number with the result of the call that made it. The result
+            // itself goes on into the conversation.
+            AgentEvent::ToolResult { id, output, is_error } => {
+                if let Some(list) = self.todos.get_mut(thread_id) {
+                    list.result(id, output, *is_error, now_ms());
+                }
             }
             AgentEvent::AskGone(id) => {
                 self.answered.remove(id);
@@ -4110,7 +4152,7 @@ impl App {
                 cache.push(None);
             }
             AgentEvent::Done => self.finish_turn(thread_id),
-            AgentEvent::Model(_) | AgentEvent::Cost { .. } | AgentEvent::Context { .. } | AgentEvent::OpenCodeContext { .. } | AgentEvent::Ask(_) | AgentEvent::AskGone(_) | AgentEvent::Allowed(_) => {}
+            AgentEvent::Model(_) | AgentEvent::Cost { .. } | AgentEvent::Context { .. } | AgentEvent::OpenCodeContext { .. } | AgentEvent::Ask(_) | AgentEvent::AskGone(_) | AgentEvent::Allowed(_) | AgentEvent::Todo(_) => {}
         }
     }
 
