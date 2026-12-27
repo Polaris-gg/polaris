@@ -451,6 +451,12 @@ pub fn map_update(u: &Value, tools: &mut HashSet<String>) -> Vec<AgentEvent> {
         Some("usage_update") => {
             vec![AgentEvent::Context { used: u["used"].as_u64(), window: u["size"].as_u64() }]
         }
+        // The agent's list of steps, whole each time. One without entries says nothing, as in
+        // the Electron app (`parseSessionUpdateEvent`).
+        Some("plan") if u["entries"].as_array().is_some_and(|e| !e.is_empty()) => vec![AgentEvent::Todo(crate::todo::written(&u["entries"], "content"))],
+        // The same under the later names: a plan with an id, which can be taken back.
+        Some("plan_update") if u["plan"]["type"] == "items" => vec![AgentEvent::Todo(crate::todo::written(&u["plan"]["entries"], "content"))],
+        Some("plan_removed") => vec![AgentEvent::Todo(crate::todo::Op::Write(vec![]))],
         _ => vec![],
     }
 }
@@ -541,6 +547,22 @@ mod tests {
         assert!(map_update(&running, &mut seen).is_empty());
         let done = json!({"sessionUpdate":"tool_call_update","toolCallId":"t1","status":"completed","content":[{"type":"content","content":{"type":"text","text":"a\nb"}}]});
         assert_eq!(map_update(&done, &mut seen), vec![AgentEvent::ToolResult { id: "t1".into(), output: "a\nb".into(), is_error: false }]);
+    }
+
+    #[test]
+    fn the_agents_list_of_steps_is_read_from_its_plan() {
+        use crate::todo::{Op, Status, Todo};
+        let step = |text: &str, status: Status| Todo { text: text.into(), status };
+        // As Grok writes it (from a recorded run).
+        let plan = json!({"sessionUpdate":"plan","entries":[{"content":"inspect package.json","priority":"medium","status":"in_progress"},{"content":"inspect tsconfig.json","priority":"medium","status":"pending"},{"content":"report completion","priority":"medium","status":"completed"}]});
+        let list = Op::Write(vec![step("inspect package.json", Status::Running), step("inspect tsconfig.json", Status::Pending), step("report completion", Status::Completed)]);
+        assert_eq!(map_update(&plan, &mut tools()), vec![AgentEvent::Todo(list.clone())]);
+        assert!(map_update(&json!({"sessionUpdate":"plan","entries":[]}), &mut tools()).is_empty());
+        // The later names: a plan with an id, in one of several shapes, which can be taken back.
+        let update = json!({"sessionUpdate":"plan_update","plan":{"planId":"p1","type":"items","entries":plan["entries"]}});
+        assert_eq!(map_update(&update, &mut tools()), vec![AgentEvent::Todo(list)]);
+        assert!(map_update(&json!({"sessionUpdate":"plan_update","plan":{"planId":"p1","type":"markdown","content":"# Plan"}}), &mut tools()).is_empty());
+        assert_eq!(map_update(&json!({"sessionUpdate":"plan_removed","planId":"p1"}), &mut tools()), vec![AgentEvent::Todo(Op::Write(vec![]))]);
     }
 
     #[test]

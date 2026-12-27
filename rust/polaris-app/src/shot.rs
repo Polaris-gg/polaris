@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 pub fn boot() -> Option<Task<Msg>> {
     std::env::var_os("POLARIS_SHOT")?;
+    trace();
     let ms = std::env::var("POLARIS_SHOT_DELAY").ok().and_then(|v| v.parse().ok()).unwrap_or(2500);
     // POLARIS_SHOT_POPUP=model|effort|access|usage|project|fresh|add|pull|pull-ai opens that pop-up or dialog first.
     let popup = match std::env::var("POLARIS_SHOT_POPUP").as_deref() {
@@ -287,6 +288,13 @@ fn acts(script: &str) -> Vec<Act> {
     out
 }
 
+/// `POLARIS_SHOT_TRACE=1`: each act is told on stderr as it runs, with the time since the app
+/// started. The script's clock starts with the first frame, the screenshot's when the app starts.
+fn trace() -> Option<Instant> {
+    static BOOT: std::sync::OnceLock<Option<Instant>> = std::sync::OnceLock::new();
+    *BOOT.get_or_init(|| std::env::var_os("POLARIS_SHOT_TRACE").map(|_| Instant::now()))
+}
+
 /// Where the script's pointer is, the act that comes next and when it may run.
 #[derive(Default)]
 struct PuppetState {
@@ -365,6 +373,9 @@ impl Widget<Msg, iced::Theme, iced::Renderer> for Puppet<'_> {
         {
             if st.due.is_none_or(|due| *now >= due) {
                 let act = self.acts[st.next];
+                if let Some(since) = trace() {
+                    eprintln!("puppet: {} ms: act {} of {}: {act:?}", since.elapsed().as_millis(), st.next + 1, self.acts.len());
+                }
                 st.next += 1;
                 st.due = Some(*now + Duration::from_millis(if let Act::Wait(ms) = act { ms } else { 0 }));
                 let left = mouse::Button::Left;
