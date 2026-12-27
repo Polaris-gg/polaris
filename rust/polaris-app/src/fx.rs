@@ -235,7 +235,11 @@ impl QuotaLow {
     }
 }
 
+/// A colour from its hue in degrees, saturation and lightness. A saturation or lightness a
+/// rounding step outside 0..1 (`to_hsl` of a pure red can say 1.0000001) counts as the nearest
+/// value inside: a colour part past 1 stops a debug build.
 pub fn hsl(h: f32, s: f32, l: f32) -> Color {
+    let (s, l) = (s.clamp(0.0, 1.0), l.clamp(0.0, 1.0));
     let h = h.rem_euclid(360.0) / 60.0;
     let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
     let x = c * (1.0 - (h % 2.0 - 1.0).abs());
@@ -248,12 +252,22 @@ pub fn hsl(h: f32, s: f32, l: f32) -> Color {
         _ => (c, 0.0, x),
     };
     let m = l - c / 2.0;
-    Color::from_rgb(r + m, g + m, b + m)
+    let part = |v: f32| (v + m).clamp(0.0, 1.0);
+    Color::from_rgb(part(r), part(g), part(b))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_saturation_or_lightness_a_hair_out_of_range_is_still_a_colour() {
+        // What `to_hsl` can say of a pure red that was mixed with its hover colour.
+        assert_eq!(hsl(0.0, 1.000_000_2, 0.5), Color::from_rgb(1.0, 0.0, 0.0));
+        assert_eq!(hsl(0.0, -0.000_001, 0.5), Color::from_rgb(0.5, 0.5, 0.5));
+        assert_eq!(hsl(120.0, 1.0, 1.000_001), Color::WHITE);
+        assert_eq!(hsl(240.0, 1.0, -0.000_001), Color::BLACK);
+    }
     use std::time::Duration;
 
     fn scene() -> Scene {

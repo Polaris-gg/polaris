@@ -129,6 +129,20 @@ impl App {
                     toggle("Isolate new projects", "Run agents in a sandbox that can only write to the project folder.", st.isolate_new_projects, Flag::IsolateNew),
                 ]
             ),
+            card(
+                t,
+                Some("Chat"),
+                vec![setting_row(
+                    t,
+                    "Follow-up behavior",
+                    if cfg!(target_os = "macos") {
+                        "Queue follow-ups while the agent runs or steer the current run. Press ⌘ + Enter to do the opposite for one message."
+                    } else {
+                        "Queue follow-ups while the agent runs or steer the current run. Press Ctrl + Enter to do the opposite for one message."
+                    },
+                    ghost_pick(t, polaris_core::model::FollowUp::ALL.to_vec(), Some(st.follow_up), Msg::SetFollowUp).into(),
+                )]
+            ),
             self.projects_card(t),
             card(
                 t,
@@ -519,6 +533,7 @@ pub const SEARCH_ID: &str = "settings-search";
 const SEARCHABLE: &[(&str, Section)] = &[
     ("Agent for new threads", Section::General),
     ("Isolate new projects", Section::General),
+    ("Follow-up behavior", Section::General),
     ("Settle quiet threads", Section::General),
     ("Open last thread on launch", Section::General),
     ("Confirm before deleting a project", Section::General),

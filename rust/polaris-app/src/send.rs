@@ -1,5 +1,6 @@
-//! The composer's round button (`ComposerPrimaryActions.tsx`): it sends, steers the running turn
-//! when there is something to say, or stops it.
+//! The composer's round button (`ComposerPrimaryActions.tsx`): it sends; while a turn runs it
+//! queues what is typed behind that turn or steers the turn with it, or stops it when nothing
+//! is typed; it resumes a queue that waits, and saves a queued message that was rewritten.
 //!
 //! Its size, place, colours, arrow, hover and the light under its lower edge are the Electron
 //! app's. Over that it wears a little night sky of its own, drawn by hand: a lit body, a soft
@@ -20,15 +21,49 @@ pub enum Primary {
     Send,
     /// Stop the running turn and send this message as the next one.
     Steer,
+    /// Put this message behind the running turn.
+    Queue,
     Stop,
+    /// Let the queue that waits go on.
+    Resume,
+    /// Save the queued message that is being rewritten.
+    Update,
 }
 
-/// A running turn with nothing typed can only be stopped; with something typed it is steered.
-pub fn primary(running: bool, ready: bool) -> Primary {
-    match (running, ready) {
-        (true, false) => Primary::Stop,
-        (true, true) => Primary::Steer,
-        (false, _) => Primary::Send,
+/// What the composer is in when its button is drawn.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Scene {
+    /// A turn runs in the thread.
+    pub running: bool,
+    /// Something is typed, quoted or attached.
+    pub ready: bool,
+    /// A queued message is being rewritten in the composer.
+    pub editing: bool,
+    /// Messages are queued and wait for "Resume".
+    pub held: bool,
+    /// Sending while a turn runs queues (the "Follow-up behavior" setting) instead of steering.
+    pub queues: bool,
+}
+
+/// A running turn with nothing typed can only be stopped; with something typed the message
+/// queues behind it or steers it. With no turn and nothing typed, a queue that waits is resumed.
+pub fn primary(s: Scene) -> Primary {
+    match s {
+        Scene { editing: true, .. } => Primary::Update,
+        Scene { running: true, ready: false, .. } => Primary::Stop,
+        Scene { running: true, queues: true, .. } => Primary::Queue,
+        Scene { running: true, .. } => Primary::Steer,
+        Scene { ready: false, held: true, .. } => Primary::Resume,
+        _ => Primary::Send,
+    }
+}
+
+/// What Ctrl or ⌘ makes of the button: the other way of sending behind a running turn.
+pub fn other(what: Primary) -> Option<Primary> {
+    match what {
+        Primary::Queue => Some(Primary::Steer),
+        Primary::Steer => Some(Primary::Queue),
+        _ => None,
     }
 }
 
@@ -38,8 +73,16 @@ impl Primary {
         match self {
             Primary::Send => "Submit message",
             Primary::Steer => "Steer message",
+            Primary::Queue => "Queue message",
             Primary::Stop => "Interrupt",
+            Primary::Resume => "Resume thread",
+            Primary::Update => "Update queued message",
         }
+    }
+
+    /// Pressing does something even with nothing typed.
+    pub fn always_on(self) -> bool {
+        matches!(self, Primary::Stop | Primary::Resume)
     }
 }
 
@@ -48,7 +91,7 @@ impl Primary {
 /// its error colour to stop (`bg-destructive/90`).
 pub fn body(t: Tokens, what: Primary) -> (Color, Color) {
     match what {
-        Primary::Send => (t.primary, t.primary_hover),
+        Primary::Send | Primary::Queue | Primary::Resume | Primary::Update => (t.primary, t.primary_hover),
         Primary::Stop => (Color { a: 0.9, ..t.error }, t.error),
         Primary::Steer => {
             let (h, s, _) = crate::theme::to_hsl(t.attention);
@@ -146,11 +189,15 @@ struct Face {
     /// The north stars' colour.
     gold: Color,
     msg: Msg,
+    /// What the button is while Ctrl or ⌘ is held, with its colours.
+    other: Option<(Primary, Color, Color)>,
 }
 
 #[derive(Default)]
 struct Motion {
     down: bool,
+    /// Ctrl or ⌘ is held.
+    other: bool,
     /// 0..1 towards hovered and towards pressed.
     hover: f32,
     press: f32,
@@ -181,7 +228,12 @@ impl canvas::Program<Msg> for Face {
             }
             iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) if st.down => {
                 st.down = false;
-                if over { Some(canvas::Action::publish(self.msg.clone()).and_capture()) } else { Some(canvas::Action::request_redraw()) }
+                let msg = if st.other && self.other.is_some() { Msg::SendOther } else { self.msg.clone() };
+                if over { Some(canvas::Action::publish(msg).and_capture()) } else { Some(canvas::Action::request_redraw()) }
+            }
+            iced::Event::Keyboard(iced::keyboard::Event::ModifiersChanged(held)) => {
+                let other = held.command();
+                (std::mem::replace(&mut st.other, other) != other && self.other.is_some()).then(canvas::Action::request_redraw)
             }
             iced::Event::Window(iced::window::Event::RedrawRequested(now)) => {
                 let dt = st.at.map_or(0.0, |at| now.saturating_duration_since(at).as_secs_f32()).min(0.1);
@@ -222,10 +274,15 @@ impl canvas::Program<Msg> for Face {
         // disabled:shadow-none`); a pressed one casts nothing either (`active:shadow-none`).
         let dim = if self.on { 1.0 } else { 0.64 };
         let raised = if self.on { 1.0 - st.press } else { 0.0 };
-        let base = mix(self.base, self.hover, st.hover);
+        // With Ctrl or ⌘ held it shows the other way of sending (`MorphIcon`).
+        let (what, own, hot) = match self.other {
+            Some(other) if st.other => other,
+            _ => (self.what, self.base, self.hover),
+        };
+        let base = mix(own, hot, st.hover);
         let solid = Color { a: 1.0, ..base };
         let secs = crate::beam::beam_secs();
-        let sky = self.what != Primary::Stop;
+        let sky = what != Primary::Stop;
 
         if raised > 0.0 {
             // The glow of something ready to go: the body's own colour, fading out. On a light
@@ -268,7 +325,39 @@ impl canvas::Program<Msg> for Face {
         // The glyph.
         let ink = faded(self.ink, if self.on { 1.0 } else { 0.85 });
         let pen = |width: f32| Stroke::default().with_color(ink).with_width(width * s).with_line_cap(canvas::LineCap::Round).with_line_join(canvas::LineJoin::Round);
-        match self.what {
+        // Lucide's icons are drawn in a 24 px box and shown at 16 px.
+        let u = 2.0 / 3.0;
+        match what {
+            Primary::Queue => {
+                // `list-plus`: `M16 5H3`, `M11 12H3`, `M16 19H3`, `M18 9v6`, `M21 12h-6`.
+                let list = Path::new(|b| {
+                    for (x1, y1, x2, y2) in [(-9.0, -7.0, 4.0, -7.0), (-9.0, 0.0, -1.0, 0.0), (-9.0, 7.0, 4.0, 7.0), (6.0, -3.0, 6.0, 3.0), (3.0, 0.0, 9.0, 0.0)] {
+                        b.move_to(at(x1 * u, y1 * u));
+                        b.line_to(at(x2 * u, y2 * u));
+                    }
+                });
+                f.stroke(&list, pen(1.5));
+            }
+            Primary::Resume => {
+                // `play`, filled: a triangle with soft corners, a little right of the middle.
+                let play = Path::new(|b| {
+                    b.move_to(at(-5.0 * u, -7.0 * u));
+                    b.line_to(at(7.5 * u, 0.0));
+                    b.line_to(at(-5.0 * u, 7.0 * u));
+                    b.close();
+                });
+                f.fill(&play, ink);
+                f.stroke(&play, pen(1.5));
+            }
+            Primary::Update => {
+                // `check`: `M20 6 9 17l-5-5`.
+                let check = Path::new(|b| {
+                    b.move_to(at(8.0 * u, -6.0 * u));
+                    b.line_to(at(-3.0 * u, 5.0 * u));
+                    b.line_to(at(-8.0 * u, 0.0));
+                });
+                f.stroke(&check, pen(1.6));
+            }
             Primary::Send => {
                 // The Electron app's own arrow: `M7 11.5V2.5M7 2.5L3 6.5M7 2.5L11 6.5` in a 14 px box.
                 let arrow = Path::new(|b| {
@@ -282,7 +371,6 @@ impl canvas::Program<Msg> for Face {
             }
             Primary::Steer => {
                 // Lucide's `corner-up-right` at 16 px: `m15 14 5-5-5-5` and `M4 20v-7a4 4 0 0 1 4-4h12`.
-                let u = 2.0 / 3.0;
                 // How far a quarter circle of radius 4 pulls its handles.
                 let k = 4.0 * 0.5523;
                 let turn = Path::new(|b| {
@@ -322,7 +410,7 @@ impl canvas::Program<Msg> for Face {
 /// The button for `what`. `ready`: there is something to send. `calm`: nothing moves.
 pub fn button<'a>(t: Tokens, what: Primary, ready: bool, calm: bool) -> El<'a> {
     let (base, hover) = body(t, what);
-    let on = what == Primary::Stop || ready;
+    let on = what.always_on() || ready;
     let face = Face {
         what,
         on,
@@ -333,6 +421,10 @@ pub fn button<'a>(t: Tokens, what: Primary, ready: bool, calm: bool) -> El<'a> {
         ink: t.primary_foreground,
         gold: t.warning,
         msg: if what == Primary::Stop { Msg::Stop } else { Msg::Send },
+        other: other(what).map(|o| {
+            let (base, hover) = body(t, o);
+            (o, base, hover)
+        }),
     };
     iced::widget::canvas(face).width(Length::Fixed(t.s(SIDE))).height(Length::Fixed(t.s(SIDE))).into()
 }
@@ -343,12 +435,27 @@ mod tests {
 
     #[test]
     fn what_the_button_does() {
-        assert_eq!(primary(false, false), Primary::Send);
-        assert_eq!(primary(false, true), Primary::Send);
-        // A turn is running: with nothing typed the button stops it, with something typed it steers.
-        assert_eq!(primary(true, false), Primary::Stop);
-        assert_eq!(primary(true, true), Primary::Steer);
+        let at = |running, ready| Scene { running, ready, ..Default::default() };
+        assert_eq!(primary(at(false, false)), Primary::Send);
+        assert_eq!(primary(at(false, true)), Primary::Send);
+        // A turn is running: with nothing typed the button stops it, with something typed it
+        // steers, or queues where the setting says so.
+        assert_eq!(primary(at(true, false)), Primary::Stop);
+        assert_eq!(primary(at(true, true)), Primary::Steer);
+        assert_eq!(primary(Scene { queues: true, ..at(true, true) }), Primary::Queue);
+        assert_eq!(primary(Scene { queues: true, ..at(true, false) }), Primary::Stop);
+        // Ctrl or ⌘ turns the one into the other, and nothing else into anything.
+        assert_eq!((other(Primary::Queue), other(Primary::Steer)), (Some(Primary::Steer), Some(Primary::Queue)));
+        assert_eq!([Primary::Send, Primary::Stop, Primary::Resume, Primary::Update].map(other), [None; 4]);
+        // A queue that waits is resumed by the idle button, unless something is typed.
+        assert_eq!(primary(Scene { held: true, ..at(false, false) }), Primary::Resume);
+        assert_eq!(primary(Scene { held: true, ..at(false, true) }), Primary::Send);
+        assert_eq!(primary(Scene { held: true, ..at(true, false) }), Primary::Stop);
+        // Rewriting a queued message: the button saves it, whatever else goes on.
+        assert_eq!(primary(Scene { editing: true, queues: true, held: true, ..at(true, true) }), Primary::Update);
+        assert!(Primary::Stop.always_on() && Primary::Resume.always_on() && !Primary::Update.always_on() && !Primary::Queue.always_on());
         assert_eq!([Primary::Send.label(), Primary::Steer.label(), Primary::Stop.label()], ["Submit message", "Steer message", "Interrupt"]);
+        assert_eq!([Primary::Queue.label(), Primary::Resume.label(), Primary::Update.label()], ["Queue message", "Resume thread", "Update queued message"]);
     }
 
     /// WCAG contrast of white on `c`.

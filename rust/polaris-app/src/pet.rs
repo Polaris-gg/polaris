@@ -37,8 +37,13 @@ impl App {
     }
 
     /// The composer with the pet sitting on its top edge, at the right, its word beside it.
+    /// The pet stands on the composer's top edge, at its right end.
+    pub fn pet_perches(&self) -> bool {
+        self.settings().mascot != Mascot::Star || self.star_visible()
+    }
+
     pub fn perched<'a>(&'a self, t: Tokens, thread: &'a Thread, running: bool, composer: El<'a>) -> El<'a> {
-        if self.settings().mascot == Mascot::Star && !self.star_visible() {
+        if !self.pet_perches() {
             return composer;
         }
         let size = t.s(54.0);
