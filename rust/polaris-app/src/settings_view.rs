@@ -463,7 +463,19 @@ impl App {
         let count = text(format!("{} bindings", rows.len())).size(t.s(11.0)).color(t.muted_foreground);
         let typing = [("Send the message", vec!["Enter"]), ("Start a new line", vec!["Shift", "Enter"]), ("Open a project's or a thread's menu", vec!["Right click"])];
         let typing: Vec<El<'_>> = typing.into_iter().map(|(what, keys)| setting_row(t, what, "", caps(&keys.into_iter().map(str::to_owned).collect::<Vec<_>>()))).collect();
-        column![ui::group(t, "Keybindings", Some(count.into()), ui::rows(t, rows)), ui::group(t, "Typing", None, ui::rows(t, typing))]
+        let mut all = column![ui::group(t, "Keybindings", Some(count.into()), ui::rows(t, rows)), ui::group(t, "Typing", None, ui::rows(t, typing))];
+        // The shortcuts the user gave their keywords (Settings → General → Keywords).
+        let st = self.settings();
+        let own: Vec<El<'_>> = st
+            .keywords
+            .iter()
+            .filter(|_| st.keywords_on)
+            .filter_map(|k| Some(setting_row(t, &format!("Put in “{}”", crate::chat::clip_chars(&k.text, 48)), "", caps(&k.shortcut.as_ref()?.caps(crate::keys::COMMAND)))))
+            .collect();
+        if !own.is_empty() {
+            all = all.push(ui::group(t, "Keywords", None, ui::rows(t, own)));
+        }
+        all
     }
 
     fn s_source_control(&self, t: Tokens) -> Column<'_, Msg> {
@@ -538,7 +550,7 @@ pub fn sw<'a>(t: Tokens, on: bool, f: impl Fn(bool) -> Msg + 'static) -> El<'a> 
 }
 
 /// One key of a shortcut.
-fn key_cap<'a>(t: Tokens, key: &str) -> El<'a> {
+pub(crate) fn key_cap<'a>(t: Tokens, key: &str) -> El<'a> {
     container(text(key.to_owned()).size(t.s(12.0)).font(uifont::medium()).color(t.muted_foreground))
         .center_x(Length::Shrink)
         .center_y(t.s(20.0))
@@ -557,6 +569,7 @@ const SEARCHABLE: &[(&str, Section)] = &[
     ("Follow-up behavior", Section::General),
     ("Keywords", Section::General),
     ("Offer words I type often", Section::General),
+    ("Keyword shortcuts", Section::General),
     ("Settle quiet threads", Section::General),
     ("Open last thread on launch", Section::General),
     ("Confirm before deleting a project", Section::General),

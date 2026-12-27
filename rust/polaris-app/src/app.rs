@@ -499,6 +499,9 @@ pub enum Msg {
     PickLevel(usize),
     /// A keyboard shortcut was pressed.
     Shortcut(crate::keys::Action),
+    /// A character key pressed with the command key or Alt held, and whether no field took
+    /// it for itself: an app shortcut, a keyword's, or the answer Settings listens for.
+    Combo(polaris_core::keywords::Combo, bool),
     TuneStep(i32),
     TuneEnd(bool),
     Snap(crate::snapshots::SnapMsg),
@@ -1474,45 +1477,8 @@ impl App {
     fn subscription(&self) -> Subscription<Msg> {
         Subscription::batch([
             // Shortcuts and the palette's keys work wherever focus is.
-            event::listen_with(|ev, _, _| match ev {
-                event::Event::Keyboard(iced::keyboard::Event::KeyPressed { key, modifiers, text, .. }) => match key.as_ref() {
-                    // AltGr is Ctrl+Alt on Windows: a key that types a character there is not a shortcut.
-                    iced::keyboard::Key::Character(c) if modifiers.command() && !(modifiers.alt() && text.as_ref().is_some_and(|typed| typed.chars().any(|c| !c.is_control()))) => {
-                        crate::keys::action_for(c, modifiers.shift(), modifiers.alt()).map(Msg::Shortcut)
-                    }
-                    iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape) => Some(Msg::Escape),
-                    iced::keyboard::Key::Named(iced::keyboard::key::Named::ArrowDown) => Some(Msg::Palette(crate::palette::PaletteMsg::Move(1))),
-                    iced::keyboard::Key::Named(iced::keyboard::key::Named::ArrowRight) => Some(Msg::TuneStep(1)),
-                    iced::keyboard::Key::Named(iced::keyboard::key::Named::ArrowLeft) => Some(Msg::TuneStep(-1)),
-                    iced::keyboard::Key::Named(iced::keyboard::key::Named::Home) => Some(Msg::TuneEnd(false)),
-                    iced::keyboard::Key::Named(iced::keyboard::key::Named::End) => Some(Msg::TuneEnd(true)),
-                    iced::keyboard::Key::Named(iced::keyboard::key::Named::ArrowUp) => Some(Msg::Palette(crate::palette::PaletteMsg::Move(-1))),
-                    _ => None,
-                },
-                _ => None,
-            }),
-            event::listen_with(|ev, status, _window| match ev {
-                event::Event::Mouse(mouse::Event::CursorMoved { position }) => Some(Msg::CursorMoved(position)),
-                // Letting go ends a drag of the right panel's edge, wherever the pointer is.
-                event::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => Some(Msg::Panel(crate::panel::PanelMsg::Drag(false))),
-                // The thumb buttons of a mouse.
-                event::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Back)) => Some(Msg::NavBack),
-                event::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Forward)) => Some(Msg::NavForward),
-                // Printable keys no focused widget used: they belong in the composer.
-                event::Event::Keyboard(iced::keyboard::Event::KeyPressed { text: Some(txt), modifiers, .. })
-                    if status == event::Status::Ignored
-                        && !modifiers.control()
-                        && !modifiers.alt()
-                        && !modifiers.logo()
-                        && txt.chars().all(|c| !c.is_control()) =>
-                {
-                    Some(Msg::TypeAhead(txt.to_string()))
-                }
-                event::Event::Window(iced::window::Event::FileDropped(path)) => Some(Msg::AttachPaths(vec![path])),
-                event::Event::Window(iced::window::Event::FileHovered(_)) => Some(Msg::DropHover(true)),
-                event::Event::Window(iced::window::Event::FilesHoveredLeft) => Some(Msg::DropHover(false)),
-                _ => None,
-            }),
+            event::listen_with(hear_keys),
+            event::listen_with(hear_rest),
             iced::time::every(std::time::Duration::from_secs(5)).map(|_| Msg::Tick),
             if self.settings().snapshots {
                 iced::time::every(std::time::Duration::from_secs(1)).map(|_| Msg::Snap(crate::snapshots::SnapMsg::Poll))
@@ -1577,6 +1543,11 @@ impl App {
         if self.page == Page::Chat && (page_before != Page::Chat || self.active_thread != thread_before) {
             self.mark_read();
         }
+        // Settings listens for a keyword's shortcut only while its page is in sight.
+        if self.page != page_before {
+            self.keywords.listening = None;
+            self.keywords.clash = None;
+        }
         // A walk through the sent prompts is over once its thread is left or the recalled
         // prompt was edited, even when the edit is undone by hand afterwards.
         if self.recall.as_ref().is_some_and(|p| self.active_thread != thread_before || self.editor.text() != p.recalled) {
@@ -1630,10 +1601,10 @@ impl App {
         }
     }
 
-    /// What Escape does: closes the topmost thing open over the window with that thing's own
-    /// message, so it goes exactly as its close button would. A dialog that is at work stays.
-    fn escape(&self) -> Option<Msg> {
-        let open = |layer| match layer {
+    /// Whether a layer is open over the window.
+    fn layer_open(&self, layer: Layer) -> bool {
+        match layer {
+            Layer::KeywordListen => self.keywords.listening.is_some(),
             Layer::Palette => self.palette.is_some(),
             Layer::Fresh => self.fresh_open,
             Layer::Diff => self.diff.is_some(),
@@ -1648,8 +1619,21 @@ impl App {
             Layer::ProjectMenu => self.menu.is_some(),
             Layer::KeywordMenu => self.keywords.menu.is_some(),
             Layer::KeywordField => self.keywords.adding.is_some() && self.settings().keywords_on && self.page == Page::Chat,
-        };
+        }
+    }
+
+    /// Whether a dialog or a menu is over the page (the field of the keyword strip is part
+    /// of the page).
+    fn covered(&self) -> bool {
+        topmost(|layer| layer != Layer::KeywordField && self.layer_open(layer)).is_some()
+    }
+
+    /// What Escape does: closes the topmost thing open over the window with that thing's own
+    /// message, so it goes exactly as its close button would. A dialog that is at work stays.
+    fn escape(&self) -> Option<Msg> {
+        let open = |layer| self.layer_open(layer);
         Some(match topmost(open)? {
+            Layer::KeywordListen => Msg::Keyword(crate::keywords::KeywordMsg::Listen(None)),
             Layer::Palette => Msg::Palette(crate::palette::PaletteMsg::Close),
             Layer::Fresh => Msg::FreshClose,
             Layer::Diff => Msg::CloseDiff,
@@ -2790,6 +2774,28 @@ impl App {
             Msg::Shortcut(action) => {
                 if let Some(msg) = self.shortcut(action) {
                     return self.update(msg);
+                }
+            }
+            Msg::Combo(combo, free) => {
+                use crate::keywords::{Chip, KeywordMsg};
+                // Settings listens for a keyword's shortcut: these keys are the answer, and do
+                // nothing else meanwhile.
+                if self.keywords.listening.is_some() {
+                    return self.keyword_update(KeywordMsg::Pressed(combo));
+                }
+                if combo.command
+                    && let Some(action) = crate::keys::action_for(&combo.key, combo.shift, combo.alt)
+                {
+                    return self.update_inner(Msg::Shortcut(action));
+                }
+                // A keyword's own shortcut, unless a field took the key for itself or a
+                // dialog or a menu is over the chat.
+                if free
+                    && !self.covered()
+                    && self.settings().keywords_on
+                    && let Some(i) = self.settings().keywords.iter().position(|k| k.shortcut.as_ref() == Some(&combo))
+                {
+                    return self.keyword_update(KeywordMsg::Insert(Chip::Own(i)));
                 }
             }
             Msg::Snap(msg) => return self.snap_update(msg),
@@ -4414,9 +4420,59 @@ async fn write_plan(file: PathBuf, words: String, relative: String) -> Result<St
     Ok(relative)
 }
 
+/// What a key means wherever focus is: a shortcut, Escape, the palette's and the tuner's keys.
+/// One of the two listeners of the window (`App::subscription`); the screenshot puppet calls
+/// both for the keys of its script, so a scripted key goes the way a real one does.
+pub(crate) fn hear_keys(ev: event::Event, status: event::Status, _window: iced::window::Id) -> Option<Msg> {
+    match ev {
+        event::Event::Keyboard(iced::keyboard::Event::KeyPressed { key, modifiers, text, repeat, .. }) => match key.as_ref() {
+            // A key held down goes on as a shortcut of the app, not as a keyword's: a
+            // sentence put in twenty times is nobody's wish.
+            iced::keyboard::Key::Character(_) => crate::keys::combo(&key, modifiers, text.as_deref()).map(|combo| Msg::Combo(combo, status == event::Status::Ignored && !repeat)),
+            iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape) => Some(Msg::Escape),
+            iced::keyboard::Key::Named(iced::keyboard::key::Named::ArrowDown) => Some(Msg::Palette(crate::palette::PaletteMsg::Move(1))),
+            iced::keyboard::Key::Named(iced::keyboard::key::Named::ArrowRight) => Some(Msg::TuneStep(1)),
+            iced::keyboard::Key::Named(iced::keyboard::key::Named::ArrowLeft) => Some(Msg::TuneStep(-1)),
+            iced::keyboard::Key::Named(iced::keyboard::key::Named::Home) => Some(Msg::TuneEnd(false)),
+            iced::keyboard::Key::Named(iced::keyboard::key::Named::End) => Some(Msg::TuneEnd(true)),
+            iced::keyboard::Key::Named(iced::keyboard::key::Named::ArrowUp) => Some(Msg::Palette(crate::palette::PaletteMsg::Move(-1))),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The other listener: the pointer, the keys no field took, and files dropped on the window.
+pub(crate) fn hear_rest(ev: event::Event, status: event::Status, _window: iced::window::Id) -> Option<Msg> {
+    match ev {
+        event::Event::Mouse(mouse::Event::CursorMoved { position }) => Some(Msg::CursorMoved(position)),
+        // Letting go ends a drag of the right panel's edge, wherever the pointer is.
+        event::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => Some(Msg::Panel(crate::panel::PanelMsg::Drag(false))),
+        // The thumb buttons of a mouse.
+        event::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Back)) => Some(Msg::NavBack),
+        event::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Forward)) => Some(Msg::NavForward),
+        // Printable keys no focused widget used: they belong in the composer.
+        event::Event::Keyboard(iced::keyboard::Event::KeyPressed { text: Some(txt), modifiers, .. })
+            if status == event::Status::Ignored
+                && !modifiers.control()
+                && !modifiers.alt()
+                && !modifiers.logo()
+                && txt.chars().all(|c| !c.is_control()) =>
+        {
+            Some(Msg::TypeAhead(txt.to_string()))
+        }
+        event::Event::Window(iced::window::Event::FileDropped(path)) => Some(Msg::AttachPaths(vec![path])),
+        event::Event::Window(iced::window::Event::FileHovered(_)) => Some(Msg::DropHover(true)),
+        event::Event::Window(iced::window::Event::FilesHoveredLeft) => Some(Msg::DropHover(false)),
+        _ => None,
+    }
+}
+
 /// What can be open over the window and closed with Escape.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Layer {
+    /// Settings is listening for a keyword's shortcut: Escape is its "never mind".
+    KeywordListen,
     Palette,
     Fresh,
     Diff,
@@ -4438,7 +4494,7 @@ enum Layer {
 /// closes.
 fn topmost(open: impl Fn(Layer) -> bool) -> Option<Layer> {
     use Layer::*;
-    [Palette, Fresh, Diff, ModelMenu, Popup, PlanSave, NewPull, Add, PlanMenu, Filter, ThreadMenu, ProjectMenu, KeywordMenu, KeywordField].into_iter().find(|layer| open(*layer))
+    [KeywordListen, Palette, Fresh, Diff, ModelMenu, Popup, PlanSave, NewPull, Add, PlanMenu, Filter, ThreadMenu, ProjectMenu, KeywordMenu, KeywordField].into_iter().find(|layer| open(*layer))
 }
 
 #[cfg(test)]
@@ -4460,7 +4516,9 @@ mod frost_tests {
         // A plan's menu is under the dialogs, and the dialog that saves a plan over them.
         assert_eq!(topmost(|l| matches!(l, Layer::PlanMenu | Layer::ThreadMenu)), Some(Layer::PlanMenu));
         assert_eq!(topmost(|l| matches!(l, Layer::PlanSave | Layer::Add | Layer::PlanMenu)), Some(Layer::PlanSave));
-        assert_eq!(topmost(|_| true), Some(Layer::Palette));
+        // While Settings listens for a shortcut, Escape ends that before anything else.
+        assert_eq!(topmost(|_| true), Some(Layer::KeywordListen));
+        assert_eq!(topmost(|l| l != Layer::KeywordListen), Some(Layer::Palette));
     }
 
     #[test]
