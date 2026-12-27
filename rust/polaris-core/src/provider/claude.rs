@@ -12,7 +12,7 @@
 //! it: the CLI's own description of its input says that "initialize is optional", and that
 //! "closing the stream tells the CLI to finish the current turn and exit".
 
-use super::{AgentEvent, Answer, Ask, AskKind, Choice, Decision, Question, SubState, TurnRequest, short};
+use super::{AgentEvent, Ask, AskKind, Choice, Decision, Question, SubState, TurnRequest, next_answer, short};
 use crate::catalog::Access;
 use crate::model::SubStatus;
 use anyhow::{Context, Result};
@@ -51,8 +51,10 @@ pub fn args(req: &TurnRequest) -> Vec<OsString> {
         // The copies live outside the project; let the agent read them.
         a.extend(["--add-dir".into(), crate::attachment::dir().into()]);
     }
-    if asks(req.access) && !req.allowed.is_empty() {
-        a.extend(["--allowedTools".into(), req.allowed.join(",").into()]);
+    // A thread can change agents: what Codex was allowed there has words of its own.
+    let allowed: Vec<&str> = req.allowed.iter().map(String::as_str).filter(|rule| !rule.starts_with(super::codex::RULE)).collect();
+    if asks(req.access) && !allowed.is_empty() {
+        a.extend(["--allowedTools".into(), allowed.join(",").into()]);
     }
     if req.two_way() {
         a.extend(["--permission-prompt-tool".into(), "stdio".into()]);
@@ -256,14 +258,6 @@ pub fn error_response(id: &str, why: &str) -> String {
     let mut line = serde_json::json!({"type": "control_response", "response": {"subtype": "error", "request_id": id, "error": why}}).to_string();
     line.push('\n');
     line
-}
-
-/// The next answer, or never one when nobody can be asked.
-async fn next_answer(req: &TurnRequest) -> Option<Answer> {
-    match &req.answers {
-        Some(answers) => answers.next().await,
-        None => std::future::pending().await,
-    }
 }
 
 /// The first user message in `--input-format stream-json`: images, then the text.
@@ -644,23 +638,7 @@ mod tests {
     use super::*;
 
     fn request(access: Access, somebody_answers: bool) -> TurnRequest {
-        TurnRequest {
-            provider: crate::model::ProviderKind::Claude,
-            project_dir: ".".into(),
-            prompt: "hi".into(),
-            attachments: vec![],
-            session_id: None,
-            model: None,
-            effort: None,
-            service_tier: None,
-            access,
-            sandbox: false,
-            remote: None,
-            acp: None,
-            answers: somebody_answers.then(|| super::super::Answers::channel().1),
-            allowed: vec![],
-            plan: false,
-        }
+        super::super::test_request(crate::model::ProviderKind::Claude, access, somebody_answers)
     }
 
     fn has(args: &[OsString], flag: &str, value: &str) -> bool {
@@ -681,10 +659,12 @@ mod tests {
             assert!(!a.iter().any(|x| x == "--permission-prompt-tool" || x == "--input-format"), "{access:?}");
             assert!(!request(access, false).two_way() && !request(access, false).can_ask());
         }
-        // Only Claude Code is spoken to this way.
+        // Only Claude Code and Codex are spoken to this way.
         let mut other = request(Access::Supervised, true);
+        other.provider = crate::model::ProviderKind::OpenCode;
+        assert!(!other.two_way() && other.read_only());
         other.provider = crate::model::ProviderKind::Codex;
-        assert!(!other.two_way());
+        assert!(other.two_way() && other.can_ask() && !other.read_only());
         // The project is read-only in the sandbox only where Supervised cannot ask.
         assert!(request(Access::Supervised, false).read_only());
         assert!(!request(Access::Supervised, true).read_only());
@@ -716,6 +696,12 @@ mod tests {
         assert!(has(&args(&req), "--allowedTools", "Bash(npm test:*),Edit"));
         // Where nothing is asked there is nothing to allow.
         req.access = Access::Full;
+        assert!(!args(&req).iter().any(|x| x == "--allowedTools"));
+        // What Codex was allowed in the same thread is not Claude's to read.
+        req.access = Access::Supervised;
+        req.allowed = vec!["codex-command:git push, then more".into(), "Edit".into(), "codex-file:src/a.rs".into()];
+        assert!(has(&args(&req), "--allowedTools", "Edit"));
+        req.allowed.remove(1);
         assert!(!args(&req).iter().any(|x| x == "--allowedTools"));
     }
 
