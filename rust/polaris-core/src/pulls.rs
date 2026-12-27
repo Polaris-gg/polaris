@@ -132,6 +132,15 @@ pub fn site_name(url: &str) -> String {
     if host.is_empty() || host.eq_ignore_ascii_case("github.com") { "GitHub".into() } else { host.to_owned() }
 }
 
+/// The page of the repository a folder is a checkout of (its `origin`, else its first remote), on
+/// GitHub or a Forgejo server `fj` knows. Read from git's settings; nothing goes over the network.
+pub fn web_page(dir: &Path) -> Option<String> {
+    let remotes = git_sync(dir, &["remote"])?;
+    let name = remotes.lines().find(|l| *l == "origin").or_else(|| remotes.lines().next())?;
+    let (forge, repo) = forge_repo(&git_sync(dir, &["remote", "get-url", name])?, &crate::forgejo::known_hosts())?;
+    Some(forge.repo_url(&repo))
+}
+
 /// The Forgejo repository of a project folder: its `origin`, else its only remote.
 fn forgejo_of(dir: &Path, hosts: &[String]) -> Option<(String, String)> {
     if hosts.is_empty() {
@@ -2143,6 +2152,23 @@ mod tests {
         assert_eq!(fork.fork_of.as_deref(), Some("a/p"));
         assert!(parse_forgejo_repo(&v(r#"{"full_name":"a/p","default_branch":"main","empty":true}"#), "h").unwrap_err().contains("empty"));
         assert!(parse_forgejo_repo(&v(r#"{"full_name":"a/p","archived":true,"default_branch":"main"}"#), "h").unwrap_err().contains("archived"));
+    }
+
+    #[test]
+    fn a_checkout_knows_its_web_page() {
+        let dir = std::env::temp_dir().join(format!("polaris-web-page-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(&dir).args(args).output().unwrap().status.success());
+        git(&["init", "-q"]);
+        assert_eq!(web_page(&dir), None, "no remote");
+        git(&["remote", "add", "up", "https://github.com/up/app"]);
+        assert_eq!(web_page(&dir).as_deref(), Some("https://github.com/up/app"), "the only remote");
+        git(&["remote", "add", "origin", "git@github.com:me/app.git"]);
+        assert_eq!(web_page(&dir).as_deref(), Some("https://github.com/me/app"), "origin first");
+        git(&["remote", "set-url", "origin", "/srv/app.git"]);
+        assert_eq!(web_page(&dir), None, "a folder has no page");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
