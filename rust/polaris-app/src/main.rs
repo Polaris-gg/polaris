@@ -43,6 +43,7 @@ mod mdtable;
 mod mention;
 mod nav;
 mod new_pull;
+mod open_in;
 mod popups;
 mod providers_view;
 mod pulls_view;

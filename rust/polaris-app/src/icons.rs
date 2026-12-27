@@ -81,6 +81,7 @@ fn drawing(name: &str) -> Option<&'static str> {
         "file-text" => r#"<path d="M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2z"/><path d="M14 2v5a1 1 0 0 0 1 1h5"/><path d="M10 9H8"/><path d="M16 13H8"/><path d="M16 17H8"/>"#,
         "filter" => r#"<path d="M10 20a1 1 0 0 0 .553.895l2 1A1 1 0 0 0 14 21v-7a2 2 0 0 1 .517-1.341L21.74 4.67A1 1 0 0 0 21 3H3a1 1 0 0 0-.742 1.67l7.225 7.989A2 2 0 0 1 10 14z"/>"#,
         "folder" => r#"<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>"#,
+        "folder-closed" => r#"<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/><path d="M2 10h20"/>"#,
         "folder-open" => r#"<path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2"/>"#,
         "folder-plus" => r#"<path d="M12 10v6"/><path d="M9 13h6"/><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>"#,
         "gauge" => r#"<path d="m12 14 4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/>"#,
@@ -273,6 +274,39 @@ pub fn model_logo<'a, M: 'a>(logo: &str, size: f32, t: crate::theme::Tokens) -> 
         _ => return None,
     };
     Some(if one_colour { mono(doc, size, t.foreground) } else { coloured(doc, size, t.foreground) }.into())
+}
+
+/// An editor's logo for "Open in" (`polaris_core::editors`), as the Electron app draws it
+/// (`assets/editors/NOTICE.md`). One-colour logos take the text colour; a system whose file
+/// manager has no logo here gets a folder in the quiet colour.
+pub fn editor_logo<'a, M: 'a>(id: &str, size: f32, t: crate::theme::Tokens) -> Element<'a, M> {
+    let ink = t.foreground;
+    let (doc, one_colour): (&'static [u8], bool) = match id {
+        "cursor" => (include_bytes!("../assets/providers/cursor.svg"), true),
+        "trae" => (include_bytes!("../assets/editors/trae.svg"), true),
+        "zed" => (include_bytes!("../assets/editors/zed.svg"), true),
+        "kiro" => (include_bytes!("../assets/editors/kiro.svg"), false),
+        "vscode" => (include_bytes!("../assets/editors/vscode.svg"), false),
+        "vscode-insiders" => (include_bytes!("../assets/editors/vscode-insiders.svg"), false),
+        "vscodium" => (include_bytes!("../assets/editors/vscodium.svg"), false),
+        "idea" => (include_bytes!("../assets/editors/idea.svg"), false),
+        "aqua" => (include_bytes!("../assets/editors/aqua.svg"), false),
+        "clion" => (include_bytes!("../assets/editors/clion.svg"), false),
+        "datagrip" => (include_bytes!("../assets/editors/datagrip.svg"), false),
+        "dataspell" => (include_bytes!("../assets/editors/dataspell.svg"), false),
+        "goland" => (include_bytes!("../assets/editors/goland.svg"), false),
+        "phpstorm" => (include_bytes!("../assets/editors/phpstorm.svg"), false),
+        "pycharm" => (include_bytes!("../assets/editors/pycharm.svg"), false),
+        "rider" => (include_bytes!("../assets/editors/rider.svg"), false),
+        "rubymine" => (include_bytes!("../assets/editors/rubymine.svg"), false),
+        "rustrover" => (include_bytes!("../assets/editors/rustrover.svg"), false),
+        "webstorm" => (include_bytes!("../assets/editors/webstorm.svg"), false),
+        "antigravity" => return Element::new(Bitmap { bytes: include_bytes!("../assets/providers/antigravity.png"), size }),
+        "file-manager" if cfg!(target_os = "macos") => (include_bytes!("../assets/editors/finder.svg"), false),
+        "file-manager" if cfg!(windows) => (include_bytes!("../assets/editors/file-explorer.svg"), false),
+        _ => return icon("folder-closed", size, t.muted_foreground).into(),
+    };
+    if one_colour { mono(doc, size, ink) } else { coloured(doc, size, ink) }.into()
 }
 
 /// An icon of `size` px tinted `color`.

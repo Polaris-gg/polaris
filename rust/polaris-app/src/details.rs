@@ -28,7 +28,7 @@ fn glyph<'a>(t: Tokens, name: &str, ink: Color) -> El<'a> {
     container(icon(name, t.s(16.0), ink)).center_x(t.s(16.0)).into()
 }
 
-fn label<'a>(t: Tokens, words: impl Into<Cow<'a, str>>, k: f32) -> El<'a> {
+pub(crate) fn label<'a>(t: Tokens, words: impl Into<Cow<'a, str>>, k: f32) -> El<'a> {
     fit(words, t.s(13.0)).font(uifont::medium()).color(fade(t.foreground, 0.8 * k)).width(Length::Fill).into()
 }
 
@@ -38,13 +38,13 @@ fn face<'a>(t: Tokens, parts: Row<'a, Msg>) -> iced::widget::Container<'a, Msg> 
 }
 
 /// A row that does something: it lights up under the pointer.
-fn press<'a>(t: Tokens, parts: Row<'a, Msg>, msg: Option<Msg>) -> El<'a> {
+pub(crate) fn press<'a>(t: Tokens, parts: Row<'a, Msg>, msg: Option<Msg>) -> El<'a> {
     let lit = if msg.is_some() { t.accent } else { Color::TRANSPARENT };
     crate::anim::hover(button(face(t, parts)).padding(0).width(Length::Fill).on_press_maybe(msg).style(|_, _| button::Style::default()), lit, 10.0).into()
 }
 
 /// The narrow second button at a row's end, after a hairline.
-fn more<'a>(t: Tokens, name: &str, hint: &'a str, msg: impl Into<Option<Msg>>) -> El<'a> {
+pub(crate) fn more<'a>(t: Tokens, name: &str, hint: &'a str, msg: impl Into<Option<Msg>>) -> El<'a> {
     let rule = container(space().width(1).height(16)).style(move |_| surface(fade(t.foreground, 0.04), Color::TRANSPARENT, 0.0));
     let b = crate::anim::hover(button(container(icon(name, t.s(16.0), t.muted_foreground)).center(t.s(ROW))).padding(0).on_press_maybe(msg.into()).style(|_, _| button::Style::default()), t.accent, 10.0);
     row![rule, ui::tip(t, b, hint, None, Position::Bottom)].align_y(Alignment::Center).into()
@@ -69,12 +69,7 @@ impl App {
         workspace = workspace.push(ui::tip(t, face(t, row![glyph(t, "folder", t.muted_foreground), label(t, p.name.as_str(), 1.0)]), place, None, Position::Left));
         workspace = workspace.push(match p.remote {
             Some(_) => El::from(face(t, row![glyph(t, "link", t.muted_foreground), label(t, format!("Runs on {}", self.location(p)), 1.0)])),
-            None => row![
-                press(t, row![glyph(t, "folder-open", fade(t.foreground, 0.9)), label(t, format!("Open in {}", polaris_core::platform::file_manager(std::env::consts::OS)), 1.0)], Some(Msg::OpenFolder(p.id.clone()))),
-                more(t, "chevron-down", "Project actions", Msg::OpenMenu(p.id.clone())),
-            ]
-            .align_y(Alignment::Center)
-            .into(),
+            None => self.open_in_rows(t, p),
         });
         let mut all = column![container(workspace).padding(SECTION)];
 
