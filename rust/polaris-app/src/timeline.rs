@@ -14,6 +14,9 @@ use std::ops::Range;
 /// message's index.
 pub const TURN_KEY: usize = 3_000_000;
 
+/// The key under which a row of subagents is opened: this plus the index of the first call.
+pub const SUB_KEY: usize = 6_000_000;
+
 /// One row of the timeline. Indexes are into the thread's messages.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Row {
@@ -35,19 +38,21 @@ pub enum Row {
     /// "Thinking": the turn runs and no step says more. `range` holds the steps behind it when
     /// the latest of them failed; a click lists them.
     Thinking { range: Option<Range<usize>>, open: bool },
+    /// The subagents that the tool calls in `range` started, on one line that a click lists.
+    Subagents { range: Range<usize>, open: bool },
 }
 
 impl Row {
     /// A row of the work log. Those that follow one another read as one list.
     pub fn is_work(&self) -> bool {
-        matches!(self, Row::Thought { .. } | Row::Step { .. } | Row::Group { .. } | Row::Live { .. } | Row::Thinking { .. })
+        matches!(self, Row::Thought { .. } | Row::Step { .. } | Row::Group { .. } | Row::Live { .. } | Row::Thinking { .. } | Row::Subagents { .. })
     }
 
     /// The first message the row stands for, if it stands for any.
     pub fn first(&self) -> Option<usize> {
         match self {
             Row::Fold { at, .. } | Row::Message { at, .. } | Row::Thought { at } | Row::Step { at } => Some(*at),
-            Row::Group { range, .. } | Row::Live { range, .. } => Some(range.start),
+            Row::Group { range, .. } | Row::Live { range, .. } | Row::Subagents { range, .. } => Some(range.start),
             Row::Thinking { range, .. } => range.as_ref().map(|r| r.start),
             Row::Working => None,
         }
@@ -123,8 +128,21 @@ pub fn folded_away(msgs: &[Message], lo: usize, hi: usize) -> Vec<Range<usize>> 
 /// The timeline of `msgs` from `start` on. `live`: the thread's last turn is running. `open`
 /// tells whether the row under a key was opened: [`TURN_KEY`] plus a turn's first index for its
 /// fold, a group's first index for its steps.
+#[cfg(test)]
 pub fn rows(msgs: &[Message], start: usize, live: bool, open: &dyn Fn(usize) -> bool) -> Vec<Row> {
+    rows_with(msgs, start, live, open, &|_| None)
+}
+
+/// [`rows`] for a thread with subagents. `sub` says of a tool call's id whether the call
+/// started a subagent, and whether that one is still at work. Such calls are no steps of a
+/// group: those that follow one another get one row, opened under [`SUB_KEY`] plus the first
+/// call's index.
+pub fn rows_with(msgs: &[Message], start: usize, live: bool, open: &dyn Fn(usize) -> bool, sub: &dyn Fn(&str) -> Option<bool>) -> Vec<Row> {
     let n = msgs.len();
+    let agent = |k: usize| match &msgs[k] {
+        Message::Tool { id, .. } => sub(id),
+        _ => None,
+    };
     // The running turn begins after the last prompt that started one: a steer starts none, so
     // its head stays under the prompt that did.
     let head = live.then(|| msgs.iter().rposition(Message::starts_turn).map_or(0, |p| p + 1));
@@ -174,9 +192,20 @@ pub fn rows(msgs: &[Message], start: usize, live: bool, open: &dyn Fn(usize) -> 
             i += 1;
             continue;
         }
+        if agent(i).is_some() {
+            let mut j = i + 1;
+            while j < n && agent(j).is_some() {
+                j += 1;
+            }
+            // Agents still at work say what the turn is doing.
+            busy |= in_turn(i) && (i..j).any(|k| agent(k) == Some(true));
+            out.push(Row::Subagents { range: i..j, open: open(SUB_KEY + i) });
+            i = j;
+            continue;
+        }
         if is_work(m) {
             let mut j = i + 1;
-            while j < n && is_work(&msgs[j]) {
+            while j < n && is_work(&msgs[j]) && agent(j).is_none() {
                 j += 1;
             }
             let range = i..j;
@@ -462,6 +491,38 @@ mod tests {
     }
     fn say(s: &str) -> Message {
         Message::Assistant { text: s.into(), at: None }
+    }
+
+    #[test]
+    fn calls_that_start_subagents_get_a_row_of_their_own() {
+        let call = |id: &str, done: bool| Message::Tool { id: id.into(), name: if id.starts_with("agent") { "Agent" } else { "Read" }.into(), summary: id.into(), output: done.then(|| "ok".to_owned()), is_error: false };
+        let msgs = [user(), call("a", true), call("agent1", true), call("agent2", true), call("b", true), call("c", true), say("done"), Message::Worked { secs: 9 }];
+        let sub = |id: &str| id.starts_with("agent").then_some(false);
+        // The turn's fold is open: the steps around the agents keep to their own rows.
+        let open = |key: usize| key == TURN_KEY + 1;
+        assert_eq!(
+            rows_with(&msgs, 0, false, &open, &sub),
+            [
+                Row::Message { at: 0, settled: true },
+                Row::Fold { at: 1, secs: 9, open: true },
+                Row::Step { at: 1 },
+                Row::Subagents { range: 2..4, open: false },
+                Row::Group { range: 4..6, open: false },
+                Row::Message { at: 6, settled: true },
+            ]
+        );
+        // Opened under its own key, and folded away with the rest of a finished turn's work.
+        let both = |key: usize| key == TURN_KEY + 1 || key == SUB_KEY + 2;
+        assert!(rows_with(&msgs, 0, false, &both, &sub).contains(&Row::Subagents { range: 2..4, open: true }));
+        assert!(!rows_with(&msgs, 0, false, &|_| false, &sub).iter().any(|r| matches!(r, Row::Subagents { .. })));
+        // Without subagents the same calls are plain steps of one group.
+        assert!(rows(&msgs, 0, false, &open).contains(&Row::Group { range: 1..6, open: false }));
+        // While the turn runs, agents at work are what it is doing: no "Thinking" under them.
+        let running = [user(), call("agent1", false)];
+        let at_work = |id: &str| id.starts_with("agent").then_some(true);
+        assert_eq!(rows_with(&running, 0, true, &|_| false, &at_work), [Row::Message { at: 0, settled: true }, Row::Working, Row::Subagents { range: 1..2, open: false }]);
+        // Once they are done and nothing else has come, the turn thinks again.
+        assert_eq!(rows_with(&running, 0, true, &|_| false, &sub).last(), Some(&Row::Thinking { range: None, open: false }));
     }
 
     #[test]

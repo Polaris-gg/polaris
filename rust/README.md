@@ -279,6 +279,14 @@ The queue waits ("Paused") after a turn that was stopped by hand or that failed,
 
 Not ported: dragging the lines into another order, and the two shortcuts for "steer the next" and "edit the latest".
 
+## Subagents
+
+A turn of Claude Code can hand parts of its work to agents of its own (its `Agent` tool, `Task` in older versions). As in the Electron app (`V2SubagentGroup`, `V2LifecycleRow`), they show as a row among the turn's work: the agents' marks, how many they are, a line for how they are doing ("2 working", "1 failed", "✓ completed") and for how long. Calls that follow one another share a row. A click lists the agents, each with a dot for its state, its title, and what it is doing now or, once it is done, the first line of what it said. A click on an agent opens a tab in the panel at the right, named after it, with what it was asked, its steps and its words. That tab closes with the thread and is not kept with the layout.
+
+What a subagent does stays out of the reply. Claude Code marks it (`parent_tool_use_id` on the agent's frames, and the `task_started`, `task_progress` and `task_notification` notes; `provider/claude.rs`); before, the agent's steps showed as steps of the turn itself. It is kept beside the thread's messages, in `subagents` in the state file, written only when there are some (`polaris-core/src/subagent.rs`). The call that started the agent stays among the messages as the plain step it is, so a build from before shows the turn as it always did, and drops the rest when it saves. An agent still at work when its turn ends, or when the app closes, is marked stopped.
+
+Only Claude Code says what its subagents do so far: with the other providers such a call is a step like any other. Not ported: writing to a subagent, and its own thread in the sidebar.
+
 ## Selecting text
 
 Text in the chat can be selected with the mouse, as on a web page (`select.rs`): drag to select, double-click a word, triple-click a paragraph or a line of code, Shift+click to extend, and Ctrl+C (⌘C on a Mac) copies it. On Linux what is selected is also what the middle button pastes. The selection runs through replies (paragraphs, headings, code blocks, table cells), your own messages, opened thinking and tool output, and errors. One-line labels and buttons stay out of it. Copied, blocks are an empty line apart, lines of code and list items one line apart, and the cells of a table's row a tab apart; the fill is the theme's primary at 28 % (`--primary-selection`).

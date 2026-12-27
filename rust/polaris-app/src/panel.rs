@@ -57,6 +57,9 @@ pub enum Surface {
     Agents,
     Context,
     Activity,
+    /// What one subagent did. Opened from its row in the timeline, not from the launcher, and
+    /// not kept with the layout: which agent it shows is not.
+    Subagent,
 }
 
 impl Surface {
@@ -71,6 +74,7 @@ impl Surface {
             Surface::Agents => "agents",
             Surface::Context => "context",
             Surface::Activity => "activity",
+            Surface::Subagent => "subagent",
         }
     }
 
@@ -85,6 +89,7 @@ impl Surface {
             Surface::Agents => "Agents",
             Surface::Context => "Context",
             Surface::Activity => "Activity",
+            Surface::Subagent => "Subagent",
         }
     }
 
@@ -95,6 +100,7 @@ impl Surface {
             Surface::Agents => "bot",
             Surface::Context => "gauge",
             Surface::Activity => "activity",
+            Surface::Subagent => "bot",
         }
     }
 
@@ -106,6 +112,8 @@ impl Surface {
             Surface::Agents => 'A',
             Surface::Context => 'C',
             Surface::Activity => 'V',
+            // Not in the launcher: no key opens it.
+            Surface::Subagent => ' ',
         }
     }
 
@@ -553,6 +561,7 @@ impl App {
             let live = match s {
                 Surface::Agents => self.working_in(&p.id) > 0,
                 Surface::Activity => self.running.contains_key(&thread.id),
+                Surface::Subagent => self.sub_shown().is_some_and(|(_, sub)| sub.status == polaris_core::model::SubStatus::Running),
                 _ => false,
             };
             tabs = tabs.push(self.tab(t, *s, live));
@@ -590,7 +599,12 @@ impl App {
             container(icon(s.icon(), t.s(12.0), ink)).center(t.s(16.0)).into()
         };
         let close = quiet(glyph, Msg::Panel(PanelMsg::Close(s)), t.muted, 6.0);
-        let face = row![close, text(s.title()).size(t.s(12.0)).color(ink).wrapping(Wrapping::None)].spacing(2).align_y(Alignment::Center);
+        // A subagent's tab is named after the agent.
+        let name: El<'a> = match self.sub_shown().filter(|_| s == Surface::Subagent) {
+            Some((_, sub)) => container(fit(sub.title.as_str(), t.s(12.0)).color(ink)).max_width(t.s(160.0)).into(),
+            None => text(s.title()).size(t.s(12.0)).color(ink).wrapping(Wrapping::None).into(),
+        };
+        let face = row![close, name].spacing(2).align_y(Alignment::Center);
         let chip = quiet(container(face).center_y(t.s(24.0)).padding(Padding { left: 6.0, right: 8.0, ..Padding::ZERO }), Msg::Panel(PanelMsg::Open(s)), fade(t.accent, 0.6), 8.0).selected(active, t.accent, None);
         mouse_area(chip)
             .on_enter(Msg::Panel(PanelMsg::TabHover(s, true)))
@@ -642,7 +656,71 @@ impl App {
             Surface::Agents => listed(self.agents_view(t, thread)),
             Surface::Context => listed(self.context_view(t, thread)),
             Surface::Activity => listed(self.activity_view(t, thread)),
+            Surface::Subagent => listed(self.subagent_view(t, thread)),
         }
+    }
+
+    /// What one subagent did (the Electron app opens the agent's own thread there): what it
+    /// was asked, its steps, and what it said.
+    fn subagent_view<'a>(&'a self, t: Tokens, thread: &'a Thread) -> El<'a> {
+        let Some((owner, sub)) = self.sub_shown().filter(|(owner, _)| owner.id == thread.id) else {
+            return note(t, "Pick a subagent in the chat to see what it did.");
+        };
+        let small = |s: String, ink: Color| text(s).size(t.s(12.0)).color(ink);
+        let spent = sub.ended_at.unwrap_or_else(polaris_core::model::now_secs).saturating_sub(sub.started_at);
+        let mut facts = vec![polaris_core::subagent::status_label(sub.status).to_owned(), crate::popups::ago_long(spent)];
+        if let Some(kind) = &sub.kind {
+            facts.insert(0, kind.clone());
+        }
+        if let Some(tokens) = sub.tokens {
+            facts.push(format!("{} tokens", tokens_short(tokens)));
+        }
+        let head = row![
+            crate::chat::sub_mark(t, owner.provider, Some(sub.status)),
+            column![text(sub.title.as_str()).size(t.s(13.0)).font(uifont::semibold()).color(t.foreground).wrapping(Wrapping::WordOrGlyph), small(facts.join(" · "), t.muted_foreground)].spacing(2).width(Length::Fill),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center);
+        let mut col = Column::new().spacing(8).push(container(head).padding([4, 4]));
+        let boxed = |label: &'static str, body: El<'a>| -> El<'a> {
+            let inner = column![small(label.to_owned(), t.muted_foreground), body].spacing(4);
+            container(inner).padding(10).width(Length::Fill).style(move |_| surface(Color { a: t.card.a * 0.5, ..t.card }, fade(t.border, 0.6), 8.0)).into()
+        };
+        let words = |s: &'a str, ink: Color| -> El<'a> { text(s).size(t.s(13.0)).color(ink).wrapping(Wrapping::WordOrGlyph).into() };
+        if !sub.prompt.is_empty() {
+            col = col.push(boxed("Asked", words(sub.prompt.as_str(), fade(t.foreground, 0.8))));
+        }
+        if sub.steps.is_empty() {
+            col = col.push(note(t, if sub.status == polaris_core::model::SubStatus::Running { "Nothing has come from it yet." } else { "It left no steps behind." }));
+        }
+        for (k, m) in sub.steps.iter().enumerate() {
+            let step: El<'a> = match m {
+                Message::Tool { name, summary, output, is_error, .. } => {
+                    let (mark, ink) = match (output, is_error) {
+                        (Some(_), true) => ("circle-alert", t.error_text),
+                        (Some(_), false) => (crate::timeline::Action::of(name).icon(), t.muted_foreground),
+                        (None, _) => ("loader", t.primary_text),
+                    };
+                    // A step that still runs is worded as the chat words it ("Running ls").
+                    let said = if output.is_none() { crate::timeline::live_label(m) } else { crate::timeline::label(name, summary) };
+                    let line = row![container(icon(mark, t.s(14.0), ink)).center(t.s(20.0)), text(said).size(t.s(12.0)).color(if *is_error { t.error_text } else { t.muted_foreground }).wrapping(Wrapping::WordOrGlyph).width(Length::Fill)]
+                        .spacing(6);
+                    container(line).padding([0, 4]).into()
+                }
+                Message::Thinking { text: thought } => container(words(thought.as_str(), fade(t.muted_foreground, 0.8))).padding([0, 8]).into(),
+                Message::Assistant { text: said, .. } => {
+                    let body: El<'a> = match self.sub_md.get(k).and_then(|c| c.as_ref()) {
+                        Some(md) => iced::widget::markdown::view_with(md.items(), crate::chat::md_settings(t), &crate::chat::CopyViewer::new(t, self.copied.as_deref())),
+                        None => words(said.as_str(), t.foreground),
+                    };
+                    container(body).padding([2, 8]).into()
+                }
+                Message::Error { text: why } => container(words(why.as_str(), t.error_text)).padding([2, 8]).into(),
+                _ => space().height(0).into(),
+            };
+            col = col.push(step);
+        }
+        col.into()
     }
 
     // ----------------------------------------------------------- the surfaces
@@ -1137,6 +1215,11 @@ mod tests {
         assert_eq!(Surface::for_letter("x"), None);
         assert_eq!(Surface::for_letter("fg"), None, "one key at a time");
         assert_eq!(Surface::from_key("overview"), None);
+        // A subagent's tab is opened from the chat only: the launcher does not list it, and a
+        // layout that was kept does not bring it back.
+        assert!(!Surface::ALL.contains(&Surface::Subagent));
+        assert_eq!(Surface::from_key(Surface::Subagent.key()), None);
+        assert_eq!(Surface::for_letter(&Surface::Subagent.letter().to_string()), None);
     }
 
     #[test]

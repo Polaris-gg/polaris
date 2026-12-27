@@ -533,6 +533,8 @@ pub enum Msg {
     SendAs(polaris_core::queue::Mode),
     Queue(QueueMsg),
     SetFollowUp(polaris_core::model::FollowUp),
+    /// Shows what a subagent did in the panel at the right: the thread it is of, and its id.
+    OpenSubagent(String, String),
     /// A file is being dragged over the window.
     DropHover(bool),
     /// Ctrl+V in the composer: files or an image on the clipboard attach, text pastes.
@@ -674,6 +676,10 @@ pub struct App {
     pub queue_open: bool,
     /// The queued message that is being rewritten in the composer.
     pub queue_edit: Option<QueueEdit>,
+    /// The subagent the panel's "Subagent" tab shows: its thread, and its id.
+    pub sub_open: Option<(String, String)>,
+    /// What that subagent said, as Markdown: one entry a step, parsed when the steps change.
+    pub sub_md: Vec<Option<iced::widget::markdown::Content>>,
     /// Quotes waiting in other threads (kept until the app closes).
     quotes_of: HashMap<String, Vec<String>>,
     /// A draft or the layout changed since the state was last saved (saved on the next tick).
@@ -859,6 +865,8 @@ impl App {
             cite_n: 0,
             queue_open: true,
             queue_edit: None,
+            sub_open: None,
+            sub_md: Vec::new(),
             quotes_of: HashMap::new(),
             save_soon: false,
             computer_from: HashMap::new(),
@@ -1117,6 +1125,10 @@ impl App {
         if polaris_core::queue::hold_all(&mut app.store.state.threads) {
             app.save_soon = true;
         }
+        // Nor does a subagent: one the last run left at work is over.
+        if polaris_core::subagent::stop_all(&mut app.store.state.threads) {
+            app.save_soon = true;
+        }
         let custom = app.settings().custom_font.as_ref().and_then(polaris_core::font::load).map(|b| iced::font::load(b).map(|r| Msg::FontLoaded(r.map_err(|e| format!("{e:?}")))));
         let open = app.load_pulls(Default::default(), Default::default());
         let signed = if app.page == Page::Settings(Section::Providers) { app.setup_update(crate::providers_view::SetupMsg::Check) } else { Task::none() };
@@ -1351,6 +1363,19 @@ impl App {
         ])
     }
 
+    /// The subagent the panel shows, with the thread it is of.
+    pub fn sub_shown(&self) -> Option<(&Thread, &Subagent)> {
+        let (owner, id) = self.sub_open.as_ref()?;
+        let thread = self.thread(owner)?;
+        Some((thread, thread.subagent(id)?))
+    }
+
+    /// Reads what the shown subagent said as Markdown again: its steps changed.
+    pub fn sub_md_refresh(&mut self) {
+        let parsed = self.sub_shown().map(|(_, sub)| sub.steps.iter().map(|m| if let Message::Assistant { text, .. } = m { Some(iced::widget::markdown::Content::parse(text)) } else { None }).collect());
+        self.sub_md = parsed.unwrap_or_default();
+    }
+
     /// Markdown cache for a thread, built on first use.
     pub fn markdown_for(&mut self, thread_id: &str) {
         if self.md.contains_key(thread_id) {
@@ -1395,6 +1420,11 @@ impl App {
         // stays behind as that thread's draft, and the message as it was.
         if self.active_thread != thread_before {
             self.queue_edit = None;
+            // A subagent's tab goes with the thread it was opened from.
+            if self.sub_open.take().is_some() {
+                self.sub_md.clear();
+                let _ = self.panel_update(crate::panel::PanelMsg::Close(crate::panel::Surface::Subagent));
+            }
         }
         self.swap_draft(thread_before, text_before);
         self.quota_low.step(self.usage_left(), Instant::now());
@@ -1459,8 +1489,8 @@ impl App {
         open_dirs.sort();
         Layout {
             window: (self.window.width > 0.0 && self.window.height > 0.0).then_some((self.window.width, self.window.height)),
-            panel_tabs: self.panel.tabs.iter().map(|s| s.key().to_owned()).collect(),
-            panel_tab: self.panel.active.map(|s| s.key().to_owned()).unwrap_or_default(),
+            panel_tabs: self.panel.tabs.iter().filter(|s| **s != crate::panel::Surface::Subagent).map(|s| s.key().to_owned()).collect(),
+            panel_tab: self.panel.active.filter(|s| *s != crate::panel::Surface::Subagent).map(|s| s.key().to_owned()).unwrap_or_default(),
             panel_width: self.panel.width,
             open_dirs,
             show_settled: self.show_settled,
@@ -2636,6 +2666,15 @@ impl App {
             Msg::SendOther => return self.send(polaris_core::queue::mode(self.settings().follow_up, true)),
             Msg::SendAs(mode) => return self.send(mode),
             Msg::Queue(msg) => return self.queue_update(msg),
+            Msg::OpenSubagent(thread_id, id) => {
+                self.sub_open = Some((thread_id, id));
+                self.sub_md_refresh();
+                if !self.settings().show_right_panel {
+                    self.store.state.settings.show_right_panel = true;
+                    self.save_soon = true;
+                }
+                return self.panel_update(crate::panel::PanelMsg::Open(crate::panel::Surface::Subagent));
+            }
             Msg::Isolate(project_id, on) => {
                 if on && self.project(&project_id).is_some_and(|p| p.remote.is_some()) {
                     self.menu = None;
@@ -3463,6 +3502,9 @@ impl App {
             // What a subagent did is kept with the subagent (`subagent.rs`), not in the reply.
             AgentEvent::Sub { parent, event } => {
                 t.sub_event(&parent, *event);
+                if self.sub_open.as_ref().is_some_and(|(owner, id)| owner == thread_id && *id == parent) {
+                    self.sub_md_refresh();
+                }
             }
             AgentEvent::SubState { id, state } => t.sub_state(&id, state, now_secs()),
             AgentEvent::Error(text) => {
