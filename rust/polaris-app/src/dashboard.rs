@@ -30,10 +30,11 @@ pub fn greeting_for(hour: u32) -> &'static str {
 /// to tell, what went wrong first, then up to `recent` of the others. Give them newest first.
 pub fn pick_threads<T: Copy>(threads: &[(T, Option<Status>)], active: usize, recent: usize) -> (Vec<(T, Status)>, Vec<T>) {
     let rank = |s: Status| match s {
-        Status::Failed => 0,
-        Status::Limited => 1,
-        Status::Working => 2,
-        Status::Done => 3,
+        Status::Approval => 0,
+        Status::Failed => 1,
+        Status::Limited => 2,
+        Status::Working => 3,
+        Status::Done => 4,
     };
     let mut told: Vec<(usize, T, Status)> = threads.iter().enumerate().filter_map(|(i, (th, s))| s.map(|s| (i, *th, s))).collect();
     told.sort_by_key(|(i, _, s)| (rank(*s), *i));
@@ -335,6 +336,7 @@ impl App {
     fn dash_thread<'a>(&'a self, t: Tokens, th: &'a Thread, status: Option<Status>, lead: bool) -> El<'a> {
         let pname = self.project(&th.project_id).map_or("Project", |p| p.name.as_str());
         let told = status.map(|s| match s {
+            Status::Approval => ("Pending Approval", t.warning_text),
             Status::Working => ("Working", t.info_text),
             Status::Failed => ("Failed", t.error_text),
             Status::Limited => ("Limited", t.warning_text),
@@ -399,7 +401,7 @@ impl App {
         // Threads: what has something to tell, then the most recent.
         let mut all: Vec<&Thread> = self.store.state.threads.iter().filter(|th| th.lead.is_none() && self.project(&th.project_id).is_some_and(|p| !p.hidden)).collect();
         all.sort_by_key(|th| std::cmp::Reverse(th.updated_at));
-        let told: Vec<(&Thread, Option<Status>)> = all.iter().map(|th| (*th, crate::sidebar::status_of(th, self.running.contains_key(&th.id)))).collect();
+        let told: Vec<(&Thread, Option<Status>)> = all.iter().map(|th| (*th, crate::sidebar::status_of(th, self.running.contains_key(&th.id), self.asks.contains_key(&th.id)))).collect();
         let (active, recent) = pick_threads(&told, 5, 6);
         let tall = active.len() + recent.len() >= THREADS_TALL_FROM;
 

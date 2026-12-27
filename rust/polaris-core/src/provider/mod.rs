@@ -33,6 +33,12 @@ pub enum AgentEvent {
     Sub { parent: String, event: Box<AgentEvent> },
     /// A subagent began, or how it is doing changed. `id`: the tool call that started it.
     SubState { id: String, state: SubState },
+    /// The agent waits for the user's leave to do something.
+    Ask(Ask),
+    /// The request under this id is over: answered, or withdrawn by the agent.
+    AskGone(String),
+    /// The user allowed these for the rest of the session (rules as the provider writes them).
+    Allowed(Vec<String>),
     Done,
     Error(String),
 }
@@ -53,6 +59,88 @@ pub struct SubState {
     pub background: bool,
 }
 
+/// Something a running agent may only do with the user's leave (the Electron app's pending
+/// approval, `ComposerPendingApprovalPanel`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Ask {
+    /// The provider's name for the request: the answer carries it back.
+    pub id: String,
+    pub kind: AskKind,
+    /// The tool the agent wants to use.
+    pub tool: String,
+    /// What it wants to do: the command, the file, what the provider says of it.
+    pub detail: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AskKind {
+    Command,
+    FileRead,
+    FileChange,
+}
+
+impl AskKind {
+    /// The request's heading, as the Electron app words it.
+    pub fn label(self) -> &'static str {
+        match self {
+            AskKind::Command => "Command approval",
+            AskKind::FileRead => "File read approval",
+            AskKind::FileChange => "File change approval",
+        }
+    }
+}
+
+/// The user's answer to an [`Ask`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Decision {
+    Approve,
+    /// Approve, and do not ask again for the like of it in this session.
+    ApproveForSession,
+    Decline,
+    /// Decline, and end the turn.
+    Cancel,
+}
+
+impl Decision {
+    pub fn label(self) -> &'static str {
+        match self {
+            Decision::Approve => "Approve",
+            Decision::ApproveForSession => "Always allow this session",
+            Decision::Decline => "Decline",
+            Decision::Cancel => "Cancel",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Answer {
+    pub id: String,
+    pub decision: Decision,
+}
+
+/// Where a running turn gets the user's answers from.
+#[derive(Clone)]
+pub struct Answers(std::sync::Arc<tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<Answer>>>);
+
+impl Answers {
+    /// The two ends: the app keeps the first and answers through it, the turn gets the second.
+    pub fn channel() -> (UnboundedSender<Answer>, Answers) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        (tx, Answers(std::sync::Arc::new(tokio::sync::Mutex::new(rx))))
+    }
+
+    /// The next answer. `None`: nobody is left to give one.
+    pub async fn next(&self) -> Option<Answer> {
+        self.0.lock().await.recv().await
+    }
+}
+
+impl std::fmt::Debug for Answers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Answers")
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct TurnRequest {
     pub provider: ProviderKind,
@@ -70,6 +158,24 @@ pub struct TurnRequest {
     pub remote: Option<crate::remote::Remote>,
     /// The agent to run, for [`ProviderKind::Acp`].
     pub acp: Option<crate::model::AcpAgent>,
+    /// The user's answers to what the agent asks. `None`: nobody can be asked, and what needs
+    /// leave is refused.
+    pub answers: Option<Answers>,
+    /// What the user allowed for the session in earlier turns (see [`AgentEvent::Allowed`]).
+    pub allowed: Vec<String>,
+}
+
+impl TurnRequest {
+    /// The agent asks before it acts, and the user answers.
+    pub fn can_ask(&self) -> bool {
+        self.answers.is_some() && self.provider == ProviderKind::Claude && claude::asks(self.access)
+    }
+
+    /// Supervised means "look, do not touch" where nobody can be asked: the project is then
+    /// read-only in the sandbox. A turn that asks first may change what it was allowed to.
+    pub fn read_only(&self) -> bool {
+        self.access == crate::catalog::Access::Supervised && !self.can_ask()
+    }
 }
 
 /// The agent program: found on this computer, or by name on the remote one.
@@ -90,7 +196,7 @@ fn spawn_command(req: &TurnRequest, program: &std::path::Path, args: &[std::ffi:
     if let Some(remote) = &req.remote {
         return crate::remote::command(remote, &program.to_string_lossy(), args, envs, &req.project_dir.to_string_lossy());
     }
-    let mut cmd = crate::sandbox::command(program, args, &req.project_dir, req.sandbox, req.access == crate::catalog::Access::Supervised)?;
+    let mut cmd = crate::sandbox::command(program, args, &req.project_dir, req.sandbox, req.read_only())?;
     cmd.envs(envs.iter().map(|(k, v)| (k, v)));
     Ok(cmd)
 }

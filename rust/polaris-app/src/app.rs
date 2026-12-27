@@ -219,6 +219,8 @@ pub enum PopupKind {
     Branch,
     /// The surfaces the right panel can open (its plus button).
     Surfaces,
+    /// The other answers to an agent's request (the approval's "more" button).
+    Approval,
     /// The thread details, over the chat where they have no room beside it.
     Details,
     /// The tools a tool's page can switch to (the arrow beside its name in the title bar).
@@ -535,6 +537,8 @@ pub enum Msg {
     SetFollowUp(polaris_core::model::FollowUp),
     /// Shows what a subagent did in the panel at the right: the thread it is of, and its id.
     OpenSubagent(String, String),
+    /// Answers what a running agent asked: the thread, the request's id, the answer.
+    Answer(String, String, polaris_core::provider::Decision),
     /// A file is being dragged over the window.
     DropHover(bool),
     /// Ctrl+V in the composer: files or an image on the clipboard attach, text pastes.
@@ -676,6 +680,15 @@ pub struct App {
     pub queue_open: bool,
     /// The queued message that is being rewritten in the composer.
     pub queue_edit: Option<QueueEdit>,
+    /// What running agents wait for leave to do, by thread: the first is the one shown.
+    pub asks: HashMap<String, Vec<polaris_core::provider::Ask>>,
+    /// Where each running turn takes the answers from.
+    pub answer_tx: HashMap<String, tokio::sync::mpsc::UnboundedSender<polaris_core::provider::Answer>>,
+    /// Requests that were answered and are not gone yet: their buttons rest.
+    pub answered: HashSet<String>,
+    /// What the user allowed for the session, by thread: later turns start with it. Not kept
+    /// when the app closes.
+    pub allowed: HashMap<String, Vec<String>>,
     /// The subagent the panel's "Subagent" tab shows: its thread, and its id.
     pub sub_open: Option<(String, String)>,
     /// What that subagent said, as Markdown: one entry a step, parsed when the steps change.
@@ -865,6 +878,10 @@ impl App {
             cite_n: 0,
             queue_open: true,
             queue_edit: None,
+            asks: HashMap::new(),
+            answer_tx: HashMap::new(),
+            answered: HashSet::new(),
+            allowed: HashMap::new(),
             sub_open: None,
             sub_md: Vec::new(),
             quotes_of: HashMap::new(),
@@ -2666,6 +2683,13 @@ impl App {
             Msg::SendOther => return self.send(polaris_core::queue::mode(self.settings().follow_up, true)),
             Msg::SendAs(mode) => return self.send(mode),
             Msg::Queue(msg) => return self.queue_update(msg),
+            Msg::Answer(thread_id, id, decision) => {
+                self.popup = None;
+                let answer = polaris_core::provider::Answer { id: id.clone(), decision };
+                if self.answer_tx.get(&thread_id).is_some_and(|tx| tx.send(answer).is_ok()) {
+                    self.answered.insert(id);
+                }
+            }
             Msg::OpenSubagent(thread_id, id) => {
                 self.sub_open = Some((thread_id, id));
                 self.sub_md_refresh();
@@ -3065,6 +3089,14 @@ impl App {
     }
 
     /// The turn was stopped by hand: it is over, and what is queued behind it waits for "Resume".
+    /// The turn of this thread is over or gone: so is what it asked.
+    fn forget_asks(&mut self, thread_id: &str) {
+        for ask in self.asks.remove(thread_id).unwrap_or_default() {
+            self.answered.remove(&ask.id);
+        }
+        self.answer_tx.remove(thread_id);
+    }
+
     fn turn_stopped(&mut self, thread_id: &str) {
         self.task_stopped(thread_id, "Stopped.");
         if let Some(t) = self.store.thread_mut(thread_id) {
@@ -3243,6 +3275,11 @@ impl App {
         self.md.entry(thread_id.clone()).or_default().push(None);
         self.persist();
 
+        // What the agent asks before it acts is answered through here. A steer starts the
+        // agent again: what the stopped one asked is gone with it.
+        self.forget_asks(&thread_id);
+        let (answer_tx, answers) = polaris_core::provider::Answers::channel();
+        self.answer_tx.insert(thread_id.clone(), answer_tx);
         let req = TurnRequest {
             provider: thread.provider,
             project_dir: remote.as_ref().map_or_else(|| project.path.clone(), |(_, dir)| dir.into()),
@@ -3259,6 +3296,8 @@ impl App {
             sandbox: project.isolated && remote.is_none(),
             remote: remote.map(|(r, _)| r),
             acp: thread.model.as_deref().and_then(|m| m.strip_prefix("acp:")).and_then(|id| self.store.state.acp_agents.iter().find(|a| a.id == id)).cloned(),
+            answers: Some(answers),
+            allowed: self.allowed.get(&thread_id).cloned().unwrap_or_default(),
         };
         self.live.insert(thread_id.clone(), Live { thinking: true, tool: None, since: now_secs(), model: thread.model.clone() });
         // A steered turn keeps its clock and its picture of the files from before it began.
@@ -3398,6 +3437,7 @@ impl App {
         self.running.remove(thread_id);
         self.turns.end(thread_id);
         self.live.remove(thread_id);
+        self.forget_asks(thread_id);
         // A subagent still at work went with the turn.
         if let Some(t) = self.store.thread_mut(thread_id) {
             t.subs_stop(now_secs());
@@ -3417,6 +3457,31 @@ impl App {
     /// Folds one agent event into the thread's messages and markdown cache.
     fn apply_event(&mut self, thread_id: &str, ev: AgentEvent) {
         match &ev {
+            // What the agent asks is not part of the conversation: it stands over the composer
+            // until it is answered.
+            AgentEvent::Ask(ask) => {
+                self.asks.entry(thread_id.to_owned()).or_default().push(ask.clone());
+                return;
+            }
+            AgentEvent::AskGone(id) => {
+                self.answered.remove(id);
+                if let Some(list) = self.asks.get_mut(thread_id) {
+                    list.retain(|a| a.id != *id);
+                    if list.is_empty() {
+                        self.asks.remove(thread_id);
+                    }
+                }
+                return;
+            }
+            AgentEvent::Allowed(rules) => {
+                let list = self.allowed.entry(thread_id.to_owned()).or_default();
+                for rule in rules {
+                    if !list.contains(rule) {
+                        list.push(rule.clone());
+                    }
+                }
+                return;
+            }
             AgentEvent::Model(m) => {
                 if let Some(l) = self.live.get_mut(thread_id) {
                     l.model = Some(m.clone());
@@ -3512,7 +3577,7 @@ impl App {
                 cache.push(None);
             }
             AgentEvent::Done => self.finish_turn(thread_id),
-            AgentEvent::Model(_) | AgentEvent::Cost { .. } | AgentEvent::Context { .. } | AgentEvent::OpenCodeContext { .. } => {}
+            AgentEvent::Model(_) | AgentEvent::Cost { .. } | AgentEvent::Context { .. } | AgentEvent::OpenCodeContext { .. } | AgentEvent::Ask(_) | AgentEvent::AskGone(_) | AgentEvent::Allowed(_) => {}
         }
     }
 

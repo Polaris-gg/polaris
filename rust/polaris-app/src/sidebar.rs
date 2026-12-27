@@ -38,10 +38,15 @@ pub enum Status {
     Limited,
     Failed,
     Working,
+    /// The agent waits for leave to go on (the Electron app's "Pending Approval").
+    Approval,
 }
 
 /// The state of one agent's thread. `None`: nothing to tell, the row shows its age.
-pub fn status_of(th: &Thread, running: bool) -> Option<Status> {
+pub fn status_of(th: &Thread, running: bool, asking: bool) -> Option<Status> {
+    if asking {
+        return Some(Status::Approval);
+    }
     if running {
         return Some(Status::Working);
     }
@@ -317,6 +322,7 @@ impl App {
     /// "Working 4m" and its kin, in the state's color.
     fn status_label<'a>(&self, t: Tokens, status: Status, crew: &[&Thread]) -> El<'a> {
         let (name, word, ink) = match status {
+            Status::Approval => ("shield", "Pending Approval", t.warning),
             Status::Working => ("circle-dashed", "Working", t.info),
             Status::Failed => ("circle-alert", "Failed", t.error),
             Status::Limited => ("circle-alert", "Limited", t.warning),
@@ -340,7 +346,7 @@ impl App {
         let pname = self.project(&th.project_id).map(|p| p.name.as_str()).unwrap_or("?");
         let active = self.page == Page::Chat && self.active_lead() == Some(th.id.as_str());
         let crew = self.store.state.crew(&th.id);
-        let status = crew.iter().filter_map(|a| status_of(a, self.running.contains_key(&a.id))).max();
+        let status = crew.iter().filter_map(|a| status_of(a, self.running.contains_key(&a.id), self.asks.contains_key(&a.id))).max();
         let busy = status == Some(Status::Working);
         let hovered = self.hover_thread.as_deref() == Some(th.id.as_str());
         // A word button of the hover actions: gray, and the text's own color under the pointer.
@@ -551,22 +557,25 @@ mod tests {
     #[test]
     fn a_running_thread_is_working_whatever_came_before() {
         let t = thread(vec![Message::Error { text: "boom".into() }]);
-        assert_eq!(status_of(&t, true), Some(Status::Working));
-        assert_eq!(status_of(&t, false), Some(Status::Failed));
+        assert_eq!(status_of(&t, true, false), Some(Status::Working));
+        assert_eq!(status_of(&t, false, false), Some(Status::Failed));
+        // Waiting for leave says more than working, and counts for more among a thread's agents.
+        assert_eq!(status_of(&t, true, true), Some(Status::Approval));
+        assert!(Status::Approval > Status::Working);
     }
 
     #[test]
     fn a_limit_is_not_a_failure() {
         let t = thread(vec![Message::Error { text: "You've hit your limit, it resets at 5pm".into() }, Message::Worked { secs: 3 }]);
-        assert_eq!(status_of(&t, false), Some(Status::Limited));
+        assert_eq!(status_of(&t, false, false), Some(Status::Limited));
     }
 
     #[test]
     fn done_shows_only_until_the_thread_is_opened() {
         let mut t = thread(vec![Message::Assistant { text: "Finished.".into(), at: None }, Message::Worked { secs: 40 }]);
-        assert_eq!(status_of(&t, false), None);
+        assert_eq!(status_of(&t, false, false), None);
         t.unread = true;
-        assert_eq!(status_of(&t, false), Some(Status::Done));
+        assert_eq!(status_of(&t, false, false), Some(Status::Done));
     }
 
     #[test]

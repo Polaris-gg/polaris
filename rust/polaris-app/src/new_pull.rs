@@ -196,6 +196,9 @@ impl App {
             sandbox: isolated,
             remote: None,
             acp: None,
+            // Nobody is asked: what would need leave is refused.
+            answers: None,
+            allowed: vec![],
         };
         np.error = None;
         np.written.clear();
