@@ -44,6 +44,7 @@ mod icons;
 mod looks;
 mod mdtable;
 mod mention;
+mod minimap;
 mod nav;
 mod new_pull;
 mod open_in;
