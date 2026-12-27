@@ -120,6 +120,10 @@ pub fn edge(bg: Color, border: Color) -> Color {
     Color::from_rgba(f(border.r, bg.r), f(border.g, bg.g), f(border.b, bg.b), a)
 }
 
+/// The least solid a see-through surface over text gets: under this the words behind it run into
+/// its own.
+const OVER_TEXT: f32 = 0.86;
+
 /// CSS `oklch(l c h)` to sRGB.
 pub fn oklch(l: f32, c: f32, h_deg: f32) -> Color {
     let h = h_deg.to_radians();
@@ -139,11 +143,17 @@ pub fn oklch(l: f32, c: f32, h_deg: f32) -> Color {
 }
 
 impl Tokens {
-    /// These tokens for a see-through window: cards let `solid` (0 to 1) of themselves show.
-    /// Dialogs and pop-ups keep the solid tokens, so they stay readable over the page.
+    /// These tokens for a see-through window: cards and chat messages are as solid as `solid`
+    /// (0 to 1) says; menus and tooltips, which open over text, never less than [`OVER_TEXT`].
     pub fn glass(self, solid: f32) -> Self {
-        let thin = |c: Color| alpha(c, c.a * solid);
-        Self { card: thin(self.card), muted: thin(self.muted), ..self }
+        let thin = |c: Color, k: f32| alpha(c, c.a * k);
+        Self { card: thin(self.card, solid), muted: thin(self.muted, solid), bubble: thin(self.bubble, solid), popover: thin(self.popover, solid.max(OVER_TEXT)), ..self }
+    }
+
+    /// [`Self::glass`] for what opens over the page (dialogs, menus, pop-ups): every surface of
+    /// it lies over text, so none gets thinner than [`OVER_TEXT`].
+    pub fn glass_over(self, solid: f32) -> Self {
+        self.glass(solid.max(OVER_TEXT))
     }
 
     /// Scaled text size.
@@ -355,10 +365,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn glass_thins_cards_only() {
+    fn glass_thins_surfaces_and_not_words() {
         let t = Tokens::light();
         let g = t.glass(0.5);
-        assert_eq!((g.card.a, g.muted.a), (0.5, 0.5));
+        assert_eq!((g.card.a, g.muted.a, g.bubble.a), (0.5, 0.5, 0.5));
+        assert_eq!(g.popover.a, OVER_TEXT, "a menu over the page stays readable");
+        let over = t.glass_over(0.5);
+        assert_eq!((over.card.a, over.popover.a), (OVER_TEXT, OVER_TEXT), "and so does a dialog");
+        assert_eq!((t.glass_over(0.9).card.a, t.glass(0.9).popover.a), (0.9, 0.9), "a more solid window has them as solid as itself");
         assert_eq!((g.foreground, g.background, g.sidebar), (t.foreground, t.background, t.sidebar));
         // Already translucent colors get thinner, never more solid.
         assert!(Tokens::dark().glass(0.5).muted.a < Tokens::dark().muted.a);

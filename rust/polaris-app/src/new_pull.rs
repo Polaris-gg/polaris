@@ -604,6 +604,7 @@ impl App {
             .max_height((self.window.height - 60.0).max(240.0))
             .style(move |_| container::Style {
                 background: Some(Background::Color(t.card)),
+                text_color: Some(t.foreground),
                 border: Border { color: crate::theme::edge(t.card, t.input), width: 1.0, radius: 16.0.into() },
                 shadow: Shadow { color: Color::from_rgba(0.0, 0.0, 0.0, 0.4), offset: Vector::new(0.0, 14.0), blur_radius: 44.0 },
                 ..Default::default()
