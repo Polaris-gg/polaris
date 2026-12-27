@@ -1643,9 +1643,9 @@ impl App {
             Layer::NewPull => self.new_pull.is_some(),
             Layer::Add => self.add.is_some(),
             Layer::PlanMenu => self.plan_menu.is_some(),
-            Layer::TabMenu => self.panel.tab_menu.is_some(),
             Layer::Filter => self.filter_open,
-            Layer::ThreadMenu => self.thread_menu.is_some(),
+            // A thread's menu or that of a tab of the panel: a click beside one closes it, so never both.
+            Layer::ThreadMenu => self.thread_menu.is_some() || self.panel.tab_menu.is_some(),
             Layer::ProjectMenu => self.menu.is_some(),
             Layer::KeywordMenu => self.keywords.menu.is_some(),
             Layer::KeywordField => self.keywords.adding.is_some() && self.settings().keywords_on && self.page == Page::Chat,
@@ -1662,8 +1662,8 @@ impl App {
             Layer::NewPull if self.new_pull.as_ref().is_some_and(|np| np.busy) => return None,
             Layer::NewPull => Msg::NewPull(crate::new_pull::NewPullMsg::Close),
             Layer::Add => Msg::CloseAdd,
-            Layer::TabMenu => Msg::Panel(crate::panel::PanelMsg::CloseTabMenu),
             Layer::Filter => Msg::FilterMenu(false),
+            Layer::ThreadMenu if self.panel.tab_menu.is_some() => Msg::Panel(crate::panel::PanelMsg::CloseTabMenu),
             Layer::ThreadMenu => Msg::CloseThreadMenu,
             Layer::ProjectMenu => Msg::CloseMenu,
             Layer::KeywordMenu => Msg::Keyword(crate::keywords::KeywordMsg::CloseMenu),
@@ -4430,7 +4430,6 @@ enum Layer {
     NewPull,
     Add,
     PlanMenu,
-    TabMenu,
     Filter,
     ThreadMenu,
     ProjectMenu,
@@ -4443,7 +4442,7 @@ enum Layer {
 /// closes.
 fn topmost(open: impl Fn(Layer) -> bool) -> Option<Layer> {
     use Layer::*;
-    [Palette, Fresh, Diff, ModelMenu, Popup, PlanSave, NewPull, Add, PlanMenu, TabMenu, Filter, ThreadMenu, ProjectMenu, KeywordMenu, KeywordField].into_iter().find(|layer| open(*layer))
+    [Palette, Fresh, Diff, ModelMenu, Popup, PlanSave, NewPull, Add, PlanMenu, Filter, ThreadMenu, ProjectMenu, KeywordMenu, KeywordField].into_iter().find(|layer| open(*layer))
 }
 
 #[cfg(test)]
