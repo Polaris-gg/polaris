@@ -166,6 +166,8 @@ pub enum Pick {
     Entry { path: String, is_dir: bool },
     /// `/model`: the list of models.
     Model,
+    /// `/plan` and `/default`: whether the thread is to plan first.
+    Mode(bool),
     /// A skill, by its name.
     Skill(String),
 }
@@ -204,15 +206,21 @@ pub struct Item {
     pub source: Option<Source>,
 }
 
-/// The commands the app itself answers. The web also has `/plan` and `/default` (there is no
-/// plan mode here) and the commands each agent reports (the drivers here do not ask for them).
-const COMMANDS: &[(&str, &str, Pick)] = &[("model", "Switch response model for this thread", Pick::Model)];
+/// The commands the app itself answers. The web also lists the commands each agent reports
+/// (the drivers here do not ask for them).
+const COMMANDS: &[(&str, &str, Pick)] = &[
+    ("model", "Switch response model for this thread", Pick::Model),
+    ("plan", "Switch this thread into plan mode", Pick::Mode(true)),
+    ("default", "Switch this thread back to normal build mode", Pick::Mode(false)),
+];
 
-/// The commands that answer what was typed after `/`, closest first.
-pub fn commands(query: &str) -> Vec<Item> {
+/// The commands that answer what was typed after `/`, closest first. `plans`: plan mode is
+/// offered for the thread, so `/plan` and `/default` are among them.
+pub fn commands(query: &str, plans: bool) -> Vec<Item> {
     let q = query.trim().trim_start_matches('/').to_lowercase();
     let mut found: Vec<(u32, &(&str, &str, Pick))> = COMMANDS
         .iter()
+        .filter(|c| plans || !matches!(c.2, Pick::Mode(_)))
         .filter_map(|c| {
             if q.is_empty() {
                 return Some((0, c));
@@ -324,7 +332,7 @@ pub fn words_for(pick: &Pick) -> String {
     match pick {
         Pick::Entry { path, .. } if path.contains(char::is_whitespace) => format!("@\"{path}\" "),
         Pick::Entry { path, .. } => format!("@{path} "),
-        Pick::Model => String::new(),
+        Pick::Model | Pick::Mode(_) => String::new(),
         Pick::Skill(name) => format!("${name} "),
     }
 }
@@ -434,7 +442,7 @@ impl App {
             return Task::none();
         }
         let Some(thread) = self.active_thread.as_deref().and_then(|id| self.thread(id)) else { return Task::none() };
-        let provider = thread.provider;
+        let (provider, plans) = (thread.provider, self.plan_offered(thread));
         // Agents on another machine keep their files and skills there: nothing to list from here.
         let dir = self.project(&thread.project_id).filter(|p| p.remote.is_none()).map(|p| self.checkout_path(p).clone());
         let old = self.mention.take().filter(|m| m.trigger.kind == trigger.kind && m.line == line && m.trigger.start == trigger.start);
@@ -442,7 +450,7 @@ impl App {
         let mut next = Mention { trigger, line, items: vec![], active: 0, first: 0, loading: false, pool: vec![] };
         let mut task = Task::none();
         match next.trigger.kind {
-            Kind::Command => next.items = commands(&next.trigger.query),
+            Kind::Command => next.items = commands(&next.trigger.query, plans),
             Kind::Skill => {
                 // The folders are read once per word, not per letter.
                 next.pool = match (old.as_ref(), &dir) {
@@ -528,6 +536,11 @@ impl App {
         self.editor.perform(Action::Edit(if words.is_empty() { Edit::Delete } else { Edit::Paste(std::sync::Arc::new(words)) }));
         match item.pick {
             Pick::Model => Task::done(Msg::OpenPopup(PopupKind::Model)),
+            // The mode switches, and the keys stay with the composer.
+            Pick::Mode(plan) => match self.active_thread.clone() {
+                Some(id) => Task::done(Msg::Plan(PlanMsg::Mode(id, plan))),
+                None => Task::none(),
+            },
             // A click took the keys away from the composer: give them back.
             _ => iced::widget::operation::focus(COMPOSER_ID),
         }
@@ -653,13 +666,28 @@ mod tests {
 
     #[test]
     fn commands_answer_by_name_or_by_what_they_do() {
-        let names = |q: &str| commands(q).into_iter().map(|i| i.label).collect::<Vec<_>>();
+        let names = |q: &str| commands(q, false).into_iter().map(|i| i.label).collect::<Vec<_>>();
         assert_eq!(names(""), ["/model"]);
         assert_eq!(names("mo"), ["/model"]);
         assert_eq!(names("/mdl"), ["/model"], "letters in order");
         assert_eq!(names("switch"), ["/model"], "what it does");
         assert_eq!(names("zzz"), Vec::<String>::new());
-        assert_eq!(commands("")[0].pick, Pick::Model);
+        assert_eq!(commands("", false)[0].pick, Pick::Model);
+        assert_eq!(names("plan"), Vec::<String>::new(), "no plan mode, no command for it");
+    }
+
+    #[test]
+    fn plan_mode_brings_its_two_commands() {
+        let names = |q: &str| commands(q, true).into_iter().map(|i| i.label).collect::<Vec<_>>();
+        assert_eq!(names(""), ["/model", "/plan", "/default"], "as they are listed");
+        assert_eq!(names("pl"), ["/plan"]);
+        assert_eq!(names("def"), ["/default"]);
+        assert_eq!(names("build"), ["/default"], "what it does");
+        assert_eq!(names("switch"), ["/plan", "/model", "/default"], "all three do, the one that says least first");
+        let picks: Vec<Pick> = commands("", true).into_iter().map(|i| i.pick).collect();
+        assert_eq!(picks, [Pick::Model, Pick::Mode(true), Pick::Mode(false)]);
+        // Taking one leaves no words behind: the mode switches instead.
+        assert_eq!(words_for(&Pick::Mode(true)), "");
     }
 
     fn skill(name: &str, about: &str, path: &str) -> Skill {

@@ -106,6 +106,10 @@ impl App {
         if self.question_of(&thread.id).is_some() && !self.queue_edit.as_ref().is_some_and(|e| e.thread_id == thread.id) {
             return "Type your own answer, or leave this blank to use the selected option".into();
         }
+        // A plan waits for the user's word.
+        if self.plan_follow_up(thread).is_some() {
+            return "Add feedback to refine the plan, or leave this blank to implement it".into();
+        }
         let crew = self.store.state.crew(&thread.id);
         match crew.iter().position(|a| a.id == thread.id) {
             Some(i) if crew.len() > 1 => format!("Message {}, the others keep their own chats", agent_label(&crew, i)),

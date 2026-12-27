@@ -1102,6 +1102,8 @@ impl App {
         let hint = fade(t.muted_foreground, 0.75);
         // While a list is open over the composer (`mention.rs`), these keys are the list's.
         let (listing, rows) = (self.mention.is_some(), self.mention.as_ref().is_some_and(|m| !m.items.is_empty()));
+        // Build or Plan (`ComposerFooterModeControls`), where plan mode is offered.
+        let plans = self.plan_offered(thread);
         let editor = text_editor(&self.editor)
             .id(crate::app::COMPOSER_ID)
             .font(uifont::current())
@@ -1132,6 +1134,10 @@ impl App {
                         return Some(text_editor::Binding::Custom(Msg::Paste));
                     }
                 }
+                // Shift+Tab goes from building to planning and back.
+                if plans && matches!(kp.key, Key::Named(Named::Tab)) && kp.modifiers.shift() && matches!(kp.status, text_editor::Status::Focused { .. }) {
+                    return Some(text_editor::Binding::Custom(Msg::Plan(PlanMsg::ToggleMode)));
+                }
                 if matches!(kp.key, Key::Named(Named::Enter)) && !kp.modifiers.shift() && matches!(kp.status, text_editor::Status::Focused { .. }) {
                     // Ctrl or ⌘ sends the other way while a turn runs (`alternateModifier`).
                     return Some(text_editor::Binding::Custom(if kp.modifiers.command() { Msg::SendOther } else { Msg::Send }));
@@ -1148,7 +1154,15 @@ impl App {
         // An agent's questions wait: the buttons for them are wider than Send, and the labels
         // at the left make room sooner.
         let asking = self.question_of(&thread.id).filter(|_| !self.queue_edit.as_ref().is_some_and(|e| e.thread_id == thread.id));
-        let (effort_from, access_from) = if asking.is_some() { (860.0, 860.0) } else { (560.0, 660.0) };
+        // A plan waits for the user's word: "Refine" or "Implement" take the round button's place.
+        let answer = if asking.is_some() { None } else { self.plan_answer(thread) };
+        // The Build/Plan switch and those wider buttons take their room from the labels.
+        let wider = match answer {
+            Some(crate::send::PlanAnswer::Implement) => 106.0,
+            Some(crate::send::PlanAnswer::Refine) => 42.0,
+            None => 0.0,
+        } + if plans { 51.0 } else { 0.0 };
+        let (effort_from, access_from) = if asking.is_some() { (860.0, 860.0) } else { (560.0 + wider, 660.0 + wider) };
         // A narrow column keeps the icons and drops labels from the right, so Send stays in view.
         let model = control(t, crate::popups::model_mark_at(t, thread.provider, thread.model.as_deref(), 16.0), Some(polaris_core::catalog::model_name(thread.provider, thread.model.as_deref())), open(PopupKind::Model), PopupKind::Model, "Model", keys::hint(Action::ModelPicker));
         let effort_ink = if open(PopupKind::Tune) { t.foreground } else { t.muted_foreground };
@@ -1157,6 +1171,10 @@ impl App {
         let access = control(t, icon(crate::popups::access_icon_name(thread.access), t.s(16.0), access_ink).into(), (width >= access_from).then(|| thread.access.label().to_owned()), open(PopupKind::Access), PopupKind::Access, "Access", keys::hint(Action::Access));
         let sep = || -> El<'a> { container(container(space().width(1).height(16)).style(move |_| surface(t.border, Color::TRANSPARENT, 0.0))).padding([0, 6]).into() };
         let mut left = row![model, sep(), effort, sep(), access].align_y(Alignment::Center);
+        if plans {
+            // Its word is the first to go where room is short.
+            left = left.push(sep()).push(mode_switch(t, &thread.id, thread.plan_mode, width >= access_from + 15.0));
+        }
         // Where the project runs: isolated or not, or on another machine.
         if let Some(p) = project {
             left = left.push(sep());
@@ -1225,7 +1243,13 @@ impl App {
                 let label = polaris_core::questions::action_label(at, q.draft.is_last(&ask.questions), resting, compact);
                 right = right.push(answer_pill(t, label, (answered && !resting).then_some(Msg::Send), compact));
             }
-            None => right = right.push(send),
+            None => {
+                right = right.push(match answer {
+                    Some(crate::send::PlanAnswer::Refine) => pill(t, pill_words(t, "Refine"), Some(Msg::Send), if width < polaris_core::questions::COMPACT_UNDER { 12.0 } else { 16.0 }, 32.0, 999.0.into()),
+                    Some(crate::send::PlanAnswer::Implement) => implement_split(t),
+                    None => send,
+                })
+            }
         }
         let controls = row![left, space::horizontal(), right].align_y(Alignment::Center).height(t.s(32.0));
 
@@ -1279,6 +1303,8 @@ impl App {
             all = all.push(approval);
         } else if let Some(question) = self.question_banner(t, thread) {
             all = all.push(question);
+        } else if let Some(plan) = self.plan_banner(t, thread) {
+            all = all.push(plan);
         }
         if !running && self.out_of_usage() {
             all = all.push(self.limit_bar(t, thread));
@@ -1330,14 +1356,22 @@ impl App {
         if let Some(action) = action {
             words = words.push(action);
         }
-        let bg = Color { a: t.card.a * 0.8, ..t.card };
-        let edge = if t.dark { Color { a: 0.07, ..Color::WHITE } } else { t.border };
-        let strip = container(words).center_y(t.s(32.0)).padding([0, 4]).width(Length::Fill).style(move |_| container::Style {
-            background: Some(Background::Color(bg)),
-            border: Border { color: crate::theme::edge(t.background, edge), width: 1.0, radius: iced::border::top(16.0) },
-            ..Default::default()
-        });
-        container(strip).padding([0, 22]).into()
+        banner_strip(t, words.into())
+    }
+
+    /// "Plan ready" on the composer's top edge (`ComposerPlanFollowUpBanner.tsx`): the plan
+    /// that waits for the user's word, by its title.
+    fn plan_banner<'a>(&'a self, t: Tokens, thread: &'a Thread) -> Option<El<'a>> {
+        let plan = self.plan_follow_up(thread)?;
+        // The icon's column is there and empty, as in the Electron app.
+        let mut words = row![space().width(t.s(28.0)), text("Plan ready").size(t.s(12.0)).font(uifont::medium()).color(t.muted_foreground).wrapping(Wrapping::None)].spacing(4).align_y(Alignment::Center);
+        words = match polaris_core::plan::title(&plan.markdown) {
+            Some(title) => words.push(fit(title, t.s(12.0)).color(fade(t.foreground, 0.85)).width(Length::Fill)),
+            None => words.push(space().width(Length::Fill)),
+        };
+        // The pet stands on this edge, at its right end: the title keeps clear of its feet.
+        words = words.push(space().width(if self.pet_perches() { t.s(58.0) } else { 0.0 }));
+        Some(banner_strip(t, words.into()))
     }
 
     /// The messages that wait behind the running turn, on the composer's top edge
@@ -1528,13 +1562,24 @@ impl App {
     }
 }
 
-/// The composer's button while an agent's questions wait (`messageActionPillClassName`): the
-/// send button's colour as a pill, with what pressing it does in words.
-fn answer_pill<'a>(t: Tokens, label: &'a str, msg: Option<Msg>, compact: bool) -> El<'a> {
+/// The strip a notice stands in on the composer's top edge (`ComposerBanner.Surface`).
+fn banner_strip<'a>(t: Tokens, words: El<'a>) -> El<'a> {
+    let bg = Color { a: t.card.a * 0.8, ..t.card };
+    let edge = if t.dark { Color { a: 0.07, ..Color::WHITE } } else { t.border };
+    let strip = container(words).center_y(t.s(32.0)).padding([0, 4]).width(Length::Fill).style(move |_| container::Style {
+        background: Some(Background::Color(bg)),
+        border: Border { color: crate::theme::edge(t.background, edge), width: 1.0, radius: iced::border::top(16.0) },
+        ..Default::default()
+    });
+    container(strip).padding([0, 22]).into()
+}
+
+/// One of the composer's worded buttons (`messageActionPillClassName`): the send button's
+/// colour as a pill around `face`, `height` px high with `pad` px at each side.
+fn pill<'a>(t: Tokens, face: El<'a>, msg: Option<Msg>, pad: f32, height: f32, radius: iced::border::Radius) -> El<'a> {
     let on = msg.is_some();
     let (base, hover) = crate::send::body(t, crate::send::Primary::Send);
-    let words = text(label).size(t.s(14.0)).font(uifont::medium()).wrapping(Wrapping::None);
-    button(container(words).center_y(t.s(28.0)).padding([0, if compact { 12 } else { 16 }]))
+    button(container(face).center_y(t.s(height)).padding([0.0, pad]))
         .padding(0)
         .on_press_maybe(msg)
         .style(move |_, status| {
@@ -1544,11 +1589,47 @@ fn answer_pill<'a>(t: Tokens, label: &'a str, msg: Option<Msg>, compact: bool) -
             button::Style {
                 background: Some(Background::Color(Color { a: fill.a * dim, ..fill })),
                 text_color: Color { a: dim, ..t.primary_foreground },
-                border: Border { radius: 999.0.into(), ..Default::default() },
+                border: Border { radius, ..Default::default() },
                 ..Default::default()
             }
         })
         .into()
+}
+
+/// What such a button says.
+fn pill_words<'a>(t: Tokens, label: &'a str) -> El<'a> {
+    text(label).size(t.s(14.0)).font(uifont::medium()).wrapping(Wrapping::None).into()
+}
+
+/// The composer's button while an agent's questions wait: what pressing it does, in words.
+fn answer_pill<'a>(t: Tokens, label: &'a str, msg: Option<Msg>, compact: bool) -> El<'a> {
+    pill(t, pill_words(t, label), msg, if compact { 12.0 } else { 16.0 }, 28.0, 999.0.into())
+}
+
+/// "Implement" and its arrow (`data-chat-composer-implement-actions`): the plan that waits is
+/// carried out in this thread, or, from the arrow's menu, in a thread of its own.
+fn implement_split<'a>(t: Tokens) -> El<'a> {
+    let round = t.s(16.0);
+    let here = pill(t, pill_words(t, "Implement"), Some(Msg::Send), 16.0, 32.0, iced::border::Radius { top_left: round, bottom_left: round, top_right: 0.0, bottom_right: 0.0 });
+    let arrow = pill(t, icon("chevron-down", t.s(14.0), t.primary_foreground).into(), Some(Msg::OpenPopup(PopupKind::Implement)), 8.0, 32.0, iced::border::Radius { top_left: 0.0, bottom_left: 0.0, top_right: round, bottom_right: round });
+    // `border-l border-message-action-foreground/20`
+    let seam = crate::theme::mix_pub(crate::send::body(t, crate::send::Primary::Send).0, t.primary_foreground, 0.2);
+    let seam = container(space().width(1).height(t.s(32.0))).style(move |_| surface(seam, Color::TRANSPARENT, 0.0));
+    // The menu opens over the arrow and ends where it ends.
+    let arrow = ui::tip(t, crate::anim::probe(arrow, |r| Msg::PillAt(PopupKind::Implement, r)), "Implementation actions", None, Position::Top);
+    row![here, seam, arrow].align_y(Alignment::Center).into()
+}
+
+/// The composer's Build/Plan switch (`ComposerFooterModeControls`): a quiet button that stays
+/// lit while the thread plans. `worded`: there is room for its word.
+fn mode_switch<'a>(t: Tokens, thread_id: &str, plan: bool, worded: bool) -> El<'a> {
+    let ink = if plan { t.foreground } else { t.muted_foreground };
+    let mut line = row![if plan { icon("pencil-ruler", t.s(16.0), ink) } else { icon("bot", t.s(18.0), ink) }].spacing(6).align_y(Alignment::Center);
+    if worded {
+        line = line.push(text(if plan { "Plan" } else { "Build" }).size(t.s(14.0)).font(uifont::medium()).color(ink).wrapping(Wrapping::None));
+    }
+    let face = quiet(container(line).center_y(t.s(28.0)).padding([0, 10]), Msg::Plan(PlanMsg::Mode(thread_id.to_owned(), !plan)), t.accent, 8.0).selected(plan, t.accent, None);
+    ui::tip(t, face, if plan { "Plan mode — click to return to normal build mode" } else { "Default mode — click to enter plan mode" }, None, Position::Top)
 }
 
 /// A subagent's mark (`SubagentAvatar`): the provider's logo in a round tile, with a ring of the
