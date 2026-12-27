@@ -83,8 +83,12 @@ pub fn boot() -> Option<Task<Msg>> {
     let pasted = Task::batch(pastes.split('|').filter_map(|one| one.split_once(':')).filter_map(|(ms, words)| Some((ms.trim().parse::<u64>().ok()?, words.to_owned()))).map(|(ms, words)| {
         Task::perform(tokio::time::sleep(Duration::from_millis(ms)), move |_| Msg::PasteText(Some(words.clone())))
     }));
+    // POLARIS_SHOT_ATTACH=<path>|<path> attaches these files to what is being written.
+    let files: Vec<std::path::PathBuf> = std::env::var("POLARIS_SHOT_ATTACH").unwrap_or_default().split('|').filter(|p| !p.is_empty()).map(Into::into).collect();
+    let attached = if files.is_empty() { Task::none() } else { Task::done(Msg::AttachPaths(files)) };
     Some(Task::batch([
         open,
+        attached,
         typed,
         nudged,
         taken,
@@ -411,18 +415,17 @@ impl Widget<Msg, iced::Theme, iced::Renderer> for Puppet<'_> {
         let child = &mut tree.children[0];
         self.content.as_widget_mut().update(child, event, layout, cursor, renderer, clipboard, shell, viewport);
         for act in acted {
-            if !matches!(act, Event::Keyboard(_)) {
-                self.content.as_widget_mut().update(child, &act, layout, cursor, renderer, clipboard, shell, viewport);
-                continue;
-            }
-            // A key goes to the widgets first, and then to the window's own listeners with
-            // what the widgets made of it, as the runtime hands a real key on: a shell of its
-            // own tells whether this one key was taken.
+            // Each has a shell of its own, as the runtime gives one to each event: a click that
+            // was taken does not keep the next from getting there.
             let mut said = Vec::new();
             let mut own = Shell::new(&mut said);
             self.content.as_widget_mut().update(child, &act, layout, cursor, renderer, clipboard, &mut own, viewport);
             let status = own.event_status();
             shell.merge(own, std::convert::identity);
+            // A key goes on to the window's own listeners, with what the widgets made of it.
+            if !matches!(act, Event::Keyboard(_)) {
+                continue;
+            }
             let window = iced::window::Id::unique();
             for hear in [crate::app::hear_keys, crate::app::hear_rest] {
                 if let Some(msg) = hear(act.clone(), status, window) {
