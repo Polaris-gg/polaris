@@ -101,6 +101,10 @@ fn main() -> iced::Result {
     if let Some(code) = polaris_core::platform::ctrl_c_helper(&args) {
         std::process::exit(code);
     }
+    // An agent runs this: Roblox Studio's MCP server, which waits for Studio.
+    if let Some(code) = polaris_core::roblox::command_line(&args) {
+        std::process::exit(code);
+    }
     // A desktop shortcut runs this: capture and leave, without a window.
     if let Some(code) = snapshots::command_line(&args) {
         std::process::exit(code);

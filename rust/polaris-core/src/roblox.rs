@@ -4,6 +4,10 @@
 //!
 //! On Linux Studio runs under Vinegar, and its server with it: the launcher in `assets/roblox`
 //! (see `NOTICE.md` there) starts it with Vinegar's Wine.
+//!
+//! An agent starts the server anew for every turn, and Studio only looks for one every three
+//! seconds: asked at once, the server knows of no Studio. So agents start it through Polaris
+//! ([`Server::waiting`]), which holds their first tool calls until a Studio is there.
 
 use crate::store::{home_dir, write_private};
 use anyhow::{Context, Result, bail};
@@ -11,7 +15,7 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader, Lines};
 
 /// The server's name with every agent (Roblox's own, so it replaces one the user added).
 pub const NAME: &str = "Roblox_Studio";
@@ -88,7 +92,30 @@ fn quoted(s: &str) -> String {
     }
 }
 
+/// `polaris --roblox-mcp` is Studio's MCP server, waiting for a Studio (see [`bridge`]).
+const WAITING_ARG: &str = "--roblox-mcp";
+
 impl Server {
+    /// The same server through Polaris, which waits for Studio to connect: what agents get.
+    pub fn waiting(&self) -> Server {
+        match crate::platform::this_program().and_then(|p| installed(&p)) {
+            Some(command) => Server { command, args: vec![WAITING_ARG.into()], env: self.env.clone() },
+            None => self.clone(),
+        }
+    }
+
+    fn start(&self) -> Result<tokio::process::Child> {
+        crate::platform::acmd(&self.command)
+            .args(&self.args)
+            .envs(self.env.iter().map(|(k, v)| (k, v)))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .context("could not start Roblox Studio's MCP server")
+    }
+
     /// The `mcpServers` JSON most agents read.
     pub fn json(&self) -> String {
         let mut entry = json!({ "command": self.command, "args": self.args });
@@ -136,15 +163,7 @@ pub async fn check(server: Server) -> Result<Vec<String>, String> {
 }
 
 async fn ask(server: &Server) -> Result<Vec<String>> {
-    let mut child = crate::platform::acmd(&server.command)
-        .args(&server.args)
-        .envs(server.env.iter().map(|(k, v)| (k, v)))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .context("could not start Roblox Studio's MCP server")?;
+    let mut child = server.start()?;
     let mut to = child.stdin.take().context("no input")?;
     let mut from = BufReader::new(child.stdout.take().context("no output")?).lines();
     let hello = json!({ "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "polaris", "version": env!("CARGO_PKG_VERSION") } });
@@ -165,6 +184,116 @@ async fn ask(server: &Server) -> Result<Vec<String>> {
     drop(to);
     let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
     Ok(found)
+}
+
+/// Where this app is now. Linux calls a program that was replaced while it runs "… (deleted)".
+fn installed(program: &Path) -> Option<PathBuf> {
+    let there = program.to_str().and_then(|p| p.strip_suffix(" (deleted)")).map(PathBuf::from);
+    [Some(program.to_owned()), there].into_iter().flatten().find(|p| p.is_file())
+}
+
+/// Runs the server for an agent when the arguments ask for it, and returns the exit code.
+pub fn command_line(args: &[String]) -> Option<i32> {
+    if args != [WAITING_ARG] {
+        return None;
+    }
+    let run = || -> Result<()> {
+        let server = server().context("Roblox Studio was not found on this computer")?;
+        tokio::runtime::Runtime::new()?.block_on(async {
+            let mut child = server.start()?;
+            let to = child.stdin.take().context("no input")?;
+            let from = BufReader::new(child.stdout.take().context("no output")?);
+            let done = bridge(BufReader::new(tokio::io::stdin()), tokio::io::stdout(), from, to, WAIT, PAUSE).await;
+            // `to` is gone, and the end of its input ends the server.
+            let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
+            // Left here: the runtime would wait for a read of our own input that never ends.
+            if let Err(e) = &done {
+                eprintln!("{e:#}");
+            }
+            std::process::exit(if done.is_ok() { 0 } else { 1 })
+        })
+    };
+    Some(match run() {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("{e:#}");
+            1
+        }
+    })
+}
+
+/// How long tool calls are held for a Studio: two of its looks for a server, and some room.
+const WAIT: Duration = Duration::from_secs(8);
+/// Between two questions whether one is there.
+const PAUSE: Duration = Duration::from_millis(250);
+/// The id of our own question to the server. An agent's ids do not look like it.
+const OURS: &str = "polaris-studios";
+
+/// Passes lines between an agent and the server. Tool calls wait until a Studio is connected or
+/// `wait` is over; then everything goes straight through.
+async fn bridge(agent: impl AsyncBufRead + Unpin, mut to_agent: impl AsyncWrite + Unpin, server: impl AsyncBufRead + Unpin, mut to_server: impl AsyncWrite + Unpin, wait: Duration, pause: Duration) -> Result<()> {
+    async fn pass(to: &mut (impl AsyncWrite + Unpin), line: &str) -> Result<()> {
+        to.write_all(format!("{line}\n").as_bytes()).await?;
+        Ok(to.flush().await?)
+    }
+    let ask = json!({ "jsonrpc": "2.0", "id": OURS, "method": "tools/call", "params": { "name": "list_roblox_studios", "arguments": {} } }).to_string();
+    let (mut agent, mut server) = (agent.lines(), server.lines());
+    let mut held: Vec<(Value, String)> = vec![];
+    let mut ready = false;
+    // Both are set once the agent has said hello: before that the server takes no calls.
+    let (mut until, mut next) = (None, None);
+    loop {
+        let soonest: Option<tokio::time::Instant> = if ready { None } else { [until, next].into_iter().flatten().min() };
+        let mut release = false;
+        tokio::select! {
+            line = agent.next_line() => {
+                let Some(line) = line? else { return Ok(()) };
+                if ready {
+                    pass(&mut to_server, &line).await?;
+                    continue;
+                }
+                let v: Value = serde_json::from_str(&line).unwrap_or_default();
+                match v["method"].as_str() {
+                    Some("tools/call") => held.push((v["id"].clone(), line)),
+                    // What the agent gave up on is not done later.
+                    Some("notifications/cancelled") if held.iter().any(|(id, _)| *id == v["params"]["requestId"]) => held.retain(|(id, _)| *id != v["params"]["requestId"]),
+                    method => {
+                        pass(&mut to_server, &line).await?;
+                        if method == Some("notifications/initialized") {
+                            let now = tokio::time::Instant::now();
+                            (until, next) = (Some(now + wait), Some(now));
+                        }
+                    }
+                }
+            }
+            line = server.next_line() => {
+                let Some(line) = line? else { bail!("Roblox Studio's MCP server stopped") };
+                let ours = line.contains(OURS).then(|| serde_json::from_str::<Value>(&line).ok()).flatten().filter(|v| v["id"] == OURS);
+                match ours {
+                    None => pass(&mut to_agent, &line).await?,
+                    // A server that cannot tell is not waited for.
+                    Some(v) => match studios(&v["result"]) {
+                        Ok(none) if none.is_empty() => next = Some(tokio::time::Instant::now() + pause),
+                        _ => release = !ready,
+                    },
+                }
+            }
+            _ = tokio::time::sleep_until(soonest.unwrap_or_else(tokio::time::Instant::now)), if soonest.is_some() => {
+                if until <= soonest {
+                    release = true;
+                } else {
+                    next = None;
+                    pass(&mut to_server, &ask).await?;
+                }
+            }
+        }
+        if release {
+            ready = true;
+            for (_, line) in held.drain(..) {
+                pass(&mut to_server, &line).await?;
+            }
+        }
+    }
 }
 
 async fn say(to: &mut tokio::process::ChildStdin, what: Value) -> Result<()> {
@@ -262,6 +391,76 @@ echo '{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"{\"stu
         let server = |args: Vec<String>| Server { command: "/bin/sh".into(), args, env: vec![] };
         assert_eq!(check(server(vec![script.to_string_lossy().into_owned()])).await, Ok(vec!["Obby".to_owned()]));
         assert!(check(server(vec!["-c".into(), "exit 1".into()])).await.is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A bridge with an agent and a server at its ends: what the agent says to it, what the
+    /// server hears, what the server answers.
+    async fn bridged(wait: Duration) -> (impl AsyncWrite, Lines<BufReader<tokio::io::DuplexStream>>, impl AsyncWrite, Lines<BufReader<tokio::io::DuplexStream>>) {
+        let ((agent, a), (b, heard_by_agent)) = (tokio::io::duplex(4096), tokio::io::duplex(4096));
+        let ((server, c), (d, heard_by_server)) = (tokio::io::duplex(4096), tokio::io::duplex(4096));
+        tokio::spawn(async move { bridge(BufReader::new(a), b, BufReader::new(c), d, wait, Duration::from_millis(1)).await });
+        (agent, BufReader::new(heard_by_server).lines(), server, BufReader::new(heard_by_agent).lines())
+    }
+
+    async fn write(to: &mut (impl AsyncWrite + Unpin), v: Value) {
+        to.write_all(format!("{v}\n").as_bytes()).await.unwrap();
+    }
+
+    async fn read(from: &mut Lines<BufReader<tokio::io::DuplexStream>>) -> Value {
+        let line = tokio::time::timeout(Duration::from_secs(10), from.next_line()).await.expect("nothing came").unwrap().unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+
+    fn answered(names: &str) -> Value {
+        json!({ "id": OURS, "result": { "content": [{ "type": "text", "text": format!(r#"{{"studios":[{names}]}}"#) }] } })
+    }
+
+    #[tokio::test]
+    async fn tool_calls_wait_for_a_studio_and_nothing_else_does() {
+        let (agent, mut at_server, server, mut at_agent) = bridged(Duration::from_secs(60)).await;
+        let (mut agent, mut server) = (std::pin::pin!(agent), std::pin::pin!(server));
+        write(&mut agent, json!({ "id": 0, "method": "initialize" })).await;
+        assert_eq!(read(&mut at_server).await["method"], "initialize");
+        write(&mut server, json!({ "id": 0, "result": {} })).await;
+        assert_eq!(read(&mut at_agent).await["id"], 0);
+        write(&mut agent, json!({ "method": "notifications/initialized" })).await;
+        assert_eq!(read(&mut at_server).await["method"], "notifications/initialized");
+        assert_eq!(read(&mut at_server).await["id"], OURS);
+        for id in [1, 2] {
+            write(&mut agent, json!({ "id": id, "method": "tools/call" })).await;
+        }
+        write(&mut agent, json!({ "method": "notifications/cancelled", "params": { "requestId": 1 } })).await;
+        write(&mut agent, json!({ "id": 3, "method": "tools/list" })).await;
+        assert_eq!(read(&mut at_server).await["id"], 3, "only tool calls are held");
+        write(&mut server, answered("")).await;
+        assert_eq!(read(&mut at_server).await["id"], OURS, "no Studio yet: asked again");
+        write(&mut server, answered(r#"{"name":"Obby"}"#)).await;
+        assert_eq!(read(&mut at_server).await["id"], 2, "the held call goes on, the cancelled one is gone");
+        write(&mut server, json!({ "id": 2, "result": {} })).await;
+        assert_eq!(read(&mut at_agent).await["id"], 2, "our own questions never reach the agent");
+        write(&mut agent, json!({ "id": 4, "method": "tools/call" })).await;
+        assert_eq!(read(&mut at_server).await["id"], 4);
+    }
+
+    #[tokio::test]
+    async fn without_a_studio_the_calls_go_on_after_a_while() {
+        let (agent, mut at_server, _server, _at_agent) = bridged(Duration::from_millis(50)).await;
+        let mut agent = std::pin::pin!(agent);
+        write(&mut agent, json!({ "method": "notifications/initialized" })).await;
+        write(&mut agent, json!({ "id": 1, "method": "tools/call" })).await;
+        // The server never answers our question.
+        while read(&mut at_server).await["id"] != 1 {}
+    }
+
+    #[test]
+    fn a_replaced_program_is_still_found() {
+        let dir = tmp("program");
+        let polaris = dir.join("polaris");
+        assert_eq!(installed(&polaris), None);
+        std::fs::write(&polaris, "").unwrap();
+        assert_eq!(installed(&polaris), Some(polaris.clone()));
+        assert_eq!(installed(&dir.join("polaris (deleted)")), Some(polaris));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

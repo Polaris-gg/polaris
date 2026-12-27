@@ -125,8 +125,8 @@ impl App {
         };
         let copies = match &g.server {
             Some(s) => vec![
-                ui::btn("Copy command for Codex").icon("copy").small().on(Msg::CopyText(s.codex_command())).el(t),
-                ui::btn("Copy JSON for others").icon("copy").small().on(Msg::CopyText(s.json())).el(t),
+                ui::btn("Copy command for Codex").icon("copy").small().on(Msg::CopyText(s.waiting().codex_command())).el(t),
+                ui::btn("Copy JSON for others").icon("copy").small().on(Msg::CopyText(s.waiting().json())).el(t),
             ],
             None => vec![],
         };

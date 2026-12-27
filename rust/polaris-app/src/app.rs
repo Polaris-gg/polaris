@@ -3919,7 +3919,7 @@ impl App {
         }
         // Claude Code takes the server from us; a sandbox would keep it from Studio anyway.
         let studio = project.roblox && thread.provider == ProviderKind::Claude && !project.isolated && remote.is_none();
-        let mcp = match studio.then(polaris_core::roblox::server).flatten().map(|s| s.config()) {
+        let mcp = match studio.then(polaris_core::roblox::server).flatten().map(|s| s.waiting().config()) {
             Some(Err(e)) => {
                 self.notice = Some(format!("{e:#}"));
                 None
