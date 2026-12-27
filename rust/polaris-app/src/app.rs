@@ -652,6 +652,9 @@ pub enum Msg {
     /// Folds and unfolds the agent's list of steps over the composer.
     ToggleTasks,
     SetFollowUp(polaris_core::model::FollowUp),
+    SetResponseStreaming(polaris_core::streaming::Mode),
+    /// Time to look at the replies being written (`streamed.rs`).
+    Streaming,
     SetNotificationMode(polaris_core::notify::Mode),
     /// The window got or lost the keyboard.
     WindowFocus(bool),
@@ -922,8 +925,11 @@ pub struct App {
     pub running: HashMap<String, iced::task::Handle>,
     /// Which turn of each thread is the live one: what an earlier one still says is dropped.
     turns: crate::turns::Turns,
-    /// Markdown cache for assistant messages, parallel to each thread's messages.
+    /// Markdown cache for assistant messages, parallel to each thread's messages. Of a reply
+    /// that is being written it holds what shows (`streams`).
     pub md: HashMap<String, Vec<Option<crate::chat::Reply>>>,
+    /// The replies being written, and how much of each shows.
+    pub streams: crate::streamed::Streams,
     /// The composer card's bounds, for placing its pickers.
     pub pill_at: HashMap<PopupKind, iced::Rectangle>,
     /// Claude subscription usage (the composer's usage button).
@@ -1137,6 +1143,7 @@ impl App {
             running: HashMap::new(),
             turns: Default::default(),
             md: HashMap::new(),
+            streams: Default::default(),
             pill_at: HashMap::new(),
             usage: None,
             usage_error: None,
@@ -1515,6 +1522,8 @@ impl App {
             event::listen_with(hear_keys),
             event::listen_with(hear_rest),
             iced::time::every(std::time::Duration::from_secs(5)).map(|_| Msg::Tick),
+            // Only while a reply is being written.
+            if self.streams.any() { iced::time::every(crate::streamed::LOOK).map(|_| Msg::Streaming) } else { Subscription::none() },
             if self.settings().snapshots {
                 iced::time::every(std::time::Duration::from_secs(1)).map(|_| Msg::Snap(crate::snapshots::SnapMsg::Poll))
             } else {
@@ -1552,8 +1561,9 @@ impl App {
             .map(|t| {
                 t.messages
                     .iter()
-                    .map(|m| match m {
-                        Message::Assistant { text, .. } => Some(crate::chat::Reply::parse(text)),
+                    .enumerate()
+                    .map(|(at, m)| match m {
+                        Message::Assistant { text, .. } => Some(crate::chat::Reply::parse(self.streams.shown(thread_id, at, text))),
                         _ => None,
                     })
                     .collect()
@@ -2594,6 +2604,7 @@ impl App {
                         h.abort();
                     }
                     self.md.remove(t);
+                    self.streams.forget(t);
                     self.plan_md.remove(t);
                     self.todos.remove(t);
                 }
@@ -2930,6 +2941,14 @@ impl App {
                 let r = self.store.save();
                 self.report(r);
             }
+            Msg::SetResponseStreaming(mode) => {
+                self.store.state.settings.response_streaming = mode;
+                let r = self.store.save();
+                self.report(r);
+                // A reply that is being written goes by the new choice from here.
+                self.streams_look();
+            }
+            Msg::Streaming => self.streams_look(),
             Msg::Tests(m) => return self.tests_update(m),
             Msg::SetAutoSettle(days) => {
                 self.store.state.settings.auto_settle_days = days;
@@ -3005,6 +3024,7 @@ impl App {
                         h.abort();
                     }
                     self.md.remove(g);
+                    self.streams.forget(g);
                     self.plan_md.remove(g);
                     self.todos.remove(g);
                     self.tests.remove(g);
@@ -3454,6 +3474,8 @@ impl App {
             Some(h) => {
                 h.abort();
                 self.companion.cancel(thread_id);
+                // What it had written when it was stopped is its reply so far.
+                self.stream_end(thread_id);
                 true
             }
             None => false,
@@ -4120,6 +4142,7 @@ impl App {
     }
 
     fn finish_turn(&mut self, thread_id: &str) {
+        self.stream_end(thread_id);
         self.task_turn_ended(thread_id);
         // A turn that ends out of sight is news in the sidebar until its thread is opened.
         let lead = self.store.state.lead_of(thread_id).to_owned();
@@ -4145,6 +4168,36 @@ impl App {
             }
         }
         self.persist();
+    }
+
+    /// The reply that is being written in the thread is all there: it shows whole.
+    fn stream_end(&mut self, thread_id: &str) {
+        let Some(at) = self.streams.writing(thread_id) else { return };
+        let text = self.store.state.threads.iter().find(|t| t.id == thread_id).and_then(|t| t.messages.get(at));
+        let Some(Message::Assistant { text, .. }) = text else { return self.streams.forget(thread_id) };
+        let reply = self.md.get_mut(thread_id).and_then(|cache| cache.get_mut(at)).and_then(Option::as_mut);
+        self.streams.end(thread_id, text, reply);
+    }
+
+    /// Looks at the replies being written while no text comes: a paragraph that was finished
+    /// during the wait shows, a writer that stopped shows what it has, and a turn that is over
+    /// leaves nothing out of sight.
+    fn streams_look(&mut self) {
+        let mode = self.settings().response_streaming;
+        for id in self.streams.threads() {
+            if !self.running.contains_key(&id) {
+                self.stream_end(&id);
+                continue;
+            }
+            let Some(at) = self.streams.writing(&id) else { continue };
+            let text = self.store.state.threads.iter().find(|t| t.id == id).and_then(|t| t.messages.get(at));
+            let Some(Message::Assistant { text, .. }) = text else {
+                self.streams.forget(&id);
+                continue;
+            };
+            let reply = self.md.get_mut(&id).and_then(|cache| cache.get_mut(at)).and_then(Option::as_mut);
+            self.streams.look(&id, mode, text, reply, crate::streamed::now());
+        }
     }
 
     /// A dialog is hidden for the frame the window is captured in, so its field can take the
@@ -4264,6 +4317,7 @@ impl App {
             // What the agent asks is not part of the conversation: it stands over the composer
             // until it is answered.
             AgentEvent::Ask(ask) => {
+                self.stream_end(thread_id);
                 self.asks.entry(thread_id.to_owned()).or_default().push(ask.clone());
                 self.sync_questions(thread_id);
                 // What is asked takes the place of the list of steps, which comes back folded.
@@ -4272,6 +4326,7 @@ impl App {
             }
             // Neither is the agent's list of steps: the composer shows it while the turn runs.
             AgentEvent::Todo(op) => {
+                self.stream_end(thread_id);
                 self.todos.entry(thread_id.to_owned()).or_default().apply(op.clone(), now_ms());
                 return;
             }
@@ -4340,6 +4395,13 @@ impl App {
         self.touch_lead(thread_id, false);
         self.track_live(thread_id, &ev);
         self.markdown_for(thread_id);
+        // The agent thinks, does something, hands in a plan, fails or is done: whatever it was
+        // writing is all there. (So is it when it asks or notes a step, above.) What a subagent
+        // does, or a call's result, can come while it writes.
+        if matches!(ev, AgentEvent::Said | AgentEvent::Thinking(_) | AgentEvent::ToolUse { .. } | AgentEvent::Plan { .. } | AgentEvent::Error(_) | AgentEvent::Done) {
+            self.stream_end(thread_id);
+        }
+        let streaming = self.settings().response_streaming;
         let Some(t) = self.store.state.threads.iter_mut().find(|t| t.id == thread_id) else { return };
         let cache = self.md.entry(thread_id.to_owned()).or_default();
         while cache.len() < t.messages.len() {
@@ -4348,18 +4410,20 @@ impl App {
         t.updated_at = now_secs();
         match ev {
             AgentEvent::Session(id) => t.session_id = Some(id),
-            AgentEvent::Text(s) => match t.messages.last_mut() {
-                Some(Message::Assistant { text, .. }) => {
+            AgentEvent::Text(s) => {
+                if !matches!(t.messages.last(), Some(Message::Assistant { .. })) {
+                    t.messages.push(Message::Assistant { text: String::new(), at: Some(now_secs()) });
+                    cache.push(Some(crate::chat::Reply::parse("")));
+                }
+                let at = t.messages.len() - 1;
+                if let Some(Message::Assistant { text, .. }) = t.messages.last_mut() {
+                    let before = text.len();
                     text.push_str(&s);
-                    if let Some(Some(c)) = cache.last_mut() {
-                        c.push_str(&s, text);
-                    }
+                    // The thread has every word; how much of it is drawn is for `streams` to say.
+                    self.streams.wrote(thread_id, at, before, streaming, text, cache.get_mut(at).and_then(Option::as_mut), crate::streamed::now());
                 }
-                _ => {
-                    t.messages.push(Message::Assistant { text: s.clone(), at: Some(now_secs()) });
-                    cache.push(Some(crate::chat::Reply::parse(&s)));
-                }
-            },
+            }
+            AgentEvent::Said => {}
             AgentEvent::Thinking(s) => match t.messages.last_mut() {
                 Some(Message::Thinking { text }) => text.push_str(&s),
                 _ => {

@@ -173,6 +173,9 @@ pub async fn run(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>) -> Result<
                 }
             }
             Some("item/completed") => {
+                if p["item"]["type"] == "agentMessage" {
+                    let _ = tx.send(AgentEvent::Said);
+                }
                 if let Some((id, _, _)) = tool_item(&p["item"]) {
                     let item = &p["item"];
                     let failed = item["status"] == "failed" || item["exitCode"].as_i64().is_some_and(|c| c != 0);

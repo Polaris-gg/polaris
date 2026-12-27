@@ -524,12 +524,18 @@ pub fn parse_value(v: &Value) -> Vec<AgentEvent> {
         }
         Some("stream_event") => {
             let d = &v["event"]["delta"];
-            if v["event"]["type"] == "content_block_delta" {
-                match d["type"].as_str() {
+            match v["event"]["type"].as_str() {
+                Some("content_block_delta") => match d["type"].as_str() {
                     Some("text_delta") => out.push(AgentEvent::Text(str_of(&d["text"]))),
                     Some("thinking_delta") => out.push(AgentEvent::Thinking(str_of(&d["thinking"]))),
                     _ => {}
-                }
+                },
+                // A block is complete. The call that may follow a text is told only once the
+                // model has written all of its input (a whole file, say), so the text's last
+                // paragraph would wait that long without this. It does not say which kind of
+                // block ended, and need not: only a text that is being written takes note.
+                Some("content_block_stop") => out.push(AgentEvent::Said),
+                _ => {}
             }
         }
         Some("assistant") => {
@@ -939,6 +945,10 @@ mod tests {
     fn parses_stream() {
         let init = r#"{"type":"system","subtype":"init","session_id":"abc"}"#;
         assert_eq!(parse_line(init), vec![AgentEvent::Session("abc".into())]);
+        let stop = r#"{"type":"stream_event","event":{"type":"content_block_stop","index":0}}"#;
+        assert_eq!(parse_line(stop), vec![AgentEvent::Said]);
+        let other = r#"{"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":"end_turn"}}}"#;
+        assert_eq!(parse_line(other), vec![]);
         let d = r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hi"}}}"#;
         assert_eq!(parse_line(d), vec![AgentEvent::Text("Hi".into())]);
         let tool = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"x"},{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls -la"}}]}}"#;

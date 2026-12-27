@@ -313,6 +313,7 @@ impl App {
         crate::anim::set_veils(backdrop.is_none() && glass.is_none());
         // Pages fade and rise in when you switch (`key` changes).
         let page_key = key_of(&(format!("{:?}", self.page), if self.page == Page::Chat { self.active_thread.clone() } else { None }));
+        crate::anim::page(page_key);
         let inner = crate::cover::WINDOW_RADIUS - 1.0;
         let main: El<'_> = crate::anim::reveal(main, t.background, inner).rise(6.0).duration(0.22).key(page_key).into();
         let side_key = key_of(&matches!(self.page, Page::Settings(_)));

@@ -28,6 +28,7 @@ mod palettes;
 mod bot;
 mod reorder;
 mod stacked;
+mod streamed;
 mod star;
 mod companion;
 mod cover;

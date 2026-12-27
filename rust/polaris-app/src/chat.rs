@@ -626,6 +626,14 @@ impl App {
             while let Some((_, mark)) = marks.next_if(|(slot, _)| *slot <= k) {
                 msgs = msgs.push(fork_divider(t, mark));
             }
+            // A reply of which nothing shows yet (`streamed.rs`) is not there: "Thinking" stands
+            // for it, as before its first word came.
+            if let Line::Message { at, .. } = line
+                && let Message::Assistant { text, .. } = &thread.messages[*at]
+                && self.streams.unseen(&thread.id, *at, text)
+            {
+                continue;
+            }
             // Work rows that follow one another are one list (`WorkLogBlock`): no gap between
             // them, 8 px under the last, 4 px under an opened list.
             let (gap, listed) = if lines.get(k + 1).is_some_and(Line::is_work) { (0.0, 0.0) } else { (8.0, 4.0) };
@@ -634,8 +642,11 @@ impl App {
                 Line::Working => below(self.working_head(t, thread), 6.0),
                 Line::Message { at, settled } => {
                     let el = self.message(t, thread, *at, width, !settled);
+                    // It comes in once: a row above it that goes (the turn's head, when the
+                    // turn is over) does not bring it in again.
+                    let arrives = crate::anim::reveal(el, t.background, 14.0).rise(10.0).duration(0.26).id(key_of(&("message", &thread.id, *at)));
                     // An answer the turn goes on from sits closer to the work that follows it.
-                    below(crate::anim::reveal(el, t.background, 14.0).rise(10.0).duration(0.26).into(), if *settled { 16.0 } else { 8.0 })
+                    below(arrives.into(), if *settled { 16.0 } else { 8.0 })
                 }
                 Line::Thought { at } => below(self.thought(t, thread, *at, true), gap),
                 Line::Step { at } => below(self.step_row(t, thread, *at, true), gap),
@@ -1074,7 +1085,19 @@ impl App {
             Message::Assistant { text: s, at } => {
                 let md = self.md.get(thread_id).and_then(|c| c.get(idx)).and_then(|c| c.as_ref());
                 let body: El<'a> = match md {
-                    Some(r) => markdown::view_with(r.content.items(), md_settings(t), &CopyViewer::new(t, self.copied.as_deref()).reply(&self.blocks, &r.tables, width - 8.0, idx)),
+                    Some(r) => {
+                        let viewer = CopyViewer::new(t, self.copied.as_deref()).reply(&self.blocks, &r.tables, width - 8.0, idx);
+                        let settings = md_settings(t);
+                        // A block that lands while the reply is written fades in
+                        // (`.chat-markdown[data-streaming] > *`), unless motion is not wanted. One
+                        // that was there is whole: opening a thread plays nothing.
+                        let still = self.settings().calm || !self.streams.fresh(thread_id, idx);
+                        let blocks = r.content.items().iter().enumerate().map(|(i, item)| {
+                            let block = crate::anim::reveal(markdown::item(&viewer, settings, item, i), t.background, 0.0).rise(0.0).duration(crate::streamed::FADE).curve(crate::anim::ease_out_css);
+                            block.still(still).id(key_of(&("block", thread_id, idx, i))).into()
+                        });
+                        column(blocks).spacing(settings.spacing).into()
+                    }
                     None => prose(t, s.as_str()).size(t.s(BODY)).line_height(BODY_LINE).color(fade(t.foreground, 0.8)).source(Some(idx as u64)).into(),
                 };
                 let bot = match self.project(&thread.project_id) {

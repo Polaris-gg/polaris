@@ -144,7 +144,9 @@ pub async fn run(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>) -> Result<
             Some("text") => {
                 let t = part["text"].as_str().unwrap_or_default();
                 if !t.is_empty() {
+                    // `run` hands a part over when it is complete.
                     let _ = tx.send(AgentEvent::Text(t.to_owned()));
+                    let _ = tx.send(AgentEvent::Said);
                 }
             }
             Some("reasoning") => {

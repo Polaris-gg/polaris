@@ -28,6 +28,16 @@ pub fn ease_out(t: f32) -> f32 {
 /// CSS `cubic-bezier(0.4, 0, 0.2, 1)`: the curve the Electron app's popovers and dialogs move on
 /// (Tailwind's default one, and its `ease-in-out`).
 pub fn ease_css(t: f32) -> f32 {
+    bezier(0.4, 0.0, 0.2, 1.0, t)
+}
+
+/// CSS `ease-out`, `cubic-bezier(0, 0, 0.58, 1)`: slower to settle than [`ease_out`].
+pub fn ease_out_css(t: f32) -> f32 {
+    bezier(0.0, 0.0, 0.58, 1.0, t)
+}
+
+/// CSS `cubic-bezier(x1, y1, x2, y2)` at `t` of its time.
+fn bezier(x1: f32, y1: f32, x2: f32, y2: f32, t: f32) -> f32 {
     let x = t.clamp(0.0, 1.0);
     // The ends are exact: a pop-up starts at its starting size and ends at its own.
     if x <= 0.0 || x >= 1.0 {
@@ -41,9 +51,9 @@ pub fn ease_css(t: f32) -> f32 {
     let (mut low, mut high) = (0.0f32, 1.0f32);
     for _ in 0..20 {
         let mid = (low + high) / 2.0;
-        if along(0.4, 0.2, mid) < x { low = mid } else { high = mid }
+        if along(x1, x2, mid) < x { low = mid } else { high = mid }
     }
-    along(0.0, 1.0, (low + high) / 2.0)
+    along(y1, y2, (low + high) / 2.0)
 }
 
 fn ease_in_out(t: f32) -> f32 {
@@ -835,14 +845,39 @@ pub struct Reveal<'a, M, T, R> {
     /// Grows from this share of its size about a point of its box (0..1 each way), on the
     /// Electron app's curve.
     grows: Option<(f32, f32, f32)>,
+    still: bool,
+    /// What it shows, by a name of its own ([`Reveal::id`]).
+    id: Option<u64>,
+    /// How far the fade and the rise are at each share of their time.
+    curve: fn(f32) -> f32,
 }
 
 struct RevealState {
     start: Instant,
     key: u64,
+    /// It was whole when it appeared: nothing plays.
+    done: bool,
 }
 
 static VEILS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// When each named entrance began, and the page they are on.
+static ARRIVED: std::sync::Mutex<Option<(u64, std::collections::HashMap<u64, Instant>)>> = std::sync::Mutex::new(None);
+
+/// Named entrances ([`Reveal::id`]) play once per `page`: called with what is on screen before
+/// it is drawn. Another page, or the same one opened again, starts them over.
+pub fn page(page: u64) {
+    let mut arrived = ARRIVED.lock().unwrap_or_else(|e| e.into_inner());
+    if arrived.as_ref().is_none_or(|(of, _)| *of != page) {
+        *arrived = Some((page, Default::default()));
+    }
+}
+
+/// When the entrance named `id` began: now, unless it has been on this page before.
+fn arrived(id: u64) -> Instant {
+    let mut arrived = ARRIVED.lock().unwrap_or_else(|e| e.into_inner());
+    *arrived.get_or_insert_with(Default::default).1.entry(id).or_insert_with(Instant::now)
+}
 
 /// Fades are faked with a veil of the surface color, which would show as a
 /// solid block over a background picture: off while one is behind the window.
@@ -856,7 +891,7 @@ pub fn reveal<'a, M: 'a, T: 'a, R: iced::advanced::Renderer + 'a>(
     radius: f32,
 ) -> Reveal<'a, M, T, R> {
     let veil = if VEILS.load(std::sync::atomic::Ordering::Relaxed) { veil } else { Color::TRANSPARENT };
-    Reveal { content: content.into(), veil, radius, rise: 8.0, duration: 0.2, key: 0, grows: None }
+    Reveal { content: content.into(), veil, radius, rise: 8.0, duration: 0.2, key: 0, grows: None, still: false, id: None, curve: ease_out }
 }
 
 impl<'a, M, T, R> Reveal<'a, M, T, R> {
@@ -886,6 +921,25 @@ impl<'a, M, T, R> Reveal<'a, M, T, R> {
         self.key = key;
         self
     }
+    /// Whole from the start if it appears while this is set. One that is on its way finishes:
+    /// the wrapper can stay around what has long been there (a block of a reply written
+    /// earlier) and play only for what is new.
+    pub fn still(mut self, still: bool) -> Self {
+        self.still = still;
+        self
+    }
+    /// Fades on this curve instead of [`ease_out`].
+    pub fn curve(mut self, curve: fn(f32) -> f32) -> Self {
+        self.curve = curve;
+        self
+    }
+    /// A name for what it shows, one of a kind on its page. The widget tree knows a row by its
+    /// place: when one above it goes, the row gets a new state and would come in a second
+    /// time. Named, it goes on from where it was ([`page`]).
+    pub fn id(mut self, id: u64) -> Self {
+        self.id = Some(id);
+        self
+    }
 }
 
 impl<'a, M: 'a, T: 'a, R: iced::advanced::Renderer + 'a> From<Reveal<'a, M, T, R>> for Element<'a, M, T, R> {
@@ -899,7 +953,7 @@ impl<M, T, R: iced::advanced::Renderer> Widget<M, T, R> for Reveal<'_, M, T, R> 
         tree::Tag::of::<RevealState>()
     }
     fn state(&self) -> tree::State {
-        tree::State::new(RevealState { start: Instant::now(), key: self.key })
+        tree::State::new(RevealState { start: self.id.map_or_else(Instant::now, arrived), key: self.key, done: self.still })
     }
     fn children(&self) -> Vec<Tree> {
         vec![Tree::new(&self.content)]
@@ -909,6 +963,7 @@ impl<M, T, R: iced::advanced::Renderer> Widget<M, T, R> for Reveal<'_, M, T, R> 
         if st.key != self.key {
             st.key = self.key;
             st.start = Instant::now();
+            st.done = self.still;
         }
         tree.diff_children(std::slice::from_ref(&self.content));
     }
@@ -937,7 +992,7 @@ impl<M, T, R: iced::advanced::Renderer> Widget<M, T, R> for Reveal<'_, M, T, R> 
     ) {
         self.content.as_widget_mut().update(&mut tree.children[0], event, layout, cursor, renderer, clipboard, shell, viewport);
         let st = tree.state.downcast_ref::<RevealState>();
-        if is_redraw(event) && st.start.elapsed().as_secs_f32() < self.duration + 0.03 {
+        if !st.done && is_redraw(event) && st.start.elapsed().as_secs_f32() < self.duration + 0.03 {
             shell.request_redraw();
         }
     }
@@ -956,34 +1011,34 @@ impl<M, T, R: iced::advanced::Renderer> Widget<M, T, R> for Reveal<'_, M, T, R> 
     }
     fn draw(&self, tree: &Tree, renderer: &mut R, theme: &T, style: &renderer::Style, layout: Layout<'_>, cursor: mouse::Cursor, viewport: &Rectangle) {
         let st = tree.state.downcast_ref::<RevealState>();
-        let f = ease_out(st.start.elapsed().as_secs_f32() / self.duration);
-        if f >= 1.0 {
+        let f = (self.curve)(st.start.elapsed().as_secs_f32() / self.duration);
+        if st.done || f >= 1.0 {
             self.content.as_widget().draw(&tree.children[0], renderer, theme, style, layout, cursor, viewport);
             return;
         }
         let bounds = layout.bounds();
-        if let Some((from, x, y)) = self.grows {
-            let f = ease_css(st.start.elapsed().as_secs_f32() / self.duration);
-            let grow = grown(bounds, (x, y), from + (1.0 - from) * f);
-            // Room for its shadow.
-            renderer.with_layer(bounds.expand(64.0), |renderer| {
-                renderer.with_transformation(grow, |renderer| {
-                    self.content.as_widget().draw(&tree.children[0], renderer, theme, style, layout, cursor, viewport);
-                    renderer.fill_quad(
-                        Quad { bounds, border: Border { radius: self.radius.into(), ..Default::default() }, snap: false, ..Default::default() },
-                        Color { a: self.veil.a * (1.0 - f), ..self.veil },
-                    );
-                });
+        let (f, clip, moved) = match self.grows {
+            Some((from, x, y)) => {
+                let f = ease_css(st.start.elapsed().as_secs_f32() / self.duration);
+                // Room for its shadow.
+                (f, bounds.expand(64.0), grown(bounds, (x, y), from + (1.0 - from) * f))
+            }
+            None => (f, Rectangle { y: bounds.y - 1.0, height: bounds.height + self.rise + 2.0, ..bounds }, iced::Transformation::translate(0.0, (1.0 - f) * self.rise)),
+        };
+        renderer.with_layer(clip, |renderer| {
+            renderer.with_transformation(moved, |renderer| {
+                self.content.as_widget().draw(&tree.children[0], renderer, theme, style, layout, cursor, viewport);
             });
+        });
+        let veil = Color { a: self.veil.a * (1.0 - f), ..self.veil };
+        if veil.a <= 0.0 {
             return;
         }
-        renderer.with_layer(Rectangle { y: bounds.y - 1.0, height: bounds.height + self.rise + 2.0, ..bounds }, |renderer| {
-            renderer.with_translation(Vector::new(0.0, (1.0 - f) * self.rise), |renderer| {
-                self.content.as_widget().draw(&tree.children[0], renderer, theme, style, layout, cursor, viewport);
-                renderer.fill_quad(
-                    Quad { bounds, border: Border { radius: self.radius.into(), ..Default::default() }, snap: false, ..Default::default() },
-                    Color { a: self.veil.a * (1.0 - f), ..self.veil },
-                );
+        // In a layer of its own, over the content's: a layer draws its text over its quads, so
+        // a veil in the content's layer hides the boxes and leaves every word at full strength.
+        renderer.with_layer(clip, |renderer| {
+            renderer.with_transformation(moved, |renderer| {
+                renderer.fill_quad(Quad { bounds, border: Border { radius: self.radius.into(), ..Default::default() }, snap: false, ..Default::default() }, veil);
             });
         });
     }
@@ -1621,6 +1676,28 @@ fn grown(bounds: Rectangle, origin: (f32, f32), scale: f32) -> iced::Transformat
 }
 
 #[cfg(test)]
+mod arrival_tests {
+    use super::*;
+
+    #[test]
+    fn a_named_entrance_begins_once_per_page() {
+        page(11);
+        let first = arrived(7);
+        std::thread::sleep(Duration::from_millis(2));
+        // The row moved and has a new state: it goes on from where it was.
+        assert_eq!(arrived(7), first);
+        assert!(arrived(8) > first, "another row is another arrival");
+        // The page is drawn again: nothing starts over.
+        page(11);
+        assert_eq!(arrived(7), first);
+        // Another page, and back: what is on it comes in anew.
+        page(12);
+        page(11);
+        assert!(arrived(7) > first);
+    }
+}
+
+#[cfg(test)]
 mod menu_tests {
     use super::*;
 
@@ -1701,6 +1778,10 @@ mod menu_tests {
     #[test]
     fn pop_ups_grow_on_the_stylesheets_curve() {
         assert_eq!([ease_css(0.0), ease_css(1.0), ease_css(-1.0), ease_css(2.0)], [0.0, 1.0, 0.0, 1.0]);
+        // CSS `ease-out`: 0.685 of the way at half time, where the cube is at 0.875 already.
+        assert!((ease_out_css(0.5) - 0.685).abs() < 2e-3, "{}", ease_out_css(0.5));
+        assert!((0..=20).map(|k| ease_out_css(k as f32 / 20.0)).is_sorted());
+        assert_eq!([ease_out_css(0.0), ease_out_css(1.0)], [0.0, 1.0]);
         // cubic-bezier(0.4, 0, 0.2, 1) at a quarter, a half and three quarters of the time.
         for (x, y) in [(0.25, 0.2366), (0.5, 0.7756), (0.75, 0.9594)] {
             assert!((ease_css(x) - y).abs() < 2e-4, "{x}: {}", ease_css(x));

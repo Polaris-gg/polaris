@@ -143,6 +143,8 @@ impl App {
                     ghost_pick(t, polaris_core::model::FollowUp::ALL.to_vec(), Some(st.follow_up), Msg::SetFollowUp).into(),
                 )]
                 .into_iter()
+                // Says what the chosen way does, as in the Electron app.
+                .chain([setting_row(t, "Response streaming", st.response_streaming.description(), ghost_pick(t, polaris_core::streaming::Mode::ALL.to_vec(), Some(st.response_streaming), Msg::SetResponseStreaming).into())])
                 .chain(cfg!(target_os = "linux").then(|| {
                     let pick = ghost_pick(t, TestWindows::ALL.to_vec(), Some(st.test_windows), |to| Msg::Tests(crate::testwin::TestMsg::Set(to)));
                     setting_row(t, "Test windows", "Where the windows go that agents open while they test an app. Inside Polaris they show in the panel's Tests tab. Needs Xwayland; counts from the next message.", pick.into())
@@ -594,6 +596,7 @@ const SEARCHABLE: &[(&str, Section)] = &[
     ("Agent for new threads", Section::General),
     ("Isolate new projects", Section::General),
     ("Follow-up behavior", Section::General),
+    ("Response streaming", Section::General),
     #[cfg(target_os = "linux")]
     ("Test windows", Section::General),
     ("Keywords", Section::General),

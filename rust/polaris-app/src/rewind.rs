@@ -152,6 +152,7 @@ impl App {
         self.rewind = None;
         // What was drawn and kept for the messages that are gone.
         self.md.remove(thread_id);
+        self.streams.forget(thread_id);
         self.plan_md.remove(thread_id);
         self.markdown_for(thread_id);
         self.todos.remove(thread_id);
