@@ -3852,8 +3852,11 @@ impl App {
             self.shared_turns.insert(other);
             self.shared_turns.insert(thread_id.clone());
         }
-        // Compressed context from the chat this one replaced goes ahead of the first prompt, once.
-        let seed = self.store.thread_mut(&thread_id).and_then(|t| t.seed.take());
+        // What the agent's session does not know of the talk before it (the chat this one took
+        // the place of, the thread it was forked from, what was said before it went back) goes
+        // ahead of the prompt, and again with the next one until the agent answered
+        // (`apply_event`): a turn that fails before that never took it in.
+        let seed = thread.seed.clone();
         // Steered before the agent said anything, it may not have taken in what was asked: that
         // goes along again (`turns::steered`).
         let (said, files) = if steer { crate::turns::steered(&thread.messages, &prompt, &attachments) } else { (prompt.clone(), attachments.clone()) };
@@ -4190,6 +4193,10 @@ impl App {
 
     /// Folds one agent event into the thread's messages and markdown cache.
     fn apply_event(&mut self, thread_id: &str, ev: AgentEvent) {
+        // The agent took its prompt in, and with it what that carried of the talk before.
+        if ev.heard() && let Some(t) = self.store.thread_mut(thread_id) {
+            t.seed = None;
+        }
         match &ev {
             // What the agent asks is not part of the conversation: it stands over the composer
             // until it is answered.
