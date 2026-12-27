@@ -1278,6 +1278,10 @@ impl App {
             body = body.push(container(chips).padding(Padding { top: 16.0, left: 16.0, right: 16.0, bottom: 0.0 }));
         }
         body = body.push(container(editor).padding(Padding { top: 12.0, right: 12.0, bottom: 4.0, left: 12.0 }));
+        // The user's keywords, where they are turned on (`keywords.rs`).
+        if let Some(strip) = self.keyword_strip(t) {
+            body = body.push(container(strip).padding(Padding { top: 2.0, right: 16.0, bottom: 8.0, left: 16.0 }));
+        }
         body = body.push(container(controls).padding(Padding { top: 0.0, right: 16.0, bottom: 16.0, left: 6.0 }));
         let card_bg = Color { a: t.card.a * 0.8, ..t.card };
         let line = if t.dark { Color { a: 0.05, ..Color::WHITE } } else { t.border };
