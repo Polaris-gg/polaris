@@ -25,6 +25,7 @@ mod crew;
 mod panel;
 mod palette;
 mod palettes;
+mod peek;
 mod bot;
 mod reorder;
 mod stacked;
