@@ -20,7 +20,7 @@ pub enum Action {
     ModelPicker,
     Effort,
     Access,
-    OpenFolder,
+    OpenIn,
     Settle,
     /// The nth model of the list (0 is the first).
     Model(usize),
@@ -73,7 +73,7 @@ pub const SHORTCUTS: &[Shortcut] = &[
     alt("b", Action::RightPanel, "Show or hide the right panel"),
     on("w", Action::CloseRightPanel, "Close the right panel"),
     on("d", Action::Diff, "Show the uncommitted changes"),
-    on("o", Action::OpenFolder, "Open the project's folder"),
+    on("o", Action::OpenIn, "Open the project in your editor"),
     shift("s", Action::Settle, "Settle the thread, or bring it back"),
     on("u", Action::Usage, "Open Usage"),
 ];

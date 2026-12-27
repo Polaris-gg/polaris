@@ -11,7 +11,7 @@ Polaris is an open-source hard fork of [T3 Code](https://github.com/pingdotgg/t3
 >
 > - **Agents:** Claude Code, Codex, Antigravity, OpenCode and configurable ACP agents. No approving single tool calls: you pick an access level per thread.
 > - **Workspace:** plain-text documents only. No Excalidraw whiteboards, rich-text docs or skill editing.
-> - **Coding tools:** system terminal, Git worktrees, _Edit from here_ on a prompt (the files go back only in a thread's own worktree) and manual checkpoint restore. Pull requests work on GitHub and on Forgejo servers ([setup](docs/forgejo.md)); Forgejo support is new and lightly tested.
+> - **Coding tools:** system terminal, _Open in_ your editor (VS Code, Cursor, Zed, JetBrains and more), Git worktrees, _Edit from here_ on a prompt (the files go back only in a thread's own worktree) and manual checkpoint restore. Pull requests work on GitHub and on Forgejo servers ([setup](docs/forgejo.md)); Forgejo support is new and lightly tested.
 > - **Remote:** SSH projects only, with no git panel or attachments. No device pairing, network access, T3 Connect or mobile app.
 > - **Look and extras:** no voice input, video backgrounds, keyword flames, gooey effects or dashboard customizing. Calm mode stops the decorative motion, but not the Electron app's warm palette and shorter wording. SnapShots carry no app text.
 >

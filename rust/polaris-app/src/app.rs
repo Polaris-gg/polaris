@@ -657,6 +657,7 @@ pub enum Msg {
     Note(crate::notes::NoteMsg),
     /// "Edit from here": a thread goes back to before one of its prompts (`rewind.rs`).
     Rewind(crate::rewind::RewindMsg),
+    OpenIn(crate::open_in::OpenInMsg),
     /// Shows what a subagent did in the panel at the right: the thread it is of, and its id.
     OpenSubagent(String, String),
     /// Answers what a running agent asked: the thread, the request's id, the answer.
@@ -872,6 +873,8 @@ pub struct App {
     pub notes: crate::notes::Notes,
     /// The dialog of "Edit from here", while it is open.
     pub rewind: Option<crate::rewind::Rewind>,
+    /// The editors a project can be opened in (`open_in.rs`).
+    pub open_in: crate::open_in::OpenIn,
     /// The window has the keyboard: what happens is told inside it, not by the system.
     pub focused: bool,
     pub rail: Rail,
@@ -1095,6 +1098,7 @@ impl App {
             keywords: Default::default(),
             notes: Default::default(),
             rewind: None,
+            open_in: Default::default(),
             focused: true,
             rail: Rail::Of(ProviderKind::Claude),
             copied: None,
@@ -1321,7 +1325,7 @@ impl App {
         app.sync_presence();
         let probe = Task::perform(async { tokio::time::sleep(std::time::Duration::from_millis(2500)).await }, |_| Msg::FrogProbe);
         let scale = iced::window::latest().and_then(iced::window::scale_factor).map(|s| { crate::bot::set_scale(s); Msg::Nothing });
-        let boot = Task::batch([all_git, scale, probe, load_providers(), usage, iced::system::theme().map(Msg::SystemTheme), started_again()].into_iter().chain(custom).chain(import).chain(crate::shot::boot()));
+        let boot = Task::batch([all_git, scale, probe, load_providers(), crate::open_in::look(), usage, iced::system::theme().map(Msg::SystemTheme), started_again()].into_iter().chain(custom).chain(import).chain(crate::shot::boot()));
         app.mark_read();
         app.note_place();
         (app, boot)
@@ -1479,7 +1483,7 @@ impl App {
             A::Palette => Some(Msg::Palette(crate::palette::PaletteMsg::Toggle)),
             A::Usage => Some(Msg::GoUsage),
             A::NewThread => project.map(Msg::NewThread),
-            A::OpenFolder => project.map(Msg::OpenFolder),
+            A::OpenIn => project.map(|id| Msg::OpenIn(crate::open_in::OpenInMsg::Favorite(id))),
             A::Terminal => thread.map(Msg::Terminal),
             A::RightPanel => chat.then_some(Msg::Toggle(Flag::RightPanel)),
             // Closes the tab in view, as in the Electron app; with none open the key is left alone.
@@ -1885,6 +1889,7 @@ impl App {
             },
             Msg::SelectThread(id) => {
                 (self.panel.note, self.panel.picking) = (None, false);
+                self.open_in.picking = false;
                 self.adding_agent = false;
                 // A thread with several agents opens on the tab seen last.
                 let id = match self.crew_tab.get(&id) {
@@ -2896,6 +2901,7 @@ impl App {
             Msg::WindowFocus(focused) => self.focused = focused,
             Msg::Note(msg) => return self.note_update(msg),
             Msg::Rewind(msg) => return self.rewind_update(msg),
+            Msg::OpenIn(msg) => return self.open_in_update(msg),
             Msg::SetFollowUp(how) => {
                 self.store.state.settings.follow_up = how;
                 let r = self.store.save();
