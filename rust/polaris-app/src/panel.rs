@@ -11,6 +11,7 @@ use crate::chat::{EDGE, quiet};
 use crate::fit::fit;
 use crate::icons::icon;
 use crate::theme::Tokens;
+use crate::reorder::{Line, reorder};
 use crate::ui::{self, IconBtn, Position, fade};
 use crate::uifont::{self, Wrapping, text};
 use crate::view::*;
@@ -52,6 +53,9 @@ const TREE_STEP: f32 = 19.0;
 /// Between surfaces under each other, and the height a long one keeps at least.
 const STACK_GAP: f32 = 10.0;
 const STACK_LEAST: f32 = 360.0;
+/// The title a stacked card starts with, and the room around the card.
+const CARD_HEAD: f32 = 38.0;
+const CARD_AROUND: Padding = Padding { left: 8.0, right: 8.0, bottom: STACK_GAP, top: 0.0 };
 
 /// What a tab of the panel shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -173,6 +177,8 @@ pub enum PanelMsg {
     Hide(Surface),
     /// All open tabs under each other, or one at a time.
     ToggleStack,
+    /// A surface was dragged to the place of another: (it, the other, that is further on).
+    Move(Surface, Surface, bool),
     /// A tab's menu, at the pointer.
     TabMenu(Surface),
     CloseTabMenu,
@@ -310,6 +316,13 @@ impl Panel {
     fn close(&mut self, s: Surface) {
         self.hide(s);
         self.active = close_tab(&mut self.tabs, self.active, s);
+    }
+
+    /// Puts a surface where another is, among the tabs and among those under each other.
+    fn move_past(&mut self, s: Surface, other: Surface, after: bool) {
+        for list in [&mut self.tabs, &mut self.stack] {
+            crate::reorder::move_past(list, &s, &other, after);
+        }
     }
 
     /// Every open tab under each other, or only the one in view again.
@@ -459,6 +472,7 @@ impl App {
             PanelMsg::ShowAlone(s) => self.panel.show_alone(s),
             PanelMsg::Hide(s) => self.panel.hide(s),
             PanelMsg::ToggleStack => self.panel.toggle_stack(),
+            PanelMsg::Move(s, other, after) => self.panel.move_past(s, other, after),
             PanelMsg::TabMenu(s) => self.panel.tab_menu = Some((s, self.cursor)),
             PanelMsg::CloseTabMenu => self.panel.tab_menu = None,
             PanelMsg::Open(s) => {
@@ -665,6 +679,8 @@ impl App {
             1 => tabs = tabs.push(plus),
             _ => pinned = Some(plus),
         }
+        let line = Line { down: false, grip: f32::INFINITY, inset: Padding::ZERO, radius: 8.0, ink: t.primary };
+        let tabs = reorder(tabs, self.panel.tabs.clone(), line, |s, other, after| Msg::Panel(PanelMsg::Move(s, other, after)));
         let hidden = scrollable::Scrollbar::new().width(0).scroller_width(0);
         let strip = scrollable(container(tabs).center_y(t.s(BAR))).direction(scrollable::Direction::Horizontal(hidden)).width(Length::Fill);
         let mut line = Row::new().align_y(Alignment::Center);
@@ -736,9 +752,12 @@ impl App {
     fn stack_view<'a>(&'a self, t: Tokens, p: &'a Project, thread: &'a Thread) -> El<'a> {
         let shown = self.panel.shown();
         let at = shown.iter().position(|s| self.panel.active == Some(*s)).unwrap_or_default();
-        let cards = shown.into_iter().map(|s| self.stacked_surface(t, s, p, thread)).collect();
+        let cards = shown.iter().map(|s| self.stacked_surface(t, *s, p, thread)).collect();
         let room = self.window.height - 2.0 - t.s(BAR) - STACK_GAP;
         let stack = crate::stacked::stacked(cards, room, t.s(STACK_LEAST));
+        // A card is held by its title.
+        let line = Line { down: true, grip: t.s(CARD_HEAD), inset: CARD_AROUND, radius: ui::CARD_RADIUS, ink: t.primary };
+        let stack = reorder(stack, shown, line, |s, other, after| Msg::Panel(PanelMsg::Move(s, other, after)));
         let bar = Color { a: 0.5, ..t.muted_foreground };
         container(crate::anim::smooth_scroll_to(stack, key_of(&("panel", "stack", &p.id)), bar, (self.panel.asked, at))).height(Length::Fill).into()
     }
@@ -753,14 +772,14 @@ impl App {
         let title = row![icon(s.icon(), t.s(16.0), t.foreground), fit(name, t.s(14.0)).font(uifont::semibold()).color(t.foreground).width(Length::Fill)].spacing(8).align_y(Alignment::Center);
         let head = row![title, IconBtn::new("x").small().on(Msg::Panel(PanelMsg::Hide(s))).el(t, "Hide, keep the tab", None, Position::Left)].spacing(8).align_y(Alignment::Center);
         let band = ui::fade(t.foreground, 0.05);
-        let head = container(head).center_y(t.s(38.0)).padding(Padding { left: 12.0, right: 6.0, ..Padding::ZERO }).width(Length::Fill).style(move |_| container::Style {
+        let head = container(head).center_y(t.s(CARD_HEAD)).padding(Padding { left: 12.0, right: 6.0, ..Padding::ZERO }).width(Length::Fill).style(move |_| container::Style {
             background: Some(Background::Color(band)),
             border: Border { radius: iced::border::top(ui::CARD_RADIUS - 1.0), ..Default::default() },
             ..Default::default()
         });
         let view = container(self.surface_view(t, s, p, thread, true)).padding(Padding { top: 4.0, bottom: 4.0, ..Padding::ZERO });
         let card = container(column![head, ui::rule_of(t.border), view]).padding(1).width(Length::Fill).style(move |_| surface(ui::fade(t.card, 0.4), t.border, ui::CARD_RADIUS));
-        container(card).padding(Padding { left: 8.0, right: 8.0, bottom: STACK_GAP, top: 0.0 }).into()
+        container(card).padding(CARD_AROUND).into()
     }
 
     /// The plus button's menu: every surface, with its letter.
@@ -1389,6 +1408,26 @@ mod tests {
         p.close(Git);
         p.close(Files);
         assert!(p.shown().is_empty() && p.tabs.is_empty());
+    }
+
+    #[test]
+    fn a_dragged_surface_moves_in_the_tabs_and_in_the_stack() {
+        use Surface::*;
+        let mut p = Panel { tabs: vec![Files, Git, Context], active: Some(Git), ..Default::default() };
+        p.move_past(Files, Git, true);
+        assert_eq!((p.tabs.clone(), p.active, p.stacked()), (vec![Git, Files, Context], Some(Git), false));
+        p.toggle_stack();
+        p.move_past(Context, Git, false);
+        assert_eq!((p.shown(), p.active), (vec![Context, Git, Files], Some(Git)));
+        assert_eq!(p.tabs, [Context, Git, Files], "both keep the same order");
+        // A tab that is not in sight moves among the tabs only.
+        p.hide(Files);
+        p.move_past(Files, Context, false);
+        assert_eq!((p.tabs.clone(), p.shown()), (vec![Files, Context, Git], vec![Context, Git]));
+        // Opened in another order, they end on the side they were dragged to.
+        p.stack = vec![Git, Context];
+        p.move_past(Context, Git, true);
+        assert_eq!((p.tabs.clone(), p.shown()), (vec![Files, Git, Context], vec![Git, Context]));
     }
 
     #[test]
