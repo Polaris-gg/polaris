@@ -229,6 +229,16 @@ const PAUSE: Duration = Duration::from_millis(250);
 /// The id of our own question to the server. An agent's ids do not look like it.
 const OURS: &str = "polaris-studios";
 
+/// Our own question which Studios are connected, in the protocol of the agent's `call`: a newer
+/// one says its version with every request (`_meta`).
+fn question(call: &Value) -> String {
+    let mut params = json!({ "name": "list_roblox_studios", "arguments": {} });
+    if let Some(meta) = call["params"]["_meta"].as_object() {
+        params["_meta"] = meta.iter().filter(|(k, _)| k.starts_with("io.modelcontextprotocol/")).map(|(k, v)| (k.clone(), v.clone())).collect::<serde_json::Map<_, _>>().into();
+    }
+    json!({ "jsonrpc": "2.0", "id": OURS, "method": "tools/call", "params": params }).to_string()
+}
+
 /// Passes lines between an agent and the server. Tool calls wait until a Studio is connected or
 /// `wait` is over; then everything goes straight through.
 async fn bridge(agent: impl AsyncBufRead + Unpin, mut to_agent: impl AsyncWrite + Unpin, server: impl AsyncBufRead + Unpin, mut to_server: impl AsyncWrite + Unpin, wait: Duration, pause: Duration) -> Result<()> {
@@ -236,11 +246,12 @@ async fn bridge(agent: impl AsyncBufRead + Unpin, mut to_agent: impl AsyncWrite 
         to.write_all(format!("{line}\n").as_bytes()).await?;
         Ok(to.flush().await?)
     }
-    let ask = json!({ "jsonrpc": "2.0", "id": OURS, "method": "tools/call", "params": { "name": "list_roblox_studios", "arguments": {} } }).to_string();
+    let mut ask = String::new();
     let (mut agent, mut server) = (agent.lines(), server.lines());
     let mut held: Vec<(Value, String)> = vec![];
     let mut ready = false;
-    // Both are set once the agent has said hello: before that the server takes no calls.
+    // Both are set by the first call that is held, whatever the agent said before it: newer
+    // agents (MCP 2026-07-28) say no hello that could be waited for.
     let (mut until, mut next) = (None, None);
     loop {
         let soonest: Option<tokio::time::Instant> = if ready { None } else { [until, next].into_iter().flatten().min() };
@@ -254,16 +265,17 @@ async fn bridge(agent: impl AsyncBufRead + Unpin, mut to_agent: impl AsyncWrite 
                 }
                 let v: Value = serde_json::from_str(&line).unwrap_or_default();
                 match v["method"].as_str() {
-                    Some("tools/call") => held.push((v["id"].clone(), line)),
-                    // What the agent gave up on is not done later.
-                    Some("notifications/cancelled") if held.iter().any(|(id, _)| *id == v["params"]["requestId"]) => held.retain(|(id, _)| *id != v["params"]["requestId"]),
-                    method => {
-                        pass(&mut to_server, &line).await?;
-                        if method == Some("notifications/initialized") {
+                    Some("tools/call") => {
+                        if until.is_none() {
                             let now = tokio::time::Instant::now();
                             (until, next) = (Some(now + wait), Some(now));
+                            ask = question(&v);
                         }
+                        held.push((v["id"].clone(), line));
                     }
+                    // What the agent gave up on is not done later.
+                    Some("notifications/cancelled") if held.iter().any(|(id, _)| *id == v["params"]["requestId"]) => held.retain(|(id, _)| *id != v["params"]["requestId"]),
+                    _ => pass(&mut to_server, &line).await?,
                 }
             }
             line = server.next_line() => {
@@ -426,10 +438,10 @@ echo '{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"{\"stu
         assert_eq!(read(&mut at_agent).await["id"], 0);
         write(&mut agent, json!({ "method": "notifications/initialized" })).await;
         assert_eq!(read(&mut at_server).await["method"], "notifications/initialized");
-        assert_eq!(read(&mut at_server).await["id"], OURS);
         for id in [1, 2] {
             write(&mut agent, json!({ "id": id, "method": "tools/call" })).await;
         }
+        assert_eq!(read(&mut at_server).await["id"], OURS);
         write(&mut agent, json!({ "method": "notifications/cancelled", "params": { "requestId": 1 } })).await;
         write(&mut agent, json!({ "id": 3, "method": "tools/list" })).await;
         assert_eq!(read(&mut at_server).await["id"], 3, "only tool calls are held");
@@ -443,11 +455,25 @@ echo '{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"{\"stu
         assert_eq!(read(&mut at_server).await["id"], 4);
     }
 
+    /// Claude Code 2.1.358 speaks MCP 2026-07-28: no `initialize`, no `initialized`.
+    #[tokio::test]
+    async fn an_agent_that_says_no_hello_is_not_kept_waiting() {
+        let (agent, mut at_server, server, _at_agent) = bridged(Duration::from_secs(60)).await;
+        let (mut agent, mut server) = (std::pin::pin!(agent), std::pin::pin!(server));
+        write(&mut agent, json!({ "id": "probe", "method": "server/discover" })).await;
+        assert_eq!(read(&mut at_server).await["id"], "probe");
+        let version = "io.modelcontextprotocol/protocolVersion";
+        write(&mut agent, json!({ "id": 1, "method": "tools/call", "params": { "name": "x", "_meta": { version: "2026-07-28", "progressToken": 1 } } })).await;
+        let asked = read(&mut at_server).await;
+        assert_eq!((&asked["id"], &asked["params"]["_meta"]), (&json!(OURS), &json!({ version: "2026-07-28" })), "asked in the agent's protocol");
+        write(&mut server, answered(r#"{"name":"Obby"}"#)).await;
+        assert_eq!(read(&mut at_server).await["id"], 1);
+    }
+
     #[tokio::test]
     async fn without_a_studio_the_calls_go_on_after_a_while() {
         let (agent, mut at_server, _server, _at_agent) = bridged(Duration::from_millis(50)).await;
         let mut agent = std::pin::pin!(agent);
-        write(&mut agent, json!({ "method": "notifications/initialized" })).await;
         write(&mut agent, json!({ "id": 1, "method": "tools/call" })).await;
         // The server never answers our question.
         while read(&mut at_server).await["id"] != 1 {}
