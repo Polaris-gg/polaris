@@ -762,7 +762,7 @@ impl App {
         col = col.push(sub(t, if crew.len() > 1 { "In this thread" } else { "This thread" }));
         for (i, a) in crew.iter().enumerate() {
             let running = self.running.contains_key(&a.id);
-            let title = if crew.len() > 1 { crate::crew::agent_label(&crew, i) } else { a.provider.label().to_owned() };
+            let title = if crew.len() > 1 { crate::crew::agent_label(self.settings(), &crew, i) } else { a.provider.label().to_owned() };
             col = col.push(line(a, title, crate::theme::lane(t, i), running, doing(&a.id).filter(|_| running), a.id == thread.id, Msg::PickAgent(a.id.clone())));
         }
         col = col.push(sub(t, "Add to this thread"));
@@ -1064,7 +1064,9 @@ impl App {
                 .into()
         };
         col = col.push(ui::rule_of(fade(t.border, 0.6)));
-        col = col.push(fact("Model", polaris_core::catalog::model_name(thread.provider, thread.model.as_deref())));
+        // By its nickname when it has one, with its own name after it.
+        let (model, own) = (self.settings().model_label(thread.provider, thread.model.as_deref()), polaris_core::catalog::model_name(thread.provider, thread.model.as_deref()));
+        col = col.push(fact("Model", if model == own { own } else { format!("{model} ({own})") }));
         col = col.push(fact("Reasoning", thread.reasoning_label()));
         col = col.push(fact("Session", if thread.session_id.is_some() { "continues".into() } else { "new".into() }));
         if thread.seed.is_some() {

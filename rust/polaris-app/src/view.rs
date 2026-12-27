@@ -389,6 +389,9 @@ impl App {
         if let Some(pop) = &self.popup {
             layers = layers.push(self.popup_overlay(t, pop));
         }
+        if let Some(menu) = self.open_model_menu() {
+            layers = layers.push(self.model_menu_overlay(t, menu));
+        }
         if let Some(d) = self.diff.as_ref().filter(|_| !capturing) {
             layers = layers.push(self.diff_overlay(t, d));
         }

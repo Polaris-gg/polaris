@@ -10,12 +10,12 @@ use crate::uifont::{Wrapping, text};
 use crate::view::*;
 use iced::widget::{Row, button, column, container, row, space};
 use iced::{Alignment, Color, Length, Padding};
-use polaris_core::catalog;
-use polaris_core::model::{ProviderKind, Thread};
+use polaris_core::model::{ProviderKind, Settings, Thread};
 
-/// What a tab calls an agent: its model, numbered when two agents run the same one.
-pub fn agent_label(crew: &[&Thread], i: usize) -> String {
-    let name = |t: &Thread| catalog::model_name(t.provider, t.model.as_deref());
+/// What a tab calls an agent: its model, by its nickname when it has one, numbered when two
+/// agents run the same one.
+pub fn agent_label(st: &Settings, crew: &[&Thread], i: usize) -> String {
+    let name = |t: &Thread| st.model_label(t.provider, t.model.as_deref());
     let me = name(crew[i]);
     let same: Vec<usize> = (0..crew.len()).filter(|j| name(crew[*j]) == me).collect();
     match same.iter().position(|j| *j == i) {
@@ -68,7 +68,7 @@ impl App {
             let mut body = row![
                 state,
                 crate::popups::model_mark(t, a.provider, a.model.as_deref()),
-                text(agent_label(&crew, i)).size(t.s(12.0)).color(if on { t.foreground } else { t.muted_foreground }).wrapping(Wrapping::None),
+                text(agent_label(self.settings(), &crew, i)).size(t.s(12.0)).color(if on { t.foreground } else { t.muted_foreground }).wrapping(Wrapping::None),
             ]
             .spacing(6)
             .align_y(Alignment::Center);
@@ -113,7 +113,7 @@ impl App {
         }
         let crew = self.store.state.crew(&thread.id);
         match crew.iter().position(|a| a.id == thread.id) {
-            Some(i) if crew.len() > 1 => format!("Message {}, the others keep their own chats", agent_label(&crew, i)),
+            Some(i) if crew.len() > 1 => format!("Message {}, the others keep their own chats", agent_label(self.settings(), &crew, i)),
             _ => "Ask anything, @tag files/folders, $use skills, or / for commands".into(),
         }
     }
@@ -148,9 +148,14 @@ mod tests {
     fn labels_number_repeated_models() {
         let (a, b, c) = (agent(ProviderKind::Claude, Some("claude-opus-5-5")), agent(ProviderKind::Codex, None), agent(ProviderKind::Claude, Some("claude-opus-5-5")));
         let crew = [&a, &b, &c];
-        assert_eq!(agent_label(&crew, 0), "Claude Opus 5.5 1");
-        assert_eq!(agent_label(&crew, 1), "Codex");
-        assert_eq!(agent_label(&crew, 2), "Claude Opus 5.5 2");
-        assert_eq!(agent_label(&crew[..2], 0), "Claude Opus 5.5");
+        let mut st = Settings::default();
+        assert_eq!(agent_label(&st, &crew, 0), "Claude Opus 5.5 1");
+        assert_eq!(agent_label(&st, &crew, 1), "Codex");
+        assert_eq!(agent_label(&st, &crew, 2), "Claude Opus 5.5 2");
+        assert_eq!(agent_label(&st, &crew[..2], 0), "Claude Opus 5.5");
+        // A model with a nickname goes by it in the tabs too.
+        st.set_nickname("claude-opus-5-5", "Big O");
+        assert_eq!(agent_label(&st, &crew, 2), "Big O 2");
+        assert_eq!(agent_label(&st, &crew[..2], 0), "Big O");
     }
 }

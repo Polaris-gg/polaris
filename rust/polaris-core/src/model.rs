@@ -458,6 +458,11 @@ pub struct Settings {
     /// Starred model ids.
     #[serde(default)]
     pub favorites: Vec<String>,
+    /// The user's own names for models, by the id a model is listed under
+    /// ([`crate::catalog::listed_model`]). A nickname stands for the model's name in the chat
+    /// window and on the Discord card.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub model_nicknames: std::collections::BTreeMap<String, String>,
     /// A font the user uploaded; replaces the interface font (not code or diffs).
     #[serde(default)]
     pub custom_font: Option<CustomFont>,
@@ -617,6 +622,34 @@ fn claude() -> ProviderKind {
 impl Default for Settings {
     fn default() -> Self {
         serde_json::from_str("{}").unwrap()
+    }
+}
+
+/// The longest nickname a model can be given, in characters.
+pub const NICKNAME_MAX: usize = 32;
+
+impl Settings {
+    /// The nickname of the model listed under `id`, when it has one.
+    pub fn nickname(&self, id: &str) -> Option<&str> {
+        self.model_nicknames.get(id).map(String::as_str).filter(|n| !n.is_empty())
+    }
+
+    /// Gives the model listed under `id` a nickname, or takes its nickname away when `name` has
+    /// no words in it. Line breaks and runs of spaces become one space, and what is past
+    /// [`NICKNAME_MAX`] characters is cut. Says whether anything changed.
+    pub fn set_nickname(&mut self, id: &str, name: &str) -> bool {
+        let name: String = name.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(NICKNAME_MAX).collect();
+        let name = name.trim_end().to_owned();
+        if name.is_empty() {
+            return self.model_nicknames.remove(id).is_some();
+        }
+        self.model_nicknames.insert(id.to_owned(), name.clone()).as_ref() != Some(&name)
+    }
+
+    /// What a model goes by: its nickname, else its own name. `id` is a thread's pick or what an
+    /// agent reported, and `None` when nothing is picked.
+    pub fn model_label(&self, p: ProviderKind, id: Option<&str>) -> String {
+        crate::catalog::listed_model(p, id).and_then(|m| self.nickname(m.id)).map(str::to_owned).unwrap_or_else(|| crate::catalog::model_name(p, id))
     }
 }
 
@@ -858,5 +891,57 @@ mod layout_tests {
         assert!(matches!(&back, Message::User { steer: true, .. }) && !back.starts_turn());
         // Only a prompt starts a turn.
         assert!(!Message::Assistant { text: "ok".into(), at: None }.starts_turn());
+    }
+
+    #[test]
+    fn a_nickname_is_tidied_kept_and_taken_away() {
+        let mut st = Settings::default();
+        assert_eq!(st.nickname("claude-opus-5-5"), None);
+        assert!(st.set_nickname("claude-opus-5-5", "  Big \n  O  "));
+        assert_eq!(st.nickname("claude-opus-5-5"), Some("Big O"), "one line, single spaces");
+        assert!(!st.set_nickname("claude-opus-5-5", "Big O"), "the same name again changes nothing");
+        // No longer than the limit, counted in characters and not in bytes.
+        assert!(st.set_nickname("claude-opus-5-5", &"é".repeat(NICKNAME_MAX + 9)));
+        assert_eq!(st.nickname("claude-opus-5-5").unwrap().chars().count(), NICKNAME_MAX);
+        // A name with no words takes the nickname away, once.
+        assert!(st.set_nickname("claude-opus-5-5", "   "));
+        assert_eq!(st.nickname("claude-opus-5-5"), None);
+        assert!(!st.set_nickname("claude-opus-5-5", ""));
+        assert!(st.model_nicknames.is_empty());
+    }
+
+    #[test]
+    fn a_model_goes_by_its_nickname() {
+        let mut st = Settings::default();
+        let c = ProviderKind::Claude;
+        assert_eq!(st.model_label(c, Some("claude-opus-5-5")), "Claude Opus 5.5");
+        st.set_nickname("claude-opus-5-5", "Big O");
+        assert_eq!(st.model_label(c, Some("claude-opus-5-5")), "Big O");
+        // What a CLI reports for it (a context tag, a snapshot date) is the same model.
+        assert_eq!(st.model_label(c, Some("claude-opus-5-5[1m]")), "Big O");
+        assert_eq!(st.model_label(c, Some("claude-opus-5-5-20261001")), "Big O");
+        // Other models keep their names, and so does one that is not listed.
+        assert_eq!(st.model_label(c, Some("claude-haiku-5-5")), "Claude Haiku 5.5");
+        assert_eq!(st.model_label(c, Some("claude-mystery-9")), "claude-mystery-9");
+        // Nothing picked: the model named then is the one whose nickname shows.
+        assert_eq!(st.model_label(c, None), crate::catalog::model_name(c, None));
+        st.set_nickname("claude-sonnet-5-5", "Sonny");
+        assert_eq!(st.model_label(c, None), "Sonny");
+        // OpenCode's own choice is no listed model: it has no nickname to show.
+        st.set_nickname("default", "Mine");
+        assert_eq!(st.model_label(ProviderKind::OpenCode, Some("default")), "OpenCode");
+        assert_eq!(st.model_label(ProviderKind::OpenCode, None), "OpenCode");
+    }
+
+    #[test]
+    fn nicknames_are_an_optional_part_of_the_settings() {
+        // A state file from before nicknames reads, and one without nicknames is written as before.
+        let old: Settings = serde_json::from_str("{}").unwrap();
+        assert!(old.model_nicknames.is_empty());
+        assert!(!serde_json::to_string(&old).unwrap().contains("model_nicknames"));
+        let mut st = old;
+        st.set_nickname("claude-opus-5-5", "Big O");
+        let back: Settings = serde_json::from_str(&serde_json::to_string(&st).unwrap()).unwrap();
+        assert_eq!(back.nickname("claude-opus-5-5"), Some("Big O"));
     }
 }
