@@ -92,6 +92,9 @@ fn args(req: &TurnRequest, v2: bool) -> Vec<std::ffi::OsString> {
         a.push("--session".into());
         a.push(id.into());
     }
+    if req.plan {
+        a.extend(["--agent".into(), PLANNER.into()]);
+    }
     // OpenCode's "variant" is its reasoning effort; only the ends are portable across models.
     let effort = req.effort.as_deref().filter(|&level| level != DEFAULT_MODEL);
     if let Some(m) = req.model.as_deref().filter(|m| *m != DEFAULT_MODEL) {
@@ -140,7 +143,22 @@ pub fn spec(access: Access) -> AcpSpec {
         forms: true,
         // Its sub-agents work in the background.
         family: Some(acp::Family { busy: family_busy }),
+        // Its agents are the modes of a session, and one of them plans.
+        plan: Some(acp::PlanMode { option: "mode", plan: PLANNER, build: "build" }),
     }
+}
+
+/// OpenCode's own agent that looks around and proposes.
+const PLANNER: &str = "plan";
+
+/// The `permission` config of a turn. One that plans edits nothing, whatever the access level:
+/// the level's "allow" must not undo what OpenCode's planner is forbidden.
+/// Commands stay as the level says, as in the Electron app.
+fn permission(mut config: Value, plan: bool) -> String {
+    if plan {
+        config["permission"]["edit"] = json!("deny");
+    }
+    config.to_string()
 }
 
 /// What sessions had cost when OpenCode last said, for those whose records cannot be read
@@ -213,6 +231,7 @@ async fn converse(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>) -> Result
     let started_at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis() as u64;
     let before = spent_before(req);
     let mut spec = spec(req.access);
+    spec.env = vec![("OPENCODE_CONFIG_CONTENT".into(), permission(req.access.opencode_asking(), req.plan))];
     if req.remote.is_some() {
         spec.family = Some(acp::Family { busy: unread });
     }
@@ -260,7 +279,7 @@ pub async fn run(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>) -> Result<
     let req = &TurnRequest { answers: None, ..req.clone() };
     // It takes its prompt as an argument: it may not start before the prompt may go.
     req.ready().await;
-    let mut cmd = super::spawn_command(req, &program, &args(req, v2), &[("OPENCODE_CONFIG_CONTENT", req.access.opencode_permission().to_string())])?;
+    let mut cmd = super::spawn_command(req, &program, &args(req, v2), &[("OPENCODE_CONFIG_CONTENT", permission(req.access.opencode_permission(), req.plan))])?;
     let started_at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis() as u64;
     let mut turn = Turn(Some(cmd
         .stdin(Stdio::null())
@@ -543,6 +562,22 @@ mod tests {
         // A new session has cost nothing yet.
         let new = super::super::test_request(crate::model::ProviderKind::OpenCode, crate::catalog::Access::Full, false);
         assert_eq!(spent_before(&new), Some(0.0));
+    }
+
+    #[test]
+    fn a_turn_that_plans_edits_nothing_at_any_access_level() {
+        use crate::catalog::Access;
+        for access in [Access::Supervised, Access::AutoEdits, Access::Auto, Access::Full] {
+            for config in [access.opencode_asking(), access.opencode_permission()] {
+                let planned: Value = serde_json::from_str(&permission(config.clone(), true)).unwrap();
+                assert_eq!((&planned["permission"]["edit"], &planned["permission"]["bash"]), (&json!("deny"), &config["permission"]["bash"]));
+                assert_eq!(permission(config.clone(), false), config.to_string());
+            }
+        }
+        let mut req = super::super::test_request(crate::model::ProviderKind::OpenCode, Access::Full, false);
+        assert!(!args(&req, true).iter().any(|arg| arg == "--agent"));
+        req.plan = true;
+        assert!(args(&req, false).windows(2).any(|pair| pair[0] == "--agent" && pair[1] == "plan"));
     }
 
     #[test]

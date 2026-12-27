@@ -61,6 +61,31 @@ pub struct AcpSpec {
     /// Its sub-agents work in sessions of their own that can outlast the prompt (OpenCode):
     /// how the turn keeps up with them.
     pub family: Option<Family>,
+    /// The option of its sessions that has it plan first, where the app drives that.
+    pub plan: Option<PlanMode>,
+}
+
+/// A select option of a session with a value for planning (`TurnRequest::plan`) and one for
+/// building.
+#[derive(Clone, Copy, Debug)]
+pub struct PlanMode {
+    pub option: &'static str,
+    pub plan: &'static str,
+    pub build: &'static str,
+}
+
+/// What the plan option is to be set to for a turn: nothing where it is right already, and so
+/// too where it is on something else than planning, which the user's own settings chose.
+/// `Err`: the turn is to plan and cannot.
+fn plan_value(options: &Value, mode: PlanMode, plan: bool) -> std::result::Result<Option<&'static str>, ()> {
+    let option = options.as_array().into_iter().flatten().find(|o| o["id"] == mode.option);
+    let now = option.and_then(|o| o["currentValue"].as_str());
+    match (plan, now == Some(mode.plan)) {
+        (true, true) | (false, false) => Ok(None),
+        (false, true) => Ok(Some(mode.build)),
+        (true, false) if option.is_some_and(|o| option_values(o).into_iter().any(|value| value == mode.plan)) => Ok(Some(mode.plan)),
+        (true, false) => Err(()),
+    }
 }
 
 /// An agent whose sub-agents work in the background. OpenCode's tool that starts one returns
@@ -204,6 +229,21 @@ pub async fn drive(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>, spec: &A
     }
     conn.family = spec.family.map(|family| (family, session_id.clone(), began));
 
+    // Before the model: the session keeps its mode from the turn before, and a mode may bring
+    // a model of its own.
+    if let Some(mode) = spec.plan {
+        match plan_value(&started["configOptions"], mode, req.plan) {
+            Ok(None) => {}
+            Ok(Some(value)) => {
+                let answer = conn.call_within("session/set_config_option", json!({"sessionId": session_id, "configId": mode.option, "value": value}), &mut turn).await?;
+                if answer["configOptions"].is_array() {
+                    started["configOptions"] = answer["configOptions"].clone();
+                }
+            }
+            // Going on would build what was only to be planned.
+            Err(()) => bail!("{} offers no plan mode here. Switch the thread to Build to go on.", spec.name),
+        }
+    }
     if let Some(model) = req.model.as_deref().filter(|m| !matches!(*m, "default" | "Default")) {
         let meta = match (spec.effort, req.effort.as_deref()) {
             (Effort::WithModel, Some(level)) => json!({"reasoningEffort": level}),
@@ -2472,6 +2512,19 @@ echo left >> "$2""#;
             tokio::time::sleep(Duration::from_millis(20)).await;
         };
         assert_eq!(noted, "close child\nclose session\nleft\n");
+    }
+
+    #[test]
+    fn a_turn_that_plans_sets_the_mode_and_one_that_builds_takes_it_back() {
+        let mode = PlanMode { option: "mode", plan: "plan", build: "build" };
+        let on = |now: &str| json!([{"id": "model", "currentValue": "plan"}, {"id": "mode", "type": "select", "currentValue": now, "options": [{"value": "build"}, {"value": "plan"}]}]);
+        assert_eq!((plan_value(&on("build"), mode, true), plan_value(&on("plan"), mode, true)), (Ok(Some("plan")), Ok(None)));
+        assert_eq!((plan_value(&on("plan"), mode, false), plan_value(&on("build"), mode, false)), (Ok(Some("build")), Ok(None)));
+        // An agent of the user's own is left alone.
+        assert_eq!(plan_value(&on("reviewer"), mode, false), Ok(None));
+        // It does not build where it was to plan.
+        let without = json!([{"id": "mode", "type": "select", "currentValue": "build", "options": [{"value": "build"}]}]);
+        assert_eq!((plan_value(&without, mode, true), plan_value(&Value::Null, mode, true), plan_value(&Value::Null, mode, false)), (Err(()), Err(()), Ok(None)));
     }
 
     #[test]

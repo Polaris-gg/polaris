@@ -198,7 +198,7 @@ impl App {
         let mut all = column![head].spacing(10).width(Length::Fill);
         if open {
             // The Electron app's words, and that only Claude Code is told to plan so far.
-            let plan = setting_row(t, LEGACY[0], "Restore Build/Plan, /plan, /default, and Shift+Tab. Off uses build mode. Claude threads only for now.", sw(t, self.settings().plan_mode, |_| Msg::Toggle(Flag::PlanMode)));
+            let plan = setting_row(t, LEGACY[0], "Restore Build/Plan, /plan, /default, and Shift+Tab. Off uses build mode. Claude and OpenCode threads only for now.", sw(t, self.settings().plan_mode, |_| Msg::Toggle(Flag::PlanMode)));
             all = all.push(card(t, None, vec![plan]));
         }
         all.into()

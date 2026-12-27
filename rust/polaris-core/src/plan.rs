@@ -93,10 +93,10 @@ pub fn preview(markdown: &str, max_lines: usize) -> String {
     lines.join("\n")
 }
 
-/// The agents that can be told to plan first. Claude Code has a mode for it; the plan modes of
-/// the other agents are not driven from here yet.
+/// The agents that can be told to plan first. Claude Code has a mode for it, OpenCode an agent
+/// of its own; the plan modes of the others are not driven from here yet.
 pub fn offered(provider: ProviderKind) -> bool {
-    provider == ProviderKind::Claude
+    matches!(provider, ProviderKind::Claude | ProviderKind::OpenCode)
 }
 
 /// Plan mode is on for a thread (`resolveComposerInteractionMode`): the setting allows it, the
@@ -308,9 +308,9 @@ mod tests {
         t.carried_out("a");
         assert_eq!(t.plans[0].status, crate::model::PlanStatus::Completed);
         assert!(ready(true, &t).is_none());
-        // Only Claude Code is told to plan first so far.
+        // The others are not told to plan first so far.
         t.provider = ProviderKind::Codex;
-        assert!(!on(true, &t) && !offered(ProviderKind::Codex) && offered(ProviderKind::Claude));
+        assert!(!on(true, &t) && !offered(ProviderKind::Codex) && offered(ProviderKind::Claude) && offered(ProviderKind::OpenCode));
         // The switch is written only where it is on, and an older file reads as "build".
         let json = serde_json::to_string(&t).unwrap();
         assert!(json.contains("\"plan_mode\":true"));

@@ -32,6 +32,7 @@ pub fn spec() -> AcpSpec {
         stop: acp::Stop::Kill,
         forms: false,
         family: None,
+        plan: None,
     }
 }
 
