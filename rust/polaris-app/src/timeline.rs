@@ -17,6 +17,10 @@ pub const TURN_KEY: usize = 3_000_000;
 /// The key under which a row of subagents is opened: this plus the index of the first call.
 pub const SUB_KEY: usize = 6_000_000;
 
+/// The key under which a plan's card is unfolded: this plus the index of the call that
+/// proposed it.
+pub const PLAN_KEY: usize = 9_000_000;
+
 /// One row of the timeline. Indexes are into the thread's messages.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Row {
@@ -40,6 +44,8 @@ pub enum Row {
     Thinking { range: Option<Range<usize>>, open: bool },
     /// The subagents that the tool calls in `range` started, on one line that a click lists.
     Subagents { range: Range<usize>, open: bool },
+    /// The plan that the tool call at `at` proposed, on a card of its own.
+    Plan { at: usize },
 }
 
 impl Row {
@@ -51,7 +57,7 @@ impl Row {
     /// The first message the row stands for, if it stands for any.
     pub fn first(&self) -> Option<usize> {
         match self {
-            Row::Fold { at, .. } | Row::Message { at, .. } | Row::Thought { at } | Row::Step { at } => Some(*at),
+            Row::Fold { at, .. } | Row::Message { at, .. } | Row::Thought { at } | Row::Step { at } | Row::Plan { at } => Some(*at),
             Row::Group { range, .. } | Row::Live { range, .. } | Row::Subagents { range, .. } => Some(range.start),
             Row::Thinking { range, .. } => range.as_ref().map(|r| r.start),
             Row::Working => None,
@@ -130,15 +136,18 @@ pub fn folded_away(msgs: &[Message], lo: usize, hi: usize) -> Vec<Range<usize>> 
 /// fold, a group's first index for its steps.
 #[cfg(test)]
 pub fn rows(msgs: &[Message], start: usize, live: bool, open: &dyn Fn(usize) -> bool) -> Vec<Row> {
-    rows_with(msgs, start, live, open, &|_| None)
+    rows_with(msgs, start, live, open, &|_| None, &|_| false)
 }
 
 /// [`rows`] for a thread with subagents. `sub` says of a tool call's id whether the call
 /// started a subagent, and whether that one is still at work. Such calls are no steps of a
 /// group: those that follow one another get one row, opened under [`SUB_KEY`] plus the first
-/// call's index.
-pub fn rows_with(msgs: &[Message], start: usize, live: bool, open: &dyn Fn(usize) -> bool, sub: &dyn Fn(&str) -> Option<bool>) -> Vec<Row> {
+/// call's index. `plan` says of a tool call's id whether the call proposed a plan: its card
+/// follows the call's step, and stays in sight when the turn is folded (the Electron app folds
+/// work and answers, never a proposed plan).
+pub fn rows_with(msgs: &[Message], start: usize, live: bool, open: &dyn Fn(usize) -> bool, sub: &dyn Fn(&str) -> Option<bool>, plan: &dyn Fn(&str) -> bool) -> Vec<Row> {
     let n = msgs.len();
+    let planned = |k: usize| matches!(&msgs[k], Message::Tool { id, .. } if plan(id));
     let agent = |k: usize| match &msgs[k] {
         Message::Tool { id, .. } => sub(id),
         _ => None,
@@ -189,6 +198,9 @@ pub fn rows_with(msgs: &[Message], start: usize, live: bool, open: &dyn Fn(usize
             if latest == Some(i) {
                 out.push(Row::Thought { at: i });
             }
+            if planned(i) {
+                out.push(Row::Plan { at: i });
+            }
             i += 1;
             continue;
         }
@@ -205,7 +217,8 @@ pub fn rows_with(msgs: &[Message], start: usize, live: bool, open: &dyn Fn(usize
         }
         if is_work(m) {
             let mut j = i + 1;
-            while j < n && is_work(&msgs[j]) && agent(j).is_none() {
+            // A plan's card follows its step: the steps after it are a list of their own.
+            while j < n && is_work(&msgs[j]) && agent(j).is_none() && !planned(j - 1) {
                 j += 1;
             }
             let range = i..j;
@@ -236,6 +249,9 @@ pub fn rows_with(msgs: &[Message], start: usize, live: bool, open: &dyn Fn(usize
             } else if !seen.is_empty() {
                 out.extend(thought(None));
                 out.push(Row::Group { range, open: is_open });
+            }
+            if planned(j - 1) {
+                out.push(Row::Plan { at: j - 1 });
             }
             i = j;
             continue;
@@ -275,6 +291,8 @@ pub enum Action {
     Web,
     Agent,
     Plan,
+    /// The agent handed in a plan for the user to read before it builds.
+    Propose,
     /// The agent put questions to the user.
     Ask,
     Other,
@@ -290,6 +308,7 @@ impl Action {
             "webfetch" | "websearch" | "web_search" => Action::Web,
             "task" | "agent" => Action::Agent,
             "todowrite" => Action::Plan,
+            "exitplanmode" => Action::Propose,
             "askuserquestion" => Action::Ask,
             _ => Action::Other,
         }
@@ -304,6 +323,7 @@ impl Action {
             Action::Web => "globe",
             Action::Agent => "bot",
             Action::Plan => "list-checks",
+            Action::Propose => "pencil-ruler",
             Action::Ask => "message-circle",
             Action::Other => "wrench",
         }
@@ -330,6 +350,8 @@ impl Action {
             Action::Agent => format!("Ran {}", s("agent", "agents")),
             Action::Plan if n == 1 => "Updated the plan".to_owned(),
             Action::Plan => format!("Updated the plan {n} times"),
+            Action::Propose if n == 1 => "Proposed a plan".to_owned(),
+            Action::Propose => format!("Proposed {n} plans"),
             Action::Ask if n == 1 => "Asked a question".to_owned(),
             Action::Ask => format!("Asked {n} times"),
             Action::Other => format!("Used {}", s("tool", "tools")),
@@ -408,6 +430,7 @@ pub fn label(name: &str, summary: &str) -> String {
         (Action::Agent, false) => format!("Ran an agent: {s}"),
         (Action::Agent, true) => "Ran an agent".to_owned(),
         (Action::Plan, _) => "Updated the plan".to_owned(),
+        (Action::Propose, _) => "Proposed a plan".to_owned(),
         (Action::Ask, false) => format!("Asked: {s}"),
         (Action::Ask, true) => "Asked a question".to_owned(),
         (Action::Other, false) => format!("{name} {s}"),
@@ -509,7 +532,7 @@ mod tests {
         // The turn's fold is open: the steps around the agents keep to their own rows.
         let open = |key: usize| key == TURN_KEY + 1;
         assert_eq!(
-            rows_with(&msgs, 0, false, &open, &sub),
+            rows_with(&msgs, 0, false, &open, &sub, &|_| false),
             [
                 Row::Message { at: 0, settled: true },
                 Row::Fold { at: 1, secs: 9, open: true },
@@ -521,16 +544,42 @@ mod tests {
         );
         // Opened under its own key, and folded away with the rest of a finished turn's work.
         let both = |key: usize| key == TURN_KEY + 1 || key == SUB_KEY + 2;
-        assert!(rows_with(&msgs, 0, false, &both, &sub).contains(&Row::Subagents { range: 2..4, open: true }));
-        assert!(!rows_with(&msgs, 0, false, &|_| false, &sub).iter().any(|r| matches!(r, Row::Subagents { .. })));
+        assert!(rows_with(&msgs, 0, false, &both, &sub, &|_| false).contains(&Row::Subagents { range: 2..4, open: true }));
+        assert!(!rows_with(&msgs, 0, false, &|_| false, &sub, &|_| false).iter().any(|r| matches!(r, Row::Subagents { .. })));
         // Without subagents the same calls are plain steps of one group.
         assert!(rows(&msgs, 0, false, &open).contains(&Row::Group { range: 1..6, open: false }));
         // While the turn runs, agents at work are what it is doing: no "Thinking" under them.
         let running = [user(), call("agent1", false)];
         let at_work = |id: &str| id.starts_with("agent").then_some(true);
-        assert_eq!(rows_with(&running, 0, true, &|_| false, &at_work), [Row::Message { at: 0, settled: true }, Row::Working, Row::Subagents { range: 1..2, open: false }]);
+        assert_eq!(rows_with(&running, 0, true, &|_| false, &at_work, &|_| false), [Row::Message { at: 0, settled: true }, Row::Working, Row::Subagents { range: 1..2, open: false }]);
         // Once they are done and nothing else has come, the turn thinks again.
-        assert_eq!(rows_with(&running, 0, true, &|_| false, &sub).last(), Some(&Row::Thinking { range: None, open: false }));
+        assert_eq!(rows_with(&running, 0, true, &|_| false, &sub, &|_| false).last(), Some(&Row::Thinking { range: None, open: false }));
+    }
+
+    #[test]
+    fn a_plan_gets_a_card_that_no_fold_hides() {
+        let step = |name: &str, id: &str, done: bool| Message::Tool { id: id.into(), name: name.into(), summary: String::new(), output: done.then(String::new), is_error: false };
+        let planned = |id: &str| id == "p1";
+        let with = |msgs: &[Message], live: bool, open: &dyn Fn(usize) -> bool| rows_with(msgs, 0, live, open, &|_| None, &planned);
+        let msgs = [user(), step("Read", "r1", true), step("ExitPlanMode", "p1", true), say("The plan is with you."), Message::Worked { secs: 9 }];
+        // Folded, the turn's steps are out of sight and the card is not.
+        assert_eq!(with(&msgs, false, &|_| false), [msg(0), Row::Fold { at: 1, secs: 9, open: false }, Row::Plan { at: 2 }, msg(3)]);
+        // Unfolded, the card stands under the steps that led to it.
+        assert_eq!(with(&msgs, false, &|k| k == TURN_KEY + 1), [msg(0), Row::Fold { at: 1, secs: 9, open: true }, Row::Group { range: 1..3, open: false }, Row::Plan { at: 2 }, msg(3)]);
+        // What the agent did after the plan is a list of its own, under the card.
+        let msgs = [user(), step("ExitPlanMode", "p1", true), step("Read", "r1", true), say("done"), Message::Worked { secs: 5 }];
+        assert_eq!(with(&msgs, false, &|k| k == TURN_KEY + 1), [msg(0), Row::Fold { at: 1, secs: 5, open: true }, Row::Step { at: 1 }, Row::Plan { at: 1 }, Row::Step { at: 2 }, msg(3)]);
+        // While the turn runs, the card shows as soon as the plan is in.
+        let msgs = [user(), step("Read", "r1", true), step("ExitPlanMode", "p1", false)];
+        assert_eq!(with(&msgs, true, &|_| false), [msg(0), Row::Working, Row::Live { range: 1..3, show: 2, open: false }, Row::Plan { at: 2 }]);
+        // A turn that ends with its plan keeps the steps that led to it in sight, as its last.
+        let msgs = [user(), step("Read", "r1", true), step("ExitPlanMode", "p1", true), Message::Worked { secs: 3 }];
+        assert_eq!(with(&msgs, false, &|_| false), [msg(0), Row::Fold { at: 1, secs: 3, open: false }, Row::Group { range: 1..3, open: false }, Row::Plan { at: 2 }]);
+        // The call reads as what it did.
+        assert_eq!(label("ExitPlanMode", "anything"), "Proposed a plan");
+        assert_eq!(summary(&[step("Read", "r1", true), step("ExitPlanMode", "p1", true)]), ("hammer", "Read 1 file and proposed a plan".to_owned()));
+        assert_eq!(summary(&[step("ExitPlanMode", "p1", true)]), ("pencil-ruler", "Proposed a plan".to_owned()));
+        assert_eq!(slot(&[msg(0), Row::Plan { at: 2 }], 2), 1);
     }
 
     #[test]

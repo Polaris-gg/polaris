@@ -333,7 +333,13 @@ impl Store {
         let mut t = Thread::new(new_id("thread"), src.project_id.clone(), src.provider, format!("{} fork", src.title), now_secs());
         (t.model, t.effort, t.fast, t.access, t.worktree) = (src.model.clone(), src.effort.clone(), src.fast, src.access, src.worktree.clone());
         t.messages = src.messages[..end].to_vec();
-        t.seed = Some(crate::context::carry(&src.title, &t.messages));
+        // The plans proposed up to there come along, each at its step.
+        t.plans = src.plans.iter().filter(|p| t.messages.iter().any(|m| matches!(m, Message::Tool { id, .. } if *id == p.id))).cloned().collect();
+        // The plan that took the last one's place stayed behind: here it waits again.
+        if let Some(last) = t.plans.last_mut().filter(|p| p.status == PlanStatus::Superseded) {
+            last.status = PlanStatus::Active;
+        }
+        t.seed = Some(crate::context::carry(&src.title, &t.messages, &t.plans));
         t.fork = Some(Fork { from: src.id.clone(), at: end });
         let id = t.id.clone();
         self.state.threads.push(t);
@@ -434,6 +440,33 @@ mod tests {
         let raw = std::fs::read_to_string(dir.join("s.json")).unwrap();
         assert_eq!(raw.matches("\"fork\"").count(), 1, "only the fork has the field");
         assert!(s.fork_thread("thread-gone", 0).is_err());
+    }
+
+    #[test]
+    fn a_fork_takes_along_the_plans_proposed_up_to_there() {
+        let dir = tmp("fork-plans");
+        let proj = tmp("fork-plans-proj");
+        let mut s = Store::open(dir.join("s.json")).unwrap();
+        let p = s.add_project(&proj).unwrap();
+        let src = s.add_thread(&p, ProviderKind::Claude).unwrap();
+        let user = |text: &str| Message::User { text: text.into(), attachments: vec![], at: None, steer: false };
+        let step = |id: &str| Message::Tool { id: id.into(), name: "ExitPlanMode".into(), summary: String::new(), output: Some(String::new()), is_error: false };
+        {
+            let t = s.thread_mut(&src).unwrap();
+            t.messages = vec![user("plan it"), step("a"), Message::Worked { secs: 2 }, user("again"), step("b")];
+            t.propose("a", "# First".into());
+            t.propose("b", "# Second".into());
+        }
+        s.save().unwrap();
+        let fork = s.fork_thread(&src, 1).unwrap();
+        let t = s.state.threads.iter().find(|t| t.id == fork).unwrap();
+        // The second plan stayed behind, so the first one waits for an answer again.
+        assert_eq!(t.plans, [Plan { id: "a".into(), markdown: "# First".into(), status: PlanStatus::Active }]);
+        // Saved with the thread, and read back.
+        let again = Store::open(dir.join("s.json")).unwrap();
+        let source = again.state.threads.iter().find(|t| t.id == src).unwrap();
+        assert_eq!(source.plans.iter().map(|p| (p.id.as_str(), p.status)).collect::<Vec<_>>(), [("a", PlanStatus::Superseded), ("b", PlanStatus::Active)]);
+        assert_eq!(source.open_plan().map(|p| p.markdown.as_str()), Some("# Second"));
     }
 
     #[test]

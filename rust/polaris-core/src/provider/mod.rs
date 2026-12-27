@@ -39,6 +39,9 @@ pub enum AgentEvent {
     AskGone(String),
     /// The user allowed these for the rest of the session (rules as the provider writes them).
     Allowed(Vec<String>),
+    /// The agent proposed a plan and waits for the user's word on it. `id`: the tool call that
+    /// proposed it.
+    Plan { id: String, markdown: String },
     Done,
     Error(String),
 }

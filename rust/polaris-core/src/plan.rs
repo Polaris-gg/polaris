@@ -1,0 +1,239 @@
+//! A plan the agent proposes before it builds (the Electron app's `proposedPlan.ts`): its
+//! title, what its card shows, the file it is saved as, and the message that asks the agent to
+//! carry it out.
+
+use std::path::{Component, Path, PathBuf};
+
+/// What a message that asks for a plan to be carried out begins with.
+pub const IMPLEMENT_PREFIX: &str = "PLEASE IMPLEMENT THIS PLAN:\n";
+
+/// A card folds a plan longer than this many characters, or than [`LONG_LINES`] lines.
+const LONG_CHARS: usize = 900;
+const LONG_LINES: usize = 20;
+
+/// How many lines with words a folded card shows.
+pub const PREVIEW_LINES: usize = 10;
+
+/// The line opens a heading: up to three blanks, one to six `#`, a blank. What follows the
+/// blank comes back.
+fn heading_rest(line: &str) -> Option<&str> {
+    let body = line.trim_start();
+    if line.len() - body.len() > 3 {
+        return None;
+    }
+    let rest = body.trim_start_matches('#');
+    if !(1..=6).contains(&(body.len() - rest.len())) {
+        return None;
+    }
+    let mut after = rest.chars();
+    after.next().filter(|c| c.is_whitespace())?;
+    Some(after.as_str())
+}
+
+/// What a heading line says.
+fn heading(line: &str) -> Option<&str> {
+    heading_rest(line).filter(|said| !said.is_empty()).map(str::trim)
+}
+
+/// The plan's title: what its first heading says.
+pub fn title(markdown: &str) -> Option<String> {
+    markdown.lines().find_map(heading).filter(|said| !said.is_empty()).map(str::to_owned)
+}
+
+/// The plan as its card shows it: without the heading that is its title, and without a
+/// "Summary" heading over its first paragraph.
+pub fn displayed(markdown: &str) -> String {
+    let mut lines: Vec<&str> = markdown.trim_end().lines().collect();
+    if lines.first().is_some_and(|l| heading_rest(l).is_some()) {
+        lines.remove(0);
+    }
+    let drop_blank = |lines: &mut Vec<&str>| {
+        while lines.first().is_some_and(|l| l.trim().is_empty()) {
+            lines.remove(0);
+        }
+    };
+    drop_blank(&mut lines);
+    if lines.first().and_then(|l| heading(l)).is_some_and(|said| said.eq_ignore_ascii_case("summary")) {
+        lines.remove(0);
+        drop_blank(&mut lines);
+    }
+    lines.join("\n")
+}
+
+/// A long plan folds in its card.
+pub fn folds(markdown: &str) -> bool {
+    markdown.encode_utf16().count() > LONG_CHARS || markdown.split('\n').count() > LONG_LINES
+}
+
+/// What a folded card shows: the first `max_lines` lines that have words, then "..." when
+/// there is more.
+pub fn preview(markdown: &str, max_lines: usize) -> String {
+    let shown = displayed(markdown);
+    let mut lines: Vec<&str> = Vec::new();
+    let (mut seen, mut more) = (0, false);
+    for line in shown.trim_end().lines().map(str::trim_end) {
+        let words = !line.trim().is_empty();
+        if words && seen >= max_lines {
+            more = true;
+            break;
+        }
+        lines.push(line);
+        seen += usize::from(words);
+    }
+    while lines.last().is_some_and(|l| l.trim().is_empty()) {
+        lines.pop();
+    }
+    if lines.is_empty() {
+        return title(markdown).unwrap_or_else(|| "Plan preview unavailable.".to_owned());
+    }
+    if more {
+        lines.extend(["", "..."]);
+    }
+    lines.join("\n")
+}
+
+/// The message that asks the agent to carry the plan out.
+pub fn implementation_prompt(markdown: &str) -> String {
+    format!("{IMPLEMENT_PREFIX}{}", markdown.trim())
+}
+
+/// What sending does while a plan waits for an answer: words refine the plan, and the agent
+/// goes on planning; nothing typed asks for the plan to be carried out. The message, and
+/// whether the thread stays in plan mode.
+pub fn follow_up(draft: &str, markdown: &str) -> (String, bool) {
+    match draft.trim() {
+        "" => (implementation_prompt(markdown), false),
+        words => (words.to_owned(), true),
+    }
+}
+
+/// The title of a thread that carries the plan out.
+pub fn thread_title(markdown: &str) -> String {
+    title(markdown).map_or_else(|| "Implement plan".to_owned(), |t| format!("Implement {t}"))
+}
+
+/// The file a plan is saved as: its title in small letters and dashes.
+pub fn file_name(markdown: &str) -> String {
+    let said = title(markdown).unwrap_or_default().to_lowercase();
+    let kept: String = said.chars().filter(|c| !"`'\".,!?()[]{}".contains(*c)).collect();
+    let words: Vec<&str> = kept.split(|c: char| !c.is_ascii_lowercase() && !c.is_ascii_digit()).filter(|w| !w.is_empty()).collect();
+    format!("{}.md", if words.is_empty() { "plan".to_owned() } else { words.join("-") })
+}
+
+/// The plan as a file holds it: with one line break at its end.
+pub fn export(markdown: &str) -> String {
+    format!("{}\n", markdown.trim_end())
+}
+
+/// The file `relative` names inside `root`, for a plan saved to the workspace. Nothing for a
+/// path that is not relative, names no file, or leads out of the workspace.
+pub fn workspace_file(root: &Path, relative: &str) -> Option<PathBuf> {
+    let relative = Path::new(relative.trim());
+    let mut inside = PathBuf::new();
+    for part in relative.components() {
+        match part {
+            Component::Normal(name) => inside.push(name),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !inside.pop() {
+                    return None;
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    (!inside.as_os_str().is_empty()).then(|| root.join(inside))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PLAN: &str = "# Sync offline edits\n\n## Summary\n\nQueue edits while offline.\n\n## Steps\n\n1. Add a queue\n2. Drain it on reconnect\n";
+
+    #[test]
+    fn a_plans_title_is_its_first_heading() {
+        assert_eq!(title(PLAN).as_deref(), Some("Sync offline edits"));
+        assert_eq!(title("Some words first.\n\n   ### Later heading  \nmore").as_deref(), Some("Later heading"));
+        assert_eq!(title("No heading here.\n#hashtag\n####### seven"), None);
+        // Four blanks make it code, not a heading.
+        assert_eq!(title("    # indented"), None);
+    }
+
+    #[test]
+    fn the_card_leaves_out_the_title_and_a_summary_heading() {
+        assert_eq!(displayed(PLAN), "Queue edits while offline.\n\n## Steps\n\n1. Add a queue\n2. Drain it on reconnect");
+        assert_eq!(displayed("Just do it.\n\n# Later\ntext\n\n"), "Just do it.\n\n# Later\ntext");
+        assert_eq!(displayed("# Title\n\n## Steps\n- one"), "## Steps\n- one");
+    }
+
+    #[test]
+    fn a_long_plan_folds_to_its_first_lines() {
+        assert!(!folds(PLAN));
+        let long: String = std::iter::once("# Big plan\n".to_owned()).chain((1..=30).map(|n| format!("\n{n}. Step {n}\n"))).collect();
+        assert!(folds(&long));
+        assert!(folds(&"x".repeat(901)));
+        let shown = preview(&long, 3);
+        assert_eq!(shown, "1. Step 1\n\n2. Step 2\n\n3. Step 3\n\n...");
+        // Blank lines do not count, and nothing is added where nothing was left out.
+        assert_eq!(preview(PLAN, PREVIEW_LINES), displayed(PLAN));
+        assert_eq!(preview("# Only a title", PREVIEW_LINES), "Only a title");
+        assert_eq!(preview("", PREVIEW_LINES), "Plan preview unavailable.");
+    }
+
+    #[test]
+    fn nothing_typed_asks_for_the_plan_and_words_refine_it() {
+        assert_eq!(follow_up("  \n", "  # P\n\nDo it.\n\n"), ("PLEASE IMPLEMENT THIS PLAN:\n# P\n\nDo it.".to_owned(), false));
+        assert_eq!(follow_up(" Use dayjs instead. ", PLAN), ("Use dayjs instead.".to_owned(), true));
+    }
+
+    #[test]
+    fn a_plan_names_its_thread_and_its_file() {
+        assert_eq!(thread_title(PLAN), "Implement Sync offline edits");
+        assert_eq!(thread_title("no heading"), "Implement plan");
+        assert_eq!(file_name(PLAN), "sync-offline-edits.md");
+        assert_eq!(file_name("# Fix `drain()` (v2.1): what's left?"), "fix-drain-v21-whats-left.md");
+        assert_eq!(file_name("# ¿¡!?"), "plan.md");
+        assert_eq!(file_name("words only"), "plan.md");
+        assert_eq!(export("# P\n\nbody\n\n\n"), "# P\n\nbody\n");
+    }
+
+    #[test]
+    fn a_later_plan_takes_the_place_of_one_that_waited() {
+        use crate::model::{PlanStatus, ProviderKind, Thread};
+        let mut t = Thread::new("t".into(), "p".into(), ProviderKind::Claude, "T".into(), 0);
+        assert!(t.open_plan().is_none());
+        t.propose("a", "# First".into());
+        assert_eq!(t.open_plan().map(|p| p.id.as_str()), Some("a"));
+        t.propose("b", "# Second".into());
+        assert_eq!(t.plans.iter().map(|p| p.status).collect::<Vec<_>>(), [PlanStatus::Superseded, PlanStatus::Active]);
+        // The same call again only brings the plan's words up to date.
+        t.propose("b", "# Second, better".into());
+        assert_eq!(t.plans.len(), 2);
+        assert_eq!(t.plan("b").map(|p| p.markdown.as_str()), Some("# Second, better"));
+        // A plan that was carried out stays as it is, and nothing waits any more.
+        t.plans[1].status = PlanStatus::Completed;
+        assert!(t.open_plan().is_none());
+        t.propose("c", "# Third".into());
+        assert_eq!(t.plans.iter().map(|p| p.status).collect::<Vec<_>>(), [PlanStatus::Superseded, PlanStatus::Completed, PlanStatus::Active]);
+        // A thread without plans writes nothing about them, and reads without the field.
+        let bare = Thread::new("t".into(), "p".into(), ProviderKind::Claude, "T".into(), 0);
+        let json = serde_json::to_string(&bare).unwrap();
+        assert!(!json.contains("plans"));
+        assert!(serde_json::from_str::<Thread>(&json).unwrap().plans.is_empty());
+    }
+
+    #[test]
+    fn a_plan_is_saved_inside_the_workspace_only() {
+        let root = Path::new("/work/app");
+        assert_eq!(workspace_file(root, " docs/plan.md "), Some(root.join("docs").join("plan.md")));
+        assert_eq!(workspace_file(root, "./a/../plan.md"), Some(root.join("plan.md")));
+        assert_eq!(workspace_file(root, "../plan.md"), None);
+        assert_eq!(workspace_file(root, "a/../../plan.md"), None);
+        assert_eq!(workspace_file(root, "/etc/plan.md"), None);
+        assert_eq!(workspace_file(root, ""), None);
+        assert_eq!(workspace_file(root, "."), None);
+        #[cfg(windows)]
+        assert_eq!(workspace_file(root, "C:\\plan.md"), None);
+    }
+}

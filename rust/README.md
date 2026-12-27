@@ -293,7 +293,7 @@ Under **Supervised** and **Auto-accept edits** access a Claude turn asks before 
 
 A Claude turn of a chat is started with `--permission-prompt-tool stdio`, the way the Claude Agent SDK starts it, and its input stays open: each request is a `control_request` line on its output, each answer a `control_response` line on its input (`provider/claude.rs`). That holds in every access mode, because the agent's own questions come the same way (see _Questions_); under **Full access** what Claude Code still asks leave for is allowed at once, as the Electron app does it. What was allowed for the session goes to the thread's later turns as `--allowedTools` and is forgotten when the app closes. A turn nobody can answer (the description of a pull request) is started as before, and what would need leave is refused. A Claude Code too old for these flags ends before it writes a line: its turn is then started again the plain way, without questions and approvals.
 
-Only Claude Code asks so far. With the other providers Supervised still means that what needs leave is refused, and in an isolated project the folder is read-only; a Claude turn that asks first may change what it was allowed to. Not ported: plan mode.
+Only Claude Code asks so far. With the other providers Supervised still means that what needs leave is refused, and in an isolated project the folder is read-only; a Claude turn that asks first may change what it was allowed to. A plan Claude proposes is not asked about: it shows as a card (see _Plans_).
 
 ## Questions
 
@@ -302,6 +302,14 @@ When Claude has a question of its own (its `AskUserQuestion` tool), it stands on
 The composer takes an answer in your own words ("Type your own answer, or leave this blank to use the selected option"): what is typed counts in place of the options, and Enter or the button goes on (**Next question**, then **Submit answer** or **Submit answers**; in a narrow window **Next** and **Submit**). What stood in the composer when the question came is put by and comes back when the questions are over, and so do words that gave way to a clicked option. The turn can still be stopped. Meanwhile the thread's row in the sidebar says "Awaiting Input", and afterwards the turn's steps show what was asked.
 
 The questions come as a permission request for the tool, and the answers go back as the tool's input with an answer under each question's text, several picked options joined by a comma (`claude::answers_response`, after the Electron app's `claudeSdkUserInputAnswers`). `polaris_core::questions` holds the answers while they are given. Only Claude Code asks this way so far.
+
+## Plans
+
+When Claude hands in a plan before it builds (its `ExitPlanMode` tool), the plan shows as a card in the thread, at the step that proposed it, as in the Electron app (`ProposedPlanCard`): the word **Plan**, the plan's title (its first heading, else "Proposed plan"), and its words without that title and a "Summary" heading. A plan of more than 20 lines or 900 characters shows its first ten lines until **Expand plan** is clicked. The card stays in sight when the turn's steps fold away.
+
+The card's **…** button has **Copy to clipboard**, **Download as markdown** and **Save to workspace**. Downloading asks where to with the system's "Save as" dialog, starting at a file name made of the title (`sync-offline-edits.md`); where the system has no dialog the file goes to the Downloads folder, under a name no other file has. Saving to the workspace asks for a path relative to the thread's folder and writes the plan there, making folders on the way. A path that leaves the folder is refused, and for a project on another machine the row is off.
+
+The driver takes a plan in whatever the access mode, and answers the call with the Electron app's words ("The client captured your proposed plan. Stop here and wait for the user's feedback or implementation request in a later turn."), so the turn ends there and your next message says what to change or to go ahead. A plan is kept with its thread in the state file (`plans`, which older builds leave out). A later plan takes the place of one that waited, and a fork takes along the plans proposed up to its point. `polaris_core::plan` holds the rules. Only Claude Code hands in plans so far. Not ported yet: plan mode itself, that is the composer's Build/Plan switch, `/plan` and `/default`, and the "Plan ready" bar with **Implement** and **Refine**.
 
 ## Selecting text
 

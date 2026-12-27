@@ -1,6 +1,6 @@
 //! Starting a fresh chat: a compact summary of an old thread, and the /init prompt.
 
-use crate::model::{Message, Thread};
+use crate::model::{Message, Plan, Thread};
 
 /// What `/init` does in Claude Code: have the agent learn the project and write it down.
 pub const INIT_PROMPT: &str = "Look through this project and write down what a future session needs to know: what it is, how it is laid out, how to build, run and test it, and the conventions to follow. Save it as CLAUDE.md (or AGENTS.md if the project already uses that name), updating the file if it exists. Keep it short and concrete.";
@@ -77,8 +77,9 @@ pub fn turn_end(messages: &[Message], at: usize) -> usize {
 
 /// What a forked chat tells its agent about the conversation it came from: the messages that
 /// came along, word for word and oldest first, as far back as `CARRY` characters reach. Steps are
-/// a line together, thoughts are left out. No model call.
-pub fn carry(title: &str, messages: &[Message]) -> String {
+/// a line together, thoughts are left out, and a plan that was proposed (one of `plans`) is told
+/// in place of the step that handed it in. No model call.
+pub fn carry(title: &str, messages: &[Message], plans: &[Plan]) -> String {
     let mut parts: Vec<String> = vec![];
     let mut steps: Vec<String> = vec![];
     let flush = |steps: &mut Vec<String>, parts: &mut Vec<String>| {
@@ -88,8 +89,14 @@ pub fn carry(title: &str, messages: &[Message]) -> String {
         }
     };
     for m in messages {
-        if let Message::Tool { name, summary, .. } = m {
-            steps.push(clip(&format!("{name} {summary}"), 120));
+        if let Message::Tool { id, name, summary, .. } = m {
+            match plans.iter().find(|p| p.id == *id) {
+                Some(plan) => {
+                    flush(&mut steps, &mut parts);
+                    parts.push(format!("Assistant proposed this plan:\n{}", cut(&plan.markdown, CARRY_ONE)));
+                }
+                None => steps.push(clip(&format!("{name} {summary}"), 120)),
+            }
             continue;
         }
         flush(&mut steps, &mut parts);
@@ -210,7 +217,7 @@ mod tests {
             Message::Changes { files: vec![FileChange { path: "src/login.ts".into(), added: 3, removed: 1 }] },
             Message::Worked { secs: 9 },
         ];
-        let s = carry("Login", &msgs);
+        let s = carry("Login", &msgs, &[]);
         assert!(s.starts_with("This chat was forked from an earlier one (\"Login\")."), "{s}");
         // Word for word, lines kept; steps together on a line; thoughts and the clock left out.
         assert!(s.contains("\nUser: Fix the login form\nand the test\n"), "{s}");
@@ -222,15 +229,26 @@ mod tests {
     }
 
     #[test]
+    fn a_fork_is_told_the_plan_that_was_proposed() {
+        let step = |id: &str, name: &str| Message::Tool { id: id.into(), name: name.into(), summary: String::new(), output: None, is_error: false };
+        let msgs = [user("Plan the sync", false), step("r1", "Read"), step("p1", "ExitPlanMode"), reply("The plan is with you.")];
+        let plans = [Plan { id: "p1".into(), markdown: "# Sync\n\n1. Queue the edits.".into(), status: Default::default() }];
+        let s = carry("Sync", &msgs, &plans);
+        assert!(s.contains("\nSteps: Read\n\nAssistant proposed this plan:\n# Sync\n\n1. Queue the edits.\n\nAssistant: The plan is with you.\n"), "{s}");
+        // A plan step without its plan (an older build's state) is a step like any other.
+        assert!(carry("Sync", &msgs, &[]).contains("\nSteps: Read; ExitPlanMode\n"));
+    }
+
+    #[test]
     fn a_long_chat_is_carried_from_its_end() {
         let long = "word ".repeat(1500); // 7500 characters: cut to 4000 a message
         let msgs: Vec<Message> = (0..12).flat_map(|i| [user(&format!("ask {i}"), false), reply(&format!("answer {i} {long}"))]).collect();
-        let s = carry("Long", &msgs);
+        let s = carry("Long", &msgs, &[]);
         assert!(s.len() < CARRY + 6_000, "{}", s.len());
         assert!(s.contains("answer 11 word") && s.contains("ask 11") && !s.contains("ask 0\n"), "the end is kept, the start goes");
         assert!(s.contains("earlier parts left out)") && s.contains("[…]"), "and it says what is missing");
         // One message alone over the budget still goes along, cut.
-        let one = carry("One", &[reply(&"x".repeat(30_000))]);
+        let one = carry("One", &[reply(&"x".repeat(30_000))], &[]);
         assert!(one.contains("Assistant: xxx") && one.len() < 5_000);
     }
 

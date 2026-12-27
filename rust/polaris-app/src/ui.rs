@@ -176,6 +176,8 @@ impl<'a> Btn<'a> {
             Look::Ghost => (Color::TRANSPARENT, None, fade(t.foreground, 0.82), t.accent),
             Look::Danger => (red, Some(mix_pub(red, Color::WHITE, 0.16)), Color::WHITE, Color { a: 0.12, ..Color::WHITE }),
         };
+        // A button that is only an icon is a square (`icon-xs`, `icon-sm`).
+        let pad = if self.label.is_empty() && self.lead.is_some() && self.mark.is_none() && self.trail.is_none() { (t.s(self.height) - t.s(glyph)) / 2.0 } else { pad };
         let on = self.on.is_some();
         let k = if on { 1.0 } else { 0.5 };
         let ink = fade(self.ink.unwrap_or(ink), k);
