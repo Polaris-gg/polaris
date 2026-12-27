@@ -339,7 +339,7 @@ impl Store {
         if let Some(last) = t.plans.last_mut().filter(|p| p.status == PlanStatus::Superseded) {
             last.status = PlanStatus::Active;
         }
-        t.seed = Some(crate::context::carry(&src.title, &t.messages));
+        t.seed = Some(crate::context::carry(&src.title, &t.messages, &t.plans));
         t.fork = Some(Fork { from: src.id.clone(), at: end });
         let id = t.id.clone();
         self.state.threads.push(t);
