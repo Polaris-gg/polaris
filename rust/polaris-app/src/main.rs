@@ -26,6 +26,7 @@ mod panel;
 mod palette;
 mod palettes;
 mod bot;
+mod stacked;
 mod star;
 mod companion;
 mod cover;

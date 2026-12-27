@@ -767,6 +767,9 @@ pub struct Layout {
     pub panel_tabs: Vec<String>,
     #[serde(default)]
     pub panel_tab: String,
+    /// The surfaces shown under each other, from the top; empty while one tab is in view.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub panel_stack: Vec<String>,
     #[serde(default)]
     pub panel_width: f32,
     /// Folders open in the panel's file tree.
