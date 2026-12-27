@@ -653,6 +653,8 @@ pub enum Msg {
     WindowFocus(bool),
     /// The notes in the window's corner (`notes.rs`).
     Note(crate::notes::NoteMsg),
+    /// "Edit from here": a thread goes back to before one of its prompts (`rewind.rs`).
+    Rewind(crate::rewind::RewindMsg),
     /// Shows what a subagent did in the panel at the right: the thread it is of, and its id.
     OpenSubagent(String, String),
     /// Answers what a running agent asked: the thread, the request's id, the answer.
@@ -788,7 +790,7 @@ pub struct App {
     /// Files waiting to go with the next prompt.
     pub attachments: Vec<polaris_core::attachment::Attachment>,
     /// Attachments picked in other threads and not sent yet (kept until the app closes).
-    attachments_of: HashMap<String, Vec<polaris_core::attachment::Attachment>>,
+    pub(crate) attachments_of: HashMap<String, Vec<polaris_core::attachment::Attachment>>,
     /// Replies quoted in the composer: they go ahead of the next prompt (`context::with_quotes`).
     pub quotes: Vec<String>,
     /// Selected text of a reply that can be cited, and the button for it.
@@ -824,7 +826,7 @@ pub struct App {
     /// What that subagent said, as Markdown: one entry a step, parsed when the steps change.
     pub sub_md: Vec<Option<iced::widget::markdown::Content>>,
     /// Quotes waiting in other threads (kept until the app closes).
-    quotes_of: HashMap<String, Vec<String>>,
+    pub(crate) quotes_of: HashMap<String, Vec<String>>,
     /// A draft or the layout changed since the state was last saved (saved on the next tick).
     save_soon: bool,
     /// Empty threads turned into computer threads, and the project each came from.
@@ -864,6 +866,8 @@ pub struct App {
     /// The notes in the window's corner, and what the threads were last told to wait for
     /// (`notes.rs`).
     pub notes: crate::notes::Notes,
+    /// The dialog of "Edit from here", while it is open.
+    pub rewind: Option<crate::rewind::Rewind>,
     /// The window has the keyboard: what happens is told inside it, not by the system.
     pub focused: bool,
     pub rail: Rail,
@@ -1085,6 +1089,7 @@ impl App {
             recall: None,
             keywords: Default::default(),
             notes: Default::default(),
+            rewind: None,
             focused: true,
             rail: Rail::Of(ProviderKind::Claude),
             copied: None,
@@ -1410,7 +1415,7 @@ impl App {
         )
     }
 
-    fn refresh_git(&self) -> Task<Msg> {
+    pub(crate) fn refresh_git(&self) -> Task<Msg> {
         let Some(t) = self.active_thread.as_deref().and_then(|id| self.thread(id)) else { return Task::none() };
         let Some(p) = self.project(&t.project_id) else { return Task::none() };
         let (id, dir) = (p.id.clone(), self.checkout_path(p).clone());
@@ -1540,9 +1545,10 @@ impl App {
         self.md.insert(thread_id.to_owned(), cache);
     }
 
-    /// A dialog (new chat, add project, new pull request, diff, palette, saving a plan) is open.
+    /// A dialog (new chat, add project, new pull request, diff, palette, saving a plan, going
+    /// back to before a prompt) is open.
     pub fn modal_open(&self) -> bool {
-        self.fresh_open || self.add.is_some() || self.new_pull.is_some() || self.diff.is_some() || self.palette.is_some() || self.plan_save.is_some()
+        self.fresh_open || self.add.is_some() || self.new_pull.is_some() || self.diff.is_some() || self.palette.is_some() || self.plan_save.is_some() || self.rewind.is_some()
     }
 
     /// Every message goes through here: when a dialog opens, the window is
@@ -1555,6 +1561,10 @@ impl App {
         let task = self.update_inner(msg);
         if self.page == Page::Chat && (page_before != Page::Chat || self.active_thread != thread_before) {
             self.mark_read();
+        }
+        // "Edit from here?" asks about a prompt of the thread on screen: it goes when that does.
+        if self.rewind.as_ref().is_some_and(|r| !r.busy && (self.page != Page::Chat || self.active_thread.as_deref() != Some(r.thread_id.as_str()))) {
+            self.rewind = None;
         }
         // What a thread's agent no longer waits for is forgotten: its next wait is news again.
         let asks = &self.asks;
@@ -1627,6 +1637,7 @@ impl App {
             Layer::ModelMenu => self.open_model_menu().is_some(),
             Layer::Popup => self.popup.is_some(),
             Layer::PlanSave => self.plan_save.is_some(),
+            Layer::Rewind => self.rewind.is_some(),
             Layer::NewPull => self.new_pull.is_some(),
             Layer::Add => self.add.is_some(),
             Layer::PlanMenu => self.plan_menu.is_some(),
@@ -1657,6 +1668,8 @@ impl App {
             Layer::Popup => Msg::ClosePopup,
             Layer::PlanSave if self.plan_save.as_ref().is_some_and(|s| s.busy) => return None,
             Layer::PlanSave => Msg::Plan(PlanMsg::SaveClose),
+            Layer::Rewind if self.rewind.as_ref().is_some_and(|r| r.busy) => return None,
+            Layer::Rewind => Msg::Rewind(crate::rewind::RewindMsg::Close),
             Layer::PlanMenu => Msg::Plan(PlanMsg::CloseMenu),
             Layer::NewPull if self.new_pull.as_ref().is_some_and(|np| np.busy) => return None,
             Layer::NewPull => Msg::NewPull(crate::new_pull::NewPullMsg::Close),
@@ -2539,6 +2552,7 @@ impl App {
                     .filter(|t| t.project_id == id)
                     .map(|t| t.id.clone())
                     .collect();
+                self.forget_checkpoints(&doomed);
                 for t in &doomed {
                     if let Some(h) = self.running.remove(t) {
                         h.abort();
@@ -2873,6 +2887,7 @@ impl App {
             }
             Msg::WindowFocus(focused) => self.focused = focused,
             Msg::Note(msg) => return self.note_update(msg),
+            Msg::Rewind(msg) => return self.rewind_update(msg),
             Msg::SetFollowUp(how) => {
                 self.store.state.settings.follow_up = how;
                 let r = self.store.save();
@@ -2946,6 +2961,7 @@ impl App {
                     self.store.state.crew(&id).iter().map(|t| t.id.clone()).collect()
                 };
                 let lead = self.store.state.lead_of(&id).to_owned();
+                self.forget_checkpoints(&gone);
                 for g in &gone {
                     if let Some(h) = self.running.remove(g) {
                         h.abort();
@@ -3329,6 +3345,10 @@ impl App {
     /// The composer's button, or Enter. `mode`: what that does while a turn runs.
     fn send(&mut self, mode: polaris_core::queue::Mode) -> Task<Msg> {
         let Some(thread_id) = self.active_thread.clone() else { return Task::none() };
+        // "Edit from here?" is waiting for its answer: nothing goes out from under it.
+        if self.rewind.is_some() {
+            return Task::none();
+        }
         let typed = self.editor.text().trim().to_owned();
         let nothing = typed.is_empty() && self.quotes.is_empty() && self.attachments.is_empty();
         // A queued message is being rewritten in the composer: sending saves it.
@@ -3805,7 +3825,7 @@ impl App {
 
     /// `steer`: the prompt goes on with the turn that was just stopped for it and starts none.
     fn start_turn_with(&mut self, thread_id: String, prompt: String, attachments: Vec<polaris_core::attachment::Attachment>, steer: bool) -> Task<Msg> {
-        if self.running.contains_key(&thread_id) {
+        if self.running.contains_key(&thread_id) || self.rewinding(&thread_id) {
             return Task::none();
         }
         let Some(thread) = self.thread(&thread_id).cloned() else { return Task::none() };
@@ -3845,20 +3865,25 @@ impl App {
         } else {
             said
         };
-        let mut sent = match &seed {
+        let mut told = match &seed {
             Some(s) => format!("{s}\n---\n{asked}"),
             None => asked,
         };
         if let Some(b) = briefing {
-            sent = format!("{b}---\n{sent}");
+            told = format!("{b}---\n{told}");
         }
+        let sent = now_secs();
+        // The folder as it is before the agent touches it, for "Edit from here" (`rewind.rs`):
+        // taken ahead of the agent, off this thread. A prompt that steers a turn is part of that
+        // turn, and a folder on another machine is not here to be recorded.
+        let checkpoint = (!steer && remote.is_none()).then(|| (project.path.clone(), polaris_core::rewind::checkpoint_of(&thread_id, sent)));
         if let Some(t) = self.store.thread_mut(&thread_id) {
             if t.messages.is_empty() {
                 t.title = if prompt.is_empty() { attachments.first().map(|a| a.name.clone()).unwrap_or_default() } else { provider_title(&prompt) };
             }
             t.revive();
-            t.messages.push(Message::User { text: prompt.clone(), attachments, at: Some(now_secs()), steer });
-            t.updated_at = now_secs();
+            t.messages.push(Message::User { text: prompt.clone(), attachments, at: Some(sent), steer });
+            t.updated_at = sent;
         }
         self.touch_lead(&thread_id, true);
         self.md.entry(thread_id.clone()).or_default().push(None);
@@ -3880,7 +3905,7 @@ impl App {
         let req = TurnRequest {
             provider: thread.provider,
             project_dir: remote.as_ref().map_or_else(|| project.path.clone(), |(_, dir)| dir.into()),
-            prompt: sent,
+            prompt: told,
             attachments: files,
             session_id: thread.session_id.clone(),
             model: thread.model.clone().filter(|id| thread.provider != ProviderKind::Codex || id != catalog::CODEX_FALLBACK.id),
@@ -3913,6 +3938,9 @@ impl App {
                     let _ = out.send(Msg::Agent(id.clone(), turn, ev)).await;
                 }
             };
+            if let Some((dir, name)) = checkpoint {
+                polaris_core::rewind::capture_before(dir, name, polaris_core::rewind::CAPTURE_LIMIT).await;
+            }
             future::join(provider::run_turn(req, tx), forward).await;
         });
         let (task, handle) = Task::run(stream, |m| m).abortable();
@@ -3982,6 +4010,7 @@ impl App {
             t.access = old.access;
             if mode == Fresh::Summary {
                 t.seed = Some(polaris_core::context::compact(&old));
+                t.base = t.seed.clone();
             }
         }
         self.persist();
@@ -4510,6 +4539,8 @@ enum Layer {
     Diff,
     ModelMenu,
     Popup,
+    /// "Edit from here?"
+    Rewind,
     PlanSave,
     NewPull,
     Add,
@@ -4526,7 +4557,7 @@ enum Layer {
 /// closes.
 fn topmost(open: impl Fn(Layer) -> bool) -> Option<Layer> {
     use Layer::*;
-    [KeywordListen, Palette, Fresh, Diff, ModelMenu, Popup, PlanSave, NewPull, Add, PlanMenu, Filter, ThreadMenu, ProjectMenu, KeywordMenu, KeywordField].into_iter().find(|layer| open(*layer))
+    [KeywordListen, Palette, Fresh, Diff, ModelMenu, Popup, Rewind, PlanSave, NewPull, Add, PlanMenu, Filter, ThreadMenu, ProjectMenu, KeywordMenu, KeywordField].into_iter().find(|layer| open(*layer))
 }
 
 #[cfg(test)]

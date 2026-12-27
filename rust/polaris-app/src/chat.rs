@@ -154,6 +154,15 @@ fn mini<'a>(t: Tokens, name: &str, hint: &'a str, ink: Color, msg: Msg) -> El<'a
     ui::tip(t, face, hint, None, Position::Top)
 }
 
+/// "Edit from here" under a prompt: the thread goes back to before it (`rewind.rs`). While a
+/// turn runs it is there and does nothing, as the Electron app's disabled button.
+fn edit_mini<'a>(t: Tokens, thread_id: &str, idx: usize, free: bool) -> El<'a> {
+    if free {
+        return mini(t, "undo-2", "Edit from here", t.muted_foreground, Msg::Rewind(crate::rewind::RewindMsg::Ask(thread_id.to_owned(), idx)));
+    }
+    ui::tip(t, container(icon("undo-2", t.s(12.0), fade(t.muted_foreground, 0.64))).center(t.s(24.0)), "Edit from here", None, Position::Top)
+}
+
 /// Copies `words`; a check while they are the last thing copied.
 fn copy_mini<'a>(t: Tokens, words: &str, copied: Option<&str>, hint: &'a str) -> El<'a> {
     if copied == Some(words) {
@@ -1043,7 +1052,14 @@ impl App {
                 if let Some(at) = at {
                     actions = actions.push(time_of(t, *at, self.utc_offset));
                 }
-                actions = actions.push(copy_mini(t, s, self.copied.as_deref(), "Copy message"));
+                // "Edit from here" stands next to Copy (`RevertUserMessageButton`) under a prompt
+                // that began a turn, in the thread on screen.
+                let copy = copy_mini(t, s, self.copied.as_deref(), "Copy message");
+                if !*steer && self.active_thread.as_deref() == Some(thread_id) {
+                    actions = actions.push(row![edit_mini(t, thread_id, idx, !self.running.contains_key(thread_id)), copy].spacing(2));
+                } else {
+                    actions = actions.push(copy);
+                }
                 if failed {
                     // Kept in sight: there is nothing else to say what went wrong.
                     return column![bubble, container(actions).width(Length::Fill).align_x(Alignment::End)].spacing(4).into();

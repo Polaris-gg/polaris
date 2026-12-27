@@ -253,8 +253,8 @@ impl App {
 
         let mut bottom = Column::new();
         if let Some(n) = &self.notice {
-            // Import progress and results are news, not failures.
-            let news = n.starts_with("Found") || n.starts_with("Importing");
+            // Import progress and results are news, not failures. So are files that went back.
+            let news = ["Found", "Importing", "Files restored.", "Restored.", "Checkpoint saved."].iter().any(|start| n.starts_with(start));
             bottom = bottom.push(container(text(n.clone()).size(t.s(12.0)).color(if news { t.sidebar_muted } else { t.error_text })).padding(Padding { top: 6.0, right: 18.0, bottom: 0.0, left: 18.0 }));
         }
         let foot = |name: &'static str, hint: &'static str, msg: Msg, on: bool| {

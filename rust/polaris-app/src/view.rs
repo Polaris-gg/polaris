@@ -389,6 +389,9 @@ impl App {
         if let Some(save) = self.plan_save.as_ref().filter(|_| !capturing) {
             layers = layers.push(self.plan_save_overlay(t, save));
         }
+        if let Some(r) = self.rewind.as_ref().filter(|_| !capturing) {
+            layers = layers.push(self.rewind_overlay(t, r));
+        }
         if let Some(pop) = &self.popup {
             layers = layers.push(self.popup_overlay(t, pop));
         }
