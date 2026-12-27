@@ -409,7 +409,7 @@ pub enum MentionMsg {
 
 impl App {
     /// The word at the composer's caret that asks for a list, and the line it is on.
-    fn mention_word(&self) -> Option<(usize, Trigger)> {
+    pub fn mention_word(&self) -> Option<(usize, Trigger)> {
         if self.page != Page::Chat || self.modal_open() || self.popup.is_some() {
             return None;
         }

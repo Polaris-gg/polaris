@@ -31,6 +31,7 @@ pub mod plan;
 pub mod questions;
 pub mod queue;
 pub mod quota;
+pub mod recall;
 pub mod remote;
 pub mod sandbox;
 pub mod setup;

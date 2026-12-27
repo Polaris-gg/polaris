@@ -530,6 +530,8 @@ pub enum Msg {
     NicknameInput(String),
     NicknameSave,
     NicknameReset,
+    /// An arrow key at the edge of the composer: a step through the thread's sent prompts.
+    Recall(polaris_core::recall::Direction),
     QuickModel(usize),
     /// A key nobody else took while a chat is open: focus the composer and type it there.
     TypeAhead(String),
@@ -843,6 +845,8 @@ pub struct App {
     pub popup: Option<Popup>,
     pub model_query: String,
     pub model_menu: Option<ModelMenu>,
+    /// Where a walk through the open thread's sent prompts stands (`polaris_core::recall`).
+    pub recall: Option<polaris_core::recall::Position>,
     pub rail: Rail,
     pub expanded: HashSet<(String, usize)>,
     pub panel: crate::panel::Panel,
@@ -1059,6 +1063,7 @@ impl App {
             popup: None,
             model_query: String::new(),
             model_menu: None,
+            recall: None,
             rail: Rail::Of(ProviderKind::Claude),
             copied: None,
             toast: None,
@@ -1564,6 +1569,11 @@ impl App {
         let task = self.update_inner(msg);
         if self.page == Page::Chat && (page_before != Page::Chat || self.active_thread != thread_before) {
             self.mark_read();
+        }
+        // A walk through the sent prompts is over once its thread is left or the recalled
+        // prompt was edited, even when the edit is undone by hand afterwards.
+        if self.recall.as_ref().is_some_and(|p| self.active_thread != thread_before || self.editor.text() != p.recalled) {
+            self.recall = None;
         }
         // A selection is of the thread it was made in: its button does not follow elsewhere.
         if self.page != page_before || self.active_thread != thread_before {
@@ -2441,6 +2451,28 @@ impl App {
             }
             Msg::ToggleHiddenSection => self.show_hidden = !self.show_hidden,
             Msg::Editor(action) => self.editor.perform(action),
+            Msg::Recall(direction) => {
+                use polaris_core::recall::{self, Direction};
+                use text_editor::{Action, Motion};
+                // The key moves the caret wherever it can: only from the first line going back,
+                // and from the last going forward, is it the history's (`isCaretOnVisualEdge`).
+                let before = self.editor.cursor();
+                self.editor.perform(Action::Move(if direction == Direction::Back { Motion::Up } else { Motion::Down }));
+                if self.editor.cursor() != before {
+                    return Task::none();
+                }
+                let Some(thread) = self.active_thread.as_deref().and_then(|id| self.thread(id)) else { return Task::none() };
+                let entries = recall::entries(&thread.messages);
+                if let Some((position, prompt)) = recall::step(direction, &entries, self.recall.as_ref(), &self.editor.text()) {
+                    self.editor = text_editor::Content::with_text(&prompt);
+                    self.editor.perform(Action::Move(Motion::DocumentEnd));
+                    self.recall = position;
+                    // A recalled prompt opens no list (`setComposerTrigger(null)`): a word at its
+                    // end that would open one stays shut, as if Escape had put the list away.
+                    self.mention_shut = self.mention_word().map(|(line, word)| (word.kind, line, word.start));
+                    self.mention = None;
+                }
+            }
             Msg::CursorMoved(p) => {
                 self.cursor = p;
                 if self.panel.dragging {

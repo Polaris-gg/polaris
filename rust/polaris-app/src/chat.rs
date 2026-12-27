@@ -1104,6 +1104,16 @@ impl App {
         let (listing, rows) = (self.mention.is_some(), self.mention.as_ref().is_some_and(|m| !m.items.is_empty()));
         // Build or Plan (`ComposerFooterModeControls`), where plan mode is offered.
         let plans = self.plan_offered(thread);
+        // The up arrow in an empty composer brings back the thread's prompts, and the down arrow
+        // walks forward again (`polaris_core::recall`). Not while the agent waits for an answer,
+        // and not into a composer that holds a file, an image or a quote: the old prompt would
+        // go out with the new context.
+        let walking = self.recall.is_some();
+        let recalls = (walking || self.editor.is_empty())
+            && self.attachments.is_empty()
+            && self.quotes.is_empty()
+            && self.queue_edit.is_none()
+            && self.asks.get(&thread.id).is_none_or(|asks| asks.is_empty());
         let editor = text_editor(&self.editor)
             .id(crate::app::COMPOSER_ID)
             .font(uifont::current())
@@ -1132,6 +1142,14 @@ impl App {
                 if let Key::Character(c) = &kp.key {
                     if c.as_str().eq_ignore_ascii_case("v") && kp.modifiers.command() && !kp.modifiers.shift() && matches!(kp.status, text_editor::Status::Focused { .. }) {
                         return Some(text_editor::Binding::Custom(Msg::Paste));
+                    }
+                }
+                if recalls && kp.modifiers.is_empty() && matches!(kp.status, text_editor::Status::Focused { .. }) {
+                    use polaris_core::recall::Direction;
+                    match &kp.key {
+                        Key::Named(Named::ArrowUp) => return Some(text_editor::Binding::Custom(Msg::Recall(Direction::Back))),
+                        Key::Named(Named::ArrowDown) if walking => return Some(text_editor::Binding::Custom(Msg::Recall(Direction::Forward))),
+                        _ => {}
                     }
                 }
                 // Shift+Tab goes from building to planning and back.
