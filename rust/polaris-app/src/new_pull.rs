@@ -200,6 +200,7 @@ impl App {
             answers: None,
             allowed: vec![],
             plan: false,
+            hold: None,
         };
         np.error = None;
         np.written.clear();

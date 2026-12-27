@@ -217,6 +217,36 @@ impl std::fmt::Debug for Answers {
     }
 }
 
+/// Holds a turn's prompt back while something has to be done before the agent acts on it: the
+/// app records the folder first (`rewind::capture_before`). The agent's program starts
+/// meanwhile, so that the two take no longer than the slower of them. Every driver waits at
+/// the gate just before it gives the agent its prompt ([`TurnRequest::ready`]).
+#[derive(Clone, Debug)]
+pub struct Gate(tokio::sync::watch::Receiver<bool>);
+
+/// Opens a [`Gate`]. A key that is dropped opens it too: nobody is left to do it.
+#[derive(Debug)]
+pub struct GateKey(tokio::sync::watch::Sender<bool>);
+
+impl Gate {
+    /// A closed gate, and its key.
+    pub fn closed() -> (GateKey, Gate) {
+        let (key, gate) = tokio::sync::watch::channel(false);
+        (GateKey(key), Gate(gate))
+    }
+
+    /// Returns once the gate is open.
+    pub async fn passed(&self) {
+        let _ = self.0.clone().wait_for(|open| *open).await;
+    }
+}
+
+impl GateKey {
+    pub fn open(self) {
+        let _ = self.0.send(true);
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct TurnRequest {
     pub provider: ProviderKind,
@@ -242,9 +272,20 @@ pub struct TurnRequest {
     /// Plan first: the agent looks around and proposes a plan, and builds nothing (Claude
     /// Code's plan mode; the other agents take no notice yet).
     pub plan: bool,
+    /// The prompt waits behind this until it is open. `None`: there is nothing to wait for.
+    pub hold: Option<Gate>,
 }
 
 impl TurnRequest {
+    /// Returns once the agent may have its prompt. A driver passes here before it gives the
+    /// agent anything to act on: where the prompt goes to a running program, after that has
+    /// started; where it is an argument of the program, before.
+    pub async fn ready(&self) {
+        if let Some(gate) = &self.hold {
+            gate.passed().await;
+        }
+    }
+
     /// The agent can turn to the user while it works: for leave to act, or with questions of
     /// its own. Claude Code, Codex and the agents that speak ACP are spoken to this way so far.
     pub fn two_way(&self) -> bool {
@@ -287,6 +328,7 @@ pub(crate) fn test_request(provider: ProviderKind, access: crate::catalog::Acces
         answers: somebody_answers.then(|| Answers::channel().1),
         allowed: vec![],
         plan: false,
+        hold: None,
     }
 }
 
@@ -401,6 +443,25 @@ pub(crate) fn short(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod heard_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_prompt_waits_at_its_gate_until_the_key_opens_it() {
+        use std::time::Duration;
+        let (key, gate) = Gate::closed();
+        let mut req = test_request(ProviderKind::Claude, Default::default(), false);
+        // Nothing to wait for: at once.
+        req.ready().await;
+        req.hold = Some(gate);
+        assert!(tokio::time::timeout(Duration::from_millis(50), req.ready()).await.is_err(), "it went through a closed gate");
+        key.open();
+        tokio::time::timeout(Duration::from_secs(5), req.ready()).await.expect("the gate is open");
+        // A copy of the request waits at the same gate, and finds it open as well.
+        tokio::time::timeout(Duration::from_secs(5), req.clone().ready()).await.expect("the gate is open");
+        // A key that is gone holds nothing back.
+        let (key, gate) = Gate::closed();
+        drop(key);
+        tokio::time::timeout(Duration::from_secs(5), gate.passed()).await.expect("nobody is left to open it");
+    }
 
     #[test]
     fn an_agent_took_its_prompt_in_once_it_says_or_does_something() {
