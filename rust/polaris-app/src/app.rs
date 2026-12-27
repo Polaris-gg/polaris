@@ -3440,6 +3440,10 @@ impl App {
             return;
         }
         let Some(at) = self.question_of(&thread_id).filter(|(ask, _)| !self.answered.contains(&ask.id)).map(|(ask, q)| q.draft.at(&ask.questions)) else { return };
+        // A question that takes only its options takes no words.
+        if self.question_of(&thread_id).is_some_and(|(ask, _)| ask.questions.get(at).is_some_and(|q| q.choices_only)) {
+            return;
+        }
         let typed = draft_of(&self.editor.text());
         if let Some(q) = self.questions.get_mut(&thread_id) {
             q.draft.set_custom(at, &typed);

@@ -1529,15 +1529,25 @@ impl App {
         let detail = container(iced::widget::scrollable(detail).height(Length::Shrink)).max_height(t.s(80.0));
         let words = column![head, detail].spacing(4).width(Length::Fill);
         let open = self.popup.as_ref().is_some_and(|p| p.kind == PopupKind::Approval);
-        // With its menu open the button needs no hint, which would lie over the menu.
-        let more = IconBtn::new("ellipsis").small().active(open).on((!resting).then_some(Msg::OpenPopup(PopupKind::Approval))).el(t, if open { "" } else { "More approval options" }, None, Position::Top);
-        let actions = row![
-            ui::btn(Decision::Decline.label()).small().on_maybe(say(Decision::Decline)).el(t),
-            ui::btn(Decision::Approve.label()).primary().small().on_maybe(say(Decision::Approve)).el(t),
-            crate::anim::probe(more, |r| Msg::PillAt(PopupKind::Approval, r)),
-        ]
-        .spacing(6)
-        .align_y(Alignment::Center);
+        // The answers the request can take (`ComposerPendingApprovalActions.tsx`): declining
+        // and approving are buttons, the others stand in the menu beside them.
+        let offers = ask.offered();
+        let mut actions = row![].spacing(6).align_y(Alignment::Center);
+        for offer in offers.iter().filter(|offer| !in_approval_menu(offer.decision)) {
+            let mut button = ui::btn(offer.label.clone()).small().on_maybe(say(offer.decision));
+            if offer.decision == Decision::Approve {
+                button = button.primary();
+            }
+            if !offer.warning.is_empty() {
+                button = button.icon("triangle-alert");
+            }
+            actions = actions.push(ui::tip(t, button.el(t), offer.warning.clone(), None, Position::Top));
+        }
+        if offers.iter().any(|offer| in_approval_menu(offer.decision)) {
+            // With its menu open the button needs no hint, which would lie over the menu.
+            let more = IconBtn::new("ellipsis").small().active(open).on((!resting).then_some(Msg::OpenPopup(PopupKind::Approval))).el(t, if open { "" } else { "More approval options" }, None, Position::Top);
+            actions = actions.push(crate::anim::probe(more, |r| Msg::PillAt(PopupKind::Approval, r)));
+        }
         let shield = container(icon("shield", t.s(16.0), t.warning_text)).center_x(t.s(28.0)).padding(Padding { top: 2.0, ..Padding::ZERO });
         let line = row![shield, words, actions].spacing(8).align_y(Alignment::Center);
         // The composer's surface with a wash and an edge of the warning color.
@@ -1581,8 +1591,9 @@ impl App {
             if q.multi {
                 body = body.push(container(text("Select one or more options.").size(t.s(12.0)).color(muted)).padding(Padding { top: 4.0, ..Padding::ZERO }));
             }
-            // Words in the composer are the answer: then no option counts as picked.
-            let own = !self.editor.text().trim().is_empty();
+            // Words in the composer are the answer: then no option counts as picked. Not so
+            // where only an option can be the answer.
+            let own = !q.choices_only && !self.editor.text().trim().is_empty();
             let picked = state.draft.picked(at);
             let mut options = Column::new().spacing(2);
             for (i, o) in q.options.iter().enumerate() {
@@ -1640,6 +1651,12 @@ impl App {
         let go = ui::btn("Continue").icon("play").ghost().small().on(Msg::ContinueAfterLimit).el(t);
         self.banner(t, "gauge", t.warning, "Usage limit reached".into(), note, Some(go))
     }
+}
+
+/// The answers to a request for leave that stand in its menu, not as buttons of their own.
+pub fn in_approval_menu(decision: polaris_core::provider::Decision) -> bool {
+    use polaris_core::provider::Decision;
+    !matches!(decision, Decision::Decline | Decision::Approve)
 }
 
 /// The mark before a step of the agent's list of steps (`ComposerTasksContent`).

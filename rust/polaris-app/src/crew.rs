@@ -103,8 +103,9 @@ impl App {
     /// The composer's hint, naming the agent when the thread has several.
     pub fn composer_hint(&self, thread: &Thread) -> String {
         // An agent's questions wait: the composer takes the answer (`ChatComposer.tsx`).
-        if self.question_of(&thread.id).is_some() && !self.queue_edit.as_ref().is_some_and(|e| e.thread_id == thread.id) {
-            return "Type your own answer, or leave this blank to use the selected option".into();
+        if let Some((ask, state)) = self.question_of(&thread.id).filter(|_| !self.queue_edit.as_ref().is_some_and(|e| e.thread_id == thread.id)) {
+            let choices_only = ask.questions.get(state.draft.at(&ask.questions)).is_some_and(|q| q.choices_only);
+            return question_hint(choices_only).into();
         }
         // A plan waits for the user's word.
         if self.plan_follow_up(thread).is_some() {
@@ -118,9 +119,24 @@ impl App {
     }
 }
 
+/// What the composer says while a question waits (`ChatComposer.tsx`): it takes an answer in
+/// the user's own words, unless the question takes only one of its options.
+fn question_hint(choices_only: bool) -> &'static str {
+    match choices_only {
+        true => "Choose an option above",
+        false => "Type your own answer, or leave this blank to use the selected option",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_composer_says_how_a_question_is_answered() {
+        assert_eq!(question_hint(false), "Type your own answer, or leave this blank to use the selected option");
+        assert_eq!(question_hint(true), "Choose an option above");
+    }
 
     fn agent(provider: ProviderKind, model: Option<&str>) -> Thread {
         let mut t = Thread::new("t".into(), "p".into(), provider, String::new(), 0);
