@@ -394,6 +394,8 @@ pub enum Msg {
     Star(crate::companion::Control),
     SelectThread(String),
     NewThread(String),
+    /// The New thread button: it asks for the project when there are several, unless Shift is held.
+    StartThread,
     /// A new thread in the "Computer" project (your home folder).
     NewComputerThread,
     /// Moves the open, still empty thread to the Computer (`true`) or back to its project.
@@ -1288,6 +1290,7 @@ impl App {
             Ok("palette") => {
                 app.palette = Some(Default::default());
             }
+            Ok("newthread") => app.palette = Some(crate::palette::Palette { view: crate::palette::View::NewThreadIn, ..Default::default() }),
             Ok("custom") => {
                 app.page = Page::Settings(Section::Appearance);
                 let _ = app.look_update(crate::looks::LookMsg::Customize);
@@ -1487,7 +1490,7 @@ impl App {
         self.latest_thread_of(&id).or_else(|| self.store.add_thread(&id, ProviderKind::Claude).ok())
     }
 
-    fn latest_thread_of(&self, project_id: &str) -> Option<String> {
+    pub fn latest_thread_of(&self, project_id: &str) -> Option<String> {
         self.store
             .state
             .threads
@@ -1510,7 +1513,9 @@ impl App {
             A::Forward => Some(Msg::NavForward),
             A::Palette => Some(Msg::Palette(crate::palette::PaletteMsg::Toggle)),
             A::Usage => Some(Msg::GoUsage),
-            A::NewThread => project.map(Msg::NewThread),
+            A::NewThread => Some(self.new_thread_msg(false)),
+            A::NewThreadHere => Some(self.new_thread_msg(true)),
+            A::NewComputerThread => Some(Msg::NewComputerThread),
             A::OpenIn => project.map(|id| Msg::OpenIn(crate::open_in::OpenInMsg::Favorite(id))),
             A::Terminal => thread.map(Msg::Terminal),
             A::RightPanel => chat.then_some(Msg::Toggle(Flag::RightPanel)),
@@ -2487,6 +2492,7 @@ impl App {
                 };
             }
             Msg::ProvidersLoaded(p) => self.providers = p,
+            Msg::StartThread => return self.update_inner(self.new_thread_msg(crate::keys::shift_held())),
             Msg::NewThread(project_id) => {
                 self.menu = None;
                 self.page = Page::Chat;
@@ -4236,6 +4242,9 @@ impl App {
     /// A dialog is hidden for the frame the window is captured in, so its field can take the
     /// keys only now that it is in sight.
     fn dialog_focus(&self) -> Task<Msg> {
+        if self.palette.is_some() {
+            return iced::widget::operation::focus(crate::palette::INPUT_ID);
+        }
         if self.plan_save.is_some() {
             return iced::widget::operation::focus(PLAN_PATH_ID).chain(iced::widget::operation::move_cursor_to_end(PLAN_PATH_ID));
         }
@@ -4689,7 +4698,14 @@ pub(crate) fn hear_rest(ev: event::Event, status: event::Status, _window: iced::
             Some(Msg::TypeAhead(txt.to_string()))
         }
         event::Event::Window(iced::window::Event::Focused) => Some(Msg::WindowFocus(true)),
-        event::Event::Window(iced::window::Event::Unfocused) => Some(Msg::WindowFocus(false)),
+        event::Event::Window(iced::window::Event::Unfocused) => {
+            crate::keys::hold(iced::keyboard::Modifiers::empty());
+            Some(Msg::WindowFocus(false))
+        }
+        event::Event::Keyboard(iced::keyboard::Event::ModifiersChanged(held)) => {
+            crate::keys::hold(held);
+            None
+        }
         event::Event::Window(iced::window::Event::FileDropped(path)) => Some(Msg::AttachPaths(vec![path])),
         event::Event::Window(iced::window::Event::FileHovered(_)) => Some(Msg::DropHover(true)),
         event::Event::Window(iced::window::Event::FilesHoveredLeft) => Some(Msg::DropHover(false)),

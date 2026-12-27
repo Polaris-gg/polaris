@@ -223,6 +223,12 @@ pub fn smooth_scroll_to<'a, M: 'a, T: 'a, R: iced::advanced::Renderer + 'a>(cont
     Element::new(SmoothScroll { content: content.into(), key, bottom: false, bar, fit: false, show: Some(show) })
 }
 
+/// [`smooth_scroll_fit`] over a list of rows: a new number in `show` brings the row at that place
+/// into sight.
+pub fn smooth_scroll_fit_to<'a, M: 'a, T: 'a, R: iced::advanced::Renderer + 'a>(content: impl Into<Element<'a, M, T, R>>, key: u64, bar: Color, show: (u64, usize)) -> Element<'a, M, T, R> {
+    Element::new(SmoothScroll { content: content.into(), key, bottom: false, bar, fit: true, show: Some(show) })
+}
+
 fn shift(cursor: mouse::Cursor, bounds: Rectangle, offset: f32) -> mouse::Cursor {
     match cursor {
         mouse::Cursor::Available(p) if bounds.contains(p) => mouse::Cursor::Available(Point::new(p.x, p.y + offset)),

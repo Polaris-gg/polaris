@@ -16,7 +16,11 @@ pub enum Action {
     CloseRightPanel,
     Diff,
     Usage,
+    /// Asks for the project when there are several.
     NewThread,
+    /// In the project in use, without asking.
+    NewThreadHere,
+    NewComputerThread,
     ModelPicker,
     Effort,
     Access,
@@ -55,8 +59,10 @@ pub const SHORTCUTS: &[Shortcut] = &[
     on("b", Action::Sidebar, "Show or hide the sidebar"),
     on("[", Action::Back, "Go back"),
     on("]", Action::Forward, "Go forward"),
-    on("n", Action::NewThread, "New thread in this project"),
-    shift("o", Action::NewThread, "New thread in this project"),
+    on("n", Action::NewThread, "New thread"),
+    shift("o", Action::NewThread, "New thread"),
+    shift("n", Action::NewThreadHere, "New thread in this project"),
+    alt("n", Action::NewComputerThread, "New thread without a project, on your computer"),
     shift("m", Action::ModelPicker, "Choose the model"),
     shift("e", Action::Effort, "Choose the reasoning level"),
     shift("a", Action::Access, "Choose what the agent may do"),
@@ -77,6 +83,19 @@ pub const SHORTCUTS: &[Shortcut] = &[
     shift("s", Action::Settle, "Settle the thread, or bring it back"),
     on("u", Action::Usage, "Open Usage"),
 ];
+
+static SHIFT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Notes which modifiers are down. A click does not tell, and to hear of each through a message
+/// would draw the window anew at every capital letter.
+pub fn hold(held: iced::keyboard::Modifiers) {
+    SHIFT.store(held.shift(), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether Shift is held.
+pub fn shift_held() -> bool {
+    SHIFT.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// The name of the command key on this system.
 pub const COMMAND: &str = if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" };
@@ -257,6 +276,8 @@ mod tests {
     fn hints_name_the_first_key_of_an_action() {
         let command = if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" };
         assert_eq!(hint(Action::NewThread), Some(format!("{command}+N").as_str()));
+        assert_eq!(hint(Action::NewThreadHere), Some(format!("{command}+Shift+N").as_str()));
+        assert_eq!(hint(Action::NewComputerThread), Some(format!("{command}+Alt+N").as_str()));
         assert_eq!(hint(Action::RightPanel), Some(format!("{command}+Alt+B").as_str()));
         assert_eq!(hint(Action::ModelPicker), Some(format!("{command}+Shift+M").as_str()));
         assert_eq!(hint(Action::Model(0)), Some(format!("{command}+1").as_str()));

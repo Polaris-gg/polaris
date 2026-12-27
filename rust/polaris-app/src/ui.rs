@@ -240,11 +240,12 @@ pub struct IconBtn {
     active: bool,
     ink: Option<Color>,
     on: Option<Msg>,
+    note: Option<String>,
 }
 
 impl IconBtn {
     pub fn new(name: &str) -> Self {
-        Self { name: name.to_owned(), size: CONTROL, glyph: 16.0, active: false, ink: None, on: None }
+        Self { name: name.to_owned(), size: CONTROL, glyph: 16.0, active: false, ink: None, on: None, note: None }
     }
 
     pub fn small(mut self) -> Self {
@@ -268,6 +269,12 @@ impl IconBtn {
         self
     }
 
+    /// A quieter second line of the hint: what else the button does.
+    pub fn note(mut self, note: Option<String>) -> Self {
+        self.note = note;
+        self
+    }
+
     pub fn el<'a>(self, t: Tokens, hint: impl Into<Cow<'a, str>>, keys: Option<&'static str>, at: Position) -> El<'a> {
         let size = t.s(self.size);
         let radius = RADIUS;
@@ -280,7 +287,7 @@ impl IconBtn {
         });
         let hover = if self.on.is_some() { t.accent } else { Color::TRANSPARENT };
         let face = crate::anim::hover(face, hover, radius).selected(self.active, if t.dark { Color { a: 0.1, ..t.foreground } } else { Color { a: 0.07, ..t.foreground } }, None);
-        tip(t, face, hint, keys, at)
+        tip_noted(t, face, hint, keys, self.note, at)
     }
 }
 
@@ -288,6 +295,11 @@ impl IconBtn {
 
 /// Explains `content` while the pointer rests on it.
 pub fn tip<'a>(t: Tokens, content: impl Into<El<'a>>, hint: impl Into<Cow<'a, str>>, keys: Option<&'static str>, at: Position) -> El<'a> {
+    tip_noted(t, content, hint, keys, None, at)
+}
+
+/// [`tip`] with a quieter second line.
+fn tip_noted<'a>(t: Tokens, content: impl Into<El<'a>>, hint: impl Into<Cow<'a, str>>, keys: Option<&'static str>, note: Option<String>, at: Position) -> El<'a> {
     let hint = hint.into();
     if hint.is_empty() {
         return content.into();
@@ -296,7 +308,11 @@ pub fn tip<'a>(t: Tokens, content: impl Into<El<'a>>, hint: impl Into<Cow<'a, st
     if let Some(k) = keys {
         line = line.push(kbd(t, k));
     }
-    let bubble = container(line).padding([4, 8]).max_width(t.s(320.0)).style(move |_| container::Style { shadow: Shadow { color: Color::from_rgba(0.0, 0.0, 0.0, 0.25), offset: Vector::new(0.0, 4.0), blur_radius: 12.0 }, ..popover(t, 6.0)(&iced::Theme::Dark) });
+    let words: El<'a> = match note {
+        Some(note) => iced::widget::column![line, text(note).size(t.s(12.0)).color(t.muted_foreground)].spacing(2).into(),
+        None => line.into(),
+    };
+    let bubble = container(words).padding([4, 8]).max_width(t.s(320.0)).style(move |_| container::Style { shadow: Shadow { color: Color::from_rgba(0.0, 0.0, 0.0, 0.25), offset: Vector::new(0.0, 4.0), blur_radius: 12.0 }, ..popover(t, 6.0)(&iced::Theme::Dark) });
     tooltip(content, bubble, at).gap(5).padding(0).delay(Duration::from_millis(420)).into()
 }
 
