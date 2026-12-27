@@ -119,7 +119,7 @@ impl App {
             PopupKind::Implement => (ui::item("Implement in a new thread").on(Msg::Plan(PlanMsg::ImplementNew)).el(t), 208.0, ui::MENU_PAD),
             PopupKind::Details | PopupKind::Tools => return space().into(),
         };
-        let boxed = crate::anim::keys(solid(container(content).width(w).padding(pad).style(ui::popover(t, ui::MENU_RADIUS))));
+        let boxed = crate::anim::keys(solid(crate::winter::frost(container(content).width(w).padding(pad).style(ui::popover(t, ui::MENU_RADIUS)), ui::MENU_RADIUS)));
         if popup.kind == PopupKind::DraftProject {
             // Under the project's name in the heading, centered on it.
             let r = r.unwrap_or_default();

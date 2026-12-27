@@ -141,12 +141,12 @@ fn tile<'a>(t: Tokens, title: &str, action: Option<El<'a>>, body: El<'a>, height
     }
     let inner = if height == Length::Shrink { Length::Shrink } else { Length::Fill };
     let body = container(body).padding(Padding { top: 0.0, right: 16.0, bottom: 16.0, left: 16.0 }).width(Length::Fill).height(inner);
-    container(column![container(head).center_y(t.s(44.0)).padding([0, 16]).width(Length::Fill), body])
+    let tile = container(column![container(head).center_y(t.s(44.0)).padding([0, 16]).width(Length::Fill), body])
         .width(Length::Fill)
         .height(height)
         .clip(true)
-        .style(ui::tile_style(t, TILE_RADIUS))
-        .into()
+        .style(ui::tile_style(t, TILE_RADIUS));
+    crate::winter::frost(tile, TILE_RADIUS).snow(7.0).el()
 }
 
 /// Where a tile's header leads ("Open Usage").
@@ -319,7 +319,8 @@ impl App {
         ]
         .spacing(12)
         .align_y(Alignment::Center);
-        container(column![head, grid].spacing(10)).padding([12, 16]).width(Length::Fill).style(ui::tile_style(t, TILE_RADIUS)).into()
+        let tile = container(column![head, grid].spacing(10)).padding([12, 16]).width(Length::Fill).style(ui::tile_style(t, TILE_RADIUS));
+        crate::winter::frost(tile, TILE_RADIUS).snow(7.0).el()
     }
 
     /// "Start": a new thread in the project used last, the other projects, a thread on the

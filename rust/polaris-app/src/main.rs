@@ -67,6 +67,7 @@ mod update_view;
 mod usage_charts;
 mod usage_view;
 mod view;
+mod winter;
 
 /// The vendored winit receives dropped files on Wayland (see `vendor/winit`), so native
 /// Wayland is the default. `POLARIS_X11=1` forces the window through XWayland on Wayland

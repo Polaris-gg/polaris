@@ -443,7 +443,7 @@ impl<M, T, R: iced::advanced::Renderer> Widget<M, T, R> for SmoothScroll<'_, M, 
         let child_viewport = Rectangle { y: seen.y + offset, ..seen };
         renderer.with_layer(seen, |renderer| {
             renderer.with_translation(Vector::new(0.0, -offset), |renderer| {
-                self.content.as_widget().draw(&tree.children[0], renderer, theme, style, child, shift(cursor, bounds, offset), &child_viewport);
+                crate::winter::scrolled(offset, || self.content.as_widget().draw(&tree.children[0], renderer, theme, style, child, shift(cursor, bounds, offset), &child_viewport));
             });
         });
         if let Some(th) = st.thumb(bounds) {

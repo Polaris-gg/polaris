@@ -208,6 +208,8 @@ pub enum Flag {
     FontSmoothing,
     ComposerBeam,
     IdleBeam,
+    Snow,
+    Ice,
     UsageAlways,
     Discord,
     DiscordProject,
@@ -1442,7 +1444,7 @@ impl App {
         let dark = if settings.follow_system { self.system_dark } else { self.dark };
         let mut t = self.theme_tokens(&settings.theme, dark);
         t.scale = self.store.state.settings.text_scale;
-        t
+        if settings.ice { t.icy() } else { t }
     }
 
     pub fn project(&self, id: &str) -> Option<&Project> {
@@ -2396,6 +2398,8 @@ impl App {
                     Flag::FontSmoothing => s.font_smoothing = !s.font_smoothing,
                     Flag::ComposerBeam => s.composer_beam = !s.composer_beam,
                     Flag::IdleBeam => s.idle_beam = !s.idle_beam,
+                    Flag::Snow => s.snow = !s.snow,
+                    Flag::Ice => s.ice = !s.ice,
                     Flag::UsageAlways => s.usage_always_show = !s.usage_always_show,
                     Flag::IsolateNew => s.isolate_new_projects = !s.isolate_new_projects,
                     Flag::SidebarArtwork => s.sidebar_artwork = !s.sidebar_artwork,

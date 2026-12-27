@@ -331,6 +331,14 @@ impl App {
             .align_y(Alignment::Center);
         column![
             card(t, Some("Calm"), vec![setting_row(t, "Calm mode", "Less movement: no beams, orbs, art or hopping bots. Your theme and effects come back when you turn it off.", sw(t, st.calm, |_| Msg::Toggle(Flag::Calm)))]),
+            card(
+                t,
+                Some("Winter"),
+                vec![
+                    setting_row(t, "Snow", "Snow falls behind the pages and piles up on the composer, messages and cards. Keeps the window redrawing, so it uses some graphics power. Calm mode stops it.", sw(t, st.snow, |_| Msg::Toggle(Flag::Snow))),
+                    setting_row(t, "Ice", "Frost creeps in from the edges of cards, messages, menus and buttons.", sw(t, st.ice, |_| Msg::Toggle(Flag::Ice))),
+                ]
+            ),
             self.s_mascot(t),
             self.schemes(t),
             self.themes(t),
@@ -599,6 +607,8 @@ const SEARCHABLE: &[(&str, Section)] = &[
     ("Version", Section::General),
     (LEGACY[0], Section::General),
     ("Calm mode", Section::Appearance),
+    ("Snow", Section::Appearance),
+    ("Ice", Section::Appearance),
     ("Mascot", Section::Appearance),
     ("Color scheme", Section::Appearance),
     ("Themes", Section::Appearance),

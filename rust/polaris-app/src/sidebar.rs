@@ -429,6 +429,9 @@ impl App {
             .on_enter(Msg::Hover(th.id.clone()))
             .on_exit(Msg::Unhover(th.id.clone()))
             .on_right_press(Msg::OpenThreadMenu(th.id.clone()));
+        // Only the open thread's row has a face for frost and snow to hold on to.
+        let hold = if active { 1.0 } else { 0.0 };
+        let card = crate::winter::frost(card, 8.0).ice(0.9 * hold).snow(5.0 * hold).key(crate::view::key_of(&("row", &th.id)));
         container(card).padding([2, 0]).into()
     }
 
@@ -542,7 +545,8 @@ pub fn side_row<'a>(t: Tokens, glyph: &str, label: &str, active: bool, msg: Msg)
     let ink = if active { t.sidebar_foreground } else { ui::fade(t.sidebar_muted, 0.8) };
     let line = row![icon(glyph, t.s(16.0), if active { t.sidebar_foreground } else { t.sidebar_icon }), fit(label.to_owned(), t.s(14.0)).font(uifont::medium()).color(ink).width(Length::Fill)].spacing(8).align_y(Alignment::Center);
     let face = button(container(line).center_y(t.s(32.0)).padding([0, 8]).width(Length::Fill)).padding(0).width(Length::Fill).on_press(msg).style(|_, _| button::Style::default());
-    crate::anim::hover(face, t.row_hover, 8.0).selected(active, t.row_active, None).into()
+    let row = crate::anim::hover(face, t.row_hover, 8.0).selected(active, t.row_active, None);
+    crate::winter::frost(row, 8.0).ice(if active { 0.9 } else { 0.0 }).el()
 }
 
 /// How tall the header artwork is (the web's 80 px stage); its lower part thins out.

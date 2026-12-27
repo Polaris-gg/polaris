@@ -282,6 +282,8 @@ impl App {
     pub fn view(&self) -> El<'_> {
         let t = self.tokens();
         crate::mascot::set(self.settings().mascot);
+        let st = self.settings();
+        crate::winter::set(crate::winter::Season { snow: st.snow && !st.calm, ice: st.ice, dark: t.dark });
         if self.companion.studio { return self.star_view(t); }
         // Transparent mode: the page, the sidebar and what opens over them let what is behind through.
         let glass = self.glass();
@@ -322,6 +324,9 @@ impl App {
         // A bar along the window's left edge: its outer corners follow the window's, 1 px inside the
         // border; its inner edge is straight with a hairline, as in the Electron app. (No shadow: iced
         // cannot clip one, and it haloed the window's left corners.)
+        // The snow falls behind what is on the sidebar and the page, in front of their color.
+        let side = stack![crate::winter::flakes(self.window), side];
+        let main = stack![crate::winter::flakes(self.window), main];
         let side_panel = container(side).width(SIDEBAR_WIDTH).height(Length::Fill).style(move |_| container::Style {
             background: Some(Background::Color(side_bg)),
             border: Border { radius: iced::border::Radius { top_left: inner, bottom_left: inner, top_right: 0.0, bottom_right: 0.0 }, ..Default::default() },
@@ -343,6 +348,7 @@ impl App {
                 text_color: Some(t.foreground),
                 ..Default::default()
             });
+        let base = crate::winter::frost(base, crate::cover::WINDOW_RADIUS).ice(0.7).el();
         let mut layers = match backdrop {
             Some(picture) => {
                 let picture = iced::widget::image(picture.clone()).width(Length::Fill).height(Length::Fill).content_fit(iced::ContentFit::Cover).border_radius(crate::cover::WINDOW_RADIUS);
