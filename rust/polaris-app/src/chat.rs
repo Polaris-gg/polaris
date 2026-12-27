@@ -1820,6 +1820,7 @@ fn control<'a>(t: Tokens, lead: El<'a>, label: Option<String>, open: bool, kind:
     }
     line = line.push(icon("chevron-down", t.s(14.0), t.muted_foreground));
     let face = quiet(container(line).center_y(t.s(28.0)).padding([0, 10]), Msg::OpenPopup(kind), t.accent, 8.0).selected(open, t.accent, None);
+    let face = iced::widget::mouse_area(face).on_right_press(Msg::OpenPopup(kind));
     // The pop-up opens above this very button.
     crate::anim::probe(ui::tip(t, face, if open { "" } else { hint }, keys, Position::Top), move |r| Msg::PillAt(kind, r))
 }

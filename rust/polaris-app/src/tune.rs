@@ -2,8 +2,9 @@
 
 use crate::app::*;
 use crate::icons::icon;
+use crate::popups::HEAD_H;
 use crate::theme::Tokens;
-use crate::uifont::{self, text};
+use crate::uifont::text;
 use crate::view::*;
 use iced::widget::canvas::{self, Frame, Geometry, Path};
 use iced::widget::{button, column, container, row, tooltip};
@@ -502,21 +503,15 @@ fn clock() -> f32 {
     START.get_or_init(Instant::now).elapsed().as_secs_f32()
 }
 
+/// A level's row without a second line.
+const ROW_H: f32 = 32.0;
+
 /// About how tall the reasoning menu is for a thread: its name, the slider, a row per level.
 pub fn popup_height(thread: &Thread) -> f32 {
     let levels = thread_levels(thread);
     let slider = if levels.len() > 1 { SLIDER_H + 6.0 } else { 0.0 };
-    let rows: f32 = levels.iter().map(|l| if l.hint.is_empty() { 28.0 } else { 60.0 }).sum();
-    26.0 + slider + rows.max(28.0) + 10.0
-}
-
-/// The small "Default" beside the level a model uses when none is picked.
-fn default_badge<'a>(t: Tokens) -> El<'a> {
-    container(text("Default").size(t.s(10.0)).font(uifont::medium()))
-        .center_y(t.s(16.0))
-        .padding([0, 3])
-        .style(move |_| surface(crate::ui::fade(t.foreground, 0.026), crate::ui::fade(t.foreground, 0.08), 4.0))
-        .into()
+    let rows: f32 = levels.iter().map(|l| if l.hint.is_empty() { ROW_H } else { ROW_H + 32.0 }).sum();
+    HEAD_H + slider + rows.max(ROW_H) + 2.0 * crate::ui::MENU_PAD
 }
 
 impl App {
@@ -524,7 +519,7 @@ impl App {
     /// The slider over the rows sets the same thing, and the arrow keys move it.
     pub fn tune_popup<'a>(&'a self, t: Tokens, thread: &'a Thread) -> El<'a> {
         let levels = thread_levels(thread);
-        let mut head = row![text("Reasoning").size(t.s(12.0)).font(uifont::medium()).color(t.muted_foreground).width(Length::Fill)].align_y(Alignment::Center);
+        let mut head = row![crate::popups::menu_head(t, "Reasoning")].align_y(Alignment::Center);
         if let Some(tier) = thread.fast_tier() {
             let ink = if thread.fast { t.primary_text } else { t.muted_foreground };
             let bolt = if thread.fast { crate::icons::icon_filled("zap", t.s(14.0), ink) } else { icon("zap", t.s(14.0), ink) };
@@ -532,7 +527,7 @@ impl App {
             let tip = column![text(tier.speed).size(t.s(12.0)).color(t.foreground), text("More usage").size(t.s(11.0)).color(t.muted_foreground)].spacing(2);
             head = head.push(tooltip(toggle, tip, tooltip::Position::Top).gap(5).padding(7).style(crate::ui::popover(t, 8.0)));
         }
-        let mut col = column![container(head).center_y(t.s(26.0)).padding([0, 8])];
+        let mut col = column![container(head).center_y(t.s(HEAD_H)).padding([0, 10])];
         if levels.len() > 1 {
             let slider = canvas::Canvas::new(Slider {
                 t,
@@ -546,16 +541,18 @@ impl App {
         }
         if levels.is_empty() {
             let words = if thread.fast && thread.fast_tier().is_some() { thread.reasoning_label() } else { "Model default".to_owned() };
-            col = col.push(container(text(words).size(t.s(14.0)).color(t.muted_foreground)).center_y(t.s(28.0)).padding([0, 8]));
+            col = col.push(container(text(words).size(t.s(14.0)).color(t.muted_foreground)).center_y(t.s(ROW_H)).padding([0, 10]));
         }
         let default = catalog::effective_level(thread.provider, thread.model.as_deref(), None);
         for (i, level) in levels.iter().enumerate() {
             let mut name = row![text(level.label).size(t.s(14.0))].spacing(6).align_y(Alignment::Center).height(t.s(20.0));
             if level.id == default && level.id != "default" {
-                name = name.push(default_badge(t));
+                name = name.push(crate::ui::badge(t, "Default", t.muted_foreground));
             }
             let body: El<'a> = if level.hint.is_empty() { name.into() } else { column![name, text(level.hint).size(t.s(12.0)).color(crate::ui::fade(t.muted_foreground, 0.8))].into() };
-            col = col.push(crate::popups::menu_row(t, body, level.id == thread.level(), Msg::PickLevel(i)));
+            let chosen = level.id == thread.level();
+            let line = row![container(body).width(Length::Fill), crate::popups::check(t, chosen)].spacing(8).align_y(Alignment::Center);
+            col = col.push(crate::popups::menu_row(t, line, chosen, Msg::PickLevel(i)));
         }
         col.into()
     }
@@ -599,10 +596,10 @@ mod tests {
         th.model = Some("claude-haiku-5-5".into());
         // Three levels without a second line: the name, the slider, three rows.
         assert_eq!(thread_levels(&th).len(), 3);
-        assert_eq!(popup_height(&th), 26.0 + SLIDER_H + 6.0 + 3.0 * 28.0 + 10.0);
+        assert_eq!(popup_height(&th), HEAD_H + SLIDER_H + 6.0 + 3.0 * ROW_H + 10.0);
         // No levels (an ACP agent): the name and one row that says so.
         th.provider = polaris_core::model::ProviderKind::Acp;
-        assert_eq!(popup_height(&th), 26.0 + 28.0 + 10.0);
+        assert_eq!(popup_height(&th), HEAD_H + ROW_H + 10.0);
     }
 
     #[test]
