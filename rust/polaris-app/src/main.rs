@@ -49,6 +49,7 @@ mod popups;
 mod providers_view;
 mod pulls_view;
 mod rewind;
+mod roblox_view;
 mod select;
 mod send;
 mod settings_view;
@@ -99,6 +100,10 @@ fn main() -> iced::Result {
     let args: Vec<String> = std::env::args().skip(1).collect();
     // Windows: the app starts itself like this to ask a turn to stop, and leaves again.
     if let Some(code) = polaris_core::platform::ctrl_c_helper(&args) {
+        std::process::exit(code);
+    }
+    // An agent runs this: Roblox Studio's MCP server, which waits for Studio.
+    if let Some(code) = polaris_core::roblox::command_line(&args) {
         std::process::exit(code);
     }
     // A desktop shortcut runs this: capture and leave, without a window.

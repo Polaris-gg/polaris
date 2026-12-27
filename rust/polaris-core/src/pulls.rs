@@ -715,28 +715,16 @@ fn numstat_line(line: &str) -> Option<crate::model::FileChange> {
 
 /// What a git command run with `-z` lists. Without it git quotes unusual names.
 fn git_list(dir: &Path, args: &[&str]) -> Result<Vec<String>> {
-    let out = crate::git::command(dir)?.args(args).output().context("could not run git")?;
-    if !out.status.success() {
-        bail!("git {}: {}", args[0], String::from_utf8_lossy(&out.stderr).trim());
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).split_terminator('\0').map(str::to_owned).collect())
+    crate::git::list(dir, args)
 }
 
 /// Each uncommitted change in the folder, sorted by path (a renamed file is one gone and one new),
 /// and how many more the repository has: outside the folder, or repositories of their own in it.
 fn uncommitted(dir: &Path) -> Result<(Vec<crate::model::FileChange>, usize)> {
-    let tracked = git_list(dir, &["diff", "--numstat", "-z", "--no-renames", "--relative", "--ignore-submodules=dirty", "HEAD", "--", "."])?;
-    let mut files: std::collections::BTreeMap<String, _> = tracked.iter().filter_map(|l| numstat_line(l)).map(|f| (f.path.clone(), f)).collect();
-    let mut left_out = git_list(dir, &["status", "--porcelain", "-z", "--untracked-files=normal", "--no-renames", "--ignore-submodules=dirty", "--", ":(top)", ":(exclude)."])?.len();
-    for path in git_list(dir, &["ls-files", "--others", "--exclude-standard", "-z", "--", "."])? {
-        if path.ends_with('/') {
-            left_out += 1;
-            continue;
-        }
-        let added = crate::git::lines(&dir.join(&path));
-        files.entry(path.clone()).or_insert(crate::model::FileChange { path, added: 0, removed: 0 }).added = added;
-    }
-    Ok((files.into_values().collect(), left_out))
+    // The list the project panel shows (`git::uncommitted`), so both name the same files.
+    let (files, nested) = crate::git::uncommitted(dir)?;
+    let elsewhere = git_list(dir, &["status", "--porcelain", "-z", "--untracked-files=normal", "--no-renames", "--ignore-submodules=dirty", "--", ":(top)", ":(exclude)."])?.len();
+    Ok((files.into_iter().map(|(path, (added, removed))| crate::model::FileChange { path, added, removed }).collect(), elsewhere + nested))
 }
 
 /// `refs/remotes/origin/HEAD` → `main`, for `remote` `origin`.

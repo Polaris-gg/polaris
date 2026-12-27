@@ -16,6 +16,8 @@ use std::path::{Path, PathBuf};
 pub enum AddSource {
     Folder,
     New,
+    /// A folder for a chat that edits what is open in Roblox Studio (`roblox_view.rs`).
+    Roblox,
     Clone(Host),
 }
 
@@ -24,6 +26,7 @@ impl AddSource {
         match self {
             AddSource::Folder => "Open a folder".into(),
             AddSource::New => "Create a new folder".into(),
+            AddSource::Roblox => "Edit in Roblox Studio".into(),
             AddSource::Clone(h) => format!("Clone from {}", h.label()),
         }
     }
@@ -51,7 +54,7 @@ impl AddProject {
     pub fn target(&self) -> Option<PathBuf> {
         let name = match self.source? {
             AddSource::Folder => return None,
-            AddSource::New => self.input.trim().to_owned(),
+            AddSource::New | AddSource::Roblox => self.input.trim().to_owned(),
             AddSource::Clone(h) => polaris_core::clone::clone_url(h, &self.input).ok().map(|u| polaris_core::clone::dir_name(&u))?,
         };
         polaris_core::clone::numbered_dest(&self.dest, &name).ok()
@@ -141,6 +144,7 @@ impl App {
                     label("On this computer"),
                     source_row("folder", "Open a folder", "Pick a folder that already exists", AddSource::Folder),
                     source_row("folder-plus", "Create a new folder", "Start an empty project", AddSource::New),
+                    source_row("box", "Edit in Roblox Studio", "A chat that works directly in Studio, through MCP", AddSource::Roblox),
                     container(space().height(4)),
                     label("Clone a repository"),
                 ]
@@ -154,6 +158,7 @@ impl App {
                 let (prompt, placeholder) = match src {
                     AddSource::Folder => ("Folder", "/path/to/project".to_owned()),
                     AddSource::New => ("Name", "my-project".to_owned()),
+                    AddSource::Roblox => ("Name", "my-game".to_owned()),
                     AddSource::Clone(h) => ("Repository", h.hint().to_owned()),
                 };
                 let mut col = column![label(prompt), field(t, &placeholder, &a.input, Msg::AddInput, |i| i.on_submit(Msg::AddSubmit))].spacing(6);
@@ -168,7 +173,7 @@ impl App {
                             .flat(Some(t.accent), t.border, t.foreground, 8.0),
                     );
                 } else {
-                    col = col.push(label(if matches!(src, AddSource::New) { "Create in" } else { "Clone into" }));
+                    col = col.push(label(if matches!(src, AddSource::New | AddSource::Roblox) { "Create in" } else { "Clone into" }));
                     let shown = a.target().unwrap_or_else(|| a.dest.join("…"));
                     let mut place = row![
                         icon("folder", t.s(13.0), t.muted_foreground),
@@ -189,7 +194,7 @@ impl App {
                     (true, AddSource::Clone(_)) => "Cloning…",
                     (true, _) => "Working…",
                     (false, AddSource::Clone(_)) => "Clone",
-                    (false, AddSource::New) => "Create",
+                    (false, AddSource::New | AddSource::Roblox) => "Create",
                     (false, AddSource::Folder) => "Add",
                 };
                 let go = button(text(go_label).size(t.s(13.0)).color(t.primary_foreground))

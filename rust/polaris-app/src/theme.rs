@@ -354,7 +354,7 @@ impl Tokens {
             primary_text: accent,
             primary_hover: get("messageActionHover", action),
             primary_subtle: alpha(accent, 0.18),
-            primary_foreground: get("messageActionForeground", self.primary_foreground),
+            primary_foreground: ink_on(action, get("messageActionForeground", self.primary_foreground)),
             sidebar: get("sidebar", self.sidebar),
             sidebar_control: alpha(text, 0.03),
             sidebar_icon: mix(get("sidebar", self.sidebar), soft, 0.6),
@@ -387,6 +387,26 @@ impl Tokens {
     }
 }
 
+/// WCAG contrast of `over` (flattened) on `under`.
+fn contrast(over: Color, under: Color) -> f32 {
+    let lum = |c: Color| {
+        let f = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+        0.2126 * f(c.r) + 0.7152 * f(c.g) + 0.0722 * f(c.b)
+    };
+    let (a, b) = (lum(mix(under, over, over.a)), lum(under));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// The words on a button filled with `fill`: the theme's own color, unless it all but vanishes
+/// there (white on white); then black or white, whichever reads better.
+fn ink_on(fill: Color, own: Color) -> Color {
+    if contrast(own, fill) >= 2.0 {
+        return own;
+    }
+    let (dark, light) = (hex(0x18181b), Color::WHITE);
+    if contrast(dark, fill) > contrast(light, fill) { dark } else { light }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -405,16 +425,6 @@ mod tests {
         assert!(Tokens::dark().glass(0.5).muted.a < Tokens::dark().muted.a);
     }
 
-    /// WCAG contrast of `over` (flattened) on `under`.
-    fn contrast(over: Color, under: Color) -> f32 {
-        let lum = |c: Color| {
-            let f = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
-            0.2126 * f(c.r) + 0.7152 * f(c.g) + 0.0722 * f(c.b)
-        };
-        let (a, b) = (lum(mix(under, over, over.a)), lum(under));
-        (a.max(b) + 0.05) / (a.min(b) + 0.05)
-    }
-
     #[test]
     fn text_and_states_stay_readable() {
         for t in [Tokens::light(), Tokens::dark(), Tokens::light().icy(), Tokens::dark().icy()] {
@@ -428,6 +438,21 @@ mod tests {
                 assert!(contrast(t.muted_foreground, under) >= 4.0, "muted on {under:?}: {}", contrast(t.muted_foreground, under));
             }
             assert!(contrast(t.primary_foreground, t.primary) >= 4.5, "button label");
+        }
+    }
+
+    #[test]
+    fn a_button_never_has_words_in_its_own_color() {
+        let base = Tokens::dark();
+        let with = |fill: u32, ink: u32| base.with_colors(&Colors::from([("messageAction".to_owned(), fill), ("messageActionForeground".to_owned(), ink)])).primary_foreground;
+        assert_eq!(with(0xffffff, 0xffffff), hex(0x18181b), "white on white");
+        assert_eq!(with(0x111111, 0x000000), Color::WHITE, "black on black");
+        assert_eq!(with(0x007955, 0xfff0e0), hex(0xfff0e0), "a color that reads is the theme's own");
+        for (id, ..) in crate::palettes::THEMES {
+            for dark in [false, true] {
+                let t = Tokens::themed(id, dark);
+                assert!(contrast(t.primary_foreground, t.primary) >= 2.0, "{id} dark {dark}");
+            }
         }
     }
 

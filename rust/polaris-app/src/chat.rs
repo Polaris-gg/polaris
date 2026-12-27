@@ -575,6 +575,9 @@ impl App {
         };
         let below: El<'a> = if thread.seed.is_some() {
             container(text("A summary of the earlier chat goes with your first message").size(t.s(14.0)).color(t.muted_foreground)).center_y(t.s(20.0)).into()
+        } else if let Some(p) = project.filter(|p| p.roblox) {
+            let setup = row![icon("box", t.s(14.0), t.muted_foreground), text("Connect Roblox Studio").size(t.s(14.0)).font(uifont::medium()).color(t.muted_foreground)].spacing(6).align_y(Alignment::Center);
+            quiet(container(setup).center_y(t.s(20.0)).padding([0, 6]), Msg::Roblox(crate::roblox_view::RobloxMsg::Open(p.id.clone())), t.accent, 6.0).into()
         } else if !movable {
             space().height(0).into()
         } else if computer {

@@ -202,6 +202,7 @@ impl App {
             plan: false,
             hold: None,
             seat: None,
+            mcp: None,
         };
         np.error = None;
         np.written.clear();

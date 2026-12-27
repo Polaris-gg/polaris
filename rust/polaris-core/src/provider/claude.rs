@@ -51,6 +51,9 @@ pub fn args(req: &TurnRequest) -> Vec<OsString> {
         // The copies live outside the project; let the agent read them.
         a.extend(["--add-dir".into(), crate::attachment::dir().into()]);
     }
+    if let Some(file) = &req.mcp {
+        a.extend(["--mcp-config".into(), file.into()]);
+    }
     // A thread can change agents: what Codex was allowed there has words of its own.
     let allowed: Vec<&str> = req.allowed.iter().map(String::as_str).filter(|rule| !super::own_rule(rule)).collect();
     if asks(req.access) && !allowed.is_empty() {
@@ -651,6 +654,14 @@ mod tests {
 
     fn has(args: &[OsString], flag: &str, value: &str) -> bool {
         args.windows(2).any(|pair| pair[0] == flag && pair[1] == value)
+    }
+
+    #[test]
+    fn a_turn_can_bring_its_own_mcp_servers() {
+        let mut req = request(Access::Full, true);
+        assert!(!args(&req).iter().any(|x| x == "--mcp-config"));
+        req.mcp = Some("/p/roblox-mcp.json".into());
+        assert!(has(&args(&req), "--mcp-config", "/p/roblox-mcp.json"));
     }
 
     #[test]
