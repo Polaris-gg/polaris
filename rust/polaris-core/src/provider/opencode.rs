@@ -3,6 +3,10 @@
 //! 2.x is spoken to over the Agent Client Protocol (`opencode acp`, see `acp.rs`): its text
 //! comes as it is written, it asks before it acts where the access level says so, and it is
 //! told when a turn is stopped. (`POLARIS_OPENCODE_RUN=1` goes back to the way below.)
+//! Its sub-agents work in the background: the prompt is answered while they still work, and
+//! when one reports, the session goes on by itself. A turn stays until OpenCode's own records
+//! say that nothing is left, and a stop reaches each of the turn's sessions that still works
+//! (`acp::Family`).
 //!
 //! 1.x runs as `opencode run --format json`, one JSON event per line on stdout, which hands
 //! text over in whole parts and cannot ask. There a stopped turn is asked to stop (SIGTERM;
@@ -134,6 +138,8 @@ pub fn spec(access: Access) -> AcpSpec {
         stop: acp::Stop::Cancel,
         // Its question tool asks with a form.
         forms: true,
+        // Its sub-agents work in the background.
+        family: Some(acp::Family { busy: family_busy }),
     }
 }
 
@@ -153,8 +159,36 @@ fn spent_before(req: &TurnRequest) -> Option<f64> {
     if req.remote.is_some() {
         return SPENT.lock().ok()?.get(session).copied();
     }
-    let db = rusqlite::Connection::open_with_flags(database(), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
-    family_cost(&db, session)
+    family_cost(&records()?, session)
+}
+
+/// OpenCode's own records, to read.
+fn records() -> Option<rusqlite::Connection> {
+    rusqlite::Connection::open_with_flags(database(), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()
+}
+
+/// Which of `sessions` still have work, by OpenCode's records ([`acp::Family`]). They are its
+/// own account of it (`doorbell.ts` in its source): a session that is being worked on has
+/// `time_suspended` set, one that is owed a round has its `doorbell` set, and both are written
+/// with the work itself. A sub-agent that was started and has not begun has a job that runs;
+/// `since` leaves out the jobs of sub-agents that an earlier turn left behind, which nothing
+/// here will finish. `None`: the records are not laid out this way.
+fn busy_in(db: &rusqlite::Connection, sessions: &[String], since: u64) -> Option<Vec<String>> {
+    let sql = "select id from session_v2 where id in (select value from json_each(?1)) and (time_suspended is not null or doorbell = 1) \
+               union select child_session_id from job where kind = 'subagent' and status = 'running' and time_created >= ?2 \
+               and child_session_id is not null and session_id in (select value from json_each(?1))";
+    let mut query = db.prepare(sql).ok()?;
+    let busy = query.query_map(rusqlite::params![json!(sessions).to_string(), since as i64], |row| row.get::<_, String>(0)).ok()?;
+    busy.collect::<Result<Vec<_>, _>>().ok()
+}
+
+fn family_busy(sessions: &[String], since: u64) -> Option<Vec<String>> {
+    busy_in(&records()?, sessions, since)
+}
+
+/// The records of an OpenCode on another machine are out of reach.
+fn unread(_sessions: &[String], _since: u64) -> Option<Vec<String>> {
+    None
 }
 
 /// A session's cost with that of the sessions its subagents ran in, which is what OpenCode
@@ -178,11 +212,19 @@ fn turn_cost(before: Option<f64>, after: Option<f64>) -> f64 {
 async fn converse(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>) -> Result<()> {
     let started_at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis() as u64;
     let before = spent_before(req);
-    let ended = acp::drive(req, tx, &spec(req.access)).await?;
-    if let (Some(total), Ok(mut spent)) = (ended.spent, SPENT.lock()) {
-        spent.insert(ended.session.clone(), total);
+    let mut spec = spec(req.access);
+    if req.remote.is_some() {
+        spec.family = Some(acp::Family { busy: unread });
     }
-    let cost_usd = turn_cost(before, ended.spent);
+    let ended = acp::drive(req, tx, &spec).await?;
+    // A turn that stayed for its sub-agents went on after OpenCode last said what the session
+    // had cost: its records have the rest.
+    let recorded = || records().and_then(|db| family_cost(&db, &ended.session));
+    let spent = if ended.followed && req.remote.is_none() { recorded().or(ended.spent) } else { ended.spent };
+    if let (Some(total), Ok(mut known)) = (spent, SPENT.lock()) {
+        known.insert(ended.session.clone(), total);
+    }
+    let cost_usd = turn_cost(before, spent);
     if ended.tokens.is_some() || cost_usd > 0.0 {
         let (input_tokens, output_tokens) = ended.tokens.unwrap_or_default();
         let model = req.model.clone().filter(|m| m != DEFAULT_MODEL).unwrap_or_else(|| "opencode".into());
@@ -475,6 +517,7 @@ mod tests {
         assert_eq!(spec.args, ["acp"]);
         assert_eq!((spec.calls, spec.stop, spec.effort), (acp::Calls::InputLater, acp::Stop::Cancel, acp::Effort::ConfigOption));
         assert_eq!(spec.client_meta["opencode/child-session-updates"], true);
+        assert!(spec.family.is_some(), "its sub-agents outlast the prompt");
         // Somebody can be asked now; `run`, which cannot ask, still refuses.
         assert!(super::super::test_request(crate::model::ProviderKind::OpenCode, Supervised, true).can_ask());
         assert_eq!(Supervised.opencode_permission()["permission"], json!({"edit": "deny", "bash": "deny"}));
@@ -500,6 +543,28 @@ mod tests {
         // A new session has cost nothing yet.
         let new = super::super::test_request(crate::model::ProviderKind::OpenCode, crate::catalog::Access::Full, false);
         assert_eq!(spent_before(&new), Some(0.0));
+    }
+
+    #[test]
+    fn a_session_has_work_for_as_long_as_opencodes_records_say() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch("create table session_v2 (id text, parent_id text, time_suspended integer, doorbell integer);
+            create table job (id text, session_id text, child_session_id text, kind text, status text, time_created integer);
+            insert into session_v2 values ('s', null, null, 0), ('working', 's', 1798402739362, 0), ('rung', 's', null, 1), ('done', 's', null, 0), ('stranger', null, 1798402739362, 0);
+            insert into job values ('begun', 's', 'begun', 'subagent', 'running', 2000), ('left-behind', 's', 'left-behind', 'subagent', 'running', 500),
+                ('shell', 's', 'shell', 'shell', 'running', 2000), ('over', 's', 'over', 'subagent', 'completed', 2000);").unwrap();
+        let busy = |sessions: &[&str]| {
+            let mut busy = busy_in(&db, &sessions.iter().map(|session| session.to_string()).collect::<Vec<_>>(), 1000).unwrap();
+            busy.sort();
+            busy
+        };
+        // Being worked on, owed a round, or started in this turn and not begun.
+        assert_eq!(busy(&["s", "working", "rung", "done"]), ["begun", "rung", "working"]);
+        // Only what was asked about: another session's work is not this turn's.
+        assert_eq!((busy(&["done"]), busy(&["s"])), (vec![], vec!["begun".to_owned()]));
+        // Records laid out another way are not read at all.
+        assert_eq!(busy_in(&rusqlite::Connection::open_in_memory().unwrap(), &["s".to_owned()], 0), None);
+        assert_eq!(unread(&["s".to_owned()], 0), None);
     }
 
     #[test]
