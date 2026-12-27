@@ -139,9 +139,14 @@ pub fn follow_up(draft: &str, markdown: &str) -> (String, bool) {
     }
 }
 
-/// The title of a thread that carries the plan out.
+/// The title of a thread that carries the plan out, cut after fifty characters as the
+/// Electron app cuts it.
 pub fn thread_title(markdown: &str) -> String {
-    title(markdown).map_or_else(|| "Implement plan".to_owned(), |t| format!("Implement {t}"))
+    let said = title(markdown).map_or_else(|| "Implement plan".to_owned(), |t| format!("Implement {t}"));
+    match said.char_indices().nth(50) {
+        Some((cut, _)) => format!("{}...", &said[..cut]),
+        None => said,
+    }
 }
 
 /// The file a plan is saved as: its title in small letters and dashes.
@@ -223,6 +228,7 @@ mod tests {
     fn a_plan_names_its_thread_and_its_file() {
         assert_eq!(thread_title(PLAN), "Implement Sync offline edits");
         assert_eq!(thread_title("no heading"), "Implement plan");
+        assert_eq!(thread_title(&format!("# {}", "é".repeat(60))), format!("Implement {}...", "é".repeat(40)));
         assert_eq!(file_name(PLAN), "sync-offline-edits.md");
         assert_eq!(file_name("# Fix `drain()` (v2.1): what's left?"), "fix-drain-v21-whats-left.md");
         assert_eq!(file_name("# ¿¡!?"), "plan.md");
