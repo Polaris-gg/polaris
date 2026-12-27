@@ -137,6 +137,7 @@ pub async fn run(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>) -> Result<
                 if let (_, Some(k)) = crate::catalog::effort_args(req.provider, level) {
                     turn["input"][0]["text"] = json!(format!("{k}\n\n{prompt}"));
                 }
+                req.ready().await;
                 send(&mut stdin, json!({"id":3,"method":"turn/start","params":turn})).await?;
             }
             _ => {}

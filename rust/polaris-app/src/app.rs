@@ -3877,9 +3877,11 @@ impl App {
         }
         let sent = now_secs();
         // The folder as it is before the agent touches it, for "Edit from here" (`rewind.rs`):
-        // taken ahead of the agent, off this thread. A prompt that steers a turn is part of that
-        // turn, and a folder on another machine is not here to be recorded.
+        // recorded off this thread while the agent's program starts, with the prompt held back
+        // until that is done. A prompt that steers a turn is part of that turn, and a folder on
+        // another machine is not here to be recorded.
         let checkpoint = (!steer && remote.is_none()).then(|| (project.path.clone(), polaris_core::rewind::checkpoint_of(&thread_id, sent)));
+        let (key, hold) = checkpoint.as_ref().map(|_| provider::Gate::closed()).unzip();
         if let Some(t) = self.store.thread_mut(&thread_id) {
             if t.messages.is_empty() {
                 t.title = if prompt.is_empty() { attachments.first().map(|a| a.name.clone()).unwrap_or_default() } else { provider_title(&prompt) };
@@ -3924,6 +3926,7 @@ impl App {
             answers: Some(answers),
             allowed: self.allowed.get(&thread_id).cloned().unwrap_or_default(),
             plan: polaris_core::plan::on(self.settings().plan_mode, &thread),
+            hold,
         };
         self.live.insert(thread_id.clone(), Live { thinking: true, tool: None, since: now_secs(), model: thread.model.clone() });
         // A steered turn keeps its clock and its picture of the files from before it began.
@@ -3941,10 +3944,15 @@ impl App {
                     let _ = out.send(Msg::Agent(id.clone(), turn, ev)).await;
                 }
             };
-            if let Some((dir, name)) = checkpoint {
-                polaris_core::rewind::capture_before(dir, name, polaris_core::rewind::CAPTURE_LIMIT).await;
-            }
-            future::join(provider::run_turn(req, tx), forward).await;
+            let recorded = async {
+                if let Some((dir, name)) = checkpoint {
+                    polaris_core::rewind::capture_before(dir, name, polaris_core::rewind::CAPTURE_LIMIT).await;
+                }
+                if let Some(key) = key {
+                    key.open();
+                }
+            };
+            future::join3(recorded, provider::run_turn(req, tx), forward).await;
         });
         let (task, handle) = Task::run(stream, |m| m).abortable();
         self.companion.start(&thread_id);

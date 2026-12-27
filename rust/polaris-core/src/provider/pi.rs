@@ -223,6 +223,7 @@ async fn converse(rpc: &mut Rpc, req: &TurnRequest, tx: &UnboundedSender<AgentEv
         rpc.call(json!({"type": "set_thinking_level", "level": level}), |_| ()).await?;
     }
 
+    req.ready().await;
     let mut prompt = json!({"type": "prompt", "message": crate::attachment::prompt_with_paths(&req.prompt, &req.attachments)});
     let images = req.attachments.iter().filter(|a| a.inline_image()).map(|a| Ok(json!({"type": "image", "data": a.base64()?, "mimeType": a.mime}))).collect::<Result<Vec<_>>>()?;
     if !images.is_empty() {

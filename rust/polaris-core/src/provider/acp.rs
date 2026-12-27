@@ -134,6 +134,7 @@ pub async fn run(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>, spec: &Acp
         let _ = conn.call_within("session/set_mode", json!({"sessionId": session_id, "modeId": mode}), &mut turn).await;
     }
 
+    req.ready().await;
     let result = conn.call("session/prompt", json!({"sessionId": session_id, "prompt": prompt_blocks(req)?}), &mut turn).await?;
     turn.forget();
     if let Some((input, output)) = usage_of(&result) {

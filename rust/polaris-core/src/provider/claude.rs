@@ -319,6 +319,8 @@ async fn turn(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>) -> Result<()>
     // Every attachment is named by path (the agent can open it); images also go inline.
     let prompt = crate::attachment::prompt_with_paths(&req.prompt, &req.attachments);
     let two_way = req.two_way();
+    // The program starts while the prompt may still have to wait.
+    req.ready().await;
     // A program that ended at once takes no prompt: why it ended is told below.
     let mut unsent = None;
     if two_way || req.attachments.iter().any(|a| a.inline_image()) {
