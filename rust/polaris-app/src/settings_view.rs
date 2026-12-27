@@ -76,7 +76,7 @@ impl App {
                 ]
                 .width(Length::Fill);
                 let line = row![container(icon(section_icon(section), t.s(14.0), ui::fade(t.sidebar_muted, 0.6))).padding(Padding { top: 2.0, ..Padding::ZERO }), words].spacing(8);
-                let face = button(container(line).padding(8).width(Length::Fill)).padding(0).width(Length::Fill).on_press(Msg::GoSection(section)).style(|_, _| button::Style::default());
+                let face = button(container(line).padding(8).width(Length::Fill)).padding(0).width(Length::Fill).on_press(Msg::GoSetting(title, section)).style(|_, _| button::Style::default());
                 // Enter opens the first match, so it is the one marked.
                 nav = nav.push(crate::anim::hover(face, t.row_hover, 10.0).selected(i == 0, t.row_active, None));
             }
@@ -159,7 +159,27 @@ impl App {
             ),
             card(t, Some("Confirmations"), vec![toggle("Confirm before deleting a project", "Ask before removing a project and its threads.", st.confirm_delete, Flag::ConfirmDelete)]),
             card(t, Some("About"), vec![setting_row(t, "Polaris Rust", concat!("Version ", env!("CARGO_PKG_VERSION")), space().into())]),
+            self.legacy_section(t),
         ]
+    }
+
+    /// "Legacy features" (`LegacyFeaturesSection`), the last part of the page: it stays folded
+    /// until it is asked for, and holds what is kept for those who miss it.
+    fn legacy_section(&self, t: Tokens) -> El<'_> {
+        let open = self.legacy_open;
+        // The name and its arrow are one button, and the name lights up under the pointer.
+        let name = row![text("Legacy features").size(t.s(14.0)), icon(if open { "chevron-down" } else { "chevron-right" }, t.s(16.0), t.muted_foreground)].spacing(8).align_y(Alignment::Center);
+        let head = button(container(name).center_y(t.s(32.0)).padding([0, 16]).width(Length::Fill)).padding(0).width(Length::Fill).on_press(Msg::ToggleLegacy).style(move |_, status| button::Style {
+            text_color: if matches!(status, button::Status::Hovered | button::Status::Pressed) { t.foreground } else { ui::fade(t.foreground, 0.7) },
+            ..Default::default()
+        });
+        let mut all = column![head].spacing(10).width(Length::Fill);
+        if open {
+            // The Electron app's words, and that only Claude Code is told to plan so far.
+            let plan = setting_row(t, LEGACY[0], "Restore Build/Plan, /plan, /default, and Shift+Tab. Off uses build mode. Claude threads only for now.", sw(t, self.settings().plan_mode, |_| Msg::Toggle(Flag::PlanMode)));
+            all = all.push(card(t, None, vec![plan]));
+        }
+        all.into()
     }
 
     /// Where new projects go, and moving the active ones there.
@@ -538,6 +558,7 @@ const SEARCHABLE: &[(&str, Section)] = &[
     ("Open last thread on launch", Section::General),
     ("Confirm before deleting a project", Section::General),
     ("Version", Section::General),
+    (LEGACY[0], Section::General),
     ("Calm mode", Section::Appearance),
     ("Mascot", Section::Appearance),
     ("Color scheme", Section::Appearance),
@@ -575,6 +596,10 @@ const SEARCHABLE: &[(&str, Section)] = &[
     ("Hidden projects", Section::Archive),
     ("Check for updates", Section::Updates),
 ];
+
+/// The settings under "Legacy features" on the General page: found by the search, that part
+/// of the page folds open.
+pub const LEGACY: &[&str] = &["Plan mode (legacy)"];
 
 /// The settings whose name or section holds every word of `query`, in the order of the sections.
 pub fn search_settings(query: &str) -> Vec<(&'static str, Section)> {
@@ -652,6 +677,10 @@ mod tests {
         assert_eq!(search_settings("discord thread"), vec![("Show the thread on Discord", Section::Integrations)]);
         assert_eq!(search_settings("storage import"), vec![("Import projects and threads", Section::Storage)]);
         assert!(search_settings("no such thing").is_empty());
+        // What is folded away under "Legacy features" is found too.
+        assert_eq!(search_settings("plan"), vec![("Plan mode (legacy)", Section::General)]);
+        assert_eq!(search_settings("legacy general"), vec![("Plan mode (legacy)", Section::General)]);
+        assert!(LEGACY.iter().all(|name| SEARCHABLE.iter().any(|(title, _)| title == name)));
     }
 
     #[test]

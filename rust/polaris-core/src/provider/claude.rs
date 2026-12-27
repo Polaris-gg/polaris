@@ -34,7 +34,9 @@ pub fn args(req: &TurnRequest) -> Vec<OsString> {
     .iter()
     .map(Into::into)
     .collect();
-    a.push(req.access.claude_mode().into());
+    // Plan mode takes the place of the access mode's own, whichever that is (the Electron app's
+    // `permissionModeForClaudeRuntimePolicy`). What the user is asked stays as the access says.
+    a.push(if req.plan { "plan" } else { req.access.claude_mode() }.into());
     if let Some(m) = &req.model {
         a.extend(["--model".into(), m.into()]);
     }
@@ -646,6 +648,7 @@ mod tests {
             acp: None,
             answers: somebody_answers.then(|| super::super::Answers::channel().1),
             allowed: vec![],
+            plan: false,
         }
     }
 
@@ -675,6 +678,22 @@ mod tests {
         assert!(request(Access::Supervised, false).read_only());
         assert!(!request(Access::Supervised, true).read_only());
         assert!(!request(Access::Full, false).read_only());
+    }
+
+    #[test]
+    fn a_turn_that_plans_first_runs_in_plan_mode() {
+        for access in [Access::Supervised, Access::AutoEdits, Access::Auto, Access::Full] {
+            let mut req = request(access, true);
+            assert!(has(&args(&req), "--permission-mode", access.claude_mode()), "{access:?}");
+            req.plan = true;
+            let a = args(&req);
+            assert!(has(&a, "--permission-mode", "plan"), "{access:?}");
+            assert_eq!(a.iter().filter(|x| *x == "--permission-mode").count(), 1);
+            // The plan comes in over the way the agent asks for leave, and who is asked for
+            // leave is the access mode's matter as before.
+            assert!(has(&a, "--permission-prompt-tool", "stdio"), "{access:?}");
+            assert_eq!(req.can_ask(), access != Access::Full, "{access:?}");
+        }
     }
 
     #[test]

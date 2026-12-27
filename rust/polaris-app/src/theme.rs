@@ -42,6 +42,8 @@ pub struct Tokens {
     pub info: Color,
     /// An agent waits for an answer.
     pub attention: Color,
+    /// A plan waits for the user's word.
+    pub plan: Color,
     /// The same four states as words on a surface (the web's `*-foreground`).
     pub error_text: Color,
     pub success_text: Color,
@@ -182,6 +184,7 @@ impl Tokens {
             warning: hex(0xfe9a00),
             info: hex(0x2b7fff),
             attention: hex(0x4f39f6),
+            plan: hex(0x7f22fe),
             error_text: hex(0xc10007),
             success_text: hex(0x008236),
             warning_text: hex(0xbb4d00),
@@ -227,6 +230,7 @@ impl Tokens {
             warning: hex(0xfe9a00),
             info: hex(0x2b7fff),
             attention: hex(0xa3b3ff),
+            plan: alpha(hex(0xc4b4ff), 0.9),
             error_text: hex(0xff6467),
             success_text: hex(0x05df72),
             warning_text: hex(0xffb900),
@@ -376,7 +380,7 @@ mod tests {
             for under in [t.background, t.card, t.popover, mix(t.sidebar, t.row_active, t.row_active.a)] {
                 assert!(contrast(t.foreground, under) > 12.0, "text on {under:?}");
                 // Words in a state's color are the web's `*-foreground` roles.
-                for (name, c) in [("error", t.error_text), ("success", t.success_text), ("warning", t.warning_text), ("info", t.info_text), ("attention", t.attention), ("link", t.primary_text)] {
+                for (name, c) in [("error", t.error_text), ("success", t.success_text), ("warning", t.warning_text), ("info", t.info_text), ("attention", t.attention), ("plan", t.plan), ("link", t.primary_text)] {
                     assert!(contrast(c, under) >= 4.5, "{name} on {under:?} in dark {}: {}", t.dark, contrast(c, under));
                 }
                 // The web's own muted gray: readable, a little under AA on the selected row.

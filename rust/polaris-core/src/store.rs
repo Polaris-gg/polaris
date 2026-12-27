@@ -331,7 +331,7 @@ impl Store {
         let src = self.state.threads.iter().find(|t| t.id == thread_id).context("That thread no longer exists.")?;
         let end = crate::context::turn_end(&src.messages, at);
         let mut t = Thread::new(new_id("thread"), src.project_id.clone(), src.provider, format!("{} fork", src.title), now_secs());
-        (t.model, t.effort, t.fast, t.access, t.worktree) = (src.model.clone(), src.effort.clone(), src.fast, src.access, src.worktree.clone());
+        (t.model, t.effort, t.fast, t.access, t.worktree, t.plan_mode) = (src.model.clone(), src.effort.clone(), src.fast, src.access, src.worktree.clone(), src.plan_mode);
         t.messages = src.messages[..end].to_vec();
         // The plans proposed up to there come along, each at its step.
         t.plans = src.plans.iter().filter(|p| t.messages.iter().any(|m| matches!(m, Message::Tool { id, .. } if *id == p.id))).cloned().collect();

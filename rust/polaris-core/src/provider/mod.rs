@@ -192,6 +192,9 @@ pub struct TurnRequest {
     pub answers: Option<Answers>,
     /// What the user allowed for the session in earlier turns (see [`AgentEvent::Allowed`]).
     pub allowed: Vec<String>,
+    /// Plan first: the agent looks around and proposes a plan, and builds nothing (Claude
+    /// Code's plan mode; the other agents take no notice yet).
+    pub plan: bool,
 }
 
 impl TurnRequest {

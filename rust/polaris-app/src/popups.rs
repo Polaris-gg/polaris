@@ -100,6 +100,8 @@ impl App {
                 None => return space().into(),
             },
             PopupKind::Approval => (self.approval_popup(t, thread), 216.0, 4.0),
+            // `MenuPopup align="end" side="top"` of the arrow beside "Implement".
+            PopupKind::Implement => (ui::item("Implement in a new thread").on(Msg::Plan(PlanMsg::ImplementNew)).el(t), 208.0, 4.0),
             PopupKind::Details | PopupKind::Tools => return space().into(),
         };
         let boxed = crate::anim::keys(solid(container(content).width(w).padding(pad).style(ui::popover(t, 10.0))));
@@ -115,7 +117,7 @@ impl App {
         let below = matches!(popup.kind, PopupKind::Checkout | PopupKind::Branch | PopupKind::Surfaces) || r.is_some_and(|r| opens_below(r, self.window.height, self.popup_height(popup.kind, thread)));
         // Left edges line up with the button that opened it, except for the buttons at the right,
         // whose pop-ups end where they end.
-        let ends = matches!(popup.kind, PopupKind::Usage | PopupKind::Branch | PopupKind::Approval);
+        let ends = matches!(popup.kind, PopupKind::Usage | PopupKind::Branch | PopupKind::Approval | PopupKind::Implement);
         // The Electron app's menus and selects are there at once; its popovers (the model picker,
         // the usage card) grow from 98 %, away from the corner nearest their button.
         let boxed: El<'a> = if grows(popup.kind) { crate::anim::reveal(boxed, t.popover, 10.0).popover((if ends { 1.0 } else { 0.0 }, if below { 0.0 } else { 1.0 })).into() } else { boxed };
@@ -318,6 +320,7 @@ impl App {
             PopupKind::Access => 194.0,
             PopupKind::Usage => 300.0,
             PopupKind::Approval => 64.0,
+            PopupKind::Implement => 36.0,
             PopupKind::DraftProject | PopupKind::Checkout | PopupKind::Branch | PopupKind::Surfaces | PopupKind::Details | PopupKind::Tools => 0.0,
         }
     }

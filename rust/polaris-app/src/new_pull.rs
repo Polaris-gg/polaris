@@ -199,6 +199,7 @@ impl App {
             // Nobody is asked: what would need leave is refused.
             answers: None,
             allowed: vec![],
+            plan: false,
         };
         np.error = None;
         np.written.clear();

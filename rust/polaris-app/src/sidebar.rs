@@ -34,6 +34,9 @@ fn header_art(theme: &str, dark: bool) -> &'static [u8] {
 pub enum Status {
     /// A turn finished while the thread was not on screen.
     Done,
+    /// A plan waits for the user's word (the Electron app's "Plan Ready"). The dashboard tells
+    /// it; the sidebar's rows do not, as the Electron app's do not.
+    PlanReady,
     /// The usage limit cut the last turn short.
     Limited,
     Failed,
@@ -57,6 +60,15 @@ pub fn status_of(th: &Thread, running: bool, waits: Option<Status>) -> Option<St
         Some(Message::Error { text }) if is_limit_error(text) => Some(Status::Limited),
         Some(Message::Error { .. }) => Some(Status::Failed),
         _ => th.unread.then_some(Status::Done),
+    }
+}
+
+/// The same for the dashboard (`resolveThreadStatusPill`), which also tells that a plan waits
+/// for the user's word: after everything else that goes on, and before "Done".
+pub fn status_with_plan(th: &Thread, running: bool, waits: Option<Status>, plan_waits: bool) -> Option<Status> {
+    match status_of(th, running, waits) {
+        None | Some(Status::Done) if plan_waits => Some(Status::PlanReady),
+        other => other,
     }
 }
 
@@ -331,6 +343,7 @@ impl App {
             Status::Failed => ("circle-alert", "Failed", t.error),
             Status::Limited => ("circle-alert", "Limited", t.warning),
             Status::Done => ("circle-check", "Done", t.success),
+            Status::PlanReady => ("pencil-ruler", "Plan Ready", t.plan),
         };
         let since = crew.iter().filter_map(|a| self.started.get(&a.id)).map(|at| at.elapsed().as_secs()).max();
         let label = match since.map(elapsed).filter(|e| status == Status::Working && !e.is_empty()) {
@@ -582,6 +595,23 @@ mod tests {
         assert_eq!(status_of(&t, false, None), None);
         t.unread = true;
         assert_eq!(status_of(&t, false, None), Some(Status::Done));
+    }
+
+    #[test]
+    fn a_plan_that_waits_is_told_before_done_and_after_the_rest() {
+        let mut t = thread(vec![Message::Assistant { text: "Here is the plan.".into(), at: None }, Message::Worked { secs: 40 }]);
+        assert_eq!(status_with_plan(&t, false, None, true), Some(Status::PlanReady));
+        assert_eq!(status_with_plan(&t, false, None, false), None);
+        t.unread = true;
+        assert_eq!(status_with_plan(&t, false, None, true), Some(Status::PlanReady), "it says more than Done");
+        assert_eq!(status_with_plan(&t, false, None, false), Some(Status::Done));
+        // What goes on, and what went wrong, is told first.
+        assert_eq!(status_with_plan(&t, true, None, true), Some(Status::Working));
+        assert_eq!(status_with_plan(&t, false, Some(Status::Input), true), Some(Status::Input));
+        t.messages.push(Message::Error { text: "boom".into() });
+        assert_eq!(status_with_plan(&t, false, None, true), Some(Status::Failed));
+        // Among a thread's agents it counts for a little more than Done (`THREAD_STATUS_PRIORITY`).
+        assert!(Status::PlanReady > Status::Done && Status::PlanReady < Status::Limited);
     }
 
     #[test]

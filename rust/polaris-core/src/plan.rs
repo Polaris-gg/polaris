@@ -2,6 +2,7 @@
 //! title, what its card shows, the file it is saved as, and the message that asks the agent to
 //! carry it out.
 
+use crate::model::{Plan, ProviderKind, Thread};
 use std::path::{Component, Path, PathBuf};
 
 /// What a message that asks for a plan to be carried out begins with.
@@ -92,6 +93,37 @@ pub fn preview(markdown: &str, max_lines: usize) -> String {
     lines.join("\n")
 }
 
+/// The agents that can be told to plan first. Claude Code has a mode for it; the plan modes of
+/// the other agents are not driven from here yet.
+pub fn offered(provider: ProviderKind) -> bool {
+    provider == ProviderKind::Claude
+}
+
+/// Plan mode is on for a thread (`resolveComposerInteractionMode`): the setting allows it, the
+/// agent has such a mode, and the thread was switched to it.
+pub fn on(setting: bool, thread: &Thread) -> bool {
+    setting && offered(thread.provider) && thread.plan_mode
+}
+
+/// The plan that waits for the user's word in a thread whose turn is over
+/// (`shouldShowPlanFollowUpPrompt`). Outside plan mode none does.
+pub fn ready(setting: bool, thread: &Thread) -> Option<&Plan> {
+    on(setting, thread).then(|| thread.open_plan()).flatten()
+}
+
+/// `/plan` or `/default` as a message's only words switches the mode instead of going to the
+/// agent (`parseStandaloneComposerSlashCommand`): whether the thread is to plan.
+pub fn standalone(text: &str) -> Option<bool> {
+    let word = text.trim().strip_prefix('/')?;
+    if word.eq_ignore_ascii_case("plan") {
+        Some(true)
+    } else if word.eq_ignore_ascii_case("default") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 /// The message that asks the agent to carry the plan out.
 pub fn implementation_prompt(markdown: &str) -> String {
     format!("{IMPLEMENT_PREFIX}{}", markdown.trim())
@@ -107,9 +139,14 @@ pub fn follow_up(draft: &str, markdown: &str) -> (String, bool) {
     }
 }
 
-/// The title of a thread that carries the plan out.
+/// The title of a thread that carries the plan out, cut after fifty characters as the
+/// Electron app cuts it.
 pub fn thread_title(markdown: &str) -> String {
-    title(markdown).map_or_else(|| "Implement plan".to_owned(), |t| format!("Implement {t}"))
+    let said = title(markdown).map_or_else(|| "Implement plan".to_owned(), |t| format!("Implement {t}"));
+    match said.char_indices().nth(50) {
+        Some((cut, _)) => format!("{}...", &said[..cut]),
+        None => said,
+    }
 }
 
 /// The file a plan is saved as: its title in small letters and dashes.
@@ -191,6 +228,7 @@ mod tests {
     fn a_plan_names_its_thread_and_its_file() {
         assert_eq!(thread_title(PLAN), "Implement Sync offline edits");
         assert_eq!(thread_title("no heading"), "Implement plan");
+        assert_eq!(thread_title(&format!("# {}", "é".repeat(60))), format!("Implement {}...", "é".repeat(40)));
         assert_eq!(file_name(PLAN), "sync-offline-edits.md");
         assert_eq!(file_name("# Fix `drain()` (v2.1): what's left?"), "fix-drain-v21-whats-left.md");
         assert_eq!(file_name("# ¿¡!?"), "plan.md");
@@ -221,6 +259,48 @@ mod tests {
         let json = serde_json::to_string(&bare).unwrap();
         assert!(!json.contains("plans"));
         assert!(serde_json::from_str::<Thread>(&json).unwrap().plans.is_empty());
+    }
+
+    #[test]
+    fn plan_mode_needs_the_setting_the_agent_and_the_threads_own_switch() {
+        let mut t = Thread::new("t".into(), "p".into(), ProviderKind::Claude, "T".into(), 0);
+        t.propose("a", "# First".into());
+        assert!(!on(true, &t), "a thread builds until it is switched");
+        t.plan_mode = true;
+        assert!(on(true, &t) && !on(false, &t));
+        assert_eq!(ready(true, &t).map(|p| p.id.as_str()), Some("a"));
+        // With the setting off the thread builds, and no plan waits for a word.
+        assert!(ready(false, &t).is_none());
+        // Carried out, the plan waits no longer.
+        t.carried_out("a");
+        assert_eq!(t.plans[0].status, crate::model::PlanStatus::Completed);
+        assert!(ready(true, &t).is_none());
+        // Only Claude Code is told to plan first so far.
+        t.provider = ProviderKind::Codex;
+        assert!(!on(true, &t) && !offered(ProviderKind::Codex) && offered(ProviderKind::Claude));
+        // The switch is written only where it is on, and an older file reads as "build".
+        let json = serde_json::to_string(&t).unwrap();
+        assert!(json.contains("\"plan_mode\":true"));
+        t.plan_mode = false;
+        let json = serde_json::to_string(&t).unwrap();
+        assert!(!json.contains("plan_mode"));
+        assert!(!serde_json::from_str::<Thread>(&json).unwrap().plan_mode);
+        assert!(!crate::model::Settings::default().plan_mode, "off unless asked for");
+    }
+
+    #[test]
+    fn a_mode_command_alone_switches_the_mode() {
+        assert_eq!(standalone("/plan"), Some(true));
+        assert_eq!(standalone("  /PLAN \n"), Some(true));
+        assert_eq!(standalone("/default"), Some(false));
+        assert_eq!(standalone("/Default  "), Some(false));
+        // With other words it is a message for the agent.
+        assert_eq!(standalone("/plan the release"), None);
+        assert_eq!(standalone("please /plan"), None);
+        assert_eq!(standalone("/ plan"), None);
+        assert_eq!(standalone("plan"), None);
+        assert_eq!(standalone("/model"), None);
+        assert_eq!(standalone(""), None);
     }
 
     #[test]

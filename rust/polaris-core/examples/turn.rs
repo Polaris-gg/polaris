@@ -33,6 +33,7 @@ async fn main() {
         // Nobody answers what the agent asks here.
         answers: None,
         allowed: vec![],
+        plan: false,
     };
     let run = tokio::spawn(run_turn(req, tx));
     while let Some(ev) = rx.recv().await {

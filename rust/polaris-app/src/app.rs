@@ -204,6 +204,7 @@ pub enum Flag {
     DiscordProject,
     DiscordNames,
     TeamBriefing,
+    PlanMode,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -227,6 +228,8 @@ pub enum PopupKind {
     Details,
     /// The tools a tool's page can switch to (the arrow beside its name in the title bar).
     Tools,
+    /// The other way to carry out a plan (the arrow beside "Implement").
+    Implement,
 }
 
 #[derive(Clone, Debug)]
@@ -327,6 +330,14 @@ pub enum PlanMsg {
     Save,
     Saved(Result<String, String>),
     SaveClose,
+    /// Build or Plan for a thread (the composer's switch, `/plan`, `/default`): the thread,
+    /// and whether it is to plan first.
+    Mode(String, bool),
+    /// Shift+Tab in the composer: the other mode for the thread on show.
+    ToggleMode,
+    /// "Implement in a new thread": the plan that waits in the thread on show goes to a
+    /// thread of its own to be carried out.
+    ImplementNew,
 }
 
 /// The menu of a plan's card, open at a point of the window.
@@ -508,6 +519,10 @@ pub enum Msg {
     OpenSettings,
     CloseSettings,
     GoSection(Section),
+    /// A setting found by the settings search: its name, and the page it is on.
+    GoSetting(&'static str, Section),
+    /// Folds "Legacy features" on the General page open or shut.
+    ToggleLegacy,
     Scale(f32),
     Toggle(Flag),
     GitLoaded(String, Option<GitInfo>),
@@ -817,6 +832,8 @@ pub struct App {
     pub search: String,
     /// What the settings sidebar is searching for.
     pub settings_search: String,
+    /// "Legacy features" on the General page is folded open.
+    pub legacy_open: bool,
     /// The tool the Tools button opens.
     pub last_tool: Page,
     pub path_open: bool,
@@ -1029,6 +1046,7 @@ impl App {
             hour: local_hour(),
             search: String::new(),
             settings_search: String::new(),
+            legacy_open: false,
             last_tool: Page::Skills,
             path_open: false,
             import_armed: false,
@@ -2175,9 +2193,9 @@ impl App {
             Msg::Search(q) => self.search = q,
             Msg::SettingsSearch(q) => self.settings_search = q,
             Msg::SettingsFound => {
-                if let Some((_, section)) = crate::settings_view::search_settings(&self.settings_search).first().copied() {
+                if let Some((title, section)) = crate::settings_view::search_settings(&self.settings_search).first().copied() {
                     self.settings_search.clear();
-                    return self.update_inner(Msg::GoSection(section));
+                    return self.update_inner(Msg::GoSetting(title, section));
                 }
             }
             Msg::SetDefaultProvider(p) => {
@@ -2205,6 +2223,14 @@ impl App {
                 let place = self.nav.behind().find(|p| !aside(p.0) && self.place_lives(p)).cloned();
                 return self.open_place(place.unwrap_or((Page::Dashboard, None)));
             }
+            Msg::GoSetting(title, section) => {
+                // A setting in a folded part of its page: the part opens.
+                if crate::settings_view::LEGACY.contains(&title) {
+                    self.legacy_open = true;
+                }
+                return self.update_inner(Msg::GoSection(section));
+            }
+            Msg::ToggleLegacy => self.legacy_open = !self.legacy_open,
             Msg::GoSection(s) => {
                 self.popup = None;
                 self.settings_search.clear();
@@ -2251,6 +2277,7 @@ impl App {
                     Flag::TeamBriefing => s.team_briefing = !s.team_briefing,
                     Flag::DiscordProject => s.discord_show_project = !s.discord_show_project,
                     Flag::DiscordNames => s.discord_show_names = !s.discord_show_names,
+                    Flag::PlanMode => s.plan_mode = !s.plan_mode,
                 }
                 self.persist();
                 self.sync_presence();
@@ -3146,6 +3173,19 @@ impl App {
         if self.question_of(&thread_id).is_some() {
             return self.question_update(QuestionMsg::Advance);
         }
+        // `/plan` or `/default` alone switches the thread's mode and goes to nobody. (The
+        // Electron app looks at this after a waiting plan's answer, so that `/default` typed
+        // under a plan would go to the agent as a refinement.)
+        let offered = self.thread(&thread_id).is_some_and(|t| self.plan_offered(t));
+        if let Some(plan) = polaris_core::plan::standalone(&typed).filter(|_| offered && self.quotes.is_empty() && self.attachments.is_empty()) {
+            self.editor = text_editor::Content::new();
+            return self.plan_update(PlanMsg::Mode(thread_id, plan));
+        }
+        // A plan waits for the user's word: words refine it, and nothing typed has it carried out.
+        let waiting = self.thread(&thread_id).and_then(|t| self.plan_answer(t).zip(self.plan_follow_up(t))).map(|(_, plan)| (plan.id.clone(), plan.markdown.clone()));
+        if let Some((plan_id, markdown)) = waiting {
+            return self.answer_plan(&thread_id, &plan_id, &markdown, &typed);
+        }
         let running = self.running.contains_key(&thread_id);
         if nothing {
             // Nothing to send: the button lets a queue that waits go on (`showResume`).
@@ -3202,7 +3242,96 @@ impl App {
         (task, went)
     }
 
-    /// The turn was stopped by hand: it is over, and what is queued behind it waits for "Resume".
+    /// Plan mode can be switched on for a thread (`planModeUiEnabled`): the setting is on and
+    /// the thread's agent has such a mode.
+    pub fn plan_offered(&self, thread: &Thread) -> bool {
+        self.settings().plan_mode && polaris_core::plan::offered(thread.provider)
+    }
+
+    /// The plan that waits for the user's word in a thread: its turn is over, and its agent
+    /// asks nothing (`shouldShowPlanFollowUpPrompt`).
+    pub fn plan_waiting<'a>(&self, thread: &'a Thread) -> Option<&'a polaris_core::model::Plan> {
+        if self.running.contains_key(&thread.id) || self.asks.get(&thread.id).is_some_and(|asks| !asks.is_empty()) {
+            return None;
+        }
+        polaris_core::plan::ready(self.settings().plan_mode, thread)
+    }
+
+    /// The plan the composer of the thread on show answers: none while something is attached
+    /// (that goes as a message of its own) or a queued message is rewritten.
+    pub fn plan_follow_up<'a>(&self, thread: &'a Thread) -> Option<&'a polaris_core::model::Plan> {
+        if !self.attachments.is_empty() || self.queue_edit.as_ref().is_some_and(|e| e.thread_id == thread.id) {
+            return None;
+        }
+        self.plan_waiting(thread)
+    }
+
+    /// What the composer offers in place of its round button while a plan waits.
+    pub fn plan_answer(&self, thread: &Thread) -> Option<crate::send::PlanAnswer> {
+        self.plan_follow_up(thread)?;
+        crate::send::plan_answer(!self.editor.text().trim().is_empty(), thread.queue_waits())
+    }
+
+    /// Answers the plan that waits in a thread (`onSubmitPlanFollowUp`). Words go to the agent,
+    /// which plans on. Nothing typed asks for the plan to be carried out: the thread goes back
+    /// to building, and the plan waits no longer.
+    fn answer_plan(&mut self, thread_id: &str, plan_id: &str, markdown: &str, typed: &str) -> Task<Msg> {
+        let (text, stays) = polaris_core::plan::follow_up(typed, markdown);
+        if !stays && let Some(t) = self.store.thread_mut(thread_id) {
+            t.plan_mode = false;
+            t.carried_out(plan_id);
+        }
+        // The replies quoted in the composer go ahead of the words.
+        let prompt = polaris_core::context::with_quotes(&self.quotes, &text);
+        let (task, went) = self.send_now(thread_id, prompt, vec![]);
+        if went {
+            self.editor = text_editor::Content::new();
+            self.quotes.clear();
+        } else if !stays && let Some(t) = self.store.thread_mut(thread_id) {
+            // It did not go: the plan waits as before.
+            t.plan_mode = true;
+            if let Some(plan) = t.plans.iter_mut().find(|p| p.id == plan_id) {
+                plan.status = polaris_core::model::PlanStatus::Active;
+            }
+        }
+        task
+    }
+
+    /// "Implement in a new thread" (`onImplementPlanInNewThread`): a thread in the same project
+    /// and checkout, with the same agent and model, is asked to carry the plan out, and opens.
+    /// It builds, with the access a new thread has.
+    fn implement_in_new_thread(&mut self) -> Task<Msg> {
+        let Some(src) = self.active_thread.as_deref().and_then(|id| self.thread(id)).cloned() else { return Task::none() };
+        let Some(plan) = self.plan_follow_up(&src).cloned() else { return Task::none() };
+        let id = match self.store.add_thread(&src.project_id, src.provider) {
+            Ok(id) => id,
+            Err(e) => {
+                self.notice = Some(format!("Could not start implementation thread: {e:#}"));
+                return Task::none();
+            }
+        };
+        if let Some(t) = self.store.thread_mut(&id) {
+            (t.model, t.effort, t.fast, t.worktree) = (src.model.clone(), src.effort.clone(), src.fast, src.worktree.clone());
+        }
+        self.notice = None;
+        let task = self.start_turn(id.clone(), polaris_core::plan::implementation_prompt(&plan.markdown), vec![]);
+        if self.thread(&id).is_none_or(|t| t.messages.is_empty()) {
+            // It did not start: no empty thread is left behind, and the plan waits as before.
+            let why = self.notice.take().unwrap_or_else(|| "The agent could not be started.".into());
+            let _ = self.store.delete_thread(&id);
+            self.notice = Some(format!("Could not start implementation thread: {why}"));
+            return Task::none();
+        }
+        if let Some(t) = self.store.thread_mut(&id) {
+            t.title = polaris_core::plan::thread_title(&plan.markdown);
+        }
+        if let Some(t) = self.store.thread_mut(&src.id) {
+            t.carried_out(&plan.id);
+        }
+        self.persist();
+        Task::batch([task, self.update_inner(Msg::SelectThread(id))])
+    }
+
     /// The turn of this thread is over or gone: so is what it asked.
     fn forget_asks(&mut self, thread_id: &str) {
         for ask in self.asks.remove(thread_id).unwrap_or_default() {
@@ -3378,6 +3507,7 @@ impl App {
         then
     }
 
+    /// The turn was stopped by hand: it is over, and what is queued behind it waits for "Resume".
     fn turn_stopped(&mut self, thread_id: &str) {
         self.task_stopped(thread_id, "Stopped.");
         if let Some(t) = self.store.thread_mut(thread_id) {
@@ -3579,6 +3709,7 @@ impl App {
             acp: thread.model.as_deref().and_then(|m| m.strip_prefix("acp:")).and_then(|id| self.store.state.acp_agents.iter().find(|a| a.id == id)).cloned(),
             answers: Some(answers),
             allowed: self.allowed.get(&thread_id).cloned().unwrap_or_default(),
+            plan: polaris_core::plan::on(self.settings().plan_mode, &thread),
         };
         self.live.insert(thread_id.clone(), Live { thinking: true, tool: None, since: now_secs(), model: thread.model.clone() });
         // A steered turn keeps its clock and its picture of the files from before it began.
@@ -3774,6 +3905,23 @@ impl App {
                 }
                 // Its field takes the keys once the dialog is in sight (`dialog_focus`).
                 self.plan_save = Some(PlanSave { thread_id, plan_id, path: plan::file_name(&markdown), busy: false, error: None });
+            }
+            PlanMsg::Mode(thread_id, plan) => {
+                // Where plan mode is not offered a thread builds (`handleInteractionModeChange`).
+                let offered = self.thread(&thread_id).is_some_and(|t| self.plan_offered(t));
+                if let Some(t) = self.store.thread_mut(&thread_id).filter(|t| t.plan_mode != plan && (offered || !plan)) {
+                    t.plan_mode = plan;
+                    self.persist();
+                }
+                return iced::widget::operation::focus(COMPOSER_ID);
+            }
+            PlanMsg::ToggleMode => {
+                let Some(thread) = self.active_thread.as_deref().and_then(|id| self.thread(id)) else { return Task::none() };
+                return self.plan_update(PlanMsg::Mode(thread.id.clone(), !thread.plan_mode));
+            }
+            PlanMsg::ImplementNew => {
+                self.popup = None;
+                return self.implement_in_new_thread();
             }
             PlanMsg::SavePath(path) => {
                 if let Some(save) = self.plan_save.as_mut().filter(|s| !s.busy) {

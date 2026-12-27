@@ -32,10 +32,11 @@ pub fn pick_threads<T: Copy>(threads: &[(T, Option<Status>)], active: usize, rec
     let rank = |s: Status| match s {
         Status::Approval => 0,
         Status::Input => 1,
-        Status::Failed => 2,
-        Status::Limited => 3,
-        Status::Working => 4,
-        Status::Done => 5,
+        Status::PlanReady => 2,
+        Status::Failed => 3,
+        Status::Limited => 4,
+        Status::Working => 5,
+        Status::Done => 6,
     };
     let mut told: Vec<(usize, T, Status)> = threads.iter().enumerate().filter_map(|(i, (th, s))| s.map(|s| (i, *th, s))).collect();
     told.sort_by_key(|(i, _, s)| (rank(*s), *i));
@@ -339,6 +340,7 @@ impl App {
         let told = status.map(|s| match s {
             Status::Approval => ("Pending Approval", t.warning_text),
             Status::Input => ("Awaiting Input", t.attention),
+            Status::PlanReady => ("Plan Ready", t.plan),
             Status::Working => ("Working", t.info_text),
             Status::Failed => ("Failed", t.error_text),
             Status::Limited => ("Limited", t.warning_text),
@@ -403,7 +405,7 @@ impl App {
         // Threads: what has something to tell, then the most recent.
         let mut all: Vec<&Thread> = self.store.state.threads.iter().filter(|th| th.lead.is_none() && self.project(&th.project_id).is_some_and(|p| !p.hidden)).collect();
         all.sort_by_key(|th| std::cmp::Reverse(th.updated_at));
-        let told: Vec<(&Thread, Option<Status>)> = all.iter().map(|th| (*th, crate::sidebar::status_of(th, self.running.contains_key(&th.id), self.waits_for(&th.id)))).collect();
+        let told: Vec<(&Thread, Option<Status>)> = all.iter().map(|th| (*th, crate::sidebar::status_with_plan(th, self.running.contains_key(&th.id), self.waits_for(&th.id), self.plan_waiting(th).is_some()))).collect();
         let (active, recent) = pick_threads(&told, 5, 6);
         let tall = active.len() + recent.len() >= THREADS_TALL_FROM;
 
@@ -452,6 +454,9 @@ mod tests {
         let threads = [("a", None), ("b", Some(Working)), ("c", Some(Done)), ("d", Some(Failed)), ("e", None), ("f", None)];
         let (active, recent) = pick_threads(&threads, 2, 2);
         assert_eq!(active, vec![("d", Failed), ("b", Working)], "what failed comes before what works; the third waits");
+        // What waits for the user comes before all of that: leave, answers, then a plan.
+        let waiting = [("a", Some(Working)), ("b", Some(PlanReady)), ("c", Some(Failed)), ("d", Some(Input)), ("e", Some(Approval))];
+        assert_eq!(pick_threads(&waiting, 5, 0).0, vec![("e", Approval), ("d", Input), ("b", PlanReady), ("c", Failed), ("a", Working)]);
         // What did not fit above is listed with the rest, in its place by age.
         assert_eq!(recent, vec!["a", "c"]);
         let (active, recent) = pick_threads(&threads[..1], 5, 6);
