@@ -103,6 +103,10 @@ pub async fn run(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>) -> Result<
             Some("item/reasoning/summaryTextDelta") | Some("item/reasoning/textDelta") => {
                 let _ = tx.send(AgentEvent::Thinking(p["delta"].as_str().unwrap_or_default().into()));
             }
+            // The agent's list of steps (its `update_plan` tool), whole each time.
+            Some("turn/plan/updated") => {
+                let _ = tx.send(AgentEvent::Todo(crate::todo::written(&p["plan"], "step")));
+            }
             Some("item/started") => {
                 if let Some((id, name, summary)) = tool_item(&p["item"]) {
                     let _ = tx.send(AgentEvent::ToolUse { id, name, summary });
@@ -237,6 +241,18 @@ fn tool_item(item: &Value) -> Option<(String, String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A notification as the app-server writes it (from a run the Electron app recorded).
+    #[test]
+    fn a_plan_update_is_the_agents_list_of_steps() {
+        use crate::todo::{Op, Status, Todo};
+        let frame = json!({"method":"turn/plan/updated","params":{"threadId":"01a0","turnId":"01a1","explanation":null,"plan":[{"step":"Inspect package.json","status":"inProgress"},{"step":"Inspect tsconfig.json","status":"pending"},{"step":"Report completion","status":"completed"}]}});
+        let step = |text: &str, status: Status| Todo { text: text.into(), status };
+        assert_eq!(
+            crate::todo::written(&frame["params"]["plan"], "step"),
+            Op::Write(vec![step("Inspect package.json", Status::Running), step("Inspect tsconfig.json", Status::Pending), step("Report completion", Status::Completed)])
+        );
+    }
 
     #[test]
     fn classifies_items() {

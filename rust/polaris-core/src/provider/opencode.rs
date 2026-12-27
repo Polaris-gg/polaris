@@ -154,9 +154,15 @@ pub async fn run(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>) -> Result<
             Some("tool_use") => {
                 let id = part["callID"].as_str().or(part["id"].as_str()).unwrap_or_default().to_owned();
                 let state = &part["state"];
+                // A call to the list of steps (`todowrite`) is told by what it does to the list.
+                let listed = todo_of(part);
                 if started.insert(id.clone()) {
                     let name = tool_name(part["tool"].as_str().unwrap_or("tool"));
-                    let _ = tx.send(AgentEvent::ToolUse { id: id.clone(), name, summary: summary(&state["input"]) });
+                    let summary = listed.as_ref().map_or_else(|| summary(&state["input"]), |op| short(&op.summary(), 160));
+                    let _ = tx.send(AgentEvent::ToolUse { id: id.clone(), name, summary });
+                }
+                if let Some(op) = listed {
+                    let _ = tx.send(AgentEvent::Todo(op));
                 }
                 match state["status"].as_str() {
                     Some("completed") => {
@@ -284,6 +290,13 @@ fn step_context(tokens: &Value) -> Option<AgentEvent> {
     Some(AgentEvent::Context { used: Some(used), window: None })
 }
 
+/// The agent's list of steps, if this tool call writes it: OpenCode's `todowrite` takes the
+/// whole list, in the shape of Claude Code's `TodoWrite`.
+fn todo_of(part: &Value) -> Option<crate::todo::Op> {
+    let input = &part["state"]["input"];
+    (part["tool"] == "todowrite" && input["todos"].is_array()).then(|| crate::todo::op("", "TodoWrite", input)).flatten()
+}
+
 /// OpenCode's lowercase tool ids, shown under the names the other drivers use.
 fn tool_name(tool: &str) -> String {
     match tool {
@@ -309,6 +322,26 @@ fn summary(input: &Value) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn the_list_of_steps_is_read_from_the_todowrite_tool() {
+        use crate::todo::{Op, Status, Todo};
+        let part = json!({"type":"tool","callID":"c1","tool":"todowrite","state":{"status":"completed","input":{"todos":[
+            {"content":"Read the config","status":"completed","priority":"high","id":"1"},
+            {"content":"Bump the engine","status":"in_progress","priority":"high","id":"2"},
+            {"content":"Dropped","status":"cancelled","priority":"low","id":"3"}]},"output":"[]"}});
+        let list = Op::Write(vec![
+            Todo { text: "Read the config".into(), status: Status::Completed },
+            Todo { text: "Bump the engine".into(), status: Status::Running },
+            Todo { text: "Dropped".into(), status: Status::Pending },
+        ]);
+        assert_eq!(todo_of(&part), Some(list));
+        // Its step in the thread says what is worked on.
+        assert_eq!(todo_of(&part).map(|op| op.summary()).as_deref(), Some("Bump the engine"));
+        // Before the input is there, and for any other tool: nothing.
+        assert_eq!(todo_of(&json!({"tool":"todowrite","state":{"status":"pending","input":{}}})), None);
+        assert_eq!(todo_of(&json!({"tool":"bash","state":{"input":{"todos":[]}}})), None);
+    }
 
     #[test]
     fn names_and_summaries() {

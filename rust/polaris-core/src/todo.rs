@@ -1,6 +1,8 @@
 //! The list of steps an agent keeps while it works: what Claude Code writes with `TodoWrite`,
-//! or builds with `TaskCreate` and `TaskUpdate`. The composer shows it as "Tasks" while the turn
-//! runs (the Electron app's `todo_list` plan and `ComposerTasksBadge.tsx`).
+//! or builds with `TaskCreate` and `TaskUpdate`; what Codex tells with `turn/plan/updated`, an
+//! ACP agent with its `plan` update, and OpenCode with its `todowrite` tool. The composer shows
+//! it as "Tasks" while the turn runs (the Electron app's `todo_list` plan and
+//! `ComposerTasksBadge.tsx`).
 
 use serde_json::Value;
 
@@ -95,6 +97,22 @@ pub fn op(call: &str, tool: &str, input: &Value) -> Option<Op> {
         }
         _ => None,
     }
+}
+
+/// A whole list from steps told as `{<key>: "words", "status": "..."}`: Codex's
+/// `turn/plan/updated` (`step`, and `inProgress`) and an ACP agent's `plan` (`content`, and
+/// `in_progress`). A step without words is "Step N", as in the Electron app.
+pub fn written(steps: &Value, key: &str) -> Op {
+    let steps = steps.as_array().map(Vec::as_slice).unwrap_or_default();
+    let step = |(place, step): (usize, &Value)| Todo {
+        text: step[key].as_str().map(str::trim).filter(|s| !s.is_empty()).map_or_else(|| format!("Step {}", place + 1), str::to_owned),
+        status: match step["status"].as_str() {
+            Some("completed") => Status::Completed,
+            Some("in_progress" | "inProgress") => Status::Running,
+            _ => Status::Pending,
+        },
+    };
+    Op::Write(steps.iter().enumerate().map(step).collect())
 }
 
 /// The number of the task a `TaskCreate` call made, from what the call answered
@@ -392,6 +410,18 @@ mod tests {
         write(&mut list, 30_000, &[("E", Running)]);
         write(&mut list, 31_000, &[("F", Completed)]);
         assert_eq!(shown(&list), [("F", Completed, None)]);
+    }
+
+    #[test]
+    fn a_list_told_step_by_step_is_read() {
+        use Status::*;
+        // Codex (`turn/plan/updated`), as its app-server writes it.
+        let codex = json!([{"step": "Inspect package.json", "status": "inProgress"}, {"step": " Inspect tsconfig.json ", "status": "pending"}, {"step": "Report completion", "status": "completed"}]);
+        assert_eq!(written(&codex, "step"), Op::Write(vec![todo("Inspect package.json", Running), todo("Inspect tsconfig.json", Pending), todo("Report completion", Completed)]));
+        // An ACP agent (`plan`): other names for the same, and a step without words.
+        let acp = json!([{"content": "inspect package.json", "priority": "medium", "status": "in_progress"}, {"content": "", "priority": "medium", "status": "pending"}, {"priority": "low"}]);
+        assert_eq!(written(&acp, "content"), Op::Write(vec![todo("inspect package.json", Running), todo("Step 2", Pending), todo("Step 3", Pending)]));
+        assert_eq!(written(&json!(null), "step"), Op::Write(vec![]));
     }
 
     #[test]
