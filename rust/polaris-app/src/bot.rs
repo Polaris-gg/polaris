@@ -30,6 +30,8 @@ pub enum Tone {
     /// Orbie's own frames in the dark theme's brand green.
     Brand,
     Ramp(u8),
+    /// Gray and at 40 %: the bot of a settled or snoozed thread (the web's `opacity-40 grayscale`).
+    Faded,
 }
 
 const TONES: usize = 46;
@@ -140,13 +142,24 @@ pub(crate) fn recolour(rgba: &mut [u8], tone: u8, small: bool) {
     }
 }
 
+/// Grays a frame and thins it to 40 %.
+pub(crate) fn fade(rgba: &mut [u8]) {
+    for p in rgba.as_chunks_mut::<4>().0 {
+        let l = ((p[0] as usize * 54 + p[1] as usize * 183 + p[2] as usize * 19) >> 8) as u8;
+        p[..3].fill(l);
+        p[3] = (u16::from(p[3]) * 2 / 5) as u8;
+    }
+}
+
 type Key = (usize, usize, usize, Tone, u32);
 
 /// The window's scale factor, as `f32` bits: frames are resampled to the exact device pixels they
 /// cover, so a 192 px frame shown at 24 px stays sharp instead of being thinned by the GPU's filter.
 static SCALE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3f80_0000);
 
+/// `scale` is the window's own factor; a screenshot may ask for more on top (`shot::scale`).
 pub fn set_scale(scale: f32) {
+    let scale = scale * crate::shot::scale();
     if scale.is_finite() && scale > 0.0 {
         SCALE.store(scale.to_bits(), std::sync::atomic::Ordering::Relaxed);
     }
@@ -170,8 +183,10 @@ fn frame(sheet: usize, clip: usize, index: usize, tone: Tone, px: u32) -> Option
     let img = ::image::load_from_memory_with_format(bytes, ::image::ImageFormat::WebP).ok()?;
     let mut rgba = img.into_rgba8();
     let (w, h) = rgba.dimensions();
-    if let Tone::Ramp(t) = tone {
-        recolour(&mut rgba, t, clip >= SMALL_STILL);
+    match tone {
+        Tone::Ramp(t) => recolour(&mut rgba, t, clip >= SMALL_STILL),
+        Tone::Faded => fade(&mut rgba),
+        Tone::Brand => {}
     }
     // Shrink on the CPU with a proper filter: the GPU's bilinear sampling at 1/8 size skips most
     // of the picture and leaves it soft and grainy. Premultiplied, so edges do not darken.

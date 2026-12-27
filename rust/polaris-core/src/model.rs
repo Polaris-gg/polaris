@@ -99,9 +99,18 @@ pub enum Message {
         text: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         attachments: Vec<crate::attachment::Attachment>,
+        /// When it was sent, in Unix seconds. Messages from before this was kept have none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<u64>,
+        /// Sent while a turn was running, to steer it: it is part of that turn and starts none.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        steer: bool,
     },
     Assistant {
         text: String,
+        /// When it began to arrive.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<u64>,
     },
     Thinking {
         text: String,
@@ -124,6 +133,13 @@ pub enum Message {
     Worked {
         secs: u64,
     },
+}
+
+impl Message {
+    /// A prompt that starts a turn. One sent to steer a running turn is part of that turn.
+    pub fn starts_turn(&self) -> bool {
+        matches!(self, Message::User { steer: false, .. })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -176,6 +192,21 @@ pub struct Thread {
     /// A git worktree this thread works in instead of the project folder.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree: Option<WorktreeRef>,
+    /// A turn finished here while the thread was not on screen.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unread: bool,
+    /// Where this thread branched off another one ("Fork from this response").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork: Option<Fork>,
+}
+
+/// Where a thread branched off another one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Fork {
+    /// The thread it came from.
+    pub from: String,
+    /// How many of that thread's messages came along: they are the start of this one.
+    pub at: usize,
 }
 
 /// The app's mascot (Settings → Appearance → Mascot).
@@ -215,7 +246,7 @@ pub struct WorktreeRef {
 impl Thread {
     /// An empty thread.
     pub fn new(id: String, project_id: String, provider: ProviderKind, title: String, updated_at: u64) -> Thread {
-        Thread { id, project_id, provider, title, session_id: None, model: None, effort: None, fast: false, access: Default::default(), messages: vec![], updated_at, seed: None, settled: None, snoozed_until: None, snoozed_at: None, draft: String::new(), lead: None, worktree: None }
+        Thread { id, project_id, provider, title, session_id: None, model: None, effort: None, fast: false, access: Default::default(), messages: vec![], updated_at, seed: None, settled: None, snoozed_until: None, snoozed_at: None, draft: String::new(), lead: None, worktree: None, unread: false, fork: None }
     }
 
     /// The reasoning level a turn runs with: the picked one, or the closest its model offers.
@@ -253,8 +284,12 @@ pub struct Settings {
     pub confirm_delete: bool,
     #[serde(default = "yes")]
     pub open_last_thread: bool,
-    #[serde(default = "yes")]
+    /// The panel docked at the chat's right: closed until it is asked for, as in the Electron app.
+    #[serde(default)]
     pub show_right_panel: bool,
+    /// The thread details card at the chat's top right.
+    #[serde(default = "yes")]
+    pub show_details: bool,
     #[serde(default)]
     pub isolate_new_projects: bool,
     /// Calm mode: no beams, orbs or hopping bots.
@@ -503,9 +538,14 @@ pub struct Layout {
     /// Window size in logical pixels.
     #[serde(default)]
     pub window: Option<(f32, f32)>,
-    /// Project panel sections that are folded ("agents", "files", ...).
+    /// The right panel's open surfaces in the order of their tabs ("files", "git", ...), the
+    /// one in view, and the width the panel was dragged to (0: its usual width).
     #[serde(default)]
-    pub panel_closed: Vec<String>,
+    pub panel_tabs: Vec<String>,
+    #[serde(default)]
+    pub panel_tab: String,
+    #[serde(default)]
+    pub panel_width: f32,
     /// Folders open in the panel's file tree.
     #[serde(default)]
     pub open_dirs: Vec<PathBuf>,
@@ -513,6 +553,12 @@ pub struct Layout {
     pub show_settled: bool,
     #[serde(default)]
     pub show_snoozed: bool,
+    /// The sidebar is folded away.
+    #[serde(default)]
+    pub sidebar_closed: bool,
+    /// The Working shelf is folded.
+    #[serde(default)]
+    pub hide_working: bool,
     /// Tools → Usage: the tab ("cost", "tokens", "limits") and the range in days.
     #[serde(default)]
     pub usage_tab: String,
@@ -521,6 +567,10 @@ pub struct Layout {
     /// Tools → Import: "sessions" or "apps".
     #[serde(default)]
     pub import_tab: String,
+    /// The tool opened last ("skills", "import", "usage" or "pulls"): the sidebar's Tools button
+    /// opens it again.
+    #[serde(default)]
+    pub tool: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -601,15 +651,45 @@ mod layout_tests {
 
     #[test]
     fn layout_and_drafts_round_trip() {
-        let l = Layout { panel_closed: vec!["files".into()], show_settled: true, usage_tab: "limits".into(), usage_days: 7, import_tab: "apps".into(), window: Some((900.0, 700.0)), ..Default::default() };
+        let l = Layout { panel_tabs: vec!["files".into(), "git".into()], panel_tab: "git".into(), panel_width: 480.0, show_settled: true, usage_tab: "limits".into(), usage_days: 7, tool: "usage".into(), import_tab: "apps".into(), window: Some((900.0, 700.0)), ..Default::default() };
         let back: Layout = serde_json::from_str(&serde_json::to_string(&l).unwrap()).unwrap();
         assert_eq!(back, l);
         let old: State = serde_json::from_str("{}").unwrap();
         assert_eq!(old.layout, Layout::default(), "state files from before keep working");
+        // A layout from before the panel had tabs: what it does not know is left out.
+        let older: Layout = serde_json::from_str(r#"{"panel_closed":["files"],"show_settled":true}"#).unwrap();
+        assert!(older.show_settled && older.panel_tabs.is_empty() && older.panel_width == 0.0);
         let mut th = Thread::new("t".into(), "p".into(), ProviderKind::Claude, "x".into(), 0);
         assert!(!serde_json::to_string(&th).unwrap().contains("draft"), "no draft, no field");
         th.draft = "half a thought".into();
         let back: Thread = serde_json::from_str(&serde_json::to_string(&th).unwrap()).unwrap();
         assert_eq!(back.draft, "half a thought");
+    }
+
+    #[test]
+    fn messages_keep_the_time_they_were_sent() {
+        // From before times were kept: no field, and none is written back.
+        let old: Message = serde_json::from_str(r#"{"kind":"user","text":"hi"}"#).unwrap();
+        assert!(matches!(&old, Message::User { at: None, .. }));
+        assert_eq!(serde_json::to_string(&old).unwrap(), r#"{"kind":"user","text":"hi"}"#);
+        let reply = Message::Assistant { text: "ok".into(), at: Some(1_796_493_000) };
+        let json = serde_json::to_string(&reply).unwrap();
+        assert_eq!(json, r#"{"kind":"assistant","text":"ok","at":1796493000}"#);
+        assert!(matches!(serde_json::from_str::<Message>(&json).unwrap(), Message::Assistant { at: Some(1_796_493_000), .. }));
+    }
+
+    #[test]
+    fn a_steer_is_marked_and_older_messages_read_as_prompts() {
+        // From before steering: no field, a prompt that starts a turn, and none is written back.
+        let old: Message = serde_json::from_str(r#"{"kind":"user","text":"hi"}"#).unwrap();
+        assert!(old.starts_turn());
+        assert_eq!(serde_json::to_string(&old).unwrap(), r#"{"kind":"user","text":"hi"}"#);
+        let steer = Message::User { text: "the other file".into(), attachments: vec![], at: None, steer: true };
+        let json = serde_json::to_string(&steer).unwrap();
+        assert_eq!(json, r#"{"kind":"user","text":"the other file","steer":true}"#);
+        let back: Message = serde_json::from_str(&json).unwrap();
+        assert!(matches!(&back, Message::User { steer: true, .. }) && !back.starts_turn());
+        // Only a prompt starts a turn.
+        assert!(!Message::Assistant { text: "ok".into(), at: None }.starts_turn());
     }
 }

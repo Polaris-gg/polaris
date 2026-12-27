@@ -4,25 +4,26 @@ use crate::app::*;
 use crate::icons::icon;
 use crate::theme::Tokens;
 use crate::view::*;
-use iced::widget::{Column, button, column, container, row, space};
-use crate::uifont::text;
+use iced::widget::{Column, button, column, container, row, space, text_input};
+use crate::ui;
+use crate::uifont::{self, text};
 use iced::{Alignment, Background, Border, Color, Length, Padding};
 use polaris_core::model::*;
 
 fn section_icon(s: Section) -> &'static str {
     match s {
-        Section::Project => "folder",
-        Section::General => "sliders-horizontal",
+        Section::Project => "panels-top-left",
+        Section::General => "settings-2",
         Section::Appearance => "palette",
         Section::Keybindings => "keyboard",
-        Section::SnapShots => "camera",
+        Section::SnapShots => "snap-shot",
         Section::Providers => "bot",
         Section::AcpAgents => "plug",
         Section::Integrations => "blocks",
         Section::ScheduledTasks => "calendar-clock",
         Section::SourceControl => "git-branch",
         Section::Storage => "hard-drive",
-        Section::Connections => "link",
+        Section::Connections => "link-2",
         Section::Archive => "archive",
         Section::Updates => "download",
     }
@@ -43,31 +44,47 @@ impl std::fmt::Display for Days {
 }
 
 impl App {
+    /// The settings sidebar (`SettingsSidebarNav.tsx`): a search over every setting, the sections,
+    /// and Back at its foot.
     pub fn settings_sidebar(&self, t: Tokens, current: Section) -> El<'_> {
-        let st = self.settings();
-        let ink = if st.sidebar_artwork && !st.calm { Color::WHITE } else { t.foreground };
-        let head = iced::widget::mouse_area(
-            container(row![crate::icons::sparkle(t.s(14.0), ink), text("Polaris").size(t.s(14.0)).color(ink)].spacing(6).align_y(Alignment::Center))
-                .padding(Padding { top: 15.0, right: 14.0, bottom: 11.0, left: 16.0 })
-                .width(Length::Fill),
-        )
-        .on_press(Msg::DragWindow);
-        let mut nav = Column::new().spacing(2);
-        for s in Section::ALL {
-            let active = s == current;
-            let ink = if active { t.foreground } else { t.muted_foreground };
-            nav = nav.push(
-                button(row![icon(section_icon(s), t.s(15.0), ink), text(s.label()).size(t.s(13.0)).color(ink)].spacing(10).align_y(Alignment::Center))
-                    .on_press(Msg::GoSection(s))
-                    .width(Length::Fill)
-                    .padding([7, 10])
-                    .flat(active.then_some(t.accent), t.accent, ink, 8.0),
-            );
+        let query = self.settings_search.trim();
+        let field = crate::fields::input("Search", &self.settings_search, Msg::SettingsSearch, |i| {
+            i.id(SEARCH_ID).font(uifont::medium()).size(t.s(14.0)).padding(0).on_submit(Msg::SettingsFound).style(move |_, s| text_input::Style { placeholder: t.sidebar_muted, value: t.sidebar_foreground, ..ui::bare_style(t, s) }).width(Length::Fill)
+        });
+        let end: El<'_> = if query.is_empty() {
+            ui::kbd(t, "/")
+        } else {
+            let face = button(container(icon("x", t.s(12.0), t.sidebar_muted)).center(t.s(20.0))).padding(0).on_press(Msg::SettingsSearch(String::new())).style(|_, _| button::Style::default());
+            crate::anim::hover(face, t.row_hover, 6.0).into()
+        };
+        let search = container(row![icon("search", t.s(16.0), ui::fade(t.sidebar_muted, 0.8)), field, end].spacing(8).align_y(Alignment::Center)).center_y(t.s(32.0)).padding([0, 8]).width(Length::Fill);
+
+        let mut nav = Column::new().spacing(4);
+        if query.is_empty() {
+            for s in Section::ALL {
+                nav = nav.push(crate::sidebar::side_row(t, section_icon(s), s.label(), s == current, Msg::GoSection(s)));
+            }
+        } else {
+            let found = search_settings(query);
+            if found.is_empty() {
+                nav = nav.push(container(text("No settings found").size(t.s(12.0)).color(t.sidebar_muted)).center_x(Length::Fill).padding([24, 8]));
+            }
+            for (i, (title, section)) in found.into_iter().enumerate() {
+                let words = column![
+                    crate::fit::fit(title, t.s(14.0)).font(uifont::medium()).color(t.sidebar_foreground),
+                    crate::fit::fit(section.label(), t.s(11.0)).color(ui::fade(t.sidebar_muted, 0.75)),
+                ]
+                .width(Length::Fill);
+                let line = row![container(icon(section_icon(section), t.s(14.0), ui::fade(t.sidebar_muted, 0.6))).padding(Padding { top: 2.0, ..Padding::ZERO }), words].spacing(8);
+                let face = button(container(line).padding(8).width(Length::Fill)).padding(0).width(Length::Fill).on_press(Msg::GoSection(section)).style(|_, _| button::Style::default());
+                // Enter opens the first match, so it is the one marked.
+                nav = nav.push(crate::anim::hover(face, t.row_hover, 10.0).selected(i == 0, t.row_active, None));
+            }
         }
-        let body = column![container(smooth(t, nav, 3, false)).height(Length::Fill), crate::sidebar::back_button(t, Msg::CloseSettings)]
-            .spacing(8)
-            .padding(Padding { top: 8.0, right: 10.0, bottom: 10.0, left: 10.0 });
-        crate::sidebar::sidebar_frame(self, t, head.into(), body.into())
+        let list = column![search, nav].spacing(8).padding(8);
+        let foot = container(crate::sidebar::back_button(t, Msg::CloseSettings)).padding(8);
+        let body = column![container(smooth(t, list, 3, false)).height(Length::Fill), foot];
+        crate::sidebar::sidebar_frame(self, t, self.sidebar_head(t), body.into())
     }
 
     pub fn settings_page(&self, t: Tokens, s: Section) -> El<'_> {
@@ -87,7 +104,7 @@ impl App {
             Section::Connections => self.s_connections(t),
             Section::Updates => self.s_updates(t),
         };
-        let page = container(body.spacing(26)).padding(Padding { top: 22.0, right: 24.0, bottom: 40.0, left: 24.0 });
+        let page = container(body.spacing(32)).padding(Padding { top: 24.0, right: 24.0, bottom: 48.0, left: 24.0 });
         smooth(t, container(container(page).max_width(896)).center_x(Length::Fill), key_of(&s.label()), false)
     }
 
@@ -358,13 +375,14 @@ impl App {
         column![card(t, Some("Hidden projects"), rows)]
     }
 
+    /// Every shortcut with its keys, each key on a cap of its own (`KeybindingsSettings.tsx`).
     fn s_keybindings(&self, t: Tokens) -> Column<'_, Msg> {
-        let k = |label: &'static str, keys: &'static str| setting_row(t, label, "", chip(t, keys, t.foreground, t.accent));
-        column![card(
-            t,
-            None,
-            vec![k("Send message", "Enter"), k("New line", "Shift + Enter"), k("Command palette", "Ctrl + K"), k("Project and thread menus", "Right click")]
-        )]
+        let caps = |keys: &[String]| -> El<'_> { iced::widget::Row::with_children(keys.iter().map(|k| key_cap(t, k))).spacing(6).align_y(Alignment::Center).into() };
+        let rows: Vec<El<'_>> = crate::keys::SHORTCUTS.iter().map(|s| setting_row(t, s.what, "", caps(&s.caps()))).collect();
+        let count = text(format!("{} bindings", rows.len())).size(t.s(11.0)).color(t.muted_foreground);
+        let typing = [("Send the message", vec!["Enter"]), ("Start a new line", vec!["Shift", "Enter"]), ("Open a project's or a thread's menu", vec!["Right click"])];
+        let typing: Vec<El<'_>> = typing.into_iter().map(|(what, keys)| setting_row(t, what, "", caps(&keys.into_iter().map(str::to_owned).collect::<Vec<_>>()))).collect();
+        column![ui::group(t, "Keybindings", Some(count.into()), ui::rows(t, rows)), ui::group(t, "Typing", None, ui::rows(t, typing))]
     }
 
     fn s_source_control(&self, t: Tokens) -> Column<'_, Msg> {
@@ -405,23 +423,86 @@ impl App {
 
 /// The animated switch used by every toggle on these pages.
 pub fn sw<'a>(t: Tokens, on: bool, f: impl Fn(bool) -> Msg + 'static) -> El<'a> {
-    crate::anim::switch(on, f, t.primary, if t.dark { Color::from_rgba(1.0, 1.0, 1.0, 0.14) } else { Color::from_rgb8(0xd4, 0xd4, 0xd8) }, Color::WHITE).into()
+    crate::ui::toggle(t, on, f)
 }
 
-fn chip<'a>(t: Tokens, label: &str, fg: Color, bg: Color) -> El<'a> {
-    container(text(label.to_owned()).size(t.s(11.0)).color(fg))
-        .padding([3, 8])
-        .style(move |_| surface(bg, Color::TRANSPARENT, 99.0))
+/// One key of a shortcut.
+fn key_cap<'a>(t: Tokens, key: &str) -> El<'a> {
+    container(text(key.to_owned()).size(t.s(12.0)).font(uifont::medium()).color(t.muted_foreground))
+        .center_x(Length::Shrink)
+        .center_y(t.s(20.0))
+        .padding([0, 6])
+        .style(move |_| surface(t.muted, Color::TRANSPARENT, 4.0))
         .into()
+}
+
+/// The id of the sidebar's search field ("/" puts the caret in it).
+pub const SEARCH_ID: &str = "settings-search";
+
+/// What the search knows: each setting's name and the section it is in.
+const SEARCHABLE: &[(&str, Section)] = &[
+    ("Agent for new threads", Section::General),
+    ("Isolate new projects", Section::General),
+    ("Settle quiet threads", Section::General),
+    ("Open last thread on launch", Section::General),
+    ("Confirm before deleting a project", Section::General),
+    ("Version", Section::General),
+    ("Calm mode", Section::Appearance),
+    ("Mascot", Section::Appearance),
+    ("Color scheme", Section::Appearance),
+    ("Themes", Section::Appearance),
+    ("Custom themes", Section::Appearance),
+    ("Transparent window", Section::Appearance),
+    ("Background picture", Section::Appearance),
+    ("Sidebar banner", Section::Appearance),
+    ("Orbs", Section::Appearance),
+    ("Sidebar artwork", Section::Appearance),
+    ("Composer beam", Section::Appearance),
+    ("Idle beam", Section::Appearance),
+    ("Always show usage left", Section::Appearance),
+    ("Text size", Section::Appearance),
+    ("Interface font", Section::Appearance),
+    ("Code font", Section::Appearance),
+    ("Font smoothing", Section::Appearance),
+    ("Projects", Section::Project),
+    ("Isolated projects", Section::Project),
+    ("Keyboard shortcuts", Section::Keybindings),
+    ("SnapShots", Section::SnapShots),
+    ("Capture shortcut", Section::SnapShots),
+    ("Agents and sign-in", Section::Providers),
+    ("Install or update an agent", Section::Providers),
+    ("ACP agents", Section::AcpAgents),
+    ("Agent registry", Section::AcpAgents),
+    ("Discord Rich Presence", Section::Integrations),
+    ("Show the project on Discord", Section::Integrations),
+    ("Show the thread on Discord", Section::Integrations),
+    ("Scheduled tasks", Section::ScheduledTasks),
+    ("Project panel", Section::SourceControl),
+    ("Data folder", Section::Storage),
+    ("Import projects and threads", Section::Storage),
+    ("SSH hosts", Section::Connections),
+    ("Hidden projects", Section::Archive),
+    ("Check for updates", Section::Updates),
+];
+
+/// The settings whose name or section holds every word of `query`, in the order of the sections.
+pub fn search_settings(query: &str) -> Vec<(&'static str, Section)> {
+    let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+    if words.is_empty() {
+        return vec![];
+    }
+    let hit = |(title, section): &(&str, Section)| {
+        let hay = format!("{} {}", title.to_lowercase(), section.label().to_lowercase());
+        words.iter().all(|w| hay.contains(w.as_str()))
+    };
+    let mut found: Vec<(&'static str, Section)> = SEARCHABLE.iter().filter(|x| hit(x)).copied().collect();
+    found.sort_by_key(|(_, s)| Section::ALL.iter().position(|x| x == s));
+    found
 }
 
 pub fn small_button<'a>(t: Tokens, label: &str, msg: Msg, danger: bool) -> El<'a> {
-    let fg = if danger { t.error } else { t.foreground };
-    button(text(label.to_owned()).size(t.s(12.0)).color(fg))
-        .on_press(msg)
-        .padding([5, 12])
-        .flat(Some(t.accent), if danger { t.error_surface } else { t.border }, fg, 8.0)
-        .into()
+    let face = crate::ui::btn(label.to_owned()).small().on(msg);
+    if danger { face.ink(t.error_text).el(t) } else { face.el(t) }
 }
 
 /// A small mock of the app in a theme's colors.
@@ -452,30 +533,40 @@ fn miniature<'a>(look: Tokens) -> El<'a> {
 }
 
 fn titled<'a>(t: Tokens, title: &str, body: El<'a>) -> El<'a> {
-    column![container(text(title.to_owned()).size(t.s(13.0)).color(t.muted_foreground)).padding([0, 16]), body].spacing(10).into()
+    crate::ui::group(t, title.to_owned(), None, body)
 }
 
 /// A titled card holding rows separated by thin lines.
 pub fn card<'a>(t: Tokens, title: Option<&str>, rows: Vec<El<'a>>) -> El<'a> {
-    let mut inner = Column::new();
-    let n = rows.len();
-    for (i, r) in rows.into_iter().enumerate() {
-        inner = inner.push(r);
-        if i + 1 < n {
-            inner = inner.push(container(space().height(1)).width(Length::Fill).style(move |_| surface(t.border, Color::TRANSPARENT, 0.0)));
-        }
-    }
-    let boxed = container(inner).width(Length::Fill).style(move |_| surface(t.card, t.border, 14.0));
+    let boxed = crate::ui::rows(t, rows);
     match title {
-        Some(title) => titled(t, title, boxed.into()),
-        None => boxed.into(),
+        Some(title) => titled(t, title, boxed),
+        None => boxed,
     }
 }
 
 pub fn setting_row<'a>(t: Tokens, label: &str, desc: &str, control: El<'a>) -> El<'a> {
-    let mut left = column![text(label.to_owned()).size(t.s(13.5))].spacing(4).width(Length::Fill);
-    if !desc.is_empty() {
-        left = left.push(text(desc.to_owned()).size(t.s(12.0)).color(t.muted_foreground));
+    crate::ui::setting(t, label.to_owned(), desc.to_owned(), control)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_search_finds_settings_by_their_words() {
+        assert!(search_settings("  ").is_empty(), "nothing typed, nothing listed");
+        assert_eq!(search_settings("font"), vec![("Interface font", Section::Appearance), ("Code font", Section::Appearance), ("Font smoothing", Section::Appearance)]);
+        // Every word must be there, in the name or in the section's.
+        assert_eq!(search_settings("discord thread"), vec![("Show the thread on Discord", Section::Integrations)]);
+        assert_eq!(search_settings("storage import"), vec![("Import projects and threads", Section::Storage)]);
+        assert!(search_settings("no such thing").is_empty());
     }
-    container(row![left, control].spacing(24).align_y(Alignment::Center)).padding([14, 16]).into()
+
+    #[test]
+    fn every_section_can_be_found() {
+        for s in Section::ALL {
+            assert!(SEARCHABLE.iter().any(|(_, x)| *x == s), "{} has no searchable setting", s.label());
+        }
+    }
 }

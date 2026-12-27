@@ -119,7 +119,7 @@ mod tests {
 
     fn thread(updated_at: u64) -> Thread {
         let mut t = Thread::new("t".into(), "p".into(), ProviderKind::Claude, "x".into(), updated_at);
-        t.messages.push(Message::User { text: "hi".into(), attachments: vec![] });
+        t.messages.push(Message::User { text: "hi".into(), attachments: vec![], at: None, steer: false });
         t
     }
 

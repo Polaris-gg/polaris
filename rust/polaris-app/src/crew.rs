@@ -105,7 +105,7 @@ impl App {
         let crew = self.store.state.crew(&thread.id);
         match crew.iter().position(|a| a.id == thread.id) {
             Some(i) if crew.len() > 1 => format!("Message {}, the others keep their own chats", agent_label(&crew, i)),
-            _ => "Ask for changes, send follow-ups, or attach images".into(),
+            _ => "Ask anything, @tag files/folders, $use skills, or / for commands".into(),
         }
     }
 }

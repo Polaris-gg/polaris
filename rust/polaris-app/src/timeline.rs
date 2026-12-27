@@ -1,0 +1,681 @@
+//! Which rows the timeline shows for a thread's messages, and the words of its work rows. It
+//! follows the Electron app: `deriveMessagesTimelineRows` and `deriveTurnFolds` in
+//! `apps/web/src/components/chat/MessagesTimeline.logic.ts`, and `summarizeToolGroup` and
+//! `liveWorkEntryLabel` in `packages/client-runtime/src/work-log/presentation.ts`.
+//!
+//! A finished turn folds to its last answer under "Worked for …". A running turn folds nothing:
+//! "Working for …" stands under its prompt, its messages and step groups follow in order, and
+//! its last line says what is going on: the steps it is at, or "Thinking".
+
+use polaris_core::model::{Message, Thread};
+use std::ops::Range;
+
+/// Offset of a turn's fold in the set of open rows; a group of steps is there under its first
+/// message's index.
+pub const TURN_KEY: usize = 3_000_000;
+
+/// One row of the timeline. Indexes are into the thread's messages.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Row {
+    /// "Worked for 42s" over a finished turn that begins at `at`.
+    Fold { at: usize, secs: u64, open: bool },
+    /// The running turn's head: "Working for 12s".
+    Working,
+    /// A prompt, an answer, a changes card or an error. An answer is `settled` when its turn is
+    /// over and it is the turn's last: only then does it get its footer and the wider gap.
+    Message { at: usize, settled: bool },
+    /// The thread's latest thought, kept in sight while the steps around it are out of sight.
+    Thought { at: usize },
+    /// One tool call with nothing around it.
+    Step { at: usize },
+    /// Steps on one summary line that a click lists.
+    Group { range: Range<usize>, open: bool },
+    /// The running turn's latest steps on one line, which says what the step at `show` does.
+    Live { range: Range<usize>, show: usize, open: bool },
+    /// "Thinking": the turn runs and no step says more. `range` holds the steps behind it when
+    /// the latest of them failed; a click lists them.
+    Thinking { range: Option<Range<usize>>, open: bool },
+}
+
+impl Row {
+    /// A row of the work log. Those that follow one another read as one list.
+    pub fn is_work(&self) -> bool {
+        matches!(self, Row::Thought { .. } | Row::Step { .. } | Row::Group { .. } | Row::Live { .. } | Row::Thinking { .. })
+    }
+
+    /// The first message the row stands for, if it stands for any.
+    pub fn first(&self) -> Option<usize> {
+        match self {
+            Row::Fold { at, .. } | Row::Message { at, .. } | Row::Thought { at } | Row::Step { at } => Some(*at),
+            Row::Group { range, .. } | Row::Live { range, .. } => Some(range.start),
+            Row::Thinking { range, .. } => range.as_ref().map(|r| r.start),
+            Row::Working => None,
+        }
+    }
+}
+
+/// A divider of the timeline for a fork (`V2LifecycleRow.tsx`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ForkMark {
+    /// This thread began as a copy of another: the one to open, unless it is gone.
+    From(Option<String>),
+    /// Another thread was forked from this one here.
+    To(String),
+}
+
+/// The fork marks of `thread` among `all`, each with the message it stands ahead of, in the
+/// order they show: where the thread came from, then what was forked from it.
+pub fn fork_marks(thread: &Thread, all: &[Thread]) -> Vec<(usize, ForkMark)> {
+    let from = thread.fork.as_ref().map(|f| (f.at, ForkMark::From(all.iter().any(|o| o.id == f.from).then(|| f.from.clone()))));
+    let to = all.iter().filter_map(|o| o.fork.as_ref().filter(|f| f.from == thread.id).map(|f| (f.at, ForkMark::To(o.id.clone()))));
+    let mut out: Vec<(usize, ForkMark)> = from.into_iter().chain(to).collect();
+    out.sort_by_key(|(at, _)| *at);
+    out
+}
+
+/// Where in `rows` a mark for the point ahead of message `at` goes: before the first row that
+/// stands for that message or a later one, or after them all.
+pub fn slot(rows: &[Row], at: usize) -> usize {
+    rows.iter().position(|r| r.first().is_some_and(|f| f >= at)).unwrap_or(rows.len())
+}
+
+pub fn is_work(m: &Message) -> bool {
+    matches!(m, Message::Tool { .. } | Message::Thinking { .. })
+}
+
+/// A step with something to show: every tool call, and a thought that has words.
+fn shows(m: &Message) -> bool {
+    match m {
+        Message::Thinking { text } => !text.trim().is_empty(),
+        Message::Tool { .. } => true,
+        _ => false,
+    }
+}
+
+/// The parts of a finished turn (`lo..hi`, after its prompt) that its fold hides: everything but
+/// its last answer (its last steps, if it never answered), file changes, errors and what was
+/// said to steer it.
+pub fn folded_away(msgs: &[Message], lo: usize, hi: usize) -> Vec<Range<usize>> {
+    let mut units = Vec::new();
+    let mut i = lo;
+    while i < hi {
+        let mut j = i + 1;
+        if is_work(&msgs[i]) {
+            while j < hi && is_work(&msgs[j]) {
+                j += 1;
+            }
+        }
+        if !matches!(msgs[i], Message::Worked { .. }) {
+            units.push(i..j);
+        }
+        i = j;
+    }
+    let answer = units.iter().rposition(|u| matches!(msgs[u.start], Message::Assistant { .. }));
+    let Some(keep) = answer.or(units.len().checked_sub(1)) else { return units };
+    units
+        .into_iter()
+        .enumerate()
+        .filter(|(k, u)| *k != keep && !matches!(msgs[u.start], Message::Changes { .. } | Message::Error { .. } | Message::User { .. }))
+        .map(|(_, u)| u)
+        .collect()
+}
+
+/// The timeline of `msgs` from `start` on. `live`: the thread's last turn is running. `open`
+/// tells whether the row under a key was opened: [`TURN_KEY`] plus a turn's first index for its
+/// fold, a group's first index for its steps.
+pub fn rows(msgs: &[Message], start: usize, live: bool, open: &dyn Fn(usize) -> bool) -> Vec<Row> {
+    let n = msgs.len();
+    // The running turn begins after the last prompt that started one: a steer starts none, so
+    // its head stays under the prompt that did.
+    let head = live.then(|| msgs.iter().rposition(Message::starts_turn).map_or(0, |p| p + 1));
+    let in_turn = |i: usize| head.is_some_and(|h| i >= h);
+    // The latest thought stays in sight, however much is folded, until there is a newer one.
+    let latest = msgs.iter().rposition(|m| matches!(m, Message::Thinking { .. })).filter(|k| shows(&msgs[*k]));
+    let runs = |k: usize| match &msgs[k] {
+        Message::Tool { output, .. } => output.is_none(),
+        // A thought is still being thought only while nothing has come after it.
+        Message::Thinking { .. } => live && k + 1 == n,
+        _ => false,
+    };
+    let mut out = Vec::new();
+    let mut hide: Vec<Range<usize>> = Vec::new();
+    // A row already says what the turn is doing.
+    let mut busy = false;
+    let mut failed: Option<Range<usize>> = None;
+    if head.is_some_and(|h| h < start) {
+        out.push(Row::Working);
+    }
+    let mut i = start;
+    while i < n {
+        if head == Some(i) {
+            out.push(Row::Working);
+        }
+        let m = &msgs[i];
+        // A turn begins after its prompt. What was sent to steer it is part of it.
+        if !m.starts_turn() && (i == start || msgs[i - 1].starts_turn()) {
+            hide.clear();
+            let hi = msgs[i..].iter().position(Message::starts_turn).map_or(n, |p| i + p);
+            let secs = msgs[i..hi].iter().find_map(|m| if let Message::Worked { secs } = m { Some(*secs) } else { None });
+            if let Some(secs) = secs.filter(|_| !in_turn(i)) {
+                let folded = folded_away(msgs, i, hi);
+                if !folded.is_empty() || msgs[i..hi].iter().any(is_work) {
+                    let is_open = open(TURN_KEY + i);
+                    out.push(Row::Fold { at: i, secs, open: is_open });
+                    if !is_open {
+                        hide = folded;
+                    }
+                }
+            }
+        }
+        if hide.iter().any(|r| r.contains(&i)) {
+            if latest == Some(i) {
+                out.push(Row::Thought { at: i });
+            }
+            i += 1;
+            continue;
+        }
+        if is_work(m) {
+            let mut j = i + 1;
+            while j < n && is_work(&msgs[j]) {
+                j += 1;
+            }
+            let range = i..j;
+            let seen: Vec<usize> = range.clone().filter(|&k| shows(&msgs[k])).collect();
+            let is_open = open(i);
+            // The thought shows on a line of its own unless the group's row or list shows it.
+            let thought = |shown: Option<usize>| latest.filter(|k| range.contains(k) && !is_open && shown != Some(*k)).map(|at| Row::Thought { at });
+            let last = seen.last().copied();
+            if in_turn(i) && j == n {
+                // The turn's latest steps: one line for what runs now, or for the last that ran.
+                let running = seen.iter().rev().copied().find(|&k| runs(k));
+                if running.is_none() && last.is_some_and(|k| matches!(msgs[k], Message::Tool { is_error: true, .. })) {
+                    // A step that failed says nothing about now: "Thinking" stands for the group.
+                    out.extend(thought(None));
+                    failed = Some(range);
+                } else if let Some(show) = running.or(last) {
+                    out.extend(thought(Some(show)));
+                    out.push(Row::Live { range, show, open: is_open });
+                    busy = true;
+                }
+            } else if let Some(show) = seen.iter().rev().copied().find(|&k| in_turn(k) && matches!(msgs[k], Message::Tool { output: None, .. })) {
+                // Steps the turn has moved on from while one of them still runs.
+                out.extend(thought(None));
+                out.push(Row::Live { range, show, open: is_open });
+                busy = true;
+            } else if seen.len() == 1 && matches!(msgs[seen[0]], Message::Tool { .. }) {
+                out.push(Row::Step { at: seen[0] });
+            } else if !seen.is_empty() {
+                out.extend(thought(None));
+                out.push(Row::Group { range, open: is_open });
+            }
+            i = j;
+            continue;
+        }
+        match m {
+            Message::Worked { .. } => {}
+            Message::Assistant { .. } => {
+                let last = msgs[i + 1..].iter().take_while(|m| !m.starts_turn()).all(|m| !matches!(m, Message::Assistant { .. }));
+                out.push(Row::Message { at: i, settled: last && !in_turn(i) });
+            }
+            _ => out.push(Row::Message { at: i, settled: true }),
+        }
+        i += 1;
+    }
+    if live {
+        // Nothing has come yet: the head stands under the prompt alone.
+        if !out.contains(&Row::Working) {
+            out.push(Row::Working);
+        }
+        if !busy {
+            let is_open = failed.as_ref().is_some_and(|r| open(r.start));
+            out.push(Row::Thinking { range: failed, open: is_open });
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------- words
+
+/// What a tool call does: its icon, and how a summary counts it (`toolGroupAction`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    Command,
+    Edit,
+    Read,
+    Search,
+    Web,
+    Agent,
+    Plan,
+    Other,
+}
+
+impl Action {
+    pub fn of(name: &str) -> Action {
+        match name.to_ascii_lowercase().as_str() {
+            "bash" | "shell" | "exec" | "command" | "commandexecution" | "local_shell" | "bashoutput" => Action::Command,
+            "read" | "notebookread" | "view" => Action::Read,
+            "edit" | "multiedit" | "write" | "notebookedit" | "apply_patch" | "filechange" | "str_replace_based_edit_tool" => Action::Edit,
+            "grep" | "glob" | "ls" | "search" | "toolsearch" => Action::Search,
+            "webfetch" | "websearch" | "web_search" => Action::Web,
+            "task" | "agent" => Action::Agent,
+            "todowrite" => Action::Plan,
+            _ => Action::Other,
+        }
+    }
+
+    pub fn icon(self) -> &'static str {
+        match self {
+            Action::Command => "terminal",
+            Action::Read => "eye",
+            Action::Edit => "square-pen",
+            Action::Search => "search",
+            Action::Web => "globe",
+            Action::Agent => "bot",
+            Action::Plan => "list-checks",
+            Action::Other => "wrench",
+        }
+    }
+
+    /// Which kinds a summary names first (`summaryActionPriority`).
+    fn rank(self) -> u8 {
+        match self {
+            Action::Command | Action::Edit | Action::Agent => 0,
+            Action::Other => 2,
+            _ => 1,
+        }
+    }
+
+    /// "Ran 5 commands" (`toolGroupActionLabel`).
+    fn counted(self, n: usize) -> String {
+        let s = |one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+        match self {
+            Action::Command => format!("Ran {}", s("command", "commands")),
+            Action::Edit => format!("Changed {}", s("file", "files")),
+            Action::Read => format!("Read {}", s("file", "files")),
+            Action::Search => format!("Searched code {}", s("time", "times")),
+            Action::Web => format!("Searched the web {}", s("time", "times")),
+            Action::Agent => format!("Ran {}", s("agent", "agents")),
+            Action::Plan if n == 1 => "Updated the plan".to_owned(),
+            Action::Plan => format!("Updated the plan {n} times"),
+            Action::Other => format!("Used {}", s("tool", "tools")),
+        }
+    }
+}
+
+/// A group of steps as a sentence, with its icon: "Ran 5 commands and read 1 file"
+/// (`summarizeToolGroup`, `toolGroupSummaryKind`). It names at most two kinds, commands, edits
+/// and agents before the others, and counts what is left as other actions. A file edited twice
+/// is one changed file.
+pub fn summary(items: &[Message]) -> (&'static str, String) {
+    let mut kinds: Vec<(Action, Vec<&str>)> = Vec::new();
+    let mut thoughts = 0;
+    for m in items {
+        match m {
+            Message::Tool { name, summary, .. } => {
+                let a = Action::of(name);
+                match kinds.iter_mut().find(|(k, _)| *k == a) {
+                    Some((_, calls)) => calls.push(summary.trim()),
+                    None => kinds.push((a, vec![summary.trim()])),
+                }
+            }
+            Message::Thinking { .. } if shows(m) => thoughts += 1,
+            _ => {}
+        }
+    }
+    if kinds.is_empty() {
+        return ("brain", if thoughts > 1 { format!("Thought (×{thoughts})") } else { "Thought".to_owned() });
+    }
+    let count = |a: Action, calls: &[&str]| {
+        if a != Action::Edit {
+            return calls.len();
+        }
+        let mut files: Vec<&str> = calls.iter().copied().filter(|c| !c.is_empty()).collect();
+        files.sort_unstable();
+        files.dedup();
+        files.len() + calls.iter().filter(|c| c.is_empty()).count()
+    };
+    let mut picked: Vec<usize> = (0..kinds.len()).collect();
+    picked.sort_by_key(|&k| (kinds[k].0.rank(), k));
+    picked.truncate(2);
+    picked.sort_unstable();
+    let mut parts: Vec<String> = picked.iter().map(|&k| kinds[k].0.counted(count(kinds[k].0, &kinds[k].1))).collect();
+    let rest: usize = kinds.iter().enumerate().filter(|(k, _)| !picked.contains(k)).map(|(_, (_, calls))| calls.len()).sum();
+    if rest > 0 {
+        parts.push(format!("Performed {rest} other {}", if rest == 1 { "action" } else { "actions" }));
+    }
+    for p in parts.iter_mut().skip(1) {
+        if let Some(first) = p.get(..1).map(str::to_lowercase) {
+            p.replace_range(..1, &first);
+        }
+    }
+    let sentence = match parts.len() {
+        0..=2 => parts.join(" and "),
+        k => format!("{}, and {}", parts[..k - 1].join(", "), parts[k - 1]),
+    };
+    (if kinds.len() == 1 { kinds[0].0.icon() } else { "hammer" }, sentence)
+}
+
+/// One step in its own words (`workEntryDisplayLabel`): a command is its own text and an edit
+/// its file; the rest say what was done, "Read src/queue.ts" or "Searched drain". A tool this
+/// app has no words for keeps its name in front.
+pub fn label(name: &str, summary: &str) -> String {
+    let s = summary.trim();
+    match (Action::of(name), s.is_empty()) {
+        (Action::Command | Action::Edit, false) => s.to_owned(),
+        (Action::Command, true) => "Ran a command".to_owned(),
+        (Action::Edit, true) => "Changed a file".to_owned(),
+        (Action::Read, false) => format!("Read {s}"),
+        (Action::Read, true) => "Read file".to_owned(),
+        (Action::Search, false) => format!("Searched {s}"),
+        (Action::Search, true) => "Searched code".to_owned(),
+        (Action::Web, false) => format!("Looked up {s}"),
+        (Action::Web, true) => "Searched the web".to_owned(),
+        (Action::Agent, false) => format!("Ran an agent: {s}"),
+        (Action::Agent, true) => "Ran an agent".to_owned(),
+        (Action::Plan, _) => "Updated the plan".to_owned(),
+        (Action::Other, false) => format!("{name} {s}"),
+        (Action::Other, true) => name.to_owned(),
+    }
+}
+
+/// A tool call that stands alone (`singleToolCallLabel`): as in a list, but an edit says
+/// "Changed 1 file", as its summary would.
+pub fn lone_label(m: &Message) -> String {
+    match m {
+        Message::Tool { name, .. } if Action::of(name) == Action::Edit => summary(std::slice::from_ref(m)).1,
+        Message::Tool { name, summary, .. } => label(name, summary),
+        _ => String::new(),
+    }
+}
+
+/// What the running turn's line says about the step it shows (`liveWorkEntryLabel`): a command
+/// by its program, "Running cargo", a thought in its own words, anything else as its row would.
+/// It stays in the present tense between two steps, so the line does not flicker.
+pub fn live_label(m: &Message) -> String {
+    match m {
+        Message::Thinking { text } => thought_label(text, "Thinking"),
+        Message::Tool { name, summary, .. } if Action::of(name) == Action::Command => format!("Running {}", program(summary).unwrap_or_else(|| "command".to_owned())),
+        Message::Tool { name, summary, .. } => label(name, summary),
+        _ => String::new(),
+    }
+}
+
+/// A thought on one line: its own words, or `fallback` ("Thinking", "Thought") when it has none.
+pub fn thought_label(thought: &str, fallback: &str) -> String {
+    let line = thought.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.is_empty() { fallback.to_owned() } else { line }
+}
+
+/// The program a command line runs: "cargo" for `cd rust && RUSTFLAGS=-Dwarnings cargo test`. A
+/// part that only sets the scene (`cd`, `export`) is passed over while a later part runs something.
+fn program(command: &str) -> Option<String> {
+    const SCENE: [&str; 7] = ["cd", "pushd", "popd", "export", "set", "source", "."];
+    const WRAP: [&str; 6] = ["sudo", "env", "time", "nohup", "exec", "command"];
+    let assigns = |w: &str| w.split_once('=').is_some_and(|(k, _)| !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !k.starts_with(|c: char| c.is_ascii_digit()));
+    let mut scene = None;
+    for part in command.replace("&&", ";").replace("||", ";").split([';', '|', '\n']) {
+        let Some(word) = words(part).into_iter().find(|w| !assigns(w) && !WRAP.contains(&w.as_str())) else { continue };
+        let name = word.rsplit(['/', '\\']).next().unwrap_or(&word);
+        let name = name.strip_suffix(".exe").unwrap_or(name);
+        if name.is_empty() {
+            continue;
+        }
+        if !SCENE.contains(&name) {
+            return Some(name.to_owned());
+        }
+        scene.get_or_insert_with(|| name.to_owned());
+    }
+    scene
+}
+
+/// The words of a command line; what stands in quotes is one word, without them.
+fn words(line: &str) -> Vec<String> {
+    let (mut out, mut word, mut quote) = (Vec::new(), String::new(), None);
+    for c in line.chars() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => word.push(c),
+            None if c == '"' || c == '\'' => quote = Some(c),
+            None if c.is_whitespace() => {
+                if !word.is_empty() {
+                    out.push(std::mem::take(&mut word));
+                }
+            }
+            None => word.push(c),
+        }
+    }
+    if !word.is_empty() {
+        out.push(word);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn user() -> Message {
+        Message::User { text: "go".into(), attachments: vec![], at: None, steer: false }
+    }
+    fn steer() -> Message {
+        Message::User { text: "no, the other file".into(), attachments: vec![], at: None, steer: true }
+    }
+    fn say(s: &str) -> Message {
+        Message::Assistant { text: s.into(), at: None }
+    }
+
+    #[test]
+    fn a_mark_goes_ahead_of_the_first_row_at_or_after_its_message() {
+        let rows = [
+            Row::Message { at: 0, settled: true },
+            Row::Fold { at: 1, secs: 3, open: false },
+            Row::Message { at: 3, settled: true },
+            Row::Message { at: 5, settled: true },
+            Row::Working,
+            Row::Thinking { range: None, open: false },
+        ];
+        assert_eq!(slot(&rows, 0), 0);
+        assert_eq!(slot(&rows, 5), 3, "ahead of the prompt that began the next turn");
+        assert_eq!(slot(&rows, 4), 3, "a message without a row of its own: ahead of the next that has one");
+        assert_eq!(slot(&rows, 9), rows.len(), "after everything when nothing came after it");
+    }
+
+    #[test]
+    fn a_thread_shows_where_it_came_from_and_what_was_forked_from_it() {
+        use polaris_core::model::{Fork, ProviderKind};
+        let thread = |id: &str, fork: Option<(&str, usize)>| {
+            let mut t = Thread::new(id.into(), "p".into(), ProviderKind::Claude, id.into(), 0);
+            t.fork = fork.map(|(from, at)| Fork { from: from.into(), at });
+            t
+        };
+        let all = [thread("a", None), thread("b", Some(("a", 4))), thread("c", Some(("b", 4))), thread("d", Some(("a", 2))), thread("e", Some(("gone", 6)))];
+        assert_eq!(fork_marks(&all[0], &all), [(2, ForkMark::To("d".into())), (4, ForkMark::To("b".into()))], "in the order they were forked at");
+        assert_eq!(fork_marks(&all[1], &all), [(4, ForkMark::From(Some("a".into()))), (4, ForkMark::To("c".into()))], "where it came from goes first");
+        assert_eq!(fork_marks(&all[4], &all), [(6, ForkMark::From(None))], "a source that was deleted cannot be opened");
+        assert!(fork_marks(&all[3], &[]).iter().all(|(_, m)| *m == ForkMark::From(None)));
+    }
+    fn think(s: &str) -> Message {
+        Message::Thinking { text: s.into() }
+    }
+    /// A tool call that has not come back yet.
+    fn tool(name: &str) -> Message {
+        Message::Tool { id: String::new(), name: name.into(), summary: String::new(), output: None, is_error: false }
+    }
+    fn done(name: &str) -> Message {
+        Message::Tool { id: String::new(), name: name.into(), summary: String::new(), output: Some("ok".into()), is_error: false }
+    }
+    fn bad(name: &str) -> Message {
+        Message::Tool { id: String::new(), name: name.into(), summary: String::new(), output: Some("no".into()), is_error: true }
+    }
+    fn call(name: &str, summary: &str) -> Message {
+        Message::Tool { id: String::new(), name: name.into(), summary: summary.into(), output: Some("ok".into()), is_error: false }
+    }
+    fn msg(at: usize) -> Row {
+        Row::Message { at, settled: true }
+    }
+    fn shut(msgs: &[Message], live: bool) -> Vec<Row> {
+        rows(msgs, 0, live, &|_| false)
+    }
+
+    #[test]
+    fn a_running_turn_folds_nothing_and_ends_in_what_it_is_doing() {
+        let msgs = vec![user(), think("plan"), done("Bash"), say("a"), tool("Read")];
+        assert_eq!(
+            shut(&msgs, true),
+            vec![
+                msg(0),
+                Row::Working,
+                // The thread's latest thought, on its own line over the group that holds it.
+                Row::Thought { at: 1 },
+                Row::Group { range: 1..3, open: false },
+                Row::Message { at: 3, settled: false },
+                Row::Live { range: 4..5, show: 4, open: false },
+            ]
+        );
+        // The same thread at rest: no head, no live line, and the lone call is a row of its own.
+        assert_eq!(shut(&msgs, false), vec![msg(0), Row::Thought { at: 1 }, Row::Group { range: 1..3, open: false }, msg(3), Row::Step { at: 4 }]);
+    }
+
+    #[test]
+    fn thinking_stands_in_while_no_step_says_more() {
+        // Nothing has come yet.
+        assert_eq!(shut(&[user()], true), vec![msg(0), Row::Working, Row::Thinking { range: None, open: false }]);
+        // The answer is being written.
+        assert_eq!(shut(&[user(), say("a")], true), vec![msg(0), Row::Working, Row::Message { at: 1, settled: false }, Row::Thinking { range: None, open: false }]);
+        // A thought without words yet.
+        assert_eq!(shut(&[user(), think(" ")], true), vec![msg(0), Row::Working, Row::Thinking { range: None, open: false }]);
+        // The latest step failed: its group opens from "Thinking".
+        let msgs = vec![user(), done("Read"), bad("Bash")];
+        assert_eq!(shut(&msgs, true), vec![msg(0), Row::Working, Row::Thinking { range: Some(1..3), open: false }]);
+        assert_eq!(rows(&msgs, 0, true, &|k| k == 1).last(), Some(&Row::Thinking { range: Some(1..3), open: true }));
+    }
+
+    #[test]
+    fn the_live_line_shows_what_runs_or_what_ran_last() {
+        // A thought being thought shows in the line itself, not twice.
+        assert_eq!(shut(&[user(), think("x")], true), vec![msg(0), Row::Working, Row::Live { range: 1..2, show: 1, open: false }]);
+        // Then a tool runs: the thought keeps a line of its own over it.
+        let msgs = vec![user(), think("x"), tool("Bash")];
+        assert_eq!(shut(&msgs, true), vec![msg(0), Row::Working, Row::Thought { at: 1 }, Row::Live { range: 1..3, show: 2, open: false }]);
+        // Opened, the list shows the thought.
+        assert_eq!(rows(&msgs, 0, true, &|k| k == 1), vec![msg(0), Row::Working, Row::Live { range: 1..3, show: 2, open: true }]);
+        // The tool came back and nothing followed: the line stays on it.
+        assert_eq!(shut(&[user(), done("Bash")], true), vec![msg(0), Row::Working, Row::Live { range: 1..2, show: 1, open: false }]);
+        // Of two calls the one still out is shown, wherever it is.
+        assert_eq!(shut(&[user(), tool("Bash"), done("Read")], true)[2], Row::Live { range: 1..3, show: 1, open: false });
+        // Steps the turn has written past, with one still out, keep a live line.
+        assert_eq!(shut(&[user(), tool("Task"), say("meanwhile")], true), vec![msg(0), Row::Working, Row::Live { range: 1..2, show: 1, open: false }, Row::Message { at: 2, settled: false }]);
+    }
+
+    #[test]
+    fn a_steer_keeps_the_head_under_the_prompt_it_steered() {
+        let msgs = vec![user(), done("Bash"), steer(), tool("Read")];
+        assert_eq!(shut(&msgs, true), vec![msg(0), Row::Working, Row::Step { at: 1 }, msg(2), Row::Live { range: 3..4, show: 3, open: false }]);
+    }
+
+    #[test]
+    fn a_finished_turn_folds_to_its_last_answer() {
+        let msgs = vec![user(), done("Bash"), say("a"), done("Read"), say("done"), Message::Worked { secs: 42 }];
+        assert_eq!(shut(&msgs, false), vec![msg(0), Row::Fold { at: 1, secs: 42, open: false }, msg(4)]);
+        // Opened: every part, and only the last answer is settled.
+        assert_eq!(
+            rows(&msgs, 0, false, &|k| k == TURN_KEY + 1),
+            vec![msg(0), Row::Fold { at: 1, secs: 42, open: true }, Row::Step { at: 1 }, Row::Message { at: 2, settled: false }, Row::Step { at: 3 }, msg(4)]
+        );
+        // A turn before the running one stays folded.
+        let mut both = msgs.clone();
+        both.extend([user(), tool("Bash")]);
+        assert_eq!(shut(&both, true), vec![msg(0), Row::Fold { at: 1, secs: 42, open: false }, msg(4), msg(6), Row::Working, Row::Live { range: 7..8, show: 7, open: false }]);
+    }
+
+    #[test]
+    fn folds_keep_steers_changes_errors_and_the_latest_thought_in_sight() {
+        let err = Message::Error { text: "boom".into() };
+        let msgs = vec![user(), done("Bash"), say("a"), steer(), err.clone(), think("why"), done("Read"), say("done"), Message::Worked { secs: 3 }];
+        assert_eq!(folded_away(&msgs, 1, 9), vec![1..2, 2..3, 5..7]);
+        assert_eq!(shut(&msgs, false), vec![msg(0), Row::Fold { at: 1, secs: 3, open: false }, msg(3), msg(4), Row::Thought { at: 5 }, msg(7)]);
+        // The steps after the last answer fold away too.
+        let msgs = vec![done("Bash"), say("a"), done("Read"), say("done"), done("Bash"), Message::Worked { secs: 3 }];
+        assert_eq!(folded_away(&msgs, 0, 6), vec![0..1, 1..2, 2..3, 4..5]);
+        // No answer: the last steps show.
+        let msgs = vec![done("Bash"), Message::Worked { secs: 3 }];
+        assert!(folded_away(&msgs, 0, 2).is_empty());
+        assert_eq!(shut(&msgs, false), vec![Row::Fold { at: 0, secs: 3, open: false }, Row::Step { at: 0 }]);
+    }
+
+    #[test]
+    fn a_turn_cut_short_shows_all_of_it() {
+        // No "Worked" marker and nothing running: stopped within its first second, or the app closed.
+        let msgs = vec![user(), done("Bash"), done("Read"), say("so far")];
+        assert_eq!(shut(&msgs, false), vec![msg(0), Row::Group { range: 1..3, open: false }, msg(3)]);
+    }
+
+    #[test]
+    fn the_head_leads_when_the_running_turn_began_out_of_sight() {
+        let msgs = vec![user(), done("Bash"), say("a"), tool("Read")];
+        assert_eq!(rows(&msgs, 2, true, &|_| false), vec![Row::Working, Row::Message { at: 2, settled: false }, Row::Live { range: 3..4, show: 3, open: false }]);
+    }
+
+    #[test]
+    fn work_rows_that_follow_one_another_are_one_list() {
+        let list = shut(&[user(), think("x"), tool("Bash")], true);
+        assert_eq!(list.iter().map(Row::is_work).collect::<Vec<_>>(), [false, false, true, true]);
+    }
+
+    #[test]
+    fn a_group_reads_as_a_sentence() {
+        let items = vec![done("Bash"), done("Read"), done("Bash"), think("x")];
+        assert_eq!(summary(&items), ("hammer", "Ran 2 commands and read 1 file".to_owned()));
+        assert_eq!(summary(&[done("Bash"), done("Bash")]), ("terminal", "Ran 2 commands".to_owned()));
+        // Two edits of one file are one changed file; an edit that names none counts for itself.
+        let items = vec![call("Edit", "src/a.rs"), done("Grep"), call("Write", "src/a.rs"), call("Edit", "src/b.rs"), done("Edit")];
+        assert_eq!(summary(&items).1, "Changed 3 files and searched code 1 time");
+        // At most two kinds are named, commands and edits first; the rest is counted.
+        let items = vec![done("Read"), done("Grep"), done("Bash"), done("WebSearch"), done("Edit"), done("mcp__notes__list")];
+        assert_eq!(summary(&items).1, "Ran 1 command, changed 1 file, and performed 4 other actions");
+        let items = vec![done("Read"), done("Grep"), done("WebFetch")];
+        assert_eq!(summary(&items).1, "Read 1 file, searched code 1 time, and performed 1 other action");
+        assert_eq!(summary(&[done("TodoWrite"), done("Task"), done("Task")]).1, "Updated the plan and ran 2 agents");
+        assert_eq!(summary(&[done("mcp__notes__list")]), ("wrench", "Used 1 tool".to_owned()));
+        // Thoughts alone; one without words does not count.
+        assert_eq!(summary(&[think("x")]), ("brain", "Thought".to_owned()));
+        assert_eq!(summary(&[think("x"), think(" "), think("y")]).1, "Thought (×2)");
+    }
+
+    #[test]
+    fn steps_read_as_what_was_done() {
+        assert_eq!(label("Bash", "cargo test --lib"), "cargo test --lib");
+        assert_eq!(label("Read", "src/queue.ts"), "Read src/queue.ts");
+        assert_eq!(label("Edit", " src/math.ts "), "src/math.ts");
+        assert_eq!(label("Grep", "drain"), "Searched drain");
+        assert_eq!(label("WebFetch", "example.org"), "Looked up example.org");
+        assert_eq!(label("Task", "check the tests"), "Ran an agent: check the tests");
+        assert_eq!(label("TodoWrite", "anything"), "Updated the plan");
+        // A tool this app has no words for keeps its name.
+        assert_eq!(label("mcp__notes__list", "today"), "mcp__notes__list today");
+        assert_eq!(label("mcp__notes__list", ""), "mcp__notes__list");
+        assert_eq!([label("Bash", ""), label("Read", ""), label("Edit", "")], ["Ran a command", "Read file", "Changed a file"]);
+        // Alone, an edit reads as its summary would.
+        assert_eq!(lone_label(&call("Edit", "src/math.ts")), "Changed 1 file");
+        assert_eq!(lone_label(&call("Bash", "ls")), "ls");
+    }
+
+    #[test]
+    fn the_live_line_names_the_program_and_stays_in_the_present() {
+        assert_eq!(live_label(&call("Bash", "npm test -- export")), "Running npm");
+        assert_eq!(live_label(&call("Bash", "cd rust && RUSTFLAGS=-Dwarnings cargo test")), "Running cargo");
+        assert_eq!(live_label(&call("Bash", "sudo /usr/bin/apt-get update | tee log")), "Running apt-get");
+        assert_eq!(live_label(&call("Bash", r#""C:\Program Files\Git\bin\git.exe" status"#)), "Running git");
+        assert_eq!(live_label(&call("Bash", "cd rust")), "Running cd");
+        assert_eq!(live_label(&done("Bash")), "Running command");
+        assert_eq!(live_label(&call("Read", "src/a.rs")), "Read src/a.rs");
+        assert_eq!(live_label(&think("  The queue\n drains twice. ")), "The queue drains twice.");
+        assert_eq!(live_label(&think(" \n")), "Thinking");
+    }
+
+    #[test]
+    fn a_thought_shows_its_own_words() {
+        assert_eq!(thought_label("  The queue\n drains twice. ", "Thought"), "The queue drains twice.");
+        assert_eq!(thought_label(" \n", "Thinking"), "Thinking");
+    }
+}

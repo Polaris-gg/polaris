@@ -1,10 +1,12 @@
-//! Tools → Usage and Tools → Import, laid out as in the Electron app.
+//! Tools → Usage and Tools → Import, laid out as in the Electron app
+//! (`apps/web/src/components/usage/UsagePage.tsx`, `polaris/import`).
 
 use crate::app::*;
 use crate::icons::{icon, provider_logo};
 use crate::popups::ago_long;
 use crate::theme::Tokens;
-use crate::uifont::{Wrapping, text};
+use crate::ui::{self, IconBtn, Position};
+use crate::uifont::{self, Wrapping, text};
 use crate::view::*;
 use iced::widget::canvas::{self, Frame, Geometry, Path, Stroke, Text};
 use iced::widget::{Column, Row, button, checkbox, column, container, row, space};
@@ -41,14 +43,39 @@ pub fn logo_id(p: ProviderKind) -> &'static str {
     }
 }
 
+/// Each agent's color in charts and bars (`components/usage/usageProviders.ts`).
+pub fn provider_color(t: Tokens, p: ProviderKind) -> Color {
+    let grey = |k: f32| crate::theme::mix_pub(t.background, t.foreground, k);
+    match p {
+        ProviderKind::Claude => CLAUDE,
+        ProviderKind::Codex => t.foreground,
+        ProviderKind::Grok => grey(0.72),
+        ProviderKind::Cursor => Color::from_rgb8(0x8b, 0x8b, 0x8b),
+        ProviderKind::OpenCode => Color::from_rgb8(0x5b, 0x9b, 0xbd),
+        ProviderKind::Antigravity => Color::from_rgb8(0x8c, 0x7b, 0xd1),
+        ProviderKind::Pi => grey(0.5),
+        ProviderKind::Acp => t.info,
+    }
+}
+
 /// A row of joined choices, one lit.
 pub fn segmented<'a>(t: Tokens, items: Vec<(String, bool, Msg)>) -> El<'a> {
-    let mut r = Row::new().spacing(2);
-    for (label, on, msg) in items {
-        let ink = if on { t.foreground } else { t.muted_foreground };
-        r = r.push(button(text(label).size(t.s(13.0)).color(ink)).on_press(msg).padding([4, 12]).flat(on.then_some(t.accent), t.accent, ink, 8.0));
-    }
-    container(r).padding(2).style(move |_| surface(t.card, t.border, 10.0)).into()
+    ui::segments(t, items.into_iter().map(|(label, on, msg)| (label.into(), None, on, Some(msg))))
+}
+
+/// A section's name on a page.
+fn h2<'a>(t: Tokens, label: impl Into<String>) -> El<'a> {
+    text(label.into()).size(t.s(14.0)).font(uifont::medium()).into()
+}
+
+/// A figure under its name (`Metric` in `UsagePage.tsx`).
+fn metric<'a>(t: Tokens, label: &str, value: String) -> El<'a> {
+    column![text(label.to_owned()).size(t.s(12.0)).color(t.muted_foreground), text(value).size(t.s(16.0)).font(uifont::medium())].spacing(2).width(Length::FillPortion(1)).into()
+}
+
+/// A table's cell, at the right of its column.
+fn cell<'a>(t: Tokens, s: String, width: f32, size: f32, ink: Color) -> El<'a> {
+    container(text(s).size(t.s(size)).color(ink).wrapping(Wrapping::None)).align_right(t.s(width)).into()
 }
 
 /// A limit drawn as the web app draws it: what is left filled, the spent part hatched.
@@ -140,51 +167,73 @@ fn stat<'a>(t: Tokens, label: &str, value: String) -> El<'a> {
 }
 
 fn page_column<'a>(t: Tokens, key: u64, body: El<'a>, width: f32) -> El<'a> {
-    let inner = container(body).padding(Padding { top: 18.0, right: 24.0, bottom: 40.0, left: 24.0 }).max_width(width);
+    // `WorkspacePageContainer`: 24 px around, 48 under.
+    let inner = container(body).padding(Padding { top: 24.0, right: 24.0, bottom: 48.0, left: 24.0 }).max_width(width);
     smooth(t, container(inner).center_x(Length::Fill), key, false)
 }
 
 impl App {
+    /// Whether the title bar has room for the Usage page's controls. Under that they head the page.
+    pub fn usage_bar_fits(&self, t: Tokens) -> bool {
+        self.main_row() >= t.s(940.0)
+    }
+
+    /// What is counted, over how long, and "read again": the end of the Usage page's title bar.
+    pub fn usage_controls(&self, t: Tokens) -> El<'_> {
+        Row::with_children(self.usage_control_parts(t)).spacing(8).align_y(Alignment::Center).into()
+    }
+
+    fn usage_control_parts(&self, t: Tokens) -> [El<'_>; 3] {
+        let limits = self.usage_tab == UsageTab::Limits;
+        let metric = ui::segments(t, [(UsageTab::Cost, "Cost"), (UsageTab::Tokens, "Tokens"), (UsageTab::Limits, "Limits")].map(|(v, l)| (l.into(), None, v == self.usage_tab, Some(Msg::UsageTab(v)))));
+        // The period does not apply to Limits: it keeps its place, switched off.
+        let period = ui::segments(t, [(1, "Past 24h"), (7, "7 days"), (30, "30 days"), (90, "90 days"), (365, "1 year")].map(|(d, l)| (l.into(), None, d == self.usage_days, (!limits).then_some(Msg::UsageDays(d)))));
+        let busy = self.usage_loading || self.quota_pending > 0;
+        let hint = if busy {
+            "Refreshing…"
+        } else if limits {
+            "Refresh limits"
+        } else {
+            "Refresh usage"
+        };
+        let refresh = IconBtn::new("refresh-cw").small().on((!busy).then_some(Msg::RefreshUsage)).el(t, hint, None, Position::Bottom);
+        [metric, period, refresh]
+    }
+
     pub fn usage_page(&self, t: Tokens) -> El<'_> {
-        let tabs = segmented(t, [(UsageTab::Cost, "Cost"), (UsageTab::Tokens, "Tokens"), (UsageTab::Limits, "Limits")].map(|(v, l)| (l.to_owned(), v == self.usage_tab, Msg::UsageTab(v))).to_vec());
-        let ranges = segmented(t, [(1, "Past 24h"), (7, "7 days"), (30, "30 days"), (90, "90 days"), (365, "1 year")].map(|(d, l)| (l.to_owned(), d == self.usage_days, Msg::UsageDays(d))).to_vec());
-        let mut head = Row::new().spacing(10).align_y(Alignment::Center).push(tabs);
-        if self.usage_tab != UsageTab::Limits {
-            head = head.push(ranges);
-        }
-        let mut head = head.push(space::horizontal());
-        if self.usage_tab == UsageTab::Limits {
-            head = head.push(text(self.updated_line()).size(t.s(11.0)).color(t.muted_foreground));
-        }
-        let head = head.push(self.refresh_button(t));
         let body = match self.usage_tab {
             UsageTab::Limits => self.usage_limits(t),
             tab => self.usage_history(t, tab == UsageTab::Cost),
         };
-        page_column(t, 21, column![head, body].spacing(20).into(), 1000.0)
+        let mut page = Column::new().spacing(24);
+        if !self.usage_bar_fits(t) {
+            // Too narrow for the bar: the controls head the page, on as many lines as they need.
+            page = page.push(Row::with_children(self.usage_control_parts(t)).spacing(8).align_y(Alignment::Center).wrap().vertical_spacing(8));
+        }
+        page_column(t, 21, page.push(body).into(), 1024.0)
     }
 
     fn usage_limits(&self, t: Tokens) -> El<'_> {
         let cards = |list: &[Window], color: Color| list.iter().map(|w| limit_card(t, w, color)).collect::<Vec<_>>();
+        let color = |p: ProviderKind| provider_color(t, p);
         let claude = match &self.usage {
-            Some(u) => cards(&u.windows, CLAUDE),
+            Some(u) => cards(&u.windows, color(ProviderKind::Claude)),
             None => vec![note(t, self.usage_error.clone().unwrap_or_else(|| "Reading usage…".into()))],
         };
         let plan = self.usage.as_ref().and_then(|u| u.plan.as_deref()).map(|p| format!("Claude · {}", p.to_uppercase()));
-        let grey = crate::theme::mix_pub(t.background, t.foreground, 0.75);
         let agy = match &self.antigravity {
-            Some(Ok(w)) => cards(w, Color::from_rgb(0.36, 0.56, 0.96)),
+            Some(Ok(w)) => cards(w, color(ProviderKind::Antigravity)),
             Some(Err(e)) => vec![note(t, e.clone())],
             None => vec![note(t, "Asking agy…")],
         };
         let codex = match &self.codex_limits {
-            Some(Ok(w)) => cards(w, grey),
+            Some(Ok(w)) => cards(w, color(ProviderKind::Codex)),
             Some(Err(e)) => vec![note(t, e.clone())],
             None => vec![note(t, "Asking codex…")],
         };
         let opencode = match &self.opencode {
             Some(Ok(u)) => {
-                let mut list = cards(&u.go, grey);
+                let mut list = cards(&u.go, color(ProviderKind::OpenCode));
                 list.push(
                     row![stat(t, "Tokens, 30 days", fmt_tokens(u.tokens)), stat(t, "Cached", fmt_tokens(u.cached)), stat(t, "Cost", fmt_cost(u.cost)), stat(t, "Sessions", u.sessions.to_string())]
                         .spacing(8)
@@ -198,58 +247,199 @@ impl App {
             Some(Err(e)) => vec![note(t, e.clone())],
             None => vec![note(t, "Asking opencode…")],
         };
-        column![
+        let mut all = column![
             provider_block(t, "claude", plan.unwrap_or_else(|| "Claude".into()), claude),
             provider_block(t, "codex", "Codex".into(), codex),
             provider_block(t, "antigravity", "Antigravity".into(), agy),
             provider_block(t, "opencode", "OpenCode".into(), opencode),
         ]
-        .spacing(26)
-        .into()
+        .spacing(26);
+        let updated = self.updated_line();
+        if !updated.is_empty() {
+            all = all.push(text(updated).size(t.s(12.0)).color(t.muted_foreground));
+        }
+        all.into()
     }
 
-    /// Cost or tokens of the turns run in this app, over the chosen range.
+    /// Cost or tokens of the turns on record over the chosen range (`UsagePage.tsx`): the total
+    /// and each agent beside their trend, the year of days, the totals, and a table by model or
+    /// by day.
     fn usage_history(&self, t: Tokens, cost: bool) -> El<'_> {
+        use crate::usage_charts as charts;
         let now = now_secs();
+        let today = now / 86_400;
         let days = self.usage_days;
-        let since = (now / 86_400 + 1).saturating_sub(days as u64) * 86_400;
-        let log: Vec<&UsageRecord> = self.records().iter().filter(|r| r.at >= since).collect();
+        let all = self.records();
+        let since = charts::window_start(now, days);
+        let log: Vec<&UsageRecord> = all.iter().filter(|r| r.at >= since).collect();
         let total_cost: f64 = log.iter().map(|r| r.cost_usd).sum();
-        let total_tokens: u64 = log.iter().map(|r| r.input_tokens + r.output_tokens).sum();
-        let stats = row![stat(t, "Spent", fmt_cost(total_cost)), stat(t, "Tokens", fmt_tokens(total_tokens)), stat(t, "Replies", log.len().to_string())].spacing(8);
-        let series = crate::activity::days(self.records(), now, days.max(7) as usize);
-        let series = if cost { series } else { series.into_iter().map(|d| (0.0, d.1)).collect() };
-        let chart = iced::widget::canvas(crate::activity::Activity { days: series, today: now / 86_400, t }).width(Length::Fill).height(crate::activity::Activity::HEIGHT);
-        let chart = container(chart).padding(16).width(Length::Fill).style(move |_| surface(Color::TRANSPARENT, t.border, 10.0));
+        let total_in: u64 = log.iter().map(|r| r.input_tokens).sum();
+        let total_out: u64 = log.iter().map(|r| r.output_tokens).sum();
+        let total_tokens = total_in + total_out;
+        let show = move |spent: f64, tokens: u64| if cost { fmt_cost(spent) } else { fmt_tokens(tokens) };
+        let share_of = move |spent: f64, tokens: u64| {
+            let (part, whole) = if cost { (spent, total_cost) } else { (tokens as f64, total_tokens as f64) };
+            if whole > 0.0 { part / whole } else { 0.0 }
+        };
+        let muted = t.muted_foreground;
+        let replies = |n: usize| format!("{n} {}", if n == 1 { "reply" } else { "replies" });
+        let width = (self.main_row().min(t.s(1024.0)) - 48.0).max(320.0);
 
-        let mut by: Vec<(ProviderKind, &str, f64, u64, usize)> = vec![];
+        // The total, and every agent's part of it.
+        let mut agents: Vec<(ProviderKind, f64, u64, usize)> = vec![];
         for r in &log {
-            match by.iter_mut().find(|m| m.0 == r.provider && m.1 == r.model) {
-                Some(m) => {
-                    m.2 += r.cost_usd;
-                    m.3 += r.input_tokens + r.output_tokens;
-                    m.4 += 1;
-                }
-                None => by.push((r.provider, &r.model, r.cost_usd, r.input_tokens + r.output_tokens, 1)),
+            let tokens = r.input_tokens + r.output_tokens;
+            match agents.iter_mut().find(|a| a.0 == r.provider) {
+                Some(a) => (a.1, a.2, a.3) = (a.1 + r.cost_usd, a.2 + tokens, a.3 + 1),
+                None => agents.push((r.provider, r.cost_usd, tokens, 1)),
             }
         }
-        by.sort_by(|a, b| if cost { b.2.total_cmp(&a.2) } else { b.3.cmp(&a.3) });
-        let mut table = Column::new().spacing(0);
-        for (p, model, spent, tokens, turns) in by {
-            table = table.push(
-                row![
-                    provider_logo(logo_id(p), t.s(14.0), t),
-                    text(polaris_core::catalog::model_name(p, Some(model))).size(t.s(13.0)).width(Length::Fill).wrapping(Wrapping::None),
-                    text(format!("{turns} replies")).size(t.s(12.0)).color(t.muted_foreground).width(t.s(100.0)),
-                    text(fmt_tokens(tokens)).size(t.s(12.0)).color(t.muted_foreground).width(t.s(80.0)),
-                    container(text(fmt_cost(spent)).size(t.s(13.0))).align_right(t.s(70.0)),
-                ]
-                .spacing(10)
-                .padding([10, 16])
-                .align_y(Alignment::Center),
-            );
+        agents.sort_by(|a, b| if cost { b.1.total_cmp(&a.1) } else { b.2.cmp(&a.2) });
+        let mut summary = column![
+            column![
+                text(show(total_cost, total_tokens)).size(t.s(36.0)).font(uifont::semibold()),
+                text(format!("{}{}", replies(log.len()), if cost { " · API estimate" } else { "" })).size(t.s(12.0)).color(muted),
+            ]
+            .spacing(4)
+        ]
+        .spacing(20);
+        for (p, spent, tokens, count) in agents {
+            let color = provider_color(t, p);
+            let name = row![text(p.label()).size(t.s(14.0)).wrapping(Wrapping::None), text(replies(count)).size(t.s(11.0)).color(muted).wrapping(Wrapping::None)].spacing(6).align_y(Alignment::End);
+            let head = row![
+                container(space()).width(8).height(8).style(move |_| surface(color, Color::TRANSPARENT, 4.0)),
+                provider_logo(logo_id(p), t.s(16.0), t),
+                container(name).width(Length::Fill).clip(true),
+                text(show(spent, tokens)).size(t.s(14.0)).font(uifont::medium()),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+            let share = share_of(spent, tokens) * 100.0;
+            let part = if cost { format!("{share:.1}% of cost · {} tokens", fmt_tokens(tokens)) } else { format!("{share:.1}% of tokens · {}", fmt_cost(spent)) };
+            summary = summary.push(column![head, text(part).size(t.s(12.0)).color(muted)].spacing(4));
         }
-        let table: El<'_> = if log.is_empty() { note(t, "Nothing recorded in this range.") } else { container(table).width(Length::Fill).style(move |_| surface(Color::TRANSPARENT, t.border, 10.0)).into() };
+
+        // Each agent's line over the range.
+        let (size, pieces) = charts::buckets(days);
+        let first = since / size;
+        let marks = [first, first + (pieces / 2) as u64, first + pieces as u64 - 1].map(|piece| charts::piece_label(days, piece));
+        let lines = charts::series(all, now, days, cost).into_iter().map(|(p, values)| (provider_color(t, p), values)).collect();
+        let trend = iced::widget::canvas(charts::Trend { series: lines, marks, cost, t }).width(Length::Fill).height(charts::Trend::HEIGHT);
+        let trend = column![h2(t, format!("{} {}", if days <= 1 { "Hourly" } else { "Daily" }, if cost { "cost" } else { "processed tokens" })), trend].spacing(12);
+        let top: El<'_> = if width >= t.s(640.0) { row![summary.width(t.s(288.0)), trend.width(Length::Fill)].spacing(24).into() } else { column![summary, trend].spacing(24).into() };
+
+        // The year of days, whatever the range.
+        let year_days = crate::activity::days(all, now, 365);
+        let values: Vec<f64> = year_days.iter().map(|d| if cost { d.0 } else { d.1 as f64 }).collect();
+        let year = charts::year(&values);
+        let fact = |label: &'static str, value: String| -> El<'_> { row![text(label).size(t.s(12.0)).color(muted), text(value).size(t.s(12.0)).font(uifont::medium())].spacing(6).into() };
+        let plural = |n: usize| format!("{n} day{}", if n == 1 { "" } else { "s" });
+        let mut facts = vec![fact("Active days", format!("{}/{}", year.active, values.len())), fact("Longest streak", plural(year.longest)), fact("Current streak", plural(year.current))];
+        if let Some(i) = year.busiest {
+            let d = year_days[i];
+            let most = if cost { fmt_cost(d.0) } else { format!("{} tokens", fmt_tokens(d.1)) };
+            facts.push(fact("Busiest day", format!("{} · {most}", crate::activity::day_label(today + 1 + i as u64 - values.len() as u64))));
+        }
+        if cost && let Some((so_far, pace)) = charts::month_pace(&values, today) {
+            facts.push(fact("This month", format!("{} so far · on pace for {}", fmt_cost(so_far), fmt_cost(pace))));
+        }
+        let heat = iced::widget::canvas(charts::Heat { days: year_days, today, cost, t }).width(Length::Fill).height(charts::heat_height(values.len(), today, width));
+        let activity = column![
+            row![h2(t, "Activity"), space::horizontal(), text("Last 365 days").size(t.s(12.0)).color(muted)].align_y(Alignment::End),
+            Row::with_children(facts).spacing(24).wrap().vertical_spacing(8),
+            heat,
+        ]
+        .spacing(12);
+
+        let totals = column![
+            h2(t, "Totals"),
+            row![
+                metric(t, "Processed tokens", fmt_tokens(total_tokens)),
+                metric(t, "Input", fmt_tokens(total_in)),
+                metric(t, "Output", fmt_tokens(total_out)),
+                metric(t, "Replies", log.len().to_string()),
+                metric(t, "Cost", fmt_cost(total_cost)),
+            ]
+            .spacing(24)
+            .padding([4, 0]),
+        ]
+        .spacing(8);
+
+        // By model, or by day (hour) with a column for each agent.
+        let by_day = self.usage_by_day;
+        let piece = if days <= 1 { "Hour" } else { "Day" };
+        let th = |label: &str, width: f32| cell(t, label.to_owned(), width, 12.0, muted);
+        let nothing = || -> El<'_> { container(text("No usage in this range.").size(t.s(14.0)).color(muted)).center_x(Length::Fill).padding([24, 0]).into() };
+        let mut table = Column::new();
+        if by_day {
+            let spent = charts::series(all, now, days, true);
+            let used = charts::series(all, now, days, false);
+            let mut head = Row::new().padding([8, 0]).align_y(Alignment::Center).push(text(piece).size(t.s(12.0)).color(muted).width(Length::Fill));
+            for (p, _) in &used {
+                head = head.push(th(p.label(), 104.0));
+            }
+            table = table.push(head.push(th("Total", 88.0)).push(th("Tokens", 88.0))).push(ui::rule_of(t.border));
+            let mut any = false;
+            for i in (0..pieces).rev() {
+                let tokens: f64 = used.iter().map(|s| s.1[i]).sum();
+                let total: f64 = spent.iter().map(|s| s.1[i]).sum();
+                if tokens <= 0.0 && total <= 0.0 {
+                    continue;
+                }
+                any = true;
+                let mut line = Row::new().padding([8, 0]).align_y(Alignment::Center).push(text(charts::piece_label(days, first + i as u64)).size(t.s(14.0)).width(Length::Fill).wrapping(Wrapping::None));
+                for (p, _) in &used {
+                    let part = spent.iter().find(|s| s.0 == *p).map_or(0.0, |s| s.1[i]);
+                    line = line.push(cell(t, fmt_cost(part), 104.0, 14.0, muted));
+                }
+                table = table.push(line.push(cell(t, fmt_cost(total), 88.0, 14.0, t.foreground)).push(cell(t, fmt_tokens(tokens as u64), 88.0, 14.0, muted))).push(ui::rule_of(ui::fade(t.border, 0.5)));
+            }
+            if !any {
+                table = table.push(nothing());
+            }
+        } else {
+            let head = row![text("#").size(t.s(12.0)).color(muted).width(t.s(28.0)), text("Model").size(t.s(12.0)).color(muted).width(Length::Fill), th("Cost", 88.0), th("Share", 72.0), th("Tokens", 88.0)];
+            table = table.push(head.padding([8, 0]).align_y(Alignment::Center)).push(ui::rule_of(t.border));
+            let mut models: Vec<(ProviderKind, &str, f64, u64, usize)> = vec![];
+            for r in &log {
+                let tokens = r.input_tokens + r.output_tokens;
+                match models.iter_mut().find(|m| m.0 == r.provider && m.1 == r.model) {
+                    Some(m) => (m.2, m.3, m.4) = (m.2 + r.cost_usd, m.3 + tokens, m.4 + 1),
+                    None => models.push((r.provider, &r.model, r.cost_usd, tokens, 1)),
+                }
+            }
+            models.sort_by(|a, b| if cost { b.2.total_cmp(&a.2) } else { b.3.cmp(&a.3) });
+            if models.is_empty() {
+                table = table.push(nothing());
+            }
+            for (i, (p, model, spent, tokens, count)) in models.into_iter().enumerate() {
+                let share = share_of(spent, tokens);
+                let color = provider_color(t, p);
+                let name = row![
+                    provider_logo(logo_id(p), t.s(14.0), t),
+                    text(polaris_core::catalog::model_name(p, Some(model))).size(t.s(14.0)).wrapping(Wrapping::None),
+                    text(replies(count)).size(t.s(11.0)).color(muted).wrapping(Wrapping::None),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center);
+                // Its part of the whole, as a thin line under the name.
+                let part = container(space()).width((t.s(192.0) * share as f32).max(2.0)).height(2).style(move |_| surface(color, Color::TRANSPARENT, 1.0));
+                let line = row![
+                    text((i + 1).to_string()).size(t.s(12.0)).color(muted).width(t.s(28.0)),
+                    container(column![name, part].spacing(6)).width(Length::Fill).clip(true),
+                    cell(t, fmt_cost(spent), 88.0, 14.0, t.foreground),
+                    cell(t, format!("{:.1}%", share * 100.0), 72.0, 14.0, muted),
+                    cell(t, fmt_tokens(tokens), 88.0, 14.0, muted),
+                ];
+                table = table.push(line.padding([10, 0]).align_y(Alignment::Center)).push(ui::rule_of(ui::fade(t.border, 0.5)));
+            }
+        }
+        let breakdown = column![
+            row![h2(t, "Breakdown"), space::horizontal(), segmented(t, vec![("Model".into(), !by_day, Msg::UsageBreakdown(false)), (piece.into(), by_day, Msg::UsageBreakdown(true))])].align_y(Alignment::Center),
+            table,
+        ]
+        .spacing(12);
+
         let source = match &self.history {
             None => "Reading your CLI transcripts…".to_owned(),
             Some(h) if h.records.is_empty() => "Only turns run in this app: no CLI transcripts were found.".to_owned(),
@@ -261,7 +451,7 @@ impl App {
                 s
             }
         };
-        column![stats, chart, table, text(source).size(t.s(12.0)).color(t.muted_foreground)].spacing(12).into()
+        column![top, activity, totals, breakdown, text(source).size(t.s(12.0)).color(muted)].spacing(32).into()
     }
 
     pub fn import_page(&self, t: Tokens) -> El<'_> {

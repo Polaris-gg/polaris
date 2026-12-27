@@ -496,7 +496,7 @@ fn has_table(db: &Connection, name: &str) -> bool {
 }
 
 fn thread(id: String, provider: ProviderKind, title: String, session_id: Option<String>, messages: Vec<Message>, updated_at: u64) -> Thread {
-    Thread { id, project_id: String::new(), provider, title, session_id, model: None, effort: None, fast: false, access: Default::default(), messages, updated_at, seed: None, settled: None, snoozed_until: None, snoozed_at: None, draft: String::new(), lead: None, worktree: None }
+    Thread { id, project_id: String::new(), provider, title, session_id, model: None, effort: None, fast: false, access: Default::default(), messages, updated_at, seed: None, settled: None, snoozed_until: None, snoozed_at: None, draft: String::new(), lead: None, worktree: None, unread: false, fork: None }
 }
 
 fn message(role: &str, text: String) -> Option<Message> {
@@ -504,8 +504,8 @@ fn message(role: &str, text: String) -> Option<Message> {
         return None;
     }
     match role {
-        "user" => Some(Message::User { text, attachments: vec![] }),
-        "assistant" => Some(Message::Assistant { text }),
+        "user" => Some(Message::User { text, attachments: vec![], at: None, steer: false }),
+        "assistant" => Some(Message::Assistant { text, at: None }),
         _ => None,
     }
 }
@@ -731,7 +731,7 @@ mod tests {
         assert_eq!((r.added.len(), r.threads), (1, 1));
         let t = &store.state.threads[0];
         assert_eq!((t.session_id.as_deref(), t.provider, t.updated_at, t.messages.len()), (Some("ses_1"), ProviderKind::OpenCode, 5, 2));
-        assert!(matches!(&t.messages[1], Message::Assistant { text } if text == "hi"));
+        assert!(matches!(&t.messages[1], Message::Assistant { text, .. } if text == "hi"));
         assert_eq!(add(&mut store, gather(&sources).unwrap()).unwrap().threads, 0);
 
         // Another Polaris (Rust) instance brings the same project and thread: nothing doubles.

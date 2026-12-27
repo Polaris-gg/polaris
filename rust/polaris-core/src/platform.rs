@@ -165,6 +165,15 @@ pub fn file_uri(path: &Path) -> String {
     out
 }
 
+/// What the system calls the program that shows folders, for "Open in …".
+pub fn file_manager(os: &str) -> &'static str {
+    match os {
+        "windows" => "File Explorer",
+        "macos" => "Finder",
+        _ => "Files",
+    }
+}
+
 /// Opens a folder or file with whatever the system uses for it, without
 /// waiting: the first opener that exists is started.
 pub fn open_path(path: &Path) {
@@ -499,6 +508,11 @@ fn signal_targets(pid: u32, inspect: &dyn Fn(u32) -> (bool, Vec<u32>)) -> Vec<u3
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_file_manager_has_the_systems_name() {
+        assert_eq!([file_manager("windows"), file_manager("macos"), file_manager("linux")], ["File Explorer", "Finder", "Files"]);
+    }
 
     #[test]
     fn programs_do_not_start_in_the_folder_polaris_was_started_in() {

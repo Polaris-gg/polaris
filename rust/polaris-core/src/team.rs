@@ -111,7 +111,7 @@ mod tests {
         let other = thread(
             "Fix login",
             vec![
-                Message::User { text: "Fix the login form".into(), attachments: vec![] },
+                Message::User { text: "Fix the login form".into(), attachments: vec![], at: None, steer: false },
                 Message::Changes { files: vec![FileChange { path: "src/login.rs".into(), added: 3, removed: 1 }] },
             ],
         );

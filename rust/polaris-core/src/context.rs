@@ -22,7 +22,7 @@ pub fn compact(thread: &Thread) -> String {
     for m in &thread.messages {
         match m {
             Message::User { text, .. } => asks.push((clip(text, 300), String::new())),
-            Message::Assistant { text } => {
+            Message::Assistant { text, .. } => {
                 if let Some(last) = asks.last_mut() {
                     last.1 = clip(text, 500); // the last reply of a request wins
                 }
@@ -56,17 +56,213 @@ pub fn compact(thread: &Thread) -> String {
     out
 }
 
+/// The most a fork carries to its agent of the chat it came from, and of one message of it.
+const CARRY: usize = 24_000;
+const CARRY_ONE: usize = 4_000;
+
+/// `s` cut to `max` characters, saying so.
+fn cut(s: &str, max: usize) -> String {
+    let s = s.trim();
+    match s.char_indices().nth(max) {
+        Some((end, _)) => format!("{} […]", s[..end].trim_end()),
+        None => s.to_owned(),
+    }
+}
+
+/// Where the turn that message `at` is part of ends: at the next prompt that began a turn (one
+/// that steered a turn is part of it), or at the end of the list.
+pub fn turn_end(messages: &[Message], at: usize) -> usize {
+    (at + 1..messages.len()).find(|&i| matches!(messages[i], Message::User { steer: false, .. })).unwrap_or(messages.len())
+}
+
+/// What a forked chat tells its agent about the conversation it came from: the messages that
+/// came along, word for word and oldest first, as far back as `CARRY` characters reach. Steps are
+/// a line together, thoughts are left out. No model call.
+pub fn carry(title: &str, messages: &[Message]) -> String {
+    let mut parts: Vec<String> = vec![];
+    let mut steps: Vec<String> = vec![];
+    let flush = |steps: &mut Vec<String>, parts: &mut Vec<String>| {
+        if !steps.is_empty() {
+            parts.push(format!("Steps: {}", cut(&steps.join("; "), 600)));
+            steps.clear();
+        }
+    };
+    for m in messages {
+        if let Message::Tool { name, summary, .. } = m {
+            steps.push(clip(&format!("{name} {summary}"), 120));
+            continue;
+        }
+        flush(&mut steps, &mut parts);
+        match m {
+            Message::User { text, attachments, .. } => {
+                let files: Vec<&str> = attachments.iter().map(|a| a.name.as_str()).collect();
+                let with = if files.is_empty() { String::new() } else { format!("\n(attached: {})", files.join(", ")) };
+                parts.push(format!("User: {}{with}", cut(text, CARRY_ONE)));
+            }
+            Message::Assistant { text, .. } if !text.trim().is_empty() => parts.push(format!("Assistant: {}", cut(text, CARRY_ONE))),
+            Message::Changes { files } => parts.push(format!("Files changed: {}", files.iter().take(40).map(|f| f.path.as_str()).collect::<Vec<_>>().join(", "))),
+            Message::Error { text } => parts.push(format!("Error: {}", cut(text, 600))),
+            _ => {}
+        }
+    }
+    flush(&mut steps, &mut parts);
+    // What was said last matters most: keep the end.
+    let (mut from, mut used) = (parts.len(), 0);
+    while from > 0 && (used + parts[from - 1].len() <= CARRY || from == parts.len()) {
+        from -= 1;
+        used += parts[from].len();
+    }
+    let mut out = format!("This chat was forked from an earlier one (\"{title}\"). What was said there follows, oldest first. It is background; the request after it is new.\n");
+    if from > 0 {
+        out.push_str(&format!("({from} earlier parts left out)\n"));
+    }
+    for part in &parts[from..] {
+        out.push('\n');
+        out.push_str(part);
+        out.push('\n');
+    }
+    out
+}
+
+/// What opens a quote of the assistant in a prompt: the Electron app's wording for clients that
+/// show a prompt as text (`renderAssistantCitationsAsText`).
+const QUOTE: &str = "> Assistant quote:";
+
+/// The most of a reply that "Reply" quotes: enough to tell which reply is meant, and the agent
+/// has the whole of it already.
+pub const QUOTE_CHARS: usize = 400;
+
+/// A reply as a quote of it shows it: its first `QUOTE_CHARS` characters.
+pub fn excerpt(reply: &str) -> String {
+    let reply = reply.trim();
+    match reply.char_indices().nth(QUOTE_CHARS) {
+        Some((end, _)) => format!("{}…", reply[..end].trim_end()),
+        None => reply.to_owned(),
+    }
+}
+
+/// A prompt with the quotes it answers ahead of it, each a block of its own.
+pub fn with_quotes(quotes: &[String], typed: &str) -> String {
+    let mut out = String::new();
+    for quote in quotes {
+        out.push_str(QUOTE);
+        for line in quote.lines() {
+            out.push_str(if line.is_empty() { "\n>" } else { "\n> " });
+            out.push_str(line);
+        }
+        out.push_str("\n\n");
+    }
+    out.push_str(typed);
+    out.trim_end().to_owned()
+}
+
+/// The quotes a prompt opens with, and the words after them: what [`with_quotes`] put together.
+pub fn split_quotes(text: &str) -> (Vec<String>, &str) {
+    let (mut quotes, mut rest) = (vec![], text);
+    while let Some(after) = rest.strip_prefix(QUOTE).filter(|a| a.is_empty() || a.starts_with('\n')) {
+        let (mut lines, mut tail) = (vec![], after.strip_prefix('\n').unwrap_or(after));
+        while let Some(line) = tail.strip_prefix('>') {
+            let (line, next) = line.split_once('\n').unwrap_or((line, ""));
+            lines.push(line.strip_prefix(' ').unwrap_or(line));
+            tail = next;
+        }
+        quotes.push(lines.join("\n"));
+        rest = tail.trim_start_matches('\n');
+    }
+    (quotes, rest)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::model::{FileChange, ProviderKind};
 
+    fn user(text: &str, steer: bool) -> Message {
+        Message::User { text: text.into(), attachments: vec![], at: None, steer }
+    }
+
+    fn reply(text: &str) -> Message {
+        Message::Assistant { text: text.into(), at: None }
+    }
+
+    fn tool(name: &str, summary: &str) -> Message {
+        Message::Tool { id: String::new(), name: name.into(), summary: summary.into(), output: None, is_error: false }
+    }
+
+    #[test]
+    fn a_turn_ends_where_the_next_one_begins() {
+        let msgs = [user("one", false), tool("Bash", "ls"), reply("done"), Message::Worked { secs: 4 }, user("two", false), user("no, the other", true), reply("ok")];
+        assert_eq!(turn_end(&msgs, 2), 4, "the reply's turn takes its Worked line along");
+        assert_eq!(turn_end(&msgs, 0), 4, "from the prompt itself too");
+        assert_eq!(turn_end(&msgs, 4), 7, "a steer is part of the turn it steered");
+        assert_eq!(turn_end(&msgs, 6), 7);
+        assert_eq!(turn_end(&msgs, 99), 7, "past the end is the end");
+    }
+
+    #[test]
+    fn a_fork_carries_what_was_said() {
+        let msgs = [
+            user("Fix the login form\nand the test", false),
+            Message::Thinking { text: "hm".into() },
+            tool("Bash", "npm test"),
+            tool("Read", "src/login.ts"),
+            reply("Both fixed.\n\nThe test passes."),
+            Message::Changes { files: vec![FileChange { path: "src/login.ts".into(), added: 3, removed: 1 }] },
+            Message::Worked { secs: 9 },
+        ];
+        let s = carry("Login", &msgs);
+        assert!(s.starts_with("This chat was forked from an earlier one (\"Login\")."), "{s}");
+        // Word for word, lines kept; steps together on a line; thoughts and the clock left out.
+        assert!(s.contains("\nUser: Fix the login form\nand the test\n"), "{s}");
+        assert!(s.contains("\nSteps: Bash npm test; Read src/login.ts\n"), "{s}");
+        assert!(s.contains("\nAssistant: Both fixed.\n\nThe test passes.\n"), "{s}");
+        assert!(s.contains("\nFiles changed: src/login.ts\n") && !s.contains("hm") && !s.contains("left out"), "{s}");
+        let order: Vec<usize> = ["User:", "Steps:", "Assistant:", "Files changed:"].iter().map(|k| s.find(k).unwrap()).collect();
+        assert!(order.is_sorted(), "oldest first");
+    }
+
+    #[test]
+    fn a_long_chat_is_carried_from_its_end() {
+        let long = "word ".repeat(1500); // 7500 characters: cut to 4000 a message
+        let msgs: Vec<Message> = (0..12).flat_map(|i| [user(&format!("ask {i}"), false), reply(&format!("answer {i} {long}"))]).collect();
+        let s = carry("Long", &msgs);
+        assert!(s.len() < CARRY + 6_000, "{}", s.len());
+        assert!(s.contains("answer 11 word") && s.contains("ask 11") && !s.contains("ask 0\n"), "the end is kept, the start goes");
+        assert!(s.contains("earlier parts left out)") && s.contains("[…]"), "and it says what is missing");
+        // One message alone over the budget still goes along, cut.
+        let one = carry("One", &[reply(&"x".repeat(30_000))]);
+        assert!(one.contains("Assistant: xxx") && one.len() < 5_000);
+    }
+
+    #[test]
+    fn quotes_go_ahead_of_the_prompt_and_come_back_out() {
+        let quotes = vec!["first line\n\nthird line".to_owned(), "another".to_owned()];
+        let sent = with_quotes(&quotes, "what about this?");
+        assert_eq!(sent, "> Assistant quote:\n> first line\n>\n> third line\n\n> Assistant quote:\n> another\n\nwhat about this?");
+        assert_eq!(split_quotes(&sent), (quotes.clone(), "what about this?"));
+        // A quote sent with no words of one's own, and a prompt with no quote.
+        assert_eq!(with_quotes(&quotes[1..], ""), "> Assistant quote:\n> another");
+        assert_eq!(split_quotes("> Assistant quote:\n> another"), (vec!["another".to_owned()], ""));
+        assert_eq!(split_quotes("plain\n> not a quote of ours"), (vec![], "plain\n> not a quote of ours"));
+        assert_eq!(split_quotes("> Assistant quote: said inline"), (vec![], "> Assistant quote: said inline"));
+        assert_eq!(with_quotes(&[], "plain"), "plain");
+    }
+
+    #[test]
+    fn a_quote_of_a_reply_is_its_start() {
+        assert_eq!(excerpt("  short one \n"), "short one");
+        let long = "é".repeat(QUOTE_CHARS + 50);
+        let cut = excerpt(&long);
+        assert_eq!(cut.chars().count(), QUOTE_CHARS + 1, "characters, not bytes, and an ellipsis");
+        assert!(cut.ends_with('…'));
+    }
+
     #[test]
     fn compacts() {
         let mut t = Thread::new("t".into(), "p".into(), ProviderKind::Claude, "Fix bug".into(), 0);
-        t.messages.push(Message::User { text: "fix\nthe bug".into(), attachments: vec![] });
-        t.messages.push(Message::Assistant { text: "first".into() });
-        t.messages.push(Message::Assistant { text: "done".into() });
+        t.messages.push(Message::User { text: "fix\nthe bug".into(), attachments: vec![], at: None, steer: false });
+        t.messages.push(Message::Assistant { text: "first".into(), at: None });
+        t.messages.push(Message::Assistant { text: "done".into(), at: None });
         t.messages.push(Message::Changes { files: vec![FileChange { path: "a.rs".into(), added: 1, removed: 0 }] });
         let s = compact(&t);
         assert!(s.contains("Asked: fix the bug") && s.contains("Result: done") && !s.contains("first"));

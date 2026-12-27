@@ -12,9 +12,6 @@ use iced::widget::{column, container, row, space, stack};
 use iced::{Alignment, Length, Padding};
 use polaris_core::model::{Mascot, Message, Thread};
 
-/// The width the chat column and the composer share.
-const COLUMN: f32 = 730.0;
-
 impl App {
     /// The mascot at `size` for a thread, in the state its turn is in.
     pub fn pet(&self, t: Tokens, thread: &Thread, running: bool, size: f32, key: u64) -> El<'_> {
@@ -55,13 +52,11 @@ impl App {
             None => space().into(),
         });
         seat = seat.push(self.pet(t, thread, running, size, 2));
-        let layer = container(container(seat).width(Length::Fill).align_right(Length::Fill).padding(Padding { right: t.s(26.0), ..Padding::ZERO }))
-            .max_width(COLUMN)
-            .center_x(Length::Fill)
-            .padding(Padding { left: 20.0, right: 20.0, ..Padding::ZERO });
+        // The chat puts all of this in its column: the pet keeps to the column's right end.
+        let layer = container(seat).width(Length::Fill).align_right(Length::Fill).padding(Padding { right: t.s(26.0), ..Padding::ZERO });
         let lowered = column![space().height(size - sink), composer];
-        let menu: El<'a> = if self.settings().mascot == Mascot::Star { container(self.star_menu(t)).width(Length::Fill).align_right(Length::Fill).max_width(COLUMN).into() } else { space().height(0).into() };
-        column![container(menu).center_x(Length::Fill), stack![lowered, layer]].into()
+        let menu: El<'a> = if self.settings().mascot == Mascot::Star { container(self.star_menu(t)).width(Length::Fill).align_right(Length::Fill).into() } else { space().height(0).into() };
+        column![menu, stack![lowered, layer]].into()
     }
 
     /// The pet as the new-thread hero, larger, with its name under it for Frogurt.

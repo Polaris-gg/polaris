@@ -1,13 +1,13 @@
-//! The composer model popover and its animated reasoning slider.
+//! The composer's reasoning menu and its animated slider.
 
 use crate::app::*;
 use crate::icons::icon;
 use crate::theme::Tokens;
-use crate::uifont::text;
+use crate::uifont::{self, text};
 use crate::view::*;
 use iced::widget::canvas::{self, Frame, Geometry, Path};
-use iced::widget::{button, column, row, tooltip};
-use iced::{Alignment, Color, Length, Point, Rectangle, Renderer, Theme, mouse};
+use iced::widget::{button, column, container, row, tooltip};
+use iced::{Alignment, Color, Length, Padding, Point, Rectangle, Renderer, Theme, mouse};
 use polaris_core::{catalog::{self, Level}, model::Thread};
 use std::cell::RefCell;
 use std::f32::consts::TAU;
@@ -502,78 +502,62 @@ fn clock() -> f32 {
     START.get_or_init(Instant::now).elapsed().as_secs_f32()
 }
 
-fn pill_background(t: Tokens, open: bool) -> Color {
-    if !open {
-        return t.accent;
-    }
-    // Resolve translucent accents against the composer before mixing opaque RGB.
-    let base = crate::theme::edge(t.card, t.accent);
-    crate::theme::mix_pub(base, t.foreground, 0.06)
+/// About how tall the reasoning menu is for a thread: its name, the slider, a row per level.
+pub fn popup_height(thread: &Thread) -> f32 {
+    let levels = thread_levels(thread);
+    let slider = if levels.len() > 1 { SLIDER_H + 6.0 } else { 0.0 };
+    let rows: f32 = levels.iter().map(|l| if l.hint.is_empty() { 28.0 } else { 60.0 }).sum();
+    26.0 + slider + rows.max(28.0) + 10.0
+}
+
+/// The small "Default" beside the level a model uses when none is picked.
+fn default_badge<'a>(t: Tokens) -> El<'a> {
+    container(text("Default").size(t.s(10.0)).font(uifont::medium()))
+        .center_y(t.s(16.0))
+        .padding([0, 3])
+        .style(move |_| surface(crate::ui::fade(t.foreground, 0.026), crate::ui::fade(t.foreground, 0.08), 4.0))
+        .into()
 }
 
 impl App {
-    /// The composer's model pill: a bolt, the model and the tier. Opens [`PopupKind::Tune`],
-    /// the model list with the reasoning bar under it.
-    pub fn tune_pill<'a>(&'a self, t: Tokens, thread: &'a Thread, compact: bool) -> El<'a> {
-        let ultra = matches!(thread.level(), "max" | "ultra");
-        let open = self.popup.as_ref().is_some_and(|p| p.kind == PopupKind::Tune);
-        let tier = thread.reasoning_label();
-        let mut label = row![text(polaris_core::catalog::model_name(thread.provider, thread.model.as_deref())).size(t.s(13.0)).wrapping(crate::uifont::Wrapping::None)].spacing(5).align_y(Alignment::Center);
-        if !compact && (thread.level() != "default" || thread.fast && thread.fast_tier().is_some()) {
-            label = label.push(text(tier).size(t.s(13.0)).color(if ultra { VIOLET_TEXT } else { t.muted_foreground }).wrapping(crate::uifont::Wrapping::None));
-        }
-        let b = button(
-            row![crate::popups::model_mark(t, thread.provider, thread.model.as_deref()), label, icon(if open { "chevron-up" } else { "chevron-down" }, t.s(12.0), t.muted_foreground)]
-                .spacing(7)
-                .align_y(Alignment::Center),
-        )
-        .on_press(Msg::OpenPopup(PopupKind::Tune))
-        .padding([8, 14])
-        .flat(Some(pill_background(t, open)), t.accent, t.foreground, 999.0);
-        crate::anim::probe(b, move |r| Msg::PillAt(PopupKind::Tune, r))
-    }
-
-    /// The reasoning control under the model list in the composer's picker.
+    /// The reasoning menu (`TraitsPicker.tsx`): every level the model offers, the one in use lit.
+    /// The slider over the rows sets the same thing, and the arrow keys move it.
     pub fn tune_popup<'a>(&'a self, t: Tokens, thread: &'a Thread) -> El<'a> {
-        let mut header = row![text("Reasoning effort").size(t.s(13.0)).width(Length::Fill)]
-            .align_y(Alignment::Center);
-        if let Some(tier) = thread.fast_tier() {
-            let ink = if thread.fast { t.primary } else { t.muted_foreground };
-            let bolt = if thread.fast {
-                crate::icons::icon_filled("zap", t.s(15.0), ink)
-            } else {
-                icon("zap", t.s(15.0), ink)
-            };
-            let toggle = button(bolt).on_press(Msg::ToggleFast).padding(6)
-                .flat(thread.fast.then_some(t.accent), t.row_hover, ink, 7.0);
-            let tip = column![
-                text(tier.speed).size(t.s(12.0)).color(t.foreground),
-                text("More usage").size(t.s(11.0)).color(t.muted_foreground),
-            ].spacing(2);
-            header = header.push(tooltip(toggle, tip, tooltip::Position::Top).gap(5).padding(7)
-                .style(move |_| surface(t.card, t.border, 8.0)));
-        }
-
         let levels = thread_levels(thread);
-        let mut effort = column![header].spacing(4);
+        let mut head = row![text("Reasoning").size(t.s(12.0)).font(uifont::medium()).color(t.muted_foreground).width(Length::Fill)].align_y(Alignment::Center);
+        if let Some(tier) = thread.fast_tier() {
+            let ink = if thread.fast { t.primary_text } else { t.muted_foreground };
+            let bolt = if thread.fast { crate::icons::icon_filled("zap", t.s(14.0), ink) } else { icon("zap", t.s(14.0), ink) };
+            let toggle = crate::anim::hover(button(container(bolt).center(t.s(24.0))).padding(0).on_press(Msg::ToggleFast).style(|_, _| button::Style::default()), t.accent, 8.0).selected(thread.fast, t.accent, None);
+            let tip = column![text(tier.speed).size(t.s(12.0)).color(t.foreground), text("More usage").size(t.s(11.0)).color(t.muted_foreground)].spacing(2);
+            head = head.push(tooltip(toggle, tip, tooltip::Position::Top).gap(5).padding(7).style(crate::ui::popover(t, 8.0)));
+        }
+        let mut col = column![container(head).center_y(t.s(26.0)).padding([0, 8])];
         if levels.len() > 1 {
-            effort = effort.push(canvas::Canvas::new(Slider {
+            let slider = canvas::Canvas::new(Slider {
                 t,
                 index: stop_index(&levels, thread.level()),
                 intervals: levels.len() - 1,
                 highlight_last: levels.last().is_some_and(|l| matches!(l.id, "max" | "ultra")),
-            }).width(Length::Fill).height(SLIDER_H));
+            })
+            .width(Length::Fill)
+            .height(SLIDER_H);
+            col = col.push(container(slider).padding(Padding { top: 0.0, right: 8.0, bottom: 6.0, left: 8.0 }));
         }
-        let value = if levels.is_empty() && !(thread.fast && thread.fast_tier().is_some()) {
-            "Model default".to_owned()
-        } else {
-            thread.reasoning_label()
-        };
-        effort = effort.push(text(value).size(t.s(12.0)).color(t.muted_foreground));
-        if let Some(level) = levels.iter().find(|l| l.id == thread.level()) && !level.hint.is_empty() {
-            effort = effort.push(text(level.hint).size(t.s(11.0)).color(t.muted_foreground));
+        if levels.is_empty() {
+            let words = if thread.fast && thread.fast_tier().is_some() { thread.reasoning_label() } else { "Model default".to_owned() };
+            col = col.push(container(text(words).size(t.s(14.0)).color(t.muted_foreground)).center_y(t.s(28.0)).padding([0, 8]));
         }
-        effort.padding([4, 10]).into()
+        let default = catalog::effective_level(thread.provider, thread.model.as_deref(), None);
+        for (i, level) in levels.iter().enumerate() {
+            let mut name = row![text(level.label).size(t.s(14.0))].spacing(6).align_y(Alignment::Center).height(t.s(20.0));
+            if level.id == default && level.id != "default" {
+                name = name.push(default_badge(t));
+            }
+            let body: El<'a> = if level.hint.is_empty() { name.into() } else { column![name, text(level.hint).size(t.s(12.0)).color(crate::ui::fade(t.muted_foreground, 0.8))].into() };
+            col = col.push(crate::popups::menu_row(t, body, level.id == thread.level(), Msg::PickLevel(i)));
+        }
+        col.into()
     }
 
     pub fn tune_update(&mut self, msg: &Msg) -> bool {
@@ -610,16 +594,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn opening_the_picker_keeps_the_pill_close_to_its_composer_color() {
-        for t in [Tokens::dark(), Tokens::light()] {
-            let closed = crate::theme::edge(t.card, pill_background(t, false));
-            let open = pill_background(t, true);
-            assert_eq!(open.a, 1.0);
-            for (a, b) in [(closed.r, open.r), (closed.g, open.g), (closed.b, open.b)] {
-                assert!((a - b).abs() <= 0.061);
-            }
-            assert!((open.r - t.foreground.r).abs() > 0.6);
-        }
+    fn the_menu_is_as_tall_as_its_levels() {
+        let mut th = Thread::new("t".into(), "p".into(), polaris_core::model::ProviderKind::Claude, "x".into(), 0);
+        th.model = Some("claude-haiku-5-5".into());
+        // Three levels without a second line: the name, the slider, three rows.
+        assert_eq!(thread_levels(&th).len(), 3);
+        assert_eq!(popup_height(&th), 26.0 + SLIDER_H + 6.0 + 3.0 * 28.0 + 10.0);
+        // No levels (an ACP agent): the name and one row that says so.
+        th.provider = polaris_core::model::ProviderKind::Acp;
+        assert_eq!(popup_height(&th), 26.0 + 28.0 + 10.0);
     }
 
     #[test]
