@@ -17,6 +17,7 @@ mod code;
 mod details;
 mod keys;
 mod keywords;
+mod notes;
 mod orb;
 mod orb_view;
 mod pages;

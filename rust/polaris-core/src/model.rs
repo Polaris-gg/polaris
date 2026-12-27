@@ -463,6 +463,12 @@ pub struct Settings {
     /// window and on the Discord card.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub model_nicknames: std::collections::BTreeMap<String, String>,
+    /// How threads tell of themselves while the window is out of sight ([`crate::notify`]).
+    #[serde(default, skip_serializing_if = "crate::notify::Mode::is_off")]
+    pub notification_mode: crate::notify::Mode,
+    /// A note inside the window when another thread finishes, fails or needs the user.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub in_app_notifications: bool,
     /// Keywords over the composer ([`crate::keywords`]): off until they are asked for.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keywords_on: bool,
@@ -943,6 +949,22 @@ mod layout_tests {
         st.set_nickname("default", "Mine");
         assert_eq!(st.model_label(ProviderKind::OpenCode, Some("default")), "OpenCode");
         assert_eq!(st.model_label(ProviderKind::OpenCode, None), "OpenCode");
+    }
+
+    #[test]
+    fn notifications_are_an_optional_part_of_the_settings() {
+        use crate::notify::Mode;
+        // A state file from before notifications reads: they are off, and stay unwritten.
+        let old: Settings = serde_json::from_str("{}").unwrap();
+        assert!(old.notification_mode == Mode::Off && !old.in_app_notifications);
+        let written = serde_json::to_string(&old).unwrap();
+        assert!(!written.contains("notification_mode") && !written.contains("in_app_notifications"));
+        let mut st = old;
+        (st.notification_mode, st.in_app_notifications) = (Mode::NotificationsAndSound, true);
+        let written = serde_json::to_string(&st).unwrap();
+        assert!(written.contains("\"notification_mode\":\"notifications-and-sound\"") && written.contains("\"in_app_notifications\":true"));
+        let back: Settings = serde_json::from_str(&written).unwrap();
+        assert!(back.notification_mode == Mode::NotificationsAndSound && back.in_app_notifications);
     }
 
     #[test]
