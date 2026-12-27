@@ -59,6 +59,7 @@ The first start of `polaris` writes `~/.local/share/applications/polaris-rust.de
 | `fj` (Forgejo CLI), signed in                                                 | pull requests on a Forgejo server ([docs/forgejo.md](../docs/forgejo.md))  |
 | `wl-clipboard` (`wl-paste`) or `xclip`                                       | pasting into text fields and the composer                                  |
 | `grim` and `slurp`, `spectacle` or `gnome-screenshot`                         | SnapShots                                                                  |
+| `Xwayland`                                                                    | test windows inside Polaris                                                |
 | `ssh`                                                                         | projects on other machines                                                 |
 | Discord desktop app                                                           | the Rich Presence card; Polaris connects to it by itself when it runs      |
 
@@ -369,6 +370,20 @@ The list gives way to an approval or a question that waits, and comes back folde
 The list is read from the calls Claude makes to keep it (`polaris-core/src/todo.rs`): `TodoWrite`, which writes the whole list anew each time, and `TaskCreate` with `TaskUpdate`, which make a task and change it by its number. A subagent's list is left out, as in the Electron app. How long a step took is counted from when the list changed, by the Electron app's rules (`withPlanStepDurations`). In the thread these calls are steps like any other, told by what they do to the list ("Add the offline queue", "#3 completed") instead of by their raw input. The shapes of the calls were taken from the Electron app (`TodoWrite`) and from the CLI's own text (the task tools), and tried against a stand-in for the CLI.
 
 The other agents tell their lists whole each time: Codex with `turn/plan/updated` (its `update_plan` tool), agents that speak ACP (Cursor, Grok, Antigravity, your own) with their `plan` update, and OpenCode with its `todowrite` tool, whose step in the thread is worded like Claude's. A step without words reads "Step 2". Pi tells no list. These shapes come from runs the Electron app recorded (Codex, Grok) and from the protocol; Codex's was tried against a stand-in for its app-server.
+
+## Test windows
+
+Apps an agent starts to test something open inside Polaris instead of on your screen (Linux, with `Xwayland` installed). **Settings → General → Test windows** says where they go, from the next message on:
+
+- **In a tab** (default): the panel's **Tests** tab shows them. It opens by itself for a thread's first window; close it and it stays closed until you open it.
+- **In the background**: the same, but nothing opens by itself. The Tests tab is behind the panel's plus button.
+- **On my screen**: as from a terminal.
+
+The tab lists the open windows: a click brings one to the front, its x closes it. The picture below takes the pointer, the wheel and, after a click on it, the keys; Ctrl and Alt shortcuts stay Polaris's.
+
+Each thread has a screen of its own, 1280 by 800 (`polaris-core/src/screen.rs`). It is an Xwayland server that starts when the first program connects and stops after five minutes with nothing open. Polaris stands in for the desktop Xwayland wants to show itself on, so nothing reaches yours. The agent gets `DISPLAY` and `XAUTHORITY` for it and no Wayland display, so an X11 screenshot tool sees its own test windows and `grim` does not work. Other users of the computer cannot connect. Closing Polaris closes the windows.
+
+Limits: programs draw without the graphics card, so games are slow; a program that is already running and opens its next window itself (a browser, some terminals) still does so on your screen; isolated agents and those on other machines do not have a test screen.
 
 ## Selecting text
 

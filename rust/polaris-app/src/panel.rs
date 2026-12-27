@@ -70,11 +70,19 @@ pub enum Surface {
     /// What one subagent did. Opened from its row in the timeline, not from the launcher, and
     /// not kept with the layout: which agent it shows is not.
     Subagent,
+    /// The windows an agent opened while testing (`testwin.rs`). Not kept with the layout
+    /// either: they are gone when the app closes.
+    Tests,
 }
 
 impl Surface {
     /// In the order the launcher lists them.
     pub const ALL: [Surface; 6] = [Surface::Project, Surface::Files, Surface::Git, Surface::Agents, Surface::Context, Surface::Activity];
+
+    /// What the launcher lists: all of them, and the test windows where there can be any.
+    fn listed() -> impl Iterator<Item = Surface> {
+        Self::ALL.into_iter().chain(cfg!(target_os = "linux").then_some(Surface::Tests))
+    }
 
     /// The name kept in the saved layout.
     pub fn key(self) -> &'static str {
@@ -86,6 +94,7 @@ impl Surface {
             Surface::Context => "context",
             Surface::Activity => "activity",
             Surface::Subagent => "subagent",
+            Surface::Tests => "tests",
         }
     }
 
@@ -102,6 +111,7 @@ impl Surface {
             Surface::Context => "Context",
             Surface::Activity => "Activity",
             Surface::Subagent => "Subagent",
+            Surface::Tests => "Tests",
         }
     }
 
@@ -114,6 +124,7 @@ impl Surface {
             Surface::Context => "gauge",
             Surface::Activity => "activity",
             Surface::Subagent => "bot",
+            Surface::Tests => "app-window",
         }
     }
 
@@ -128,6 +139,7 @@ impl Surface {
             Surface::Activity => 'V',
             // Not in the launcher: no key opens it.
             Surface::Subagent => ' ',
+            Surface::Tests => 'T',
         }
     }
 
@@ -135,7 +147,7 @@ impl Surface {
     pub fn for_letter(typed: &str) -> Option<Surface> {
         let mut chars = typed.chars();
         let (Some(c), None) = (chars.next(), chars.next()) else { return None };
-        Self::ALL.into_iter().find(|s| s.letter().eq_ignore_ascii_case(&c))
+        Self::listed().find(|s| s.letter().eq_ignore_ascii_case(&c))
     }
 }
 
@@ -673,6 +685,7 @@ impl App {
             let live = match s {
                 Surface::Agents => self.working_in(&p.id) > 0,
                 Surface::Activity => self.running.contains_key(&thread.id),
+                Surface::Tests => self.tests_open(&thread.id),
                 Surface::Subagent => self.sub_shown().is_some_and(|(_, sub)| sub.status == polaris_core::model::SubStatus::Running),
                 _ => false,
             };
@@ -794,7 +807,7 @@ impl App {
     /// The plus button's menu: every surface, with its letter.
     pub(crate) fn surfaces_popup<'a>(&'a self, t: Tokens, p: &'a Project) -> El<'a> {
         let mut list = Column::new().spacing(1);
-        for s in Surface::ALL {
+        for s in Surface::listed() {
             let item = ui::item(s.title()).icon(s.icon()).hint(t, s.letter().to_string()).selected(self.panel.active == Some(s));
             list = list.push(match Self::blocked(s, p) {
                 Some(why) => ui::tip(t, item.el(t), why, None, Position::Left),
@@ -807,7 +820,7 @@ impl App {
     /// With no surface open: the list of them, in the middle of the panel.
     fn launcher<'a>(&'a self, t: Tokens, p: &'a Project) -> El<'a> {
         let mut list = Column::new().spacing(2);
-        for s in Surface::ALL {
+        for s in Surface::listed() {
             let blocked = Self::blocked(s, p);
             let k = if blocked.is_some() { 0.5 } else { 1.0 };
             let key = container(text(s.letter().to_string()).size(t.s(12.0)).font(uifont::medium()).color(fade(t.muted_foreground, k)))
@@ -837,6 +850,7 @@ impl App {
             Surface::Activity => listed(self.activity_view(t, thread)),
             Surface::Project => listed(self.project_view(t, p)),
             Surface::Subagent => listed(self.subagent_view(t, thread)),
+            Surface::Tests => self.tests_view(t, thread),
         }
     }
 
@@ -1457,6 +1471,10 @@ mod tests {
         assert!(!Surface::ALL.contains(&Surface::Subagent));
         assert_eq!(Surface::from_key(Surface::Subagent.key()), None);
         assert_eq!(Surface::for_letter(&Surface::Subagent.letter().to_string()), None);
+        // The test windows are listed, on Linux, and not kept either.
+        assert_eq!(Surface::for_letter("t"), cfg!(target_os = "linux").then_some(Surface::Tests));
+        assert!(!letters.contains(&Surface::Tests.letter()));
+        assert_eq!(Surface::from_key(Surface::Tests.key()), None);
     }
 
     #[test]

@@ -35,6 +35,7 @@ async fn main() {
         allowed: vec![],
         plan: false,
         hold: None,
+        seat: None,
     };
     let run = tokio::spawn(run_turn(req, tx));
     while let Some(ev) = rx.recv().await {

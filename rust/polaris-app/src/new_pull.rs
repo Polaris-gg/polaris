@@ -201,6 +201,7 @@ impl App {
             allowed: vec![],
             plan: false,
             hold: None,
+            seat: None,
         };
         np.error = None;
         np.written.clear();
