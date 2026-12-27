@@ -678,6 +678,18 @@ impl Access {
         serde_json::json!({"permission": {"edit": edit, "bash": bash}})
     }
 
+    /// OpenCode's `permission` config where it can ask (`opencode acp`): what the access level
+    /// does not allow outright is asked for. The answer is the user's, or the access level's
+    /// where nobody is there (`provider::acp::pick_option`), which refuses as `deny` does.
+    pub fn opencode_asking(self) -> serde_json::Value {
+        let (edit, bash) = match self {
+            Access::Supervised => ("ask", "ask"),
+            Access::AutoEdits => ("allow", "ask"),
+            Access::Auto | Access::Full => ("allow", "allow"),
+        };
+        serde_json::json!({"permission": {"edit": edit, "bash": bash}})
+    }
+
     /// Codex's thread `sandbox`. Inside bubblewrap, Codex's own sandbox cannot nest, so only read-only stays.
     pub fn codex_sandbox(self, isolated: bool) -> &'static str {
         match (self, isolated) {

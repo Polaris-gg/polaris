@@ -57,6 +57,11 @@ pub struct Live {
 /// The picker's entry for "no custom font".
 pub const DEFAULT_FONT_LABEL: &str = "Default (Inter)";
 
+/// How long a closing window waits for agents that are told of the end of their turn
+/// (`polaris_core::provider::acp::left`): they answer in well under a second, and a tool that
+/// has to be stopped first gets five from OpenCode.
+const LEAVE_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+
 pub fn run() -> iced::Result {
     // The window opens at the size it had last time (screenshots keep the fixed size).
     let state = Store::open_default().ok().map(|s| s.state);
@@ -83,6 +88,8 @@ pub fn run() -> iced::Result {
             blur,
             icon: crate::desktop_entry::window_icon(),
             platform_specific: platform_window(),
+            // Closing goes through `Msg::CloseWindow`, whoever asks for it.
+            exit_on_close_request: false,
             ..Default::default()
         })
         .style(|_, _| iced::theme::Style { background_color: Color::TRANSPARENT, text_color: Color::WHITE })
@@ -580,6 +587,8 @@ pub enum Msg {
     Minimize,
     ToggleMaximize,
     CloseWindow,
+    /// The agents that had to be told of the end have left: the window goes.
+    Closed,
     ResizeEdge(iced::window::Direction),
     GoWorkspace,
     /// The sidebar's Tools button: the tool used last.
@@ -923,6 +932,9 @@ pub struct App {
     pub notice: Option<String>,
     /// Running turns, so they can be stopped.
     pub running: HashMap<String, iced::task::Handle>,
+    /// The window was closed: what was to be kept is saved and nothing more may be
+    /// (`instance::release`), while the agents that are told of the end leave.
+    closing: bool,
     /// Which turn of each thread is the live one: what an earlier one still says is dropped.
     turns: crate::turns::Turns,
     /// Markdown cache for assistant messages, parallel to each thread's messages. Of a reply
@@ -1141,6 +1153,7 @@ impl App {
             started: HashMap::new(),
             notice,
             running: HashMap::new(),
+            closing: false,
             turns: Default::default(),
             md: HashMap::new(),
             streams: Default::default(),
@@ -1530,6 +1543,8 @@ impl App {
                 Subscription::none()
             },
             iced::window::resize_events().map(|(_, size)| Msg::WindowResized(size)),
+            // Alt+F4, the taskbar, the session ending: the same way out as the window's own button.
+            iced::window::close_requests().map(|_| Msg::CloseWindow),
             iced::system::theme_changes().map(Msg::SystemTheme),
         ])
     }
@@ -1581,6 +1596,10 @@ impl App {
     /// Every message goes through here: when a dialog opens, the window is
     /// captured first (the dialog hidden for that frame) and blurred behind it.
     fn update(&mut self, msg: Msg) -> Task<Msg> {
+        // On the way out nothing is taken in any more: see `closing`.
+        if self.closing && !matches!(msg, Msg::Closed) {
+            return Task::none();
+        }
         if matches!(msg, Msg::CursorMoved(_) | Msg::Editor(_) | Msg::DocEditor(_) | Msg::Send | Msg::SendOther) { self.companion.control(crate::companion::Control::Activity); }
         let was = self.modal_open();
         let stepping = matches!(msg, Msg::NavBack | Msg::NavForward);
@@ -2064,8 +2083,22 @@ impl App {
                 self.persist();
                 // The process may take a moment longer than the window.
                 polaris_core::instance::release();
-                return iced::window::latest().and_then(iced::window::close);
+                self.closing = true;
+                // Turns that run end here. An agent that is told when a turn is stopped (OpenCode
+                // goes on, the next time its service starts, with a turn that just died) is told
+                // now, and the window waits out of sight until it has left.
+                for (_, turn) in self.running.drain() {
+                    turn.abort();
+                }
+                // So does an agent that writes the description of a pull request.
+                if let Some(np) = &mut self.new_pull {
+                    np.writing = None;
+                }
+                let hide = iced::window::latest().and_then(|id| iced::window::set_mode(id, iced::window::Mode::Hidden));
+                let leave = Task::perform(polaris_core::provider::acp::left(LEAVE_LIMIT), |_| Msg::Closed);
+                return Task::batch([hide, leave]);
             }
+            Msg::Closed => return iced::window::latest().and_then(iced::window::close),
             Msg::ResizeEdge(dir) => return iced::window::latest().and_then(move |id| iced::window::drag_resize(id, dir)),
             Msg::ToggleWork(id, idx) => {
                 let key = (id, idx);

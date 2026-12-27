@@ -1,12 +1,24 @@
-//! OpenCode: `opencode run --format json`, one JSON event per line on stdout.
-//! One process per turn; the conversation continues with `--session <id>`.
-//! A stopped turn is asked to stop (SIGTERM; Ctrl+C on Windows) and not killed: OpenCode 2.x
-//! marks a session as running while a turn is going, and resumes every session still marked
-//! that way the next time its server starts, so a killed turn would start again on its own later.
+//! OpenCode. One process per turn; the conversation continues in the same session.
+//!
+//! 2.x is spoken to over the Agent Client Protocol (`opencode acp`, see `acp.rs`): its text
+//! comes as it is written, it asks before it acts where the access level says so, and it is
+//! told when a turn is stopped. (`POLARIS_OPENCODE_RUN=1` goes back to the way below.)
+//!
+//! 1.x runs as `opencode run --format json`, one JSON event per line on stdout, which hands
+//! text over in whole parts and cannot ask. There a stopped turn is asked to stop (SIGTERM;
+//! Ctrl+C on Windows).
+//!
+//! Either way a stopped turn is not just killed: OpenCode 2.x marks a session as busy while a
+//! turn is going, takes a turn whose process just died for unfinished work, and goes on with
+//! it the next time its background service starts in that folder, with nobody there to see.
+//! A turn that was told to stop is recorded as interrupted and stays stopped. An app that
+//! closes while a turn runs tells it first (`acp::left`).
 
+use super::acp::{self, AcpSpec};
 use super::{AgentEvent, TurnRequest, short};
+use crate::catalog::Access;
 use anyhow::{Context, Result};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::process::Stdio;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::sync::mpsc::UnboundedSender;
@@ -95,9 +107,96 @@ fn args(req: &TurnRequest, v2: bool) -> Vec<std::ffi::OsString> {
     a
 }
 
+/// The switch back to `opencode run` for 2.x, should its ACP server not do somewhere.
+const RUN_SWITCH: &str = "POLARIS_OPENCODE_RUN";
+
+fn no_mode(_: Access) -> Option<&'static str> {
+    None
+}
+
+/// OpenCode 2.x as an agent that speaks ACP.
+pub fn spec(access: Access) -> AcpSpec {
+    AcpSpec {
+        name: "OpenCode".into(),
+        command: None,
+        args: vec!["acp".into()],
+        env: vec![("OPENCODE_CONFIG_CONTENT".into(), access.opencode_asking().to_string())],
+        // Its one method is a sign-in in a terminal: nothing to call from here.
+        auth_methods: &[],
+        sign_in_hint: "Run `opencode auth login` (Settings → Providers → Sign in).".into(),
+        mode_for: no_mode,
+        // What its subagents do comes apart from the reply instead of mixed into it.
+        client_meta: json!({"opencode/child-session-updates": true}),
+        init_meta: Value::Null,
+        effort: acp::Effort::ConfigOption,
+        asks: acp::Asks::Plain,
+        calls: acp::Calls::InputLater,
+        stop: acp::Stop::Cancel,
+    }
+}
+
+/// What sessions had cost when OpenCode last said, for those whose records cannot be read
+/// (they are on another machine).
+static SPENT: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, f64>>> = std::sync::LazyLock::new(Default::default);
+
+fn database() -> std::path::PathBuf {
+    crate::import::opencode_data_dir().join("opencode.db")
+}
+
+/// What the session had cost before this turn: nothing where it is new, else what OpenCode's
+/// own records say, or for a session on another machine what it said at the end of the last
+/// turn. `None`: not known.
+fn spent_before(req: &TurnRequest) -> Option<f64> {
+    let Some(session) = &req.session_id else { return Some(0.0) };
+    if req.remote.is_some() {
+        return SPENT.lock().ok()?.get(session).copied();
+    }
+    let db = rusqlite::Connection::open_with_flags(database(), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+    family_cost(&db, session)
+}
+
+/// A session's cost with that of the sessions its subagents ran in, which is what OpenCode
+/// reports as the session's.
+fn family_cost(db: &rusqlite::Connection, session: &str) -> Option<f64> {
+    let sql = "with recursive family(id) as (select ?1 union all select s.id from session_v2 s join family f on s.parent_id = f.id) \
+               select sum(cost) from session_v2 where id in (select id from family)";
+    db.query_row(sql, [session], |row| row.get::<_, Option<f64>>(0)).ok().flatten()
+}
+
+/// OpenCode tells what a session has cost so far: a turn's cost is what that grew by. Not
+/// known where either end is not.
+fn turn_cost(before: Option<f64>, after: Option<f64>) -> f64 {
+    match (before, after) {
+        (Some(before), Some(after)) => (after - before).max(0.0),
+        _ => 0.0,
+    }
+}
+
+/// A turn over ACP.
+async fn converse(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>) -> Result<()> {
+    let started_at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis() as u64;
+    let before = spent_before(req);
+    let ended = acp::drive(req, tx, &spec(req.access)).await?;
+    if let (Some(total), Ok(mut spent)) = (ended.spent, SPENT.lock()) {
+        spent.insert(ended.session.clone(), total);
+    }
+    let cost_usd = turn_cost(before, ended.spent);
+    if ended.tokens.is_some() || cost_usd > 0.0 {
+        let (input_tokens, output_tokens) = ended.tokens.unwrap_or_default();
+        let model = req.model.clone().filter(|m| m != DEFAULT_MODEL).unwrap_or_else(|| "opencode".into());
+        let _ = tx.send(AgentEvent::Cost { model, cost_usd, input_tokens, output_tokens });
+    }
+    // How much of the prompt came from the cache is in OpenCode's records only.
+    if req.remote.is_none()
+        && let (Some(used), window) = ended.context
+        && let Some((_, cache_hit)) = session_context(&database(), &ended.session, started_at)
+    {
+        let _ = tx.send(AgentEvent::OpenCodeContext { used, window, cache_hit });
+    }
+    Ok(())
+}
+
 pub async fn run(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>) -> Result<()> {
-    // `opencode run` takes its prompt as an argument: it may not start before the prompt may go.
-    req.ready().await;
     let program = super::program(req)
         .context("`opencode` was not found on PATH. Install OpenCode first.")?;
     let mut probe = match &req.remote {
@@ -110,6 +209,13 @@ pub async fn run(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>) -> Result<
     };
     let version = probe.stdin(Stdio::null()).output().await;
     let v2 = version.is_ok_and(|o| is_v2(&String::from_utf8_lossy(&o.stdout)));
+    if v2 && std::env::var_os(RUN_SWITCH).is_none() {
+        return converse(req, tx).await;
+    }
+    // Nobody can be asked through `opencode run`: what needs leave is refused.
+    let req = &TurnRequest { answers: None, ..req.clone() };
+    // It takes its prompt as an argument: it may not start before the prompt may go.
+    req.ready().await;
     let mut cmd = super::spawn_command(req, &program, &args(req, v2), &[("OPENCODE_CONFIG_CONTENT", req.access.opencode_permission().to_string())])?;
     let started_at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis() as u64;
     let mut turn = Turn(Some(cmd
@@ -211,7 +317,7 @@ pub async fn run(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>) -> Result<
     }
     if status.success() && !errored && v2 && req.remote.is_none()
         && let Some(session) = session
-        && let Some((latest, cache_hit)) = session_context(&crate::import::opencode_data_dir().join("opencode.db"), &session, started_at)
+        && let Some((latest, cache_hit)) = session_context(&database(), &session, started_at)
         && let Some(AgentEvent::Context { used: Some(used), .. }) = step_context(&latest["tokens"])
     {
         let model = &latest["model"];
@@ -353,6 +459,45 @@ mod tests {
         assert_eq!(tool_name("webfetch"), "webfetch");
         assert_eq!(summary(&json!({"command":"ls -la"})), "ls -la");
         assert_eq!(summary(&Value::Null), "");
+    }
+
+    #[test]
+    fn version_two_is_spoken_to_over_acp() {
+        use crate::catalog::Access::{Auto, AutoEdits, Full, Supervised};
+        let permission = |access| spec(access).env.into_iter().find(|(name, _)| name == "OPENCODE_CONFIG_CONTENT").map(|(_, value)| serde_json::from_str::<Value>(&value).unwrap()["permission"].clone());
+        // What the access level does not allow outright is asked for, not refused.
+        assert_eq!(permission(Supervised), Some(json!({"edit": "ask", "bash": "ask"})));
+        assert_eq!(permission(AutoEdits), Some(json!({"edit": "allow", "bash": "ask"})));
+        assert_eq!((permission(Auto), permission(Full)), (Some(json!({"edit": "allow", "bash": "allow"})), Some(json!({"edit": "allow", "bash": "allow"}))));
+        let spec = spec(Supervised);
+        assert_eq!(spec.args, ["acp"]);
+        assert_eq!((spec.calls, spec.stop, spec.effort), (acp::Calls::InputLater, acp::Stop::Cancel, acp::Effort::ConfigOption));
+        assert_eq!(spec.client_meta["opencode/child-session-updates"], true);
+        // Somebody can be asked now; `run`, which cannot ask, still refuses.
+        assert!(super::super::test_request(crate::model::ProviderKind::OpenCode, Supervised, true).can_ask());
+        assert_eq!(Supervised.opencode_permission()["permission"], json!({"edit": "deny", "bash": "deny"}));
+    }
+
+    #[test]
+    fn a_turns_cost_is_what_the_sessions_cost_grew_by() {
+        assert_eq!(turn_cost(Some(0.5), Some(0.75)), 0.25);
+        assert_eq!(turn_cost(Some(0.0), Some(0.0)), 0.0);
+        // Not known before, or never said: nothing is put down rather than the whole session.
+        assert_eq!((turn_cost(None, Some(3.0)), turn_cost(Some(1.0), None)), (0.0, 0.0));
+        assert_eq!(turn_cost(Some(2.0), Some(1.5)), 0.0);
+
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch("create table session_v2 (id text, parent_id text, cost real);
+            insert into session_v2 values ('s', null, 0.5), ('child', 's', 0.25), ('grandchild', 'child', 0.125), ('other', null, 9.0);").unwrap();
+        // With what its subagents spent, as OpenCode counts a session's cost.
+        assert_eq!(family_cost(&db, "s"), Some(0.875));
+        assert_eq!(family_cost(&db, "child"), Some(0.375));
+        assert_eq!(family_cost(&db, "missing"), None);
+        // OpenCode 1.x keeps no such table.
+        assert_eq!(family_cost(&rusqlite::Connection::open_in_memory().unwrap(), "s"), None);
+        // A new session has cost nothing yet.
+        let new = super::super::test_request(crate::model::ProviderKind::OpenCode, crate::catalog::Access::Full, false);
+        assert_eq!(spent_before(&new), Some(0.0));
     }
 
     #[test]
