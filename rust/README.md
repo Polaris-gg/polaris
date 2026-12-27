@@ -319,6 +319,14 @@ While a plan waits for you (the thread plans, its turn is over, nothing is asked
 
 Plan mode is offered for Claude Code threads only so far: the plan modes of Codex, Cursor and OpenCode are not wired up yet.
 
+## Tasks
+
+While it works, Claude keeps a list of its steps. As long as the turn runs, that list is a line on the composer's top edge, as in the Electron app (`ComposerTasksBadge.tsx`): the word **Tasks**, the step that is worked on (else the next one, else the last), how many steps are done out of how many (in green once all are), and a small bar for each step where there is room (two to ten steps, in a strip of 560 px or more). A click unfolds the whole list: a check for a step that is done, with how long it took; a dotted ring and "now" for the one that is worked on; a ring for those that wait. A long list scrolls. The line lies below the queue's list, nearest the composer.
+
+The list gives way to an approval or a question that waits, and comes back folded. It is the running turn's own: it goes when the turn ends, a new turn shows nothing until Claude writes to its list again, and opening another thread folds it. It is not kept in the state file.
+
+The list is read from the calls Claude makes to keep it (`polaris-core/src/todo.rs`): `TodoWrite`, which writes the whole list anew each time, and `TaskCreate` with `TaskUpdate`, which make a task and change it by its number. A subagent's list is left out, as in the Electron app. How long a step took is counted from when the list changed, by the Electron app's rules (`withPlanStepDurations`). In the thread these calls are steps like any other, told by what they do to the list ("Add the offline queue", "#3 completed") instead of by their raw input. The shapes of the calls were taken from the Electron app (`TodoWrite`) and from the CLI's own text (the task tools), and tried against a stand-in for the CLI. Only Claude Code's lists are read so far.
+
 ## Selecting text
 
 Text in the chat can be selected with the mouse, as on a web page (`select.rs`): drag to select, double-click a word, triple-click a paragraph or a line of code, Shift+click to extend, and Ctrl+C (⌘C on a Mac) copies it. On Linux what is selected is also what the middle button pastes. The selection runs through replies (paragraphs, headings, code blocks, table cells), your own messages, opened thinking and tool output, and errors. One-line labels and buttons stay out of it. Copied, blocks are an empty line apart, lines of code and list items one line apart, and the cells of a table's row a tab apart; the fill is the theme's primary at 28 % (`--primary-selection`).
