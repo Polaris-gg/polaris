@@ -78,6 +78,17 @@ pub fn status_of(th: &Thread, running: bool, waits: Option<Status>) -> Option<St
     }
 }
 
+const LIMIT_WORDS: &str = "Usage limit reached";
+
+/// How a thread's card words a turn that did not end well, the worse the higher.
+fn trouble_words(status: Status) -> Option<(Status, &'static str)> {
+    match status {
+        Status::Limited => Some((status, LIMIT_WORDS)),
+        Status::Failed => Some((status, "Error occurred")),
+        _ => None,
+    }
+}
+
 /// The same for the dashboard (`resolveThreadStatusPill`), which also tells that a plan waits
 /// for the user's word: after everything else that goes on, and before "Done".
 pub fn status_with_plan(th: &Thread, running: bool, waits: Option<Status>, plan_waits: bool) -> Option<Status> {
@@ -403,7 +414,7 @@ impl App {
         } else {
             text(ago(th.updated_at)).size(t.s(12.0)).color(t.meta).wrapping(uifont::Wrapping::None).into()
         };
-        let branch = th.worktree.as_ref().map(|w| w.branch.clone()).or_else(|| self.git.get(&th.project_id).and_then(|g| g.branch.clone()));
+        let branch = self.branch_of(th);
         let faint = ui::fade(t.muted_foreground, 0.4);
         let under: El<'a> = match branch {
             Some(branch) => row![icon(if th.worktree.is_some() { "git-fork" } else { "git-branch" }, t.s(12.0), faint), fit(branch, t.s(12.0)).color(faint).width(Length::Fill)].spacing(6).align_y(Alignment::Center).into(),
@@ -436,7 +447,7 @@ impl App {
         // Only the open thread's row has a face for frost and snow to hold on to.
         let hold = if active { 1.0 } else { 0.0 };
         let card = crate::winter::frost(card, 8.0).ice(0.9 * hold).snow(5.0 * hold).key(crate::view::key_of(&("row", &th.id)));
-        container(card).padding([2, 0]).into()
+        container(crate::peek::peek(card, self.window, !self.covered(), move || self.thread_card(t, th))).padding([2, 0]).into()
     }
 
     /// A one-line row for a snoozed or settled thread (36 px): a grayed bot, the title, its age.
@@ -462,11 +473,44 @@ impl App {
         let line = row![bot, fit(&th.title, t.s(14.0)).line(t.s(20.0)).color(if lit { ui::fade(t.sidebar_foreground, 0.9) } else { quiet }).width(Length::Fill), corner].spacing(10).align_y(Alignment::Center);
         let face = button(container(line).center_y(t.s(36.0)).padding(Padding { left: 10.0, right: if hovered { 4.0 } else { 10.0 }, ..Padding::ZERO }).width(Length::Fill)).padding(0).on_press(Msg::SelectThread(th.id.clone())).width(Length::Fill).style(|_, _| button::Style::default());
         let ring = (t.row_ring.a > 0.0).then_some(t.row_ring);
-        mouse_area(crate::anim::hover(face, t.row_hover, 8.0).selected(active, t.row_active, ring))
+        let line = mouse_area(crate::anim::hover(face, t.row_hover, 8.0).selected(active, t.row_active, ring))
             .on_enter(Msg::Hover(th.id.clone()))
             .on_exit(Msg::Unhover(th.id.clone()))
-            .on_right_press(Msg::OpenThreadMenu(th.id.clone()))
-            .into()
+            .on_right_press(Msg::OpenThreadMenu(th.id.clone()));
+        crate::peek::peek(line, self.window, !self.covered(), move || self.thread_card(t, th))
+    }
+
+    /// What the card beside a thread's row tells (`SidebarThreadTooltip` in `Sidebar.tsx`): the
+    /// whole title, the project, the branch, the model of each of its agents, and what went wrong.
+    fn thread_card<'a>(&'a self, t: Tokens, th: &'a Thread) -> El<'a> {
+        let quiet = ui::fade(t.foreground, 0.75);
+        let slot = |mark: El<'a>| container(mark).center(t.s(12.0));
+        let line = |mark: El<'a>, words: String, ink: Color| row![slot(mark), fit(words, t.s(12.0)).color(ink)].spacing(8).align_y(Alignment::Center);
+        let mut facts = Column::new().spacing(6).padding(Padding { left: 2.0, ..Padding::ZERO });
+        if let Some(p) = self.project(&th.project_id) {
+            facts = facts.push(line(project_bot(t, &p.name, t.s(12.0), crate::bot::Mood::Idle, false), p.name.clone(), quiet));
+        }
+        if let Some(branch) = self.branch_of(th) {
+            let mark = if th.worktree.is_some() { "git-fork" } else { "git-branch" };
+            facts = facts.push(line(icon(mark, t.s(12.0), t.muted_foreground).into(), branch, t.muted_foreground));
+        }
+        let crew = self.store.state.crew(&th.id);
+        for a in &crew {
+            facts = facts.push(line(provider_glyph(t, a.provider), self.settings().model_label(a.provider, a.model.as_deref()), quiet));
+        }
+        // The row has a word for one thing only; the card still tells what went wrong.
+        let trouble = crew.iter().filter_map(|a| status_of(a, self.running.contains_key(&a.id), None)).filter_map(trouble_words).max();
+        if let Some((_, words)) = trouble {
+            let ink = if words == LIMIT_WORDS { t.warning_text } else { t.error_text };
+            facts = facts.push(line(icon("circle-alert", t.s(12.0), ink).into(), words.to_owned(), ink));
+        }
+        let title = fit(&th.title, t.s(12.0)).font(uifont::medium()).color(t.foreground);
+        container(column![title, facts].spacing(8)).padding([12, 12]).max_width(t.s(320.0)).style(ui::popover(t, 6.0)).into()
+    }
+
+    /// The branch a thread works on: its worktree's, or the one its project's folder is on.
+    fn branch_of(&self, th: &Thread) -> Option<String> {
+        th.worktree.as_ref().map(|w| w.branch.clone()).or_else(|| self.git.get(&th.project_id).and_then(|g| g.branch.clone()))
     }
 
     /// The folder button's list: every project, or one (the web's project filter).

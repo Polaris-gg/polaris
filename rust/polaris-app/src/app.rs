@@ -1710,7 +1710,7 @@ impl App {
 
     /// Whether a dialog or a menu is over the page (the field of the keyword strip is part
     /// of the page).
-    fn covered(&self) -> bool {
+    pub fn covered(&self) -> bool {
         topmost(|layer| layer != Layer::KeywordField && self.layer_open(layer)).is_some()
     }
 
