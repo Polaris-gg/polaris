@@ -232,6 +232,8 @@ pub struct TurnRequest {
     /// Plan first: the agent looks around and proposes a plan, and builds nothing (Claude
     /// Code's plan mode; the other agents take no notice yet).
     pub plan: bool,
+    /// Where the windows it opens go (see [`crate::screen`]). `None`: on the user's screen.
+    pub seat: Option<crate::screen::Seat>,
 }
 
 impl TurnRequest {
@@ -277,6 +279,7 @@ pub(crate) fn test_request(provider: ProviderKind, access: crate::catalog::Acces
         answers: somebody_answers.then(|| Answers::channel().1),
         allowed: vec![],
         plan: false,
+        seat: None,
     }
 }
 
@@ -315,6 +318,14 @@ fn spawn_command(req: &TurnRequest, program: &std::path::Path, args: &[std::ffi:
     }
     let mut cmd = crate::sandbox::command(program, args, &req.project_dir, req.sandbox, req.read_only())?;
     cmd.envs(envs.iter().map(|(k, v)| (k, v)));
+    // An isolated agent reaches no screen at all.
+    if let Some(seat) = req.seat.as_ref().filter(|_| !req.sandbox) {
+        let (set, gone) = seat.env();
+        for k in gone {
+            cmd.env_remove(k);
+        }
+        cmd.envs(set);
+    }
     Ok(cmd)
 }
 

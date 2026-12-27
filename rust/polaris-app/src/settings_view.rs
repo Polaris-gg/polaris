@@ -142,6 +142,12 @@ impl App {
                     },
                     ghost_pick(t, polaris_core::model::FollowUp::ALL.to_vec(), Some(st.follow_up), Msg::SetFollowUp).into(),
                 )]
+                .into_iter()
+                .chain(cfg!(target_os = "linux").then(|| {
+                    let pick = ghost_pick(t, TestWindows::ALL.to_vec(), Some(st.test_windows), |to| Msg::Tests(crate::testwin::TestMsg::Set(to)));
+                    setting_row(t, "Test windows", "Where the windows go that agents open while they test an app. Inside Polaris they show in the panel's Tests tab. Needs Xwayland; counts from the next message.", pick.into())
+                }))
+                .collect(),
             ),
             self.keywords_card(t),
             self.projects_card(t),
@@ -567,6 +573,8 @@ const SEARCHABLE: &[(&str, Section)] = &[
     ("Agent for new threads", Section::General),
     ("Isolate new projects", Section::General),
     ("Follow-up behavior", Section::General),
+    #[cfg(target_os = "linux")]
+    ("Test windows", Section::General),
     ("Keywords", Section::General),
     ("Offer words I type often", Section::General),
     ("Keyword shortcuts", Section::General),

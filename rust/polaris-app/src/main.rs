@@ -51,6 +51,7 @@ mod sidebar;
 mod skills_view;
 mod snapshots;
 mod tasks;
+mod testwin;
 mod tune;
 mod timeline;
 mod turns;
