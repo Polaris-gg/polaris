@@ -30,6 +30,7 @@ pub fn spec() -> AcpSpec {
         asks: acp::Asks::Antigravity,
         calls: acp::Calls::Plain,
         stop: acp::Stop::Kill,
+        forms: false,
     }
 }
 

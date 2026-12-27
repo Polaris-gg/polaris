@@ -54,6 +54,9 @@ pub struct AcpSpec {
     pub asks: Asks,
     pub calls: Calls,
     pub stop: Stop,
+    /// The agent may put a form to the user (`elicitation/create`), which is how OpenCode asks
+    /// its own questions: said to it only where somebody is there to answer.
+    pub forms: bool,
 }
 
 /// When an agent says what a tool call is about.
@@ -224,6 +227,9 @@ async fn hello(conn: &mut Conn, turn: &mut Turn<'_>, spec: &AcpSpec) -> Result<V
     if !spec.client_meta.is_null() {
         params["clientCapabilities"]["_meta"] = spec.client_meta.clone();
     }
+    if spec.forms && turn.answering {
+        params["clientCapabilities"]["elicitation"] = json!({"form": {}});
+    }
     if !spec.init_meta.is_null() {
         params["_meta"] = spec.init_meta.clone();
     }
@@ -387,8 +393,9 @@ struct Conn {
     next_id: u64,
     /// The prompt that waits for its answer: its session and its request id.
     prompt: Option<(String, u64)>,
-    /// The agent's requests for leave that the user has not answered yet, by request id.
-    asked: Vec<Value>,
+    /// The agent's requests that the user has not answered yet: the request's id, and the
+    /// result that turns it down.
+    asked: Vec<(Value, Value)>,
 }
 
 /// The agents that are told of a stop ([`Stop::Cancel`]) and are at a turn or on their way out
@@ -508,8 +515,8 @@ async fn wind_down(mut conn: Conn, child: tokio::process::Child) {
         let answered = async {
             conn.send(json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": session}})).await.ok()?;
             // What it had asked leave for is turned down with the prompt, as the protocol says.
-            for rpc in std::mem::take(&mut conn.asked) {
-                conn.send(json!({"jsonrpc": "2.0", "id": rpc, "result": settled(None)})).await.ok()?;
+            for (rpc, no) in std::mem::take(&mut conn.asked) {
+                conn.send(json!({"jsonrpc": "2.0", "id": rpc, "result": no})).await.ok()?;
             }
             while let Ok(Some(line)) = conn.lines.next_line().await {
                 let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
@@ -517,6 +524,7 @@ async fn wind_down(mut conn: Conn, child: tokio::process::Child) {
                     let Some(id) = msg.get("id") else { continue };
                     let reply = match msg["method"].as_str() {
                         Some("session/request_permission") => json!({"jsonrpc": "2.0", "id": id, "result": settled(None)}),
+                        Some("elicitation/create") => json!({"jsonrpc": "2.0", "id": id, "result": form_refused()}),
                         _ => json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": "not supported"}}),
                     };
                     conn.send(reply).await.ok()?;
@@ -625,6 +633,16 @@ impl<'a> Turn<'a> {
         }
     }
 
+    /// A form of the agent's (`elicitation/create`): its questions go to the user where somebody
+    /// is there, and their answer comes later ([`Turn::answered`]); else it is turned down.
+    fn form(&mut self, params: &Value, rpc: &Value) -> Option<Value> {
+        let somebody = self.req.is_some_and(|req| self.answering && req.two_way());
+        match form_of(params, rpc).filter(|_| somebody) {
+            Some(ask) => self.wait(ask, params, rpc, vec![]),
+            None => Some(form_refused()),
+        }
+    }
+
     /// Puts a request to the user.
     fn wait(&mut self, mut ask: Ask, params: &Value, rpc: &Value, rules: Vec<String>) -> Option<Value> {
         // Two requests for one tool call are two requests.
@@ -729,7 +747,7 @@ impl Conn {
                     match answer {
                         Some(answer) => {
                             for message in turn.answered(answer) {
-                                self.asked.retain(|rpc| *rpc != message["id"]);
+                                self.asked.retain(|(rpc, _)| *rpc != message["id"]);
                                 self.send(message).await?;
                             }
                         }
@@ -749,7 +767,14 @@ impl Conn {
                                 Some(result) => json!({"jsonrpc": "2.0", "id": req_id, "result": result}),
                                 // The user answers it.
                                 None => {
-                                    self.asked.push(req_id.clone());
+                                    self.asked.push((req_id.clone(), settled(None)));
+                                    continue;
+                                }
+                            },
+                            Some("elicitation/create") => match turn.form(&msg["params"], req_id) {
+                                Some(result) => json!({"jsonrpc": "2.0", "id": req_id, "result": result}),
+                                None => {
+                                    self.asked.push((req_id.clone(), form_refused()));
                                     continue;
                                 }
                             },
@@ -966,11 +991,113 @@ fn question_of(params: &Value) -> Option<Ask> {
     Some(Ask { id, kind: AskKind::Questions, tool: "question".into(), detail: String::new(), questions: vec![question], offers: vec![] })
 }
 
+/// The fields of a form that are questions, in the order they were asked. OpenCode names them
+/// `q0`, `q1`, …, and a field named `<key>_custom` beside one of them takes an answer in the
+/// user's own words to it: that one is no question of its own.
+fn form_keys(properties: &serde_json::Map<String, Value>) -> Vec<&str> {
+    let mut keys: Vec<&str> = properties.keys().map(String::as_str).filter(|key| key.strip_suffix("_custom").is_none_or(|of| !properties.contains_key(of))).collect();
+    // The fields come sorted by name: `q10` is to follow `q9`.
+    keys.sort_by_key(|key| (key.len(), *key));
+    keys
+}
+
+/// What a form's field offers to pick from: each option's value and what it is called.
+fn form_options(field: &Value) -> Vec<(&Value, Choice)> {
+    let listed = field["oneOf"].as_array().or(field["items"]["anyOf"].as_array()).or(field["items"]["oneOf"].as_array());
+    let named = |o: &Value| o["title"].as_str().map(str::to_owned).or_else(|| o["const"].as_str().map(str::to_owned)).unwrap_or_else(|| o["const"].to_string());
+    let mut options: Vec<(&Value, Choice)> = listed.into_iter().flatten().map(|o| (&o["const"], Choice { label: short(named(o).trim(), 512), description: o["description"].as_str().unwrap_or_default().trim().to_owned() })).collect();
+    if options.is_empty() && field["type"] == "boolean" {
+        static YES_NO: [(Value, &str); 2] = [(Value::Bool(true), "Yes"), (Value::Bool(false), "No")];
+        options = YES_NO.iter().map(|(value, label)| (value, Choice { label: (*label).into(), description: String::new() })).collect();
+    }
+    options
+}
+
+/// A form the agent puts to the user (`elicitation/create` in form mode, which is how OpenCode's
+/// question tool asks): a question for each of its fields. `None`: nothing in it can be asked.
+fn form_of(params: &Value, rpc: &Value) -> Option<Ask> {
+    let properties = params["requestedSchema"]["properties"].as_object().filter(|_| params["mode"].as_str().is_none_or(|mode| mode == "form"))?;
+    let words = |v: &Value| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+    let questions: Vec<Question> = form_keys(properties)
+        .into_iter()
+        .map(|key| {
+            let field = &properties[key];
+            let options: Vec<Choice> = form_options(field).into_iter().map(|(_, choice)| choice).collect();
+            let title = words(&field["title"]);
+            Question {
+                header: title.clone().unwrap_or_else(|| "Question".into()),
+                question: words(&field["description"]).or(title).or_else(|| words(&params["message"])).unwrap_or_else(|| key.to_owned()).chars().take(8000).collect(),
+                multi: field["type"] == "array",
+                // Words of the user's own are an answer where the form has a field for them,
+                // or where there is nothing to pick from.
+                choices_only: !options.is_empty() && !properties.contains_key(&format!("{key}_custom")),
+                options,
+            }
+        })
+        .collect();
+    if questions.is_empty() {
+        return None;
+    }
+    let id = words(&params["toolCallId"]).unwrap_or_else(|| format!("form#{rpc}"));
+    Some(Ask { id, kind: AskKind::Questions, tool: "question".into(), detail: String::new(), questions, offers: vec![] })
+}
+
+/// A form that nobody answers, or that the user turned down.
+fn form_refused() -> Value {
+    json!({"action": "cancel"})
+}
+
+/// The options that `said` names, where it is nothing but options: one of them, or several
+/// with ", " between them, as the app joins what was picked.
+fn picked_of<'a>(said: &str, options: &[(&'a Value, Choice)]) -> Option<Vec<&'a Value>> {
+    if let Some((value, _)) = options.iter().find(|(_, choice)| choice.label == said) {
+        return Some(vec![*value]);
+    }
+    options.iter().find_map(|(value, choice)| {
+        let rest = said.strip_prefix(choice.label.as_str())?.strip_prefix(", ")?;
+        let mut picked = vec![*value];
+        picked.extend(picked_of(rest, options)?);
+        Some(picked)
+    })
+}
+
+/// The content a form is answered with: under each field's name what was said to its question.
+/// `None`: an answer the form cannot take (words where only its options count, or no number
+/// where one is asked for).
+fn form_content(params: &Value, answers: &[(String, String)]) -> Option<Value> {
+    let properties = params["requestedSchema"]["properties"].as_object()?;
+    let mut content = serde_json::Map::new();
+    for (key, (_, said)) in form_keys(properties).into_iter().zip(answers) {
+        let (field, said) = (&properties[key], said.trim());
+        let options = form_options(field);
+        let custom = format!("{key}_custom");
+        // One answer has one option: several are words of the user's own there.
+        let picked = picked_of(said, &options).filter(|picked| field["type"] == "array" || picked.len() == 1);
+        match (picked, field["type"].as_str()) {
+            (Some(picked), Some("array")) => content.insert(key.to_owned(), json!(picked)),
+            (Some(picked), _) => content.insert(key.to_owned(), picked[0].clone()),
+            (None, _) if properties.contains_key(&custom) => content.insert(custom, json!(said)),
+            (None, _) if !options.is_empty() => return None,
+            (None, Some("number")) => content.insert(key.to_owned(), json!(said.parse::<f64>().ok()?)),
+            (None, Some("integer")) => content.insert(key.to_owned(), json!(said.parse::<i64>().ok()?)),
+            (None, _) => content.insert(key.to_owned(), json!(said)),
+        };
+    }
+    Some(Value::Object(content))
+}
+
 /// The result an answered request is settled with. `None`: a question answered with words that
 /// are none of its options, which the agent could not take.
 fn outcome_of(pending: &Pending, answer: &Answer, asks: Asks) -> Option<Value> {
     if pending.ask.kind != AskKind::Questions {
         return Some(settled(option_of(&pending.params, answer.decision, asks)));
+    }
+    if pending.params["requestedSchema"].is_object() {
+        // No answer at all: the form was turned down.
+        if answer.answers.is_empty() {
+            return Some(form_refused());
+        }
+        return Some(json!({"action": "accept", "content": form_content(&pending.params, &answer.answers)?}));
     }
     // No answer at all: the question was turned down.
     let Some((_, said)) = answer.answers.first() else { return Some(settled(None)) };
@@ -1320,6 +1447,86 @@ mod tests {
         assert!(rules_of(&json!({"toolCall":{"kind":"edit"}}), Asks::Plain).is_empty());
     }
 
+    /// What OpenCode 2.6.7 sent for two questions of its question tool.
+    fn form_request() -> Value {
+        json!({"mode":"form","sessionId":"s","toolCallId":"call_5a","message":"Questions","requestedSchema":{"type":"object","required":[],"properties":{
+            "q0":{"type":"string","title":"Button colour","description":"Which colour should the button be?","oneOf":[{"const":"red","title":"Red","description":"Make the button red."},{"const":"blue","title":"Blue","description":"Make the button blue."}]},
+            "q0_custom":{"type":"string","title":"Button colour (other)","description":"Type your own answer"},
+            "q1":{"type":"array","title":"Sizes","description":"Which sizes should be shipped?","items":{"anyOf":[{"const":"S","title":"Small"},{"const":"M","title":"Medium"},{"const":"L","title":"Large, tall"}]}},
+            "q1_custom":{"type":"string","title":"Sizes (other)","description":"Add your own answer"}}}})
+    }
+
+    #[test]
+    fn a_form_is_put_as_questions_and_answered_under_its_fields() {
+        use crate::model::ProviderKind::OpenCode;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let req = turn_request(OpenCode, Access::Full, true);
+        let mut turn = Turn::of(&tx, &req, Asks::Plain);
+        assert_eq!(turn.form(&form_request(), &json!(0)), None);
+        let ask = match rx.try_recv() {
+            Ok(AgentEvent::Ask(ask)) => ask,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!((ask.id.as_str(), ask.kind, ask.questions.len()), ("call_5a", AskKind::Questions, 2));
+        let (colour, sizes) = (&ask.questions[0], &ask.questions[1]);
+        assert_eq!((colour.header.as_str(), colour.question.as_str(), colour.multi, colour.choices_only), ("Button colour", "Which colour should the button be?", false, false));
+        assert_eq!(colour.options, [Choice { label: "Red".into(), description: "Make the button red.".into() }, Choice { label: "Blue".into(), description: "Make the button blue.".into() }]);
+        assert_eq!((sizes.header.as_str(), sizes.multi, sizes.choices_only), ("Sizes", true, false));
+        assert_eq!(sizes.options.iter().map(|o| o.label.as_str()).collect::<Vec<_>>(), ["Small", "Medium", "Large, tall"]);
+        // What was picked goes back as the options' values; several come joined, and a name
+        // with a comma of its own is still one option.
+        let say = |colour: &str, sizes: &str| Answer { id: "call_5a".into(), decision: Decision::Approve, answers: vec![("Which colour should the button be?".into(), colour.into()), ("Which sizes should be shipped?".into(), sizes.into())] };
+        let sent = turn.answered(say("Blue", "Small, Large, tall"));
+        assert_eq!(sent, [json!({"jsonrpc":"2.0","id":0,"result":{"action":"accept","content":{"q0":"blue","q1":["S","L"]}}})]);
+        assert_eq!(rx.try_recv(), Ok(AgentEvent::AskGone("call_5a".into())));
+        // Words of the user's own go in the field the form has for them.
+        let content = |colour: &str, sizes: &str| form_content(&form_request(), &say(colour, sizes).answers);
+        assert_eq!(content("Teal, like the logo", "Medium"), Some(json!({"q0_custom":"Teal, like the logo","q1":["M"]})));
+        assert_eq!(content("Red", "whatever fits"), Some(json!({"q0":"red","q1_custom":"whatever fits"})));
+    }
+
+    #[test]
+    fn a_form_takes_only_what_its_fields_can_hold() {
+        let params = json!({"mode":"form","message":"Before I go on","requestedSchema":{"type":"object","properties":{
+            "sure":{"type":"boolean","title":"Go on?"},
+            "name":{"type":"string","description":"What should the script be called?"},
+            "runs":{"type":"integer","title":"Runs"},
+            "runner":{"type":"string","title":"Runner","oneOf":[{"const":"vitest"},{"const":"jest"}]}}}});
+        // By name: the fields come sorted, and one without a name for itself is told by its key.
+        let ask = form_of(&params, &json!(7)).unwrap();
+        assert_eq!(ask.id, "form#7");
+        assert_eq!(ask.questions.iter().map(|q| (q.header.as_str(), q.question.as_str(), q.options.len(), q.choices_only)).collect::<Vec<_>>(), [
+            ("Question", "What should the script be called?", 0, false),
+            ("Runs", "Runs", 0, false),
+            ("Go on?", "Go on?", 2, true),
+            ("Runner", "Runner", 2, true),
+        ]);
+        let said = |answers: [&str; 4]| form_content(&params, &answers.map(|a| (String::new(), a.to_owned())));
+        assert_eq!(said(["check", "10", "Yes", "jest"]), Some(json!({"name":"check","runs":10,"sure":true,"runner":"jest"})));
+        // No number, or none of the options where the form has no field for other words.
+        assert_eq!(said(["check", "ten", "Yes", "jest"]), None);
+        assert_eq!(said(["check", "10", "Yes", "mocha"]), None);
+        // Another mode (a page to open) is no form, and neither is one without fields.
+        assert!(form_of(&json!({"mode":"url","url":"https://example.com","requestedSchema":{"properties":{"a":{"type":"string"}}}}), &json!(1)).is_none());
+        assert!(form_of(&json!({"mode":"form","requestedSchema":{"type":"object","properties":{}}}), &json!(1)).is_none());
+    }
+
+    #[test]
+    fn a_form_nobody_can_answer_is_turned_down() {
+        use crate::model::ProviderKind::OpenCode;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let req = turn_request(OpenCode, Access::Full, false);
+        let mut turn = Turn::of(&tx, &req, Asks::Plain);
+        assert_eq!(turn.form(&form_request(), &json!(0)), Some(json!({"action":"cancel"})));
+        assert!(rx.try_recv().is_err());
+        // Somebody is there and turns it down: no answers at all.
+        let req = turn_request(OpenCode, Access::Full, true);
+        let mut turn = Turn::of(&tx, &req, Asks::Plain);
+        assert_eq!(turn.form(&form_request(), &json!(4)), None);
+        let sent = turn.answered(Answer { id: "call_5a".into(), decision: Decision::Decline, answers: vec![] });
+        assert_eq!(sent, [json!({"jsonrpc":"2.0","id":4,"result":{"action":"cancel"}})]);
+    }
+
     #[test]
     fn an_agents_own_question_is_asked_and_answered_with_its_option() {
         use crate::model::ProviderKind::Antigravity;
@@ -1563,7 +1770,7 @@ echo left >> "$1""#;
             })
             .await;
             assert_eq!(stopped, Ok(true), "the request reached the user while the prompt waited");
-            assert!(conn.prompt.is_some() && conn.asked == [json!(77)]);
+            assert!(conn.prompt.is_some() && conn.asked == [(json!(77), settled(None))]);
             drop(link);
             // The agent goes on the side: until it has left, or for as long as a killed one
             // would have needed to note anything.

@@ -366,7 +366,9 @@ The questions come as a permission request for the tool, and the answers go back
 
 Codex's questions (its `request_user_input` tool, the app-server's `item/tool/requestUserInput`) show the same way, in every access mode, and each answer goes back under its question's id. Codex asks one answer per question, so its options are never "one or more".
 
-Antigravity's questions come as permission requests (`interaction_…`): the request's options are the choices, and the answer goes back as one of them. Words of your own cannot be the answer there, so the composer says "Choose an option above". OpenCode and Pi do not ask this way yet.
+Antigravity's questions come as permission requests (`interaction_…`): the request's options are the choices, and the answer goes back as one of them. Words of your own cannot be the answer there, so the composer says "Choose an option above".
+
+OpenCode 2.x asks with a form (ACP's `elicitation/create`; Polaris says it can show one, `clientCapabilities.elicitation.form`, only where somebody is there to answer). Each field of the form is a question (`provider/acp.rs` `form_of`): its title is the word over it, its description the question, and what it offers the options, several of which can be picked where the field takes several. The answer goes back under the field's name as the option's value, or in the field the form has for words of your own (`q0_custom` beside `q0`). A form nobody can answer is turned down, and OpenCode tells its model to go on without an answer. Checked against a stand-in and with the real OpenCode 2.6.7's question tool. Pi and OpenCode 1.x do not ask this way.
 
 ## Plans
 
