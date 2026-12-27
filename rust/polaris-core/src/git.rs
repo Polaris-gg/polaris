@@ -244,18 +244,18 @@ fn git(dir: &Path, args: &[&str]) -> Option<String> {
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 
-/// Branch plus the size of the uncommitted diff. `None` when not a git repo.
+/// Branch plus the size of the uncommitted work: the sum of what [`changes`] lists, new files
+/// included, so the card's Changes row says what the list it opens adds up to (the Electron app's
+/// `readBranchChangeTotals`). `None` when not a git repo.
 pub fn info(dir: &Path) -> Option<GitInfo> {
-    let branch = git(dir, &["rev-parse", "--abbrev-ref", "HEAD"])?;
+    // `symbolic-ref` names the branch before its first commit too. With none checked out it is "HEAD".
+    let branch = git(dir, &["symbolic-ref", "--quiet", "--short", "HEAD"]).or_else(|| git(dir, &["rev-parse", "--abbrev-ref", "HEAD"]))?;
     let mut g = GitInfo { branch: Some(branch), ..Default::default() };
-    // Tracked changes (staged and not), then untracked files count as added files.
-    for line in git(dir, &["diff", "--numstat", "HEAD"]).unwrap_or_default().lines() {
-        let mut it = line.split('\t');
-        g.added += it.next().and_then(|n| n.parse::<usize>().ok()).unwrap_or(0);
-        g.removed += it.next().and_then(|n| n.parse::<usize>().ok()).unwrap_or(0);
+    for (added, removed) in snapshot(dir).into_values() {
         g.files += 1;
+        g.added += added;
+        g.removed += removed;
     }
-    g.files += git(dir, &["ls-files", "--others", "--exclude-standard"]).unwrap_or_default().lines().count();
     Some(g)
 }
 
@@ -278,25 +278,62 @@ pub fn changes(dir: &Path) -> Vec<FileChange> {
 }
 
 use crate::model::FileChange;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
-/// Per-file uncommitted changes right now (tracked diff against HEAD, plus untracked files as all-added).
+/// Per-file uncommitted changes right now (see [`uncommitted`]). None where git cannot tell.
 pub fn snapshot(dir: &Path) -> HashMap<String, (usize, usize)> {
-    let mut m = HashMap::new();
-    for line in git(dir, &["diff", "--numstat", "HEAD"]).unwrap_or_default().lines() {
-        let mut it = line.splitn(3, '\t');
-        let (a, r, path) = (it.next(), it.next(), it.next());
-        if let Some(path) = path {
-            m.insert(
-                path.to_owned(),
-                (a.and_then(|n| n.parse().ok()).unwrap_or(0), r.and_then(|n| n.parse().ok()).unwrap_or(0)),
-            );
+    uncommitted(dir).map(|(files, _)| files.into_iter().collect()).unwrap_or_default()
+}
+
+/// What a git command run with `-z` lists. Without it git quotes unusual names.
+pub(crate) fn list(dir: &Path, args: &[&str]) -> Result<Vec<String>> {
+    let out = command(dir)?.args(args).output().context("could not run git")?;
+    if !out.status.success() {
+        bail!("git {}: {}", args[0], String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).split_terminator('\0').map(str::to_owned).collect())
+}
+
+/// Each uncommitted change in the folder `dir`, by its path from there: what git tracks against the
+/// last commit (against nothing before the first one), then new files with every line added. A
+/// renamed file is one gone and one new, so each name is a file that can be shown. Nothing from
+/// elsewhere in the repository is listed. The number counts the repositories of their own in the
+/// folder: git names those and does not look inside.
+pub(crate) fn uncommitted(dir: &Path) -> Result<(BTreeMap<String, (usize, usize)>, usize)> {
+    let tracked = |from: &str| list(dir, &["diff", "--numstat", "-z", "--no-renames", "--relative", "--ignore-submodules=dirty", from, "--", "."]);
+    let tracked = match tracked("HEAD") {
+        Ok(lines) => lines,
+        Err(e) => match unborn(dir) {
+            Some(nothing) => tracked(&nothing)?,
+            None => return Err(e),
+        },
+    };
+    let mut files: BTreeMap<String, (usize, usize)> = tracked.iter().filter_map(|l| numstat_line(l)).collect();
+    let mut nested = 0;
+    for path in list(dir, &["ls-files", "--others", "--exclude-standard", "-z", "--", "."])? {
+        if path.ends_with('/') {
+            nested += 1;
+            continue;
         }
+        files.entry(path.clone()).or_default().0 = lines(&dir.join(&path));
     }
-    for path in git(dir, &["ls-files", "--others", "--exclude-standard"]).unwrap_or_default().lines() {
-        m.insert(path.to_owned(), (lines(&dir.join(path)), 0));
+    Ok((files, nested))
+}
+
+fn numstat_line(line: &str) -> Option<(String, (usize, usize))> {
+    let mut it = line.splitn(3, '\t');
+    let (added, removed, path) = (it.next()?, it.next()?, it.next()?);
+    Some((path.to_owned(), (added.parse().unwrap_or(0), removed.parse().unwrap_or(0))))
+}
+
+/// In a repository whose branch has no commit yet: the tree with nothing in it, which every file
+/// there is new against.
+fn unborn(dir: &Path) -> Option<String> {
+    git(dir, &["symbolic-ref", "--quiet", "HEAD"])?;
+    if git(dir, &["rev-parse", "--verify", "--quiet", "HEAD"]).is_some() {
+        return None;
     }
-    m
+    git(dir, &["hash-object", "-t", "tree", "--stdin"]).filter(|hash| !hash.is_empty())
 }
 
 /// How many lines a new file adds. A link adds one, as in git: what it leads to can be endless. A very
@@ -347,11 +384,12 @@ fn contents(dir: &Path, path: &str) -> Option<String> {
     out.status.success().then(|| String::from_utf8(out.stdout).ok())?
 }
 
-/// Unified diff text of the given files against HEAD (untracked files shown as additions).
+/// Unified diff text of the given files against HEAD (untracked files shown as additions). A name is
+/// taken as it is: `[1].txt` is that file, not a pattern for `1.txt`.
 pub fn diff_text(dir: &Path, files: &[FileChange]) -> String {
     let mut out = String::new();
     for f in files {
-        let d = git(dir, &["diff", "HEAD", "--", &f.path]).unwrap_or_default();
+        let d = git(dir, &["diff", "--relative", "HEAD", "--", &format!(":(literal){}", f.path)]).unwrap_or_default();
         if d.is_empty() {
             if let Some(t) = contents(dir, &f.path) {
                 out.push_str(&format!("+++ {}\n", f.path));
@@ -556,6 +594,61 @@ mod tests {
         let folder = relay.folder.clone();
         drop(relay);
         assert!(!folder.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Git as a test runs it, outside any sandbox.
+    fn run(dir: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git").arg("-C").arg(dir).args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    /// A new repository with nothing committed, where git leaves line ends alone.
+    fn repo() -> PathBuf {
+        let dir = std::env::temp_dir().join(crate::model::new_id("git"));
+        std::fs::create_dir_all(&dir).unwrap();
+        for args in [&["init", "-q", "-b", "main"][..], &["config", "user.email", "t@example.com"], &["config", "user.name", "T"], &["config", "core.autocrlf", "false"]] {
+            run(&dir, args);
+        }
+        dir
+    }
+
+    #[test]
+    fn the_totals_are_the_sum_of_the_list_with_new_files() {
+        let dir = repo();
+        std::fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();
+        std::fs::write(dir.join("[1].txt"), "one\n").unwrap();
+        std::fs::write(dir.join("1.txt"), "another\n").unwrap();
+        run(&dir, &["add", "."]);
+        run(&dir, &["commit", "-q", "-m", "first"]);
+        assert_eq!(info(&dir), Some(GitInfo { branch: Some("main".into()), ..Default::default() }));
+
+        std::fs::write(dir.join("a.txt"), "one\n2\n3\n").unwrap();
+        std::fs::write(dir.join("[1].txt"), "uno\n").unwrap();
+        std::fs::write(dir.join("new.txt"), "x\ny\nz\n").unwrap();
+        let listed: Vec<_> = changes(&dir).into_iter().map(|f| (f.path, f.added, f.removed)).collect();
+        assert_eq!(listed, [("[1].txt".to_owned(), 1, 1), ("a.txt".to_owned(), 2, 1), ("new.txt".to_owned(), 3, 0)]);
+        let g = info(&dir).unwrap();
+        assert_eq!((g.files, g.added, g.removed), (3, 6, 2), "a new file's lines count, as in the list");
+
+        // A name is that file and no pattern: `[1].txt` is not `1.txt`.
+        let diff = diff_text(&dir, &[FileChange { path: "[1].txt".into(), added: 1, removed: 1 }]);
+        assert!(diff.contains("-one") && diff.contains("+uno") && !diff.contains("another"), "{diff}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_repository_without_a_commit_has_a_branch_and_changes() {
+        let dir = repo();
+        assert_eq!(info(&dir), Some(GitInfo { branch: Some("main".into()), ..Default::default() }));
+        std::fs::write(dir.join("staged.txt"), "one\ntwo\n").unwrap();
+        run(&dir, &["add", "staged.txt"]);
+        std::fs::write(dir.join("new.txt"), "x\n").unwrap();
+        let listed: Vec<_> = changes(&dir).into_iter().map(|f| (f.path, f.added, f.removed)).collect();
+        assert_eq!(listed, [("new.txt".to_owned(), 1, 0), ("staged.txt".to_owned(), 2, 0)]);
+        let g = info(&dir).unwrap();
+        assert_eq!((g.branch.as_deref(), g.files, g.added, g.removed), (Some("main"), 2, 3, 0));
+        assert!(diff_text(&dir, &changes(&dir)).contains("+two"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
