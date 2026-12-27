@@ -2,7 +2,7 @@
 //! title, what its card shows, the file it is saved as, and the message that asks the agent to
 //! carry it out.
 
-use crate::model::{Plan, ProviderKind, Thread};
+use crate::model::{Message, Plan, PlanStatus, ProviderKind, Thread};
 use std::path::{Component, Path, PathBuf};
 
 /// What a message that asks for a plan to be carried out begins with.
@@ -149,6 +149,22 @@ pub fn thread_title(markdown: &str) -> String {
     }
 }
 
+/// The plans that are part of `messages` (each at its step), as they stood when those messages
+/// were all there was: a fork's, or those of a thread that went back to an earlier point. What
+/// became of the last of them later is undone: a plan that was replaced by one that is not here,
+/// or that no prompt here came after, waits for the user's word again.
+pub fn standing(messages: &[Message], plans: &[Plan]) -> Vec<Plan> {
+    let step = |plan: &Plan| messages.iter().position(|m| matches!(m, Message::Tool { id, .. } if *id == plan.id));
+    let mut kept: Vec<(usize, Plan)> = plans.iter().filter_map(|plan| Some((step(plan)?, plan.clone()))).collect();
+    if let Some((at, last)) = kept.last_mut() {
+        let answered = messages[*at..].iter().any(Message::starts_turn);
+        if last.status == PlanStatus::Superseded || !answered {
+            last.status = PlanStatus::Active;
+        }
+    }
+    kept.into_iter().map(|(_, plan)| plan).collect()
+}
+
 /// The file a plan is saved as: its title in small letters and dashes.
 pub fn file_name(markdown: &str) -> String {
     let said = title(markdown).unwrap_or_default().to_lowercase();
@@ -185,6 +201,23 @@ pub fn workspace_file(root: &Path, relative: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_plans_of_a_cut_conversation_stand_as_they_did_then() {
+        let user = |text: &str| Message::User { text: text.into(), attachments: vec![], at: None, steer: false };
+        let step = |id: &str| Message::Tool { id: id.into(), name: "ExitPlanMode".into(), summary: String::new(), output: None, is_error: false };
+        let plan = |id: &str, status| Plan { id: id.into(), markdown: format!("# {id}"), status };
+        let all = [user("plan it"), step("a"), Message::Worked { secs: 1 }, user("carry it out"), Message::Worked { secs: 5 }, user("plan more"), step("b"), user("no, again"), step("c")];
+        let plans = [plan("a", PlanStatus::Completed), plan("b", PlanStatus::Superseded), plan("c", PlanStatus::Active)];
+        let at = |end: usize| standing(&all[..end], &plans).into_iter().map(|p| (p.id, p.status)).collect::<Vec<_>>();
+        assert_eq!(at(9), [("a".to_owned(), PlanStatus::Completed), ("b".to_owned(), PlanStatus::Superseded), ("c".to_owned(), PlanStatus::Active)]);
+        // The plan that replaced it is gone: it waits again. The first one was carried out.
+        assert_eq!(at(7), [("a".to_owned(), PlanStatus::Completed), ("b".to_owned(), PlanStatus::Active)]);
+        assert_eq!(at(5), [("a".to_owned(), PlanStatus::Completed)]);
+        // Cut before the prompt that had it carried out: it waits again.
+        assert_eq!(at(3), [("a".to_owned(), PlanStatus::Active)]);
+        assert_eq!(at(1), []);
+    }
 
     const PLAN: &str = "# Sync offline edits\n\n## Summary\n\nQueue edits while offline.\n\n## Steps\n\n1. Add a queue\n2. Drain it on reconnect\n";
 

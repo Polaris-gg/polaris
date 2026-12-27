@@ -333,18 +333,51 @@ impl Store {
         let mut t = Thread::new(new_id("thread"), src.project_id.clone(), src.provider, format!("{} fork", src.title), now_secs());
         (t.model, t.effort, t.fast, t.access, t.worktree, t.plan_mode) = (src.model.clone(), src.effort.clone(), src.fast, src.access, src.worktree.clone(), src.plan_mode);
         t.messages = src.messages[..end].to_vec();
-        // The plans proposed up to there come along, each at its step.
-        t.plans = src.plans.iter().filter(|p| t.messages.iter().any(|m| matches!(m, Message::Tool { id, .. } if *id == p.id))).cloned().collect();
-        // The plan that took the last one's place stayed behind: here it waits again.
-        if let Some(last) = t.plans.last_mut().filter(|p| p.status == PlanStatus::Superseded) {
-            last.status = PlanStatus::Active;
-        }
-        t.seed = Some(crate::context::carry(&src.title, &t.messages, &t.plans));
-        t.fork = Some(Fork { from: src.id.clone(), at: end });
+        // The plans proposed up to there come along, each at its step. What became of the last
+        // one stayed behind: here it waits again.
+        t.plans = crate::plan::standing(&t.messages, &src.plans);
+        // So does the summary the source began with: the fork's agent knows as much as its own.
+        t.base = src.base.clone();
+        t.seed = crate::context::join(t.base.as_deref(), Some(crate::context::carry(&src.title, &t.messages, &t.plans)));
+        t.fork = Some(Fork { from: src.id.clone(), at: end, detached: false });
         let id = t.id.clone();
         self.state.threads.push(t);
         self.save()?;
         Ok(id)
+    }
+
+    /// "Edit from here": `thread_id` goes back to before the prompt at `at`, which began a turn.
+    /// That prompt and everything after it leave the conversation, with the plans and subagents
+    /// of those turns, and what the composer and the checkpoints need of them is handed back.
+    /// The agent starts a session of its own again, told what was said up to there
+    /// (`context::rewound`). `files_kept`: the files stay as they are.
+    pub fn rewind_thread(&mut self, thread_id: &str, at: usize, files_kept: bool) -> Result<Rewound> {
+        let t = self.thread_mut(thread_id).context("That thread no longer exists.")?;
+        if !t.messages.get(at).is_some_and(Message::starts_turn) {
+            // The Electron app's words (`waitForRevertedMessage`).
+            anyhow::bail!("The message to rewind is no longer available.");
+        }
+        let gone = t.messages.split_off(at);
+        t.plans = crate::plan::standing(&t.messages, &t.plans);
+        let steps: std::collections::HashSet<&str> = t.messages.iter().filter_map(|m| if let Message::Tool { id, .. } = m { Some(id.as_str()) } else { None }).collect();
+        t.subagents.retain(|s| steps.contains(s.id.as_str()));
+        t.session_id = None;
+        t.seed = crate::context::join(t.base.as_deref(), crate::context::rewound(&t.messages, &t.plans, files_kept));
+        // What came along from another thread ends where this one now ends, at the latest.
+        if let Some(fork) = &mut t.fork {
+            fork.at = fork.at.min(at);
+        }
+        (t.unread, t.updated_at) = (false, now_secs());
+        // A fork made from a point that is gone has no place in this thread any more.
+        for fork in self.state.threads.iter_mut().filter_map(|other| other.fork.as_mut()).filter(|f| f.from == thread_id && f.at > at) {
+            fork.detached = true;
+        }
+        self.save()?;
+        let sent = gone.iter().filter_map(|m| if let Message::User { at: Some(at), steer: false, .. } = m { Some(*at) } else { None }).collect();
+        match gone.into_iter().next() {
+            Some(Message::User { text, attachments, at, .. }) => Ok(Rewound { text, attachments, at, sent }),
+            _ => unreachable!("the message at `at` began a turn"),
+        }
     }
 
     /// Deletes a thread, with the agents added to it.
@@ -354,10 +387,23 @@ impl Store {
     }
 }
 
+/// What "Edit from here" took out of a thread (`Store::rewind_thread`).
+#[derive(Clone, Debug)]
+pub struct Rewound {
+    /// The prompt the thread went back to before. Its words and files return to the composer.
+    pub text: String,
+    pub attachments: Vec<crate::attachment::Attachment>,
+    /// When that prompt was sent: the name of the checkpoint taken as its turn began.
+    pub at: Option<u64>,
+    /// When each prompt that is gone was sent (those that began a turn): their checkpoints
+    /// can go.
+    pub sent: Vec<u64>,
+}
+
 /// `path` as the file system spells it: the deepest part of it that exists is resolved
 /// (links followed, and on Windows the long names), and the rest is attached as written.
 /// Two spellings of one place then compare equal, also for a path that is gone.
-fn real(path: &Path) -> PathBuf {
+pub(crate) fn real(path: &Path) -> PathBuf {
     let mut rest = Vec::new();
     let mut at = path;
     loop {
@@ -430,13 +476,13 @@ mod tests {
         assert_eq!(json(&t.messages), json(&source.messages[..3]), "the first turn, its Worked line included");
         assert_eq!((t.title.as_str(), t.project_id.as_str(), t.provider), ("Login form fork", p.as_str(), ProviderKind::Codex));
         assert_eq!((t.model.as_deref(), t.effort.as_deref()), (Some("gpt-5.4"), Some("high")), "same model and reasoning");
-        assert_eq!(t.fork, Some(Fork { from: src.clone(), at: 3 }));
+        assert_eq!(t.fork, Some(Fork { from: src.clone(), at: 3, detached: false }));
         assert_eq!(t.session_id, None, "a session of its own");
         assert!(t.seed.as_deref().is_some_and(|c| c.contains("User: fix it") && c.contains("Assistant: fixed") && !c.contains("and the test")), "told what came along, no more");
         assert_eq!(source.messages.len(), 5, "the source is left as it was");
         // Kept across a restart, and a thread that never forked writes nothing about it.
         let again = Store::open(dir.join("s.json")).unwrap();
-        assert_eq!(again.state.threads.iter().find(|t| t.id == fork).unwrap().fork, Some(Fork { from: src.clone(), at: 3 }));
+        assert_eq!(again.state.threads.iter().find(|t| t.id == fork).unwrap().fork, Some(Fork { from: src.clone(), at: 3, detached: false }));
         let raw = std::fs::read_to_string(dir.join("s.json")).unwrap();
         assert_eq!(raw.matches("\"fork\"").count(), 1, "only the fork has the field");
         assert!(s.fork_thread("thread-gone", 0).is_err());
@@ -467,6 +513,87 @@ mod tests {
         let source = again.state.threads.iter().find(|t| t.id == src).unwrap();
         assert_eq!(source.plans.iter().map(|p| (p.id.as_str(), p.status)).collect::<Vec<_>>(), [("a", PlanStatus::Superseded), ("b", PlanStatus::Active)]);
         assert_eq!(source.open_plan().map(|p| p.markdown.as_str()), Some("# Second"));
+    }
+
+    #[test]
+    fn a_thread_goes_back_to_before_a_prompt() {
+        let dir = tmp("rewind");
+        let proj = tmp("rewind-proj");
+        let mut s = Store::open(dir.join("s.json")).unwrap();
+        let p = s.add_project(&proj).unwrap();
+        let id = s.add_thread(&p, ProviderKind::Claude).unwrap();
+        let user = |text: &str, at: u64, steer: bool| Message::User { text: text.into(), attachments: vec![], at: Some(at), steer };
+        let reply = |text: &str| Message::Assistant { text: text.into(), at: None };
+        let step = |id: &str, name: &str| Message::Tool { id: id.into(), name: name.into(), summary: String::new(), output: None, is_error: false };
+        let file = crate::attachment::Attachment { path: proj.join("shot.png"), name: "shot.png".into(), mime: "image/png".into() };
+        let sub = |id: &str| -> Subagent { serde_json::from_value(serde_json::json!({ "id": id, "title": "Look around" })).unwrap() };
+        {
+            let t = s.thread_mut(&id).unwrap();
+            t.session_id = Some("sess-1".into());
+            t.unread = true;
+            t.messages = vec![
+                user("fix the form", 100, false),
+                step("s1", "Task"),
+                step("p1", "ExitPlanMode"),
+                reply("Here is the plan."),
+                Message::Worked { secs: 3 },
+                Message::User { text: "carry it out".into(), attachments: vec![file.clone()], at: Some(200), steer: false },
+                step("s2", "Task"),
+                user("and faster", 250, true),
+                reply("Done."),
+                user("now the tests", 300, false),
+                reply("Tests pass."),
+            ];
+            t.subagents = vec![sub("s1"), sub("s2")];
+            t.propose("p1", "# Plan".into());
+            t.carried_out("p1");
+        }
+        // Two forks of it: one made after the first turn, one after the second.
+        let early = s.fork_thread(&id, 3).unwrap();
+        let late = s.fork_thread(&id, 8).unwrap();
+        let fork_of = |s: &Store, id: &str| s.state.threads.iter().find(|t| t.id == id).unwrap().fork.clone().unwrap();
+        assert_eq!((fork_of(&s, &early).at, fork_of(&s, &late).at), (5, 9));
+
+        // Only a prompt that began a turn can be gone back to.
+        for at in [3, 7, 99] {
+            assert_eq!(s.rewind_thread(&id, at, true).unwrap_err().to_string(), "The message to rewind is no longer available.");
+        }
+        assert!(s.rewind_thread("thread-gone", 0, true).is_err());
+
+        let back = s.rewind_thread(&id, 5, true).unwrap();
+        assert_eq!((back.text.as_str(), back.attachments.len(), back.at), ("carry it out", 1, Some(200)), "the prompt returns with its files");
+        assert_eq!(back.sent, [200, 300], "the prompts that began the turns that are gone; the one that steered began none");
+        let t = s.state.threads.iter().find(|t| t.id == id).unwrap().clone();
+        assert_eq!(t.messages.len(), 5);
+        assert_eq!((t.session_id.as_deref(), t.unread), (None, false), "a session of its own again");
+        let seed = t.seed.clone().unwrap();
+        assert!(seed.starts_with("This chat went back to an earlier point:") && seed.contains("The files were left as they are now"), "{seed}");
+        assert!(seed.contains("User: fix the form") && seed.contains("Here is the plan.") && !seed.contains("carry it out") && !seed.contains("Tests pass"), "{seed}");
+        assert_eq!(t.subagents.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["s1"], "the subagents of the turns that are gone went with them");
+        assert_eq!(t.plans.iter().map(|p| p.status).collect::<Vec<_>>(), [PlanStatus::Active], "the plan waits for the user's word again");
+        // The fork made before that point keeps its mark here; the later one has none any more.
+        assert_eq!((fork_of(&s, &early).detached, fork_of(&s, &late).detached), (false, true));
+        // Saved, and a thread that never went back writes nothing new.
+        let raw = std::fs::read_to_string(dir.join("s.json")).unwrap();
+        assert_eq!((raw.matches("\"detached\"").count(), raw.matches("\"base\"").count()), (1, 0));
+
+        // With the files put back the agent is not warned of them. A chat that began with a
+        // summary is told it again, also when nothing of the chat itself is left.
+        s.thread_mut(&id).unwrap().base = Some("Context from an earlier chat.".into());
+        s.thread_mut(&id).unwrap().messages.push(user("again", 400, false));
+        assert_eq!(s.rewind_thread(&id, 5, false).unwrap().sent, [400]);
+        let seed = s.state.threads.iter().find(|t| t.id == id).unwrap().seed.clone().unwrap();
+        assert!(seed.starts_with("Context from an earlier chat.\n---\nThis chat went back") && !seed.contains("The files were left"), "{seed}");
+        assert_eq!(s.rewind_thread(&id, 0, true).unwrap().text, "fix the form");
+        let t = s.state.threads.iter().find(|t| t.id == id).unwrap();
+        assert_eq!((t.messages.len(), t.seed.as_deref(), t.plans.len(), t.subagents.len()), (0, Some("Context from an earlier chat."), 0, 0));
+        assert!(fork_of(&s, &early).detached, "and the first fork's point is gone now too");
+
+        // A fork that goes back to before the point it was made at begins where it now ends.
+        let end = s.state.threads.iter().find(|t| t.id == late).unwrap().messages.len();
+        assert_eq!(end, 9);
+        s.rewind_thread(&late, 5, true).unwrap();
+        assert_eq!(fork_of(&s, &late).at, 5);
     }
 
     #[test]

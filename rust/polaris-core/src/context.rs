@@ -80,6 +80,33 @@ pub fn turn_end(messages: &[Message], at: usize) -> usize {
 /// a line together, thoughts are left out, and a plan that was proposed (one of `plans`) is told
 /// in place of the step that handed it in. No model call.
 pub fn carry(title: &str, messages: &[Message], plans: &[Plan]) -> String {
+    told(format!("This chat was forked from an earlier one (\"{title}\"). What was said there follows, oldest first. It is background; the request after it is new.\n"), messages, plans)
+}
+
+/// What a thread that went back to an earlier point of itself ("Edit from here") tells its
+/// agent, which starts a session of its own again: what was said up to that point, as a fork
+/// is told it. Nothing when nothing was said before it. `files_kept`: the files were not put
+/// back, so they can hold what the turns that are gone did.
+pub fn rewound(messages: &[Message], plans: &[Plan], files_kept: bool) -> Option<String> {
+    let mut intro = "This chat went back to an earlier point: what was said after that point is gone, and this is a new session. What was said up to there follows, oldest first. It is background; the request after it is new.\n".to_owned();
+    if files_kept {
+        intro.push_str("The files were left as they are now, so they can hold changes made after that point.\n");
+    }
+    (!messages.is_empty()).then(|| told(intro, messages, plans))
+}
+
+/// Two pieces of carried context as one, the older first, parted the way a piece is parted
+/// from the prompt it goes ahead of.
+pub fn join(older: Option<&str>, newer: Option<String>) -> Option<String> {
+    match (older, newer) {
+        (Some(older), Some(newer)) => Some(format!("{older}\n---\n{newer}")),
+        (Some(older), None) => Some(older.to_owned()),
+        (None, newer) => newer,
+    }
+}
+
+/// `intro`, then the messages word for word (see `carry`).
+fn told(intro: String, messages: &[Message], plans: &[Plan]) -> String {
     let mut parts: Vec<String> = vec![];
     let mut steps: Vec<String> = vec![];
     let flush = |steps: &mut Vec<String>, parts: &mut Vec<String>| {
@@ -119,7 +146,7 @@ pub fn carry(title: &str, messages: &[Message], plans: &[Plan]) -> String {
         from -= 1;
         used += parts[from].len();
     }
-    let mut out = format!("This chat was forked from an earlier one (\"{title}\"). What was said there follows, oldest first. It is background; the request after it is new.\n");
+    let mut out = intro;
     if from > 0 {
         out.push_str(&format!("({from} earlier parts left out)\n"));
     }
@@ -226,6 +253,22 @@ mod tests {
         assert!(s.contains("\nFiles changed: src/login.ts\n") && !s.contains("hm") && !s.contains("left out"), "{s}");
         let order: Vec<usize> = ["User:", "Steps:", "Assistant:", "Files changed:"].iter().map(|k| s.find(k).unwrap()).collect();
         assert!(order.is_sorted(), "oldest first");
+    }
+
+    #[test]
+    fn a_chat_that_went_back_is_told_what_was_said_up_to_there() {
+        let msgs = [user("Fix the login form", false), reply("Fixed.")];
+        let s = rewound(&msgs, &[], true).unwrap();
+        assert!(s.starts_with("This chat went back to an earlier point:") && s.contains("\nThe files were left as they are now"), "{s}");
+        assert!(s.contains("\nUser: Fix the login form\n") && s.contains("\nAssistant: Fixed.\n"), "{s}");
+        // With the files put back there is nothing to warn of; with nothing said, nothing to tell.
+        assert!(!rewound(&msgs, &[], false).unwrap().contains("The files were left"));
+        assert_eq!(rewound(&[], &[], true), None);
+        // The summary a chat began with goes first.
+        assert_eq!(join(Some("summary"), Some("said".into())).as_deref(), Some("summary\n---\nsaid"));
+        assert_eq!(join(Some("summary"), None).as_deref(), Some("summary"));
+        assert_eq!(join(None, Some("said".into())).as_deref(), Some("said"));
+        assert_eq!(join(None, None), None);
     }
 
     #[test]
