@@ -23,6 +23,11 @@ pub const CONTROL: f32 = 28.0;
 pub const RADIUS: f32 = 8.0;
 pub const CARD_RADIUS: f32 = 14.0;
 pub const DIALOG_RADIUS: f32 = 16.0;
+/// Menus and pop-ups: their corners, the space inside their edge, and their rows' corners, which
+/// run concentric with them.
+pub const MENU_RADIUS: f32 = 14.0;
+pub const MENU_PAD: f32 = 5.0;
+pub const ROW_RADIUS: f32 = MENU_RADIUS - MENU_PAD;
 
 pub fn fade(c: Color, k: f32) -> Color {
     Color { a: c.a * k, ..c }
@@ -318,7 +323,7 @@ pub fn badge<'a>(t: Tokens, label: impl Into<Cow<'a, str>>, color: Color) -> El<
 /// A menu's surface around its rows.
 /// Its rows touch, 28 px apart as the Electron app's (`ui/menu.tsx`), and the arrow keys walk them.
 pub fn menu<'a>(t: Tokens, width: f32, rows: impl IntoIterator<Item = El<'a>>) -> El<'a> {
-    crate::anim::keys(crate::view::solid(container(Column::with_children(rows).width(Length::Fill)).padding(4).width(t.s(width)).style(popover(t, 10.0))))
+    crate::anim::keys(crate::view::solid(container(Column::with_children(rows).width(Length::Fill)).padding(MENU_PAD).width(t.s(width)).style(popover(t, MENU_RADIUS))))
 }
 
 /// A menu at a point of the window, kept inside it, over a layer that closes it on a click
@@ -423,7 +428,7 @@ impl<'a> Item<'a> {
         let hover = if self.on.is_none() { Color::TRANSPARENT } else { t.accent };
         let runs = self.on.clone();
         let face = button(body.width(Length::Fill)).padding(0).width(Length::Fill).on_press_maybe(self.on).style(|_, _| button::Style::default());
-        crate::anim::hover(face, hover, 6.0).selected(self.selected, fade(t.foreground, 0.08), None).runs(runs).into()
+        crate::anim::hover(face, hover, ROW_RADIUS).selected(self.selected, fade(t.foreground, 0.08), None).runs(runs).into()
     }
 }
 
@@ -625,7 +630,7 @@ pub fn dialog<'a>(t: Tokens, width: f32, title: impl Into<Cow<'a, str>>, note: i
 }
 
 pub fn dialog_style(t: Tokens) -> impl Fn(&iced::Theme) -> container::Style + Copy {
-    let bg = if t.dark { mix_pub(t.background, t.popover, 0.6) } else { t.card };
+    let bg = if t.dark { Color { a: t.popover.a, ..mix_pub(t.background, t.popover, 0.6) } } else { Color { a: t.popover.a, ..t.card } };
     move |_| container::Style {
         background: Some(Background::Color(bg)),
         border: Border { color: edge(bg, if t.dark { Color { a: 0.1, ..Color::WHITE } } else { t.border }), width: 1.0, radius: DIALOG_RADIUS.into() },

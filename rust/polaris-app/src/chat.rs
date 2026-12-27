@@ -360,7 +360,7 @@ impl App {
         let label = if too_long { "Shorten selection" } else { "Cite" };
         let ink = if too_long { t.muted_foreground } else { t.foreground };
         let face = row![icon("quote", t.s(14.0), t.muted_foreground), text(label).size(t.s(12.0)).font(uifont::medium()).color(ink).wrapping(Wrapping::None)].spacing(4).align_y(Alignment::Center);
-        let glass = Color { a: 0.92, ..t.background };
+        let glass = Color { a: 0.92 * t.popover.a, ..t.background };
         let pill = button(container(face).center_y(t.s(24.0)).padding([0, 7])).padding(0).on_press_maybe((!too_long).then_some(Msg::Cite)).style(move |_, status| {
             let hot = matches!(status, button::Status::Hovered | button::Status::Pressed);
             button::Style {
@@ -688,7 +688,7 @@ impl App {
         let mut all = column![head].width(Length::Fill);
         if folds && !open {
             // The first lines, cut at 416 px, going over into the card at their end.
-            let veil = iced::gradient::Linear::new(std::f32::consts::PI).add_stop(0.0, Color { a: 0.0, ..t.card }).add_stop(0.5, Color { a: 0.8, ..t.card }).add_stop(1.0, Color { a: 0.95, ..t.card });
+            let veil = iced::gradient::Linear::new(std::f32::consts::PI).add_stop(0.0, Color { a: 0.0, ..t.card }).add_stop(0.5, fade(t.card, 0.8)).add_stop(1.0, fade(t.card, 0.95));
             let dusk = container(space()).width(Length::Fill).height(t.s(96.0)).style(move |_| container::Style { background: Some(Background::Gradient(veil.into())), ..Default::default() });
             let cut = container(words).width(Length::Fill).max_height(t.s(416.0)).clip(true);
             all = all.push(container(stack![cut, container(dusk).width(Length::Fill).height(Length::Fill).align_y(Alignment::End)]).padding(Padding { top: 16.0, ..Padding::ZERO }));
@@ -1597,7 +1597,7 @@ impl App {
         let line = row![shield, words, actions].spacing(8).align_y(Alignment::Center);
         // The composer's surface with a wash and an edge of the warning color.
         let bg = crate::theme::mix_pub(Color { a: 1.0, ..t.card }, t.warning, 0.08);
-        let bg = Color { a: t.card.a.max(0.9), ..bg };
+        let bg = Color { a: t.popover.a, ..bg };
         let strip = container(line).padding(12).width(Length::Fill).style(move |_| container::Style {
             background: Some(Background::Color(bg)),
             border: Border { color: fade(t.warning, 0.28), width: 1.0, radius: iced::border::top(16.0) },
@@ -1820,6 +1820,7 @@ fn control<'a>(t: Tokens, lead: El<'a>, label: Option<String>, open: bool, kind:
     }
     line = line.push(icon("chevron-down", t.s(14.0), t.muted_foreground));
     let face = quiet(container(line).center_y(t.s(28.0)).padding([0, 10]), Msg::OpenPopup(kind), t.accent, 8.0).selected(open, t.accent, None);
+    let face = iced::widget::mouse_area(face).on_right_press(Msg::OpenPopup(kind));
     // The pop-up opens above this very button.
     crate::anim::probe(ui::tip(t, face, if open { "" } else { hint }, keys, Position::Top), move |r| Msg::PillAt(kind, r))
 }

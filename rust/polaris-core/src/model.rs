@@ -327,6 +327,33 @@ impl std::fmt::Display for FollowUp {
     }
 }
 
+/// Where the windows go that agents open while they test an app ([`crate::screen`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TestWindows {
+    /// Into Polaris, and the first one opens the panel's tab for them.
+    #[default]
+    Tab,
+    /// Into Polaris, which opens nothing by itself.
+    Background,
+    /// On the user's screen, as from a terminal.
+    Screen,
+}
+
+impl TestWindows {
+    pub const ALL: [TestWindows; 3] = [TestWindows::Tab, TestWindows::Background, TestWindows::Screen];
+}
+
+impl std::fmt::Display for TestWindows {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            TestWindows::Tab => "In a tab",
+            TestWindows::Background => "In the background",
+            TestWindows::Screen => "On my screen",
+        })
+    }
+}
+
 /// Where a thread branched off another one.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Fork {
@@ -566,6 +593,8 @@ pub struct Settings {
     /// What sending does while a turn runs: queue the message, or steer the turn with it.
     #[serde(default)]
     pub follow_up: FollowUp,
+    #[serde(default)]
+    pub test_windows: TestWindows,
     /// Plan mode, a legacy feature that is off unless asked for (as in the Electron app):
     /// Build/Plan in the composer, `/plan`, `/default` and Shift+Tab.
     #[serde(default)]
@@ -767,6 +796,9 @@ pub struct Layout {
     pub panel_tabs: Vec<String>,
     #[serde(default)]
     pub panel_tab: String,
+    /// The surfaces shown under each other, from the top; empty while one tab is in view.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub panel_stack: Vec<String>,
     #[serde(default)]
     pub panel_width: f32,
     /// Folders open in the panel's file tree.

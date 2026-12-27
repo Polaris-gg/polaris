@@ -645,6 +645,8 @@ pub enum Msg {
     Queue(QueueMsg),
     Question(QuestionMsg),
     Plan(PlanMsg),
+    /// The windows agents open while testing (`testwin.rs`).
+    Tests(crate::testwin::TestMsg),
     /// Folds and unfolds the agent's list of steps over the composer.
     ToggleTasks,
     SetFollowUp(polaris_core::model::FollowUp),
@@ -816,6 +818,8 @@ pub struct App {
     /// What each thread's agent wrote to its list of steps (`todo.rs`): the composer shows it
     /// while the turn runs. Not kept when the app closes.
     pub todos: HashMap<String, polaris_core::todo::List>,
+    /// The screens for the windows agents open, by thread. They close with the app.
+    pub tests: crate::testwin::Tests,
     /// The thread whose list of steps is unfolded over the composer.
     pub tasks_open: Option<String>,
     /// What the user allowed for the session, by thread: later turns start with it. Not kept
@@ -828,7 +832,7 @@ pub struct App {
     /// Quotes waiting in other threads (kept until the app closes).
     pub(crate) quotes_of: HashMap<String, Vec<String>>,
     /// A draft or the layout changed since the state was last saved (saved on the next tick).
-    save_soon: bool,
+    pub(crate) save_soon: bool,
     /// Empty threads turned into computer threads, and the project each came from.
     pub computer_from: HashMap<String, String>,
     pub drop_hover: bool,
@@ -1032,6 +1036,7 @@ impl App {
             plan_save: None,
             plan_md: HashMap::new(),
             todos: HashMap::new(),
+            tests: HashMap::new(),
             tasks_open: None,
             allowed: HashMap::new(),
             sub_open: None,
@@ -1642,7 +1647,8 @@ impl App {
             Layer::Add => self.add.is_some(),
             Layer::PlanMenu => self.plan_menu.is_some(),
             Layer::Filter => self.filter_open,
-            Layer::ThreadMenu => self.thread_menu.is_some(),
+            // A thread's menu or that of a tab of the panel: a click beside one closes it, so never both.
+            Layer::ThreadMenu => self.thread_menu.is_some() || self.panel.tab_menu.is_some(),
             Layer::ProjectMenu => self.menu.is_some(),
             Layer::KeywordMenu => self.keywords.menu.is_some(),
             Layer::KeywordField => self.keywords.adding.is_some() && self.settings().keywords_on && self.page == Page::Chat,
@@ -1675,6 +1681,7 @@ impl App {
             Layer::NewPull => Msg::NewPull(crate::new_pull::NewPullMsg::Close),
             Layer::Add => Msg::CloseAdd,
             Layer::Filter => Msg::FilterMenu(false),
+            Layer::ThreadMenu if self.panel.tab_menu.is_some() => Msg::Panel(crate::panel::PanelMsg::CloseTabMenu),
             Layer::ThreadMenu => Msg::CloseThreadMenu,
             Layer::ProjectMenu => Msg::CloseMenu,
             Layer::KeywordMenu => Msg::Keyword(crate::keywords::KeywordMsg::CloseMenu),
@@ -1691,6 +1698,7 @@ impl App {
             window: (self.window.width > 0.0 && self.window.height > 0.0).then_some((self.window.width, self.window.height)),
             panel_tabs: self.panel.tabs.iter().filter(|s| **s != crate::panel::Surface::Subagent).map(|s| s.key().to_owned()).collect(),
             panel_tab: self.panel.active.filter(|s| *s != crate::panel::Surface::Subagent).map(|s| s.key().to_owned()).unwrap_or_default(),
+            panel_stack: if self.panel.stacked() { self.panel.shown().iter().filter(|s| **s != crate::panel::Surface::Subagent).map(|s| s.key().to_owned()).collect() } else { vec![] },
             panel_width: self.panel.width,
             open_dirs,
             show_settled: self.show_settled,
@@ -1719,6 +1727,7 @@ impl App {
         self.panel.tabs = l.panel_tabs.iter().filter_map(|k| crate::panel::Surface::from_key(k)).collect();
         self.panel.tabs.dedup();
         self.panel.active = crate::panel::Surface::from_key(&l.panel_tab).filter(|s| self.panel.tabs.contains(s)).or(self.panel.tabs.first().copied());
+        self.panel.stack = l.panel_stack.iter().filter_map(|k| crate::panel::Surface::from_key(k)).filter(|s| self.panel.tabs.contains(s)).collect();
         self.panel.width = l.panel_width;
         self.panel.open_dirs = l.open_dirs.iter().filter(|d| d.is_dir()).cloned().collect();
         self.show_settled |= l.show_settled;
@@ -2580,8 +2589,7 @@ impl App {
                 self.menu = None;
                 if let Some(p) = self.project(&id) {
                     let path = if p.remote.is_some() { self.location(p) } else { self.checkout_path(p).display().to_string() };
-                    self.panel.note = Some((format!("Copied {path}"), false));
-                    return iced::clipboard::write(path);
+                    return Task::batch([iced::clipboard::write(path), self.show_toast("Path copied".into())]);
                 }
             }
             Msg::DuplicateProject(id) => {
@@ -2893,6 +2901,7 @@ impl App {
                 let r = self.store.save();
                 self.report(r);
             }
+            Msg::Tests(m) => return self.tests_update(m),
             Msg::SetAutoSettle(days) => {
                 self.store.state.settings.auto_settle_days = days;
                 let r = self.store.save();
@@ -2969,6 +2978,7 @@ impl App {
                     self.md.remove(g);
                     self.plan_md.remove(g);
                     self.todos.remove(g);
+                    self.tests.remove(g);
                     self.crew_tab.retain(|_, tab| tab != g);
                 }
                 if self.active_thread.as_ref().is_some_and(|a| gone.contains(a)) {
@@ -3322,7 +3332,7 @@ impl App {
         polaris_core::settle::place(t, now, self.settings().auto_settle_days, running)
     }
 
-    fn report(&mut self, r: anyhow::Result<()>) {
+    pub(crate) fn report(&mut self, r: anyhow::Result<()>) {
         if let Err(e) = r {
             self.notice = Some(format!("{e:#}"));
         }
@@ -3907,6 +3917,8 @@ impl App {
         }
         self.fold_tasks(&thread_id);
         self.answer_tx.insert(thread_id.clone(), answer_tx);
+        // An isolated agent and one on another machine cannot reach a screen here.
+        let (seat, follow) = if project.isolated || remote.is_some() { (None, Task::none()) } else { self.test_seat(&thread_id) };
         let req = TurnRequest {
             provider: thread.provider,
             project_dir: remote.as_ref().map_or_else(|| project.path.clone(), |(_, dir)| dir.into()),
@@ -3927,6 +3939,7 @@ impl App {
             allowed: self.allowed.get(&thread_id).cloned().unwrap_or_default(),
             plan: polaris_core::plan::on(self.settings().plan_mode, &thread),
             hold,
+            seat,
         };
         self.live.insert(thread_id.clone(), Live { thinking: true, tool: None, since: now_secs(), model: thread.model.clone() });
         // A steered turn keeps its clock and its picture of the files from before it began.
@@ -3957,7 +3970,7 @@ impl App {
         let (task, handle) = Task::run(stream, |m| m).abortable();
         self.companion.start(&thread_id);
         self.running.insert(thread_id, handle);
-        task
+        Task::batch([task, follow])
     }
 
     /// Keeps a thread with several agents in step with them: an agent's activity moves the

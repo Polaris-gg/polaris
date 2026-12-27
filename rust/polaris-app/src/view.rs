@@ -283,7 +283,7 @@ impl App {
         let t = self.tokens();
         crate::mascot::set(self.settings().mascot);
         if self.companion.studio { return self.star_view(t); }
-        // Transparent mode: the page and the sidebar let the desktop through; what opens over them stays solid.
+        // Transparent mode: the page, the sidebar and what opens over them let what is behind through.
         let glass = self.glass();
         let page_t = glass.map_or(t, |solid| t.glass(solid));
         let side: El<'_> = match self.page {
@@ -352,6 +352,8 @@ impl App {
             }
             None => stack![base],
         };
+        // From here on everything lies over the page.
+        let t = glass.map_or(t, |solid| t.glass_over(solid));
         if let Some(list) = self.mention_layer(t) {
             layers = layers.push(list);
         }
@@ -366,6 +368,9 @@ impl App {
         }
         if let Some(menu) = &self.keywords.menu {
             layers = layers.push(self.keyword_menu_overlay(t, menu));
+        }
+        if let Some((s, at)) = self.panel.tab_menu {
+            layers = layers.push(self.tab_menu_overlay(t, s, at));
         }
         if self.filter_open {
             layers = layers.push(self.filter_overlay(t));
