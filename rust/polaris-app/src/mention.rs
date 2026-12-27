@@ -567,7 +567,7 @@ impl App {
             });
             if more {
                 // The rows fade out at the foot, where the list goes on.
-                let veil = iced::gradient::Linear::new(std::f32::consts::PI).add_stop(0.0, Color { a: 0.0, ..t.card }).add_stop(1.0, Color { a: 0.85, ..t.card });
+                let veil = iced::gradient::Linear::new(std::f32::consts::PI).add_stop(0.0, Color { a: 0.0, ..t.card }).add_stop(1.0, fade(t.card, 0.85));
                 let foot = container(space()).width(Length::Fill).height(t.s(24.0)).style(move |_| container::Style { background: Some(Background::Gradient(veil.into())), ..Default::default() });
                 stack![list, container(foot).width(Length::Fill).height(Length::Fill).align_bottom(Length::Fill)].into()
             } else {
@@ -575,7 +575,7 @@ impl App {
             }
         };
         // `ComposerBanner.Surface`: the card's color, a faint edge, and a shadow under it.
-        let (bg, edge) = (crate::theme::mix_pub(t.background, t.card, 0.8), if t.dark { Color { a: 0.05, ..Color::WHITE } } else { t.border });
+        let (bg, edge) = (Color { a: t.popover.a, ..crate::theme::mix_pub(t.background, t.card, 0.8) }, if t.dark { Color { a: 0.05, ..Color::WHITE } } else { t.border });
         let drawer = container(body).width(width).style(move |_| container::Style {
             background: Some(Background::Color(bg)),
             border: Border { color: crate::theme::edge(bg, edge), width: 1.0, radius: iced::border::top(16.0) },

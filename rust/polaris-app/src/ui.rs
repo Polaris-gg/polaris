@@ -625,7 +625,7 @@ pub fn dialog<'a>(t: Tokens, width: f32, title: impl Into<Cow<'a, str>>, note: i
 }
 
 pub fn dialog_style(t: Tokens) -> impl Fn(&iced::Theme) -> container::Style + Copy {
-    let bg = if t.dark { mix_pub(t.background, t.popover, 0.6) } else { t.card };
+    let bg = if t.dark { Color { a: t.popover.a, ..mix_pub(t.background, t.popover, 0.6) } } else { Color { a: t.popover.a, ..t.card } };
     move |_| container::Style {
         background: Some(Background::Color(bg)),
         border: Border { color: edge(bg, if t.dark { Color { a: 0.1, ..Color::WHITE } } else { t.border }), width: 1.0, radius: DIALOG_RADIUS.into() },

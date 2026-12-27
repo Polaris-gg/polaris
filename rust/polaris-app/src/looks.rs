@@ -405,7 +405,7 @@ impl App {
         let mut rows = vec![setting_row(
             t,
             "Transparent mode",
-            "See the desktop and other windows through Polaris. Dialogs and menus stay solid. Takes the place of your background picture while on.",
+            "See the desktop and other windows through Polaris. Dialogs, menus and messages are see-through too. Takes the place of your background picture while on.",
             sw(t, st.transparent, |on| Msg::Look(LookMsg::Transparent(on))),
         )];
         if st.transparent {
