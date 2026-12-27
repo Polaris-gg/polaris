@@ -171,6 +171,8 @@ enum Act {
     Wheel(f32),
     /// A key goes down and up again while these modifiers are held.
     Key(Pressed, keyboard::Modifiers),
+    /// These modifiers are held from here on, for a click with Shift.
+    Hold(keyboard::Modifiers),
 }
 
 /// A stroke as a script writes it: `shift+tab`, `enter`, `ctrl+k`. The key is a name or one
@@ -261,8 +263,8 @@ fn strokes(pressed: Pressed, held: keyboard::Modifiers) -> Vec<Event> {
 
 /// A pointer script as acts. Its steps are separated by spaces: `wait:<ms>`, `move:<x>,<y>`,
 /// `click:<x>,<y>`, `double:<x>,<y>`, `triple:<x>,<y>`, `right:<x>,<y>`,
-/// `drag:<x0>,<y0>,<x1>,<y1>`, `wheel:<x>,<y>,<lines>` and `key:<stroke>` (see [`stroke`]). A
-/// step that does not read is left out.
+/// `drag:<x0>,<y0>,<x1>,<y1>`, `wheel:<x>,<y>,<lines>`, `key:<stroke>` (see [`stroke`]) and
+/// `hold:shift` until `hold:`. A step that does not read is left out.
 fn acts(script: &str) -> Vec<Act> {
     use mouse::Button::{Left, Right};
     let mut out = Vec::new();
@@ -283,6 +285,7 @@ fn acts(script: &str) -> Vec<Act> {
                 out.push(Act::Release(Left));
             }
             ("wheel", 3) => out.extend([Act::Move(at(0)), Act::Wheel(n[2])]),
+            ("hold", _) => out.push(Act::Hold(if rest == "shift" { keyboard::Modifiers::SHIFT } else { keyboard::Modifiers::empty() })),
             ("key", _) => out.extend(stroke(rest).map(|(key, held)| Act::Key(key, held))),
             _ => {}
         }
@@ -396,6 +399,7 @@ impl Widget<Msg, iced::Theme, iced::Renderer> for Puppet<'_> {
                     Act::Taps(n) => pointer((0..n).flat_map(|_| [mouse::Event::ButtonPressed(left), mouse::Event::ButtonReleased(left)]).collect()),
                     Act::Wheel(y) => pointer(vec![mouse::Event::WheelScrolled { delta: mouse::ScrollDelta::Lines { x: 0.0, y } }]),
                     Act::Key(key, held) => strokes(key, held),
+                    Act::Hold(held) => vec![Event::Keyboard(keyboard::Event::ModifiersChanged(held))],
                 };
             }
             match st.due.filter(|due| due > now) {

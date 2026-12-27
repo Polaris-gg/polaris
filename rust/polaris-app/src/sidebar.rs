@@ -125,9 +125,11 @@ impl App {
         let head = self.sidebar_head(t);
 
         let shown = self.project_filter.as_deref().and_then(|id| self.project(id)).filter(|p| !p.hidden);
-        // In the project the list is narrowed to, where it is: a thread started in another
-        // would not show in the list.
-        let new_thread = shown.map(|p| p.id.clone()).or_else(|| self.active_project_id()).map(Msg::NewThread).unwrap_or(Msg::OpenAdd);
+        // The second line of the button's hint, when a click asks for the project.
+        let at_once = matches!(self.new_thread_msg(false), Msg::Palette(_)).then(|| {
+            let keys = crate::keys::hint(crate::keys::Action::NewThreadHere).map_or(String::new(), |k| format!(" ({k})"));
+            format!("New thread in current project: Shift+click{keys}")
+        });
         let filter_hint = shown.map_or("Filter threads by project".to_owned(), |p| format!("Showing {}", p.name));
         let side_btn = |name: &'static str, hint: String, on: bool, msg: Msg| IconBtn::new(name).ink(if on { t.sidebar_foreground } else { t.sidebar_icon }).active(on).on(msg).el(t, hint, None, Position::Bottom);
         let field = row![
@@ -140,7 +142,7 @@ impl App {
             container(field).center_y(t.s(32.0)).padding([0, 8]).width(Length::Fill),
             side_btn("folder", filter_hint, shown.is_some(), Msg::FilterMenu(true)),
             side_btn("folder-plus", "Add project".to_owned(), false, Msg::OpenAdd),
-            side_btn("square-pen", "New thread".to_owned(), false, new_thread),
+            IconBtn::new("square-pen").ink(t.sidebar_icon).on(Msg::StartThread).note(at_once).el(t, "New thread", crate::keys::hint(crate::keys::Action::NewThread), Position::Bottom),
         ]
         .spacing(4)
         .align_y(Alignment::Center);
