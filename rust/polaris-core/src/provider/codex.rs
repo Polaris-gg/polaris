@@ -1,9 +1,16 @@
 //! Codex: `codex app-server`, JSON-RPC (one JSON object per line) over stdio.
 //! One process per turn; the conversation continues with `thread/resume`.
+//!
+//! Where the user can be asked, Codex asks before it acts as the access mode says: the
+//! app-server then sends requests of its own (`item/commandExecution/requestApproval` and the
+//! like), which wait over the composer until they are answered (the Electron app's
+//! `CodexAdapterV2`).
 
-use super::{AgentEvent, TurnRequest, short};
+use super::{AgentEvent, Answer, Ask, AskKind, Choice, Decision, Question, TurnRequest, next_answer, short};
+use crate::catalog::Access;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::process::Stdio;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc::UnboundedSender;
@@ -34,15 +41,50 @@ pub async fn run(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>) -> Result<
     // Codex's own sandbox cannot nest inside ours, so inside bubblewrap it runs
     // unrestricted; outside, it keeps its workspace-write sandbox.
     let sandbox_mode = req.access.codex_sandbox(req.sandbox);
+    let (policy, reviewer) = approval(req);
     let cwd = req.project_dir.to_string_lossy().into_owned();
+    // What Codex asked and still waits for, by the name the app knows the request under.
+    let mut asked: HashMap<String, Pending> = HashMap::new();
+    // The files of the changes that were announced, by the item: a request for leave names
+    // only the item.
+    let mut files: HashMap<String, Vec<String>> = HashMap::new();
+    let mut answering = req.two_way();
 
-    while let Some(line) = lines.next_line().await? {
+    loop {
+        let line = tokio::select! {
+            line = lines.next_line() => line?,
+            answer = next_answer(req), if answering => {
+                // Nobody is left to answer: what is asked from now on stays open.
+                let Some(answer) = answer else { answering = false; continue };
+                let Some(pending) = asked.remove(&answer.id) else { continue };
+                send(&mut stdin, json!({"id": pending.rpc, "result": reply(&pending.kind, &answer)})).await?;
+                if answer.decision == Decision::ApproveForSession && !pending.rules.is_empty() {
+                    let _ = tx.send(AgentEvent::Allowed(pending.rules));
+                }
+                let _ = tx.send(AgentEvent::AskGone(answer.id));
+                continue;
+            }
+        };
+        let Some(line) = line else { break };
         let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
 
-        // A request from the server (approvals, ...): we run with approvals off,
-        // so refuse anything unexpected instead of hanging.
-        if msg.get("method").is_some() && msg.get("id").is_some() {
-            send(&mut stdin, json!({"id":msg["id"],"error":{"code":-32601,"message":"not supported"}})).await?;
+        // A request from the server: for leave to act, or with questions. Anything else is
+        // refused instead of left hanging.
+        if let (Some(method), Some(rpc)) = (msg["method"].as_str(), msg.get("id")) {
+            let Some((ask, kind, rules)) = ask_of(method, &msg["params"], &files) else {
+                send(&mut stdin, json!({"id": rpc, "error": {"code": -32601, "message": "not supported"}})).await?;
+                continue;
+            };
+            match ours(req, ask.kind, &rules) {
+                Some(decision) => {
+                    let answer = Answer { id: ask.id, decision, answers: vec![] };
+                    send(&mut stdin, json!({"id": rpc, "result": reply(&kind, &answer)})).await?;
+                }
+                None => {
+                    asked.insert(ask.id.clone(), Pending { rpc: rpc.clone(), kind, rules });
+                    let _ = tx.send(AgentEvent::Ask(ask));
+                }
+            }
             continue;
         }
 
@@ -54,8 +96,13 @@ pub async fn run(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>) -> Result<
             Some(1) => {
                 send(&mut stdin, json!({"method":"initialized"})).await?;
                 let mut params = json!({
-                    "cwd": cwd, "sandbox": sandbox_mode, "approvalPolicy": "never",
+                    "cwd": cwd, "sandbox": sandbox_mode, "approvalPolicy": policy,
                 });
+                // Named only where it is not the user: an app-server from before the field
+                // need not know it.
+                if reviewer != "user" {
+                    params["approvalsReviewer"] = json!(reviewer);
+                }
                 if let Some(m) = &req.model {
                     params["model"] = json!(m);
                 }
@@ -109,7 +156,19 @@ pub async fn run(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>) -> Result<
             }
             Some("item/started") => {
                 if let Some((id, name, summary)) = tool_item(&p["item"]) {
+                    let paths: Vec<String> = p["item"]["changes"].as_array().into_iter().flatten().filter_map(|c| c["path"].as_str()).map(str::to_owned).collect();
+                    if p["item"]["type"] == "fileChange" && !paths.is_empty() {
+                        files.insert(id.clone(), paths);
+                    }
                     let _ = tx.send(AgentEvent::ToolUse { id, name, summary });
+                }
+            }
+            // A request was settled without us: it timed out, or the turn was stopped.
+            Some("serverRequest/resolved") => {
+                let gone: Vec<String> = asked.iter().filter(|(_, pending)| pending.rpc == p["requestId"]).map(|(id, _)| id.clone()).collect();
+                for id in gone {
+                    asked.remove(&id);
+                    let _ = tx.send(AgentEvent::AskGone(id));
                 }
             }
             Some("item/completed") => {
@@ -149,9 +208,152 @@ pub async fn run(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>) -> Result<
             _ => {}
         }
     }
+    // With the turn over nothing waits for an answer any more.
+    for (id, _) in asked.drain() {
+        let _ = tx.send(AgentEvent::AskGone(id));
+    }
     drop(stdin);
     let _ = child.kill().await;
     Ok(())
+}
+
+/// What Codex is told about asking, by the access mode: its approval policy, and who looks at
+/// what it asks (`codexRuntimeModeTurnDefaults` in the Electron app). Where nobody can be asked
+/// it never asks, and its sandbox alone holds it.
+fn approval(req: &TurnRequest) -> (&'static str, &'static str) {
+    match req.access {
+        _ if !req.can_ask() => ("never", "user"),
+        Access::Supervised => ("untrusted", "user"),
+        Access::AutoEdits => ("on-request", "user"),
+        // Codex's own reviewer clears what it can, and the user is asked the rest.
+        Access::Auto => ("on-request", "auto_review"),
+        Access::Full => ("never", "user"),
+    }
+}
+
+/// A request Codex waits on.
+struct Pending {
+    /// The JSON-RPC id the answer goes back under.
+    rpc: Value,
+    kind: Asked,
+    /// What "always allow this session" allows (see [`RULE`]).
+    rules: Vec<String>,
+}
+
+/// The rules that "always allow this session" leaves start with this. Codex forgets what it
+/// was allowed with its process, which lasts one turn here: the app keeps the rules and hands
+/// them to the thread's later turns ([`TurnRequest::allowed`]). A command is allowed by its
+/// exact words and a change by its files; a request that names neither is asked each time.
+pub(crate) const RULE: &str = "codex-";
+
+fn command_rule(command: &str) -> String {
+    format!("{RULE}command:{command}")
+}
+
+fn file_rule(path: &str) -> String {
+    format!("{RULE}file:{path}")
+}
+
+/// The answer to a request that needs no user: what was allowed for the session in an earlier
+/// turn, and what comes where the mode does not ask (allowed under full access, as the
+/// Electron app does it; refused where nobody is there). Questions are put wherever somebody is.
+fn ours(req: &TurnRequest, kind: AskKind, rules: &[String]) -> Option<Decision> {
+    match kind {
+        AskKind::Questions => (!req.two_way()).then_some(Decision::Decline),
+        _ if !rules.is_empty() && rules.iter().all(|rule| req.allowed.contains(rule)) => Some(Decision::Approve),
+        _ if req.can_ask() => None,
+        _ => Some(if req.access == Access::Full { Decision::Approve } else { Decision::Decline }),
+    }
+}
+
+/// How a request wants its answer.
+#[derive(Clone, Debug, PartialEq)]
+enum Asked {
+    /// `item/commandExecution/requestApproval` and `item/fileChange/requestApproval`.
+    Approval,
+    /// `execCommandApproval` and `applyPatchApproval`: the app-server's earlier names.
+    LegacyApproval,
+    /// `item/tool/requestUserInput`: each question's text with the id its answer goes under.
+    Questions(Vec<(String, String)>),
+}
+
+/// A request of the app-server that the user answers: what to show them, and how the answer
+/// is to be worded, and the rules that allow the like of it (see [`RULE`]). `files`: the files
+/// of the changes announced so far, by the item.
+fn ask_of(method: &str, p: &Value, files: &HashMap<String, Vec<String>>) -> Option<(Ask, Asked, Vec<String>)> {
+    let words = |v: &Value| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+    let leave = |id: String, kind: AskKind, tool: &str, detail: Option<String>| Ask { id, kind, tool: tool.to_owned(), detail: detail.unwrap_or_default(), questions: vec![] };
+    Some(match method {
+        "item/commandExecution/requestApproval" => {
+            let id = words(&p["approvalId"]).or_else(|| words(&p["itemId"]))?;
+            let command = words(&p["command"]);
+            let rules = command.iter().map(|c| command_rule(c)).collect();
+            (leave(id, AskKind::Command, "Bash", command.or_else(|| words(&p["reason"]))), Asked::Approval, rules)
+        }
+        "item/fileChange/requestApproval" => {
+            let id = words(&p["itemId"])?;
+            let paths = files.get(&id).map(Vec::as_slice).unwrap_or_default();
+            let detail = (!paths.is_empty()).then(|| short(&paths.join(", "), 160)).or_else(|| words(&p["reason"])).or_else(|| words(&p["grantRoot"]));
+            (leave(id, AskKind::FileChange, "Edit", detail), Asked::Approval, paths.iter().map(|path| file_rule(path)).collect())
+        }
+        "execCommandApproval" => {
+            let id = words(&p["approvalId"]).or_else(|| words(&p["callId"]))?;
+            let command = p["command"].as_array().map(|c| c.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" ")).filter(|c| !c.is_empty());
+            let rules = command.iter().map(|c| command_rule(c)).collect();
+            (leave(id, AskKind::Command, "Bash", command.or_else(|| words(&p["reason"]))), Asked::LegacyApproval, rules)
+        }
+        "applyPatchApproval" => {
+            let id = words(&p["callId"])?;
+            let mut paths: Vec<&str> = p["fileChanges"].as_object().into_iter().flat_map(|changes| changes.keys()).map(String::as_str).collect();
+            paths.sort_unstable();
+            let detail = (!paths.is_empty()).then(|| short(&paths.join(", "), 160)).or_else(|| words(&p["reason"]));
+            (leave(id, AskKind::FileChange, "Edit", detail), Asked::LegacyApproval, paths.iter().map(|path| file_rule(path)).collect())
+        }
+        "item/tool/requestUserInput" => {
+            let id = words(&p["itemId"])?;
+            let mut ids = vec![];
+            let mut questions = vec![];
+            for q in p["questions"].as_array().into_iter().flatten() {
+                let (Some(name), Some(question)) = (words(&q["id"]), words(&q["question"])) else { continue };
+                let options = q["options"].as_array().into_iter().flatten();
+                let options = options.filter_map(|o| Some(Choice { label: words(&o["label"])?, description: words(&o["description"]).unwrap_or_default() })).collect();
+                ids.push((question.clone(), name));
+                questions.push(Question { header: words(&q["header"]).unwrap_or_default(), question, options, multi: false });
+            }
+            if questions.is_empty() {
+                return None;
+            }
+            (Ask { id, kind: AskKind::Questions, tool: "request_user_input".into(), detail: String::new(), questions }, Asked::Questions(ids), vec![])
+        }
+        _ => return None,
+    })
+}
+
+/// The result an answered request is settled with.
+fn reply(kind: &Asked, answer: &Answer) -> Value {
+    match kind {
+        Asked::Approval => json!({"decision": match answer.decision {
+            Decision::Approve => "accept",
+            Decision::ApproveForSession => "acceptForSession",
+            Decision::Decline => "decline",
+            Decision::Cancel => "cancel",
+        }}),
+        Asked::LegacyApproval => json!({"decision": match answer.decision {
+            Decision::Approve => json!("approved"),
+            Decision::ApproveForSession => json!("approved_for_session"),
+            Decision::Decline => json!({"denied": {"rejection": "User declined the request."}}),
+            Decision::Cancel => json!("abort"),
+        }}),
+        // Each answer under its question's id; a question that was not answered has none.
+        Asked::Questions(ids) => {
+            let answered = matches!(answer.decision, Decision::Approve | Decision::ApproveForSession);
+            let given = ids.iter().filter(|_| answered).filter_map(|(question, id)| {
+                let (_, said) = answer.answers.iter().find(|(asked, _)| asked == question)?;
+                Some((id.clone(), json!({"answers": [said]})))
+            });
+            json!({"answers": given.collect::<serde_json::Map<String, Value>>()})
+        }
+    }
 }
 
 /// The signed-in account's models, asked from a short-lived app-server:
@@ -241,6 +443,125 @@ fn tool_item(item: &Value) -> Option<(String, String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn request(access: Access, somebody_answers: bool) -> TurnRequest {
+        super::super::test_request(crate::model::ProviderKind::Codex, access, somebody_answers)
+    }
+
+    fn answer(decision: Decision) -> Answer {
+        Answer { id: "x".into(), decision, answers: vec![] }
+    }
+
+    #[test]
+    fn codex_asks_as_the_access_mode_says_where_somebody_answers() {
+        // The Electron app's table (`codexRuntimeModeTurnDefaults`).
+        assert_eq!(approval(&request(Access::Supervised, true)), ("untrusted", "user"));
+        assert_eq!(approval(&request(Access::AutoEdits, true)), ("on-request", "user"));
+        assert_eq!(approval(&request(Access::Auto, true)), ("on-request", "auto_review"));
+        assert_eq!(approval(&request(Access::Full, true)), ("never", "user"));
+        // Nobody to ask (a scheduled turn, say): it never asks, and its sandbox holds it.
+        for access in Access::ALL {
+            assert_eq!(approval(&request(access, false)), ("never", "user"), "{access:?}");
+        }
+        assert!(request(Access::Supervised, false).read_only() && !request(Access::Supervised, true).read_only());
+    }
+
+    #[test]
+    fn leave_for_a_command_is_put_to_the_user() {
+        let none = HashMap::new();
+        let p = json!({"threadId":"t","turnId":"u","itemId":"call_1","approvalId":null,"command":"npm test -- checkout","cwd":"/p","reason":"Run the tests outside the sandbox?","startedAtMs":1});
+        let (ask, kind, rules) = ask_of("item/commandExecution/requestApproval", &p, &none).unwrap();
+        assert_eq!(ask, Ask { id: "call_1".into(), kind: AskKind::Command, tool: "Bash".into(), detail: "npm test -- checkout".into(), questions: vec![] });
+        assert_eq!(kind, Asked::Approval);
+        assert_eq!(rules, ["codex-command:npm test -- checkout"]);
+        // A request of its own name is answered under that; without a command the reason says
+        // it, and nothing is allowed for later: the same reason may stand for another command.
+        let p = json!({"itemId":"call_1","approvalId":"appr_7","reason":"Needs the network"});
+        let (ask, _, rules) = ask_of("item/commandExecution/requestApproval", &p, &none).unwrap();
+        assert_eq!((ask.id.as_str(), ask.detail.as_str(), rules.len()), ("appr_7", "Needs the network", 0));
+        // The earlier names of the same.
+        let p = json!({"conversationId":"t","callId":"call_2","command":["git","push"],"cwd":"/p","parsedCmd":[]});
+        let (ask, kind, rules) = ask_of("execCommandApproval", &p, &none).unwrap();
+        assert_eq!((ask.id.as_str(), ask.kind, ask.detail.as_str(), kind), ("call_2", AskKind::Command, "git push", Asked::LegacyApproval));
+        assert_eq!(rules, ["codex-command:git push"]);
+        // What is not a request for the user.
+        assert!(ask_of("item/commandExecution/requestApproval", &json!({}), &none).is_none());
+        assert!(ask_of("mcpServer/elicitation/request", &json!({"itemId":"i"}), &none).is_none());
+    }
+
+    #[test]
+    fn leave_for_a_file_change_names_the_files() {
+        // The request names only the item: the files are those the item was announced with.
+        let files = HashMap::from([("fc_1".to_owned(), vec!["src/a.rs".to_owned(), "src/b.rs".to_owned()])]);
+        let p = json!({"threadId":"t","turnId":"u","itemId":"fc_1","reason":null,"startedAtMs":1});
+        let (ask, kind, rules) = ask_of("item/fileChange/requestApproval", &p, &files).unwrap();
+        assert_eq!(ask, Ask { id: "fc_1".into(), kind: AskKind::FileChange, tool: "Edit".into(), detail: "src/a.rs, src/b.rs".into(), questions: vec![] });
+        assert_eq!((kind, rules), (Asked::Approval, vec!["codex-file:src/a.rs".to_owned(), "codex-file:src/b.rs".to_owned()]));
+        // A change whose files are not known says why it asks, and is asked each time.
+        let unknown = json!({"itemId":"fc_9","reason":"Write outside the workspace","grantRoot":"/etc"});
+        let (ask, _, rules) = ask_of("item/fileChange/requestApproval", &unknown, &files).unwrap();
+        assert_eq!((ask.detail.as_str(), rules.len()), ("Write outside the workspace", 0));
+        let patch = json!({"conversationId":"t","callId":"call_3","fileChanges":{"src/b.rs":{"type":"update","unified_diff":""},"src/a.rs":{"type":"add","content":""}}});
+        let (ask, kind, rules) = ask_of("applyPatchApproval", &patch, &files).unwrap();
+        assert_eq!((ask.id.as_str(), ask.kind, ask.detail.as_str(), kind), ("call_3", AskKind::FileChange, "src/a.rs, src/b.rs", Asked::LegacyApproval));
+        assert_eq!(rules, ["codex-file:src/a.rs", "codex-file:src/b.rs"]);
+    }
+
+    #[test]
+    fn what_needs_no_user_is_answered_at_once() {
+        let rules = [command_rule("npm test"), file_rule("src/a.rs")];
+        // Somebody is there and the mode asks: the user answers, unless they allowed all of it
+        // for the session in an earlier turn.
+        let mut req = request(Access::Supervised, true);
+        assert_eq!(ours(&req, AskKind::Command, &rules[..1]), None);
+        req.allowed = vec![rules[0].clone(), "Bash(npm test:*)".into()];
+        assert_eq!(ours(&req, AskKind::Command, &rules[..1]), Some(Decision::Approve));
+        assert_eq!(ours(&req, AskKind::FileChange, &rules), None, "one of the two files was not allowed");
+        assert_eq!(ours(&req, AskKind::Command, &[]), None, "a request without a rule is asked each time");
+        // Full access allows what still comes; where nobody is there it is declined.
+        assert_eq!(ours(&request(Access::Full, true), AskKind::FileChange, &[]), Some(Decision::Approve));
+        assert_eq!(ours(&request(Access::Supervised, false), AskKind::Command, &[]), Some(Decision::Decline));
+        // Questions are the user's in every mode, and nobody's where nobody is there.
+        assert_eq!(ours(&request(Access::Full, true), AskKind::Questions, &[]), None);
+        assert_eq!(ours(&request(Access::Full, false), AskKind::Questions, &[]), Some(Decision::Decline));
+    }
+
+    #[test]
+    fn answers_are_worded_as_the_app_server_expects() {
+        let said = |kind: &Asked, decision: Decision| reply(kind, &answer(decision))["decision"].clone();
+        assert_eq!(said(&Asked::Approval, Decision::Approve), "accept");
+        assert_eq!(said(&Asked::Approval, Decision::ApproveForSession), "acceptForSession");
+        assert_eq!(said(&Asked::Approval, Decision::Decline), "decline");
+        assert_eq!(said(&Asked::Approval, Decision::Cancel), "cancel");
+        assert_eq!(said(&Asked::LegacyApproval, Decision::Approve), "approved");
+        assert_eq!(said(&Asked::LegacyApproval, Decision::ApproveForSession), "approved_for_session");
+        assert_eq!(said(&Asked::LegacyApproval, Decision::Decline), json!({"denied": {"rejection": "User declined the request."}}));
+        assert_eq!(said(&Asked::LegacyApproval, Decision::Cancel), "abort");
+    }
+
+    #[test]
+    fn codexs_questions_are_put_to_the_user_and_answered_by_their_ids() {
+        let p = json!({"threadId":"t","turnId":"u","itemId":"q_1","isBlocking":true,"questions":[
+            {"id":"runner","header":"Runner","question":"Which test runner should the script use?","options":[{"label":"vitest","description":"Already a dev dependency"},{"label":"jest","description":""}]},
+            {"id":"name","header":"Name","question":"What should the script be called?","isOther":true},
+            {"id":"","question":"No id"},
+            {"id":"empty","question":"  "}]});
+        let (ask, kind, rules) = ask_of("item/tool/requestUserInput", &p, &HashMap::new()).unwrap();
+        assert_eq!((ask.id.as_str(), ask.kind, ask.questions.len()), ("q_1", AskKind::Questions, 2));
+        assert_eq!(ask.questions[0], Question {
+            header: "Runner".into(),
+            question: "Which test runner should the script use?".into(),
+            options: vec![Choice { label: "vitest".into(), description: "Already a dev dependency".into() }, Choice { label: "jest".into(), description: String::new() }],
+            multi: false,
+        });
+        assert!(ask.questions[1].options.is_empty() && rules.is_empty());
+        // The answers come under the questions' words and go back under their ids.
+        let given = Answer { id: "q_1".into(), decision: Decision::Approve, answers: vec![("Which test runner should the script use?".into(), "vitest".into()), ("What should the script be called?".into(), "test:quick".into())] };
+        assert_eq!(reply(&kind, &given), json!({"answers": {"runner": {"answers": ["vitest"]}, "name": {"answers": ["test:quick"]}}}));
+        // Declined: no answers.
+        assert_eq!(reply(&kind, &answer(Decision::Decline)), json!({"answers": {}}));
+        assert!(ask_of("item/tool/requestUserInput", &json!({"itemId":"q_2","questions":[]}), &HashMap::new()).is_none());
+    }
 
     /// A notification as the app-server writes it (from a run the Electron app recorded).
     #[test]

@@ -201,9 +201,9 @@ pub struct TurnRequest {
 
 impl TurnRequest {
     /// The agent can turn to the user while it works: for leave to act, or with questions of
-    /// its own.
+    /// its own. Claude Code and Codex are spoken to this way so far.
     pub fn two_way(&self) -> bool {
-        self.answers.is_some() && self.provider == ProviderKind::Claude
+        self.answers.is_some() && matches!(self.provider, ProviderKind::Claude | ProviderKind::Codex)
     }
 
     /// The agent asks before it acts, and the user answers.
@@ -215,6 +215,37 @@ impl TurnRequest {
     /// read-only in the sandbox. A turn that asks first may change what it was allowed to.
     pub fn read_only(&self) -> bool {
         self.access == crate::catalog::Access::Supervised && !self.can_ask()
+    }
+}
+
+/// A turn's request for the drivers' tests: `provider` with this access, and somebody to
+/// answer what it asks or nobody.
+#[cfg(test)]
+pub(crate) fn test_request(provider: ProviderKind, access: crate::catalog::Access, somebody_answers: bool) -> TurnRequest {
+    TurnRequest {
+        provider,
+        project_dir: ".".into(),
+        prompt: "hi".into(),
+        attachments: vec![],
+        session_id: None,
+        model: None,
+        effort: None,
+        service_tier: None,
+        access,
+        sandbox: false,
+        remote: None,
+        acp: None,
+        answers: somebody_answers.then(|| Answers::channel().1),
+        allowed: vec![],
+        plan: false,
+    }
+}
+
+/// The next answer of the user, or never one where nobody can be asked.
+pub(crate) async fn next_answer(req: &TurnRequest) -> Option<Answer> {
+    match &req.answers {
+        Some(answers) => answers.next().await,
+        None => std::future::pending().await,
     }
 }
 
