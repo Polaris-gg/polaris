@@ -100,6 +100,8 @@ pub struct SmoothScroll<'a, M, T, R> {
     bar: Color,
     /// Only as tall as the content, up to the room there is.
     fit: bool,
+    /// Bring the box at this place into sight: (a number, new for each request; the place).
+    show: Option<(u64, usize)>,
 }
 
 struct ScrollState {
@@ -116,6 +118,8 @@ struct ScrollState {
     bar_hover: bool,
     /// Where the list starts in the window, as laid out last.
     top: f32,
+    /// The last request to bring a box into sight that was answered.
+    asked: u64,
 }
 
 impl Default for ScrollState {
@@ -131,8 +135,15 @@ impl Default for ScrollState {
             drag: None,
             bar_hover: false,
             top: 0.0,
+            asked: 0,
         }
     }
+}
+
+/// Whether the wheel, moving a list by `by`, still moves it: at its end the turn is for what the
+/// list lies in.
+fn turns(target: f32, max: f32, by: f32) -> bool {
+    if by < 0.0 { target > 0.0 } else { target < max }
 }
 
 /// Where a list scrolled to `offset`, `view` tall, has to scroll so that what lies at `at` in it,
@@ -188,12 +199,18 @@ pub fn smooth_scroll<'a, M: 'a, T: 'a, R: iced::advanced::Renderer + 'a>(
     bottom: bool,
     bar: Color,
 ) -> Element<'a, M, T, R> {
-    Element::new(SmoothScroll { content: content.into(), key, bottom, bar, fit: false })
+    Element::new(SmoothScroll { content: content.into(), key, bottom, bar, fit: false, show: None })
 }
 
 /// [`smooth_scroll`] that is only as tall as its content and scrolls once it runs out of room.
 pub fn smooth_scroll_fit<'a, M: 'a, T: 'a, R: iced::advanced::Renderer + 'a>(content: impl Into<Element<'a, M, T, R>>, key: u64, bar: Color) -> Element<'a, M, T, R> {
-    Element::new(SmoothScroll { content: content.into(), key, bottom: false, bar, fit: true })
+    Element::new(SmoothScroll { content: content.into(), key, bottom: false, bar, fit: true, show: None })
+}
+
+/// [`smooth_scroll`] over boxes laid out by `content` itself (`stacked.rs`): a new number in
+/// `show` glides to the box at that place.
+pub fn smooth_scroll_to<'a, M: 'a, T: 'a, R: iced::advanced::Renderer + 'a>(content: impl Into<Element<'a, M, T, R>>, key: u64, bar: Color, show: (u64, usize)) -> Element<'a, M, T, R> {
+    Element::new(SmoothScroll { content: content.into(), key, bottom: false, bar, fit: false, show: Some(show) })
 }
 
 fn shift(cursor: mouse::Cursor, bounds: Rectangle, offset: f32) -> mouse::Cursor {
@@ -225,6 +242,10 @@ impl<M, T, R: iced::advanced::Renderer> Widget<M, T, R> for SmoothScroll<'_, M, 
         let child_limits = layout::Limits::new(Size::ZERO, Size::new(max.width, f32::INFINITY));
         let child = self.content.as_widget_mut().layout(&mut tree.children[0], renderer, &child_limits);
         let size = limits.resolve(Length::Fill, if self.fit { Length::Shrink } else { Length::Fill }, child.size());
+        if self.fit && max.height.is_infinite() {
+            // Only asked how tall it would be (`stacked.rs`): where it is scrolled to stays.
+            return layout::Node::with_children(size, vec![child]);
+        }
         let st = tree.state.downcast_mut::<ScrollState>();
         let old_max = st.max();
         let was_at_bottom = st.target >= old_max - 8.0;
@@ -236,6 +257,7 @@ impl<M, T, R: iced::advanced::Renderer> Widget<M, T, R> for SmoothScroll<'_, M, 
             st.key = self.key;
             st.drag = None;
             st.jump(if self.bottom { new_max } else { 0.0 });
+            st.asked = self.show.map_or(0, |(n, _)| n);
         } else if self.bottom && was_at_bottom && new_max > old_max + 0.5 {
             // Follow growing content (streamed text) with a short glide.
             if st.glide.running() || new_max - old_max > 4.0 {
@@ -245,6 +267,16 @@ impl<M, T, R: iced::advanced::Renderer> Widget<M, T, R> for SmoothScroll<'_, M, 
             }
         } else if st.target > new_max {
             st.jump(new_max);
+        }
+        if let Some((n, at)) = self.show
+            && n != st.asked
+        {
+            st.asked = n;
+            if let Some(b) = child.children().get(at).map(|c| c.bounds())
+                && let Some(to) = nearest(st.offset(), st.view_h, b.y, b.height.min(st.view_h))
+            {
+                st.glide_to(to, 0.2);
+            }
         }
         layout::Node::with_children(size, vec![child])
     }
@@ -335,7 +367,10 @@ impl<M, T, R: iced::advanced::Renderer> Widget<M, T, R> for SmoothScroll<'_, M, 
         let st = tree.state.downcast_mut::<ScrollState>();
         match event {
             Event::Mouse(mouse::Event::WheelScrolled { delta }) if cursor.is_over(bounds) && !shell.is_event_captured() => {
-                if st.max() <= 0.0 {
+                let by = match delta {
+                    mouse::ScrollDelta::Lines { y, .. } | mouse::ScrollDelta::Pixels { y, .. } => -y,
+                };
+                if st.max() <= 0.0 || (self.fit && !turns(st.target, st.max(), by)) {
                     return;
                 }
                 match delta {
@@ -398,13 +433,15 @@ impl<M, T, R: iced::advanced::Renderer> Widget<M, T, R> for SmoothScroll<'_, M, 
         )
     }
 
-    fn draw(&self, tree: &Tree, renderer: &mut R, theme: &T, style: &renderer::Style, layout: Layout<'_>, cursor: mouse::Cursor, _viewport: &Rectangle) {
+    fn draw(&self, tree: &Tree, renderer: &mut R, theme: &T, style: &renderer::Style, layout: Layout<'_>, cursor: mouse::Cursor, viewport: &Rectangle) {
         let bounds = layout.bounds();
+        // A list in a list shows no more than what is in sight of the outer one.
+        let Some(seen) = bounds.intersection(viewport) else { return };
         let st = tree.state.downcast_ref::<ScrollState>();
         let Some(child) = layout.children().next() else { return };
         let offset = st.offset();
-        let child_viewport = Rectangle { y: bounds.y + offset, ..bounds };
-        renderer.with_layer(bounds, |renderer| {
+        let child_viewport = Rectangle { y: seen.y + offset, ..seen };
+        renderer.with_layer(seen, |renderer| {
             renderer.with_translation(Vector::new(0.0, -offset), |renderer| {
                 self.content.as_widget().draw(&tree.children[0], renderer, theme, style, child, shift(cursor, bounds, offset), &child_viewport);
             });
@@ -414,7 +451,7 @@ impl<M, T, R: iced::advanced::Renderer> Widget<M, T, R> for SmoothScroll<'_, M, 
             let held = st.drag.is_some() || st.bar_hover;
             let alpha = if held { 1.0 } else if since < 0.9 { 1.0 } else { (1.0 - (since - 0.9) / 0.5).clamp(0.0, 1.0) };
             if alpha > 0.0 {
-                renderer.with_layer(bounds, |renderer| {
+                renderer.with_layer(seen, |renderer| {
                     renderer.fill_quad(
                         Quad { bounds: th, border: Border { radius: (BAR_W / 2.0).into(), ..Default::default() }, snap: false, ..Default::default() },
                         Color { a: self.bar.a * alpha * if held { 1.4 } else { 1.0 }, ..self.bar },
@@ -1635,6 +1672,13 @@ mod menu_tests {
         menu.children[0].state.downcast_mut::<HoverState>().over = true;
         assert!(light(&mut menu, 1));
         assert_eq!(lit(&mut menu), [false, true, false]);
+    }
+
+    #[test]
+    fn a_list_at_its_end_leaves_the_wheel_to_the_one_around_it() {
+        assert!(turns(0.0, 100.0, 1.0) && turns(50.0, 100.0, -1.0) && turns(100.0, 100.0, -1.0));
+        assert!(!turns(100.0, 100.0, 1.0), "down at the bottom");
+        assert!(!turns(0.0, 100.0, -1.0), "up at the top");
     }
 
     #[test]

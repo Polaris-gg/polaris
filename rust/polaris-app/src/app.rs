@@ -1643,6 +1643,7 @@ impl App {
             Layer::NewPull => self.new_pull.is_some(),
             Layer::Add => self.add.is_some(),
             Layer::PlanMenu => self.plan_menu.is_some(),
+            Layer::TabMenu => self.panel.tab_menu.is_some(),
             Layer::Filter => self.filter_open,
             Layer::ThreadMenu => self.thread_menu.is_some(),
             Layer::ProjectMenu => self.menu.is_some(),
@@ -1661,6 +1662,7 @@ impl App {
             Layer::NewPull if self.new_pull.as_ref().is_some_and(|np| np.busy) => return None,
             Layer::NewPull => Msg::NewPull(crate::new_pull::NewPullMsg::Close),
             Layer::Add => Msg::CloseAdd,
+            Layer::TabMenu => Msg::Panel(crate::panel::PanelMsg::CloseTabMenu),
             Layer::Filter => Msg::FilterMenu(false),
             Layer::ThreadMenu => Msg::CloseThreadMenu,
             Layer::ProjectMenu => Msg::CloseMenu,
@@ -1678,6 +1680,7 @@ impl App {
             window: (self.window.width > 0.0 && self.window.height > 0.0).then_some((self.window.width, self.window.height)),
             panel_tabs: self.panel.tabs.iter().filter(|s| **s != crate::panel::Surface::Subagent).map(|s| s.key().to_owned()).collect(),
             panel_tab: self.panel.active.filter(|s| *s != crate::panel::Surface::Subagent).map(|s| s.key().to_owned()).unwrap_or_default(),
+            panel_stack: if self.panel.stacked() { self.panel.shown().iter().filter(|s| **s != crate::panel::Surface::Subagent).map(|s| s.key().to_owned()).collect() } else { vec![] },
             panel_width: self.panel.width,
             open_dirs,
             show_settled: self.show_settled,
@@ -1706,6 +1709,7 @@ impl App {
         self.panel.tabs = l.panel_tabs.iter().filter_map(|k| crate::panel::Surface::from_key(k)).collect();
         self.panel.tabs.dedup();
         self.panel.active = crate::panel::Surface::from_key(&l.panel_tab).filter(|s| self.panel.tabs.contains(s)).or(self.panel.tabs.first().copied());
+        self.panel.stack = l.panel_stack.iter().filter_map(|k| crate::panel::Surface::from_key(k)).filter(|s| self.panel.tabs.contains(s)).collect();
         self.panel.width = l.panel_width;
         self.panel.open_dirs = l.open_dirs.iter().filter(|d| d.is_dir()).cloned().collect();
         self.show_settled |= l.show_settled;
@@ -4426,6 +4430,7 @@ enum Layer {
     NewPull,
     Add,
     PlanMenu,
+    TabMenu,
     Filter,
     ThreadMenu,
     ProjectMenu,
@@ -4438,7 +4443,7 @@ enum Layer {
 /// closes.
 fn topmost(open: impl Fn(Layer) -> bool) -> Option<Layer> {
     use Layer::*;
-    [Palette, Fresh, Diff, ModelMenu, Popup, PlanSave, NewPull, Add, PlanMenu, Filter, ThreadMenu, ProjectMenu, KeywordMenu, KeywordField].into_iter().find(|layer| open(*layer))
+    [Palette, Fresh, Diff, ModelMenu, Popup, PlanSave, NewPull, Add, PlanMenu, TabMenu, Filter, ThreadMenu, ProjectMenu, KeywordMenu, KeywordField].into_iter().find(|layer| open(*layer))
 }
 
 #[cfg(test)]

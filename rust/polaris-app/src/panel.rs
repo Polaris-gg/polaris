@@ -49,6 +49,10 @@ const TREE_ROW: f32 = 24.0;
 const TREE_SIDE: f32 = 18.0;
 const TREE_STEP: f32 = 19.0;
 
+/// Between surfaces under each other, and the height a long one keeps at least.
+const STACK_GAP: f32 = 10.0;
+const STACK_LEAST: f32 = 360.0;
+
 /// What a tab of the panel shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Surface {
@@ -161,6 +165,17 @@ pub enum PanelMsg {
     /// Show a surface, in a new tab when it has none.
     Open(Surface),
     Close(Surface),
+    /// Show a surface under those in sight.
+    OpenUnder(Surface),
+    /// Show only this surface.
+    ShowAlone(Surface),
+    /// Take a surface out of those under each other; its tab stays.
+    Hide(Surface),
+    /// All open tabs under each other, or one at a time.
+    ToggleStack,
+    /// A tab's menu, at the pointer.
+    TabMenu(Surface),
+    CloseTabMenu,
     /// The panel takes the whole main area, or goes back beside the chat.
     Maximize,
     /// The panel's left edge was grabbed, or let go.
@@ -208,6 +223,12 @@ pub struct Panel {
     /// The open surfaces in the order of their tabs, and the one in view.
     pub tabs: Vec<Surface>,
     pub active: Option<Surface>,
+    /// The surfaces shown under each other, from the top. Read it through [`Panel::shown`].
+    pub stack: Vec<Surface>,
+    /// Counts the times a surface of the stack was asked for: each scrolls it into sight.
+    pub asked: u64,
+    /// The menu of a tab, open at a point of the window.
+    pub tab_menu: Option<(Surface, iced::Point)>,
     /// The width it was dragged to (0: never, it takes its usual width).
     pub width: f32,
     /// It fills the main area; the chat is out of sight.
@@ -234,6 +255,67 @@ pub struct Panel {
     pub found: Option<Vec<String>>,
     pub all_commits: bool,
     pub failed_only: bool,
+}
+
+impl Panel {
+    /// The surfaces in sight, from the top: the tab in view, or several under each other.
+    pub fn shown(&self) -> Vec<Surface> {
+        match self.active {
+            Some(a) if self.stack.len() > 1 && self.stack.contains(&a) => self.stack.clone(),
+            active => active.into_iter().collect(),
+        }
+    }
+
+    pub fn stacked(&self) -> bool {
+        self.shown().len() > 1
+    }
+
+    /// Shows a surface, in a new tab when it has none: under the others while several are in
+    /// sight, else in place of the one in view.
+    fn open(&mut self, s: Surface) {
+        if self.stacked() {
+            return self.open_under(s);
+        }
+        self.show_alone(s);
+    }
+
+    /// Shows a surface under those in sight.
+    fn open_under(&mut self, s: Surface) {
+        let mut shown = self.shown();
+        if !shown.contains(&s) {
+            shown.push(s);
+        }
+        self.show_alone(s);
+        self.stack = shown;
+        self.asked += 1;
+    }
+
+    fn show_alone(&mut self, s: Surface) {
+        if !self.tabs.contains(&s) {
+            self.tabs.push(s);
+        }
+        self.stack.clear();
+        self.active = Some(s);
+    }
+
+    /// Takes a surface out of those in sight; its tab stays.
+    fn hide(&mut self, s: Surface) {
+        let mut shown = self.shown();
+        if shown.len() > 1 {
+            self.active = close_tab(&mut shown, self.active, s);
+            self.stack = shown;
+        }
+    }
+
+    fn close(&mut self, s: Surface) {
+        self.hide(s);
+        self.active = close_tab(&mut self.tabs, self.active, s);
+    }
+
+    /// Every open tab under each other, or only the one in view again.
+    fn toggle_stack(&mut self) {
+        self.stack = if self.stacked() { vec![] } else { self.tabs.clone() };
+    }
 }
 
 fn list_task(dir: PathBuf) -> Task<Msg> {
@@ -369,18 +451,24 @@ impl App {
     }
 
     pub fn panel_update(&mut self, msg: PanelMsg) -> Task<Msg> {
+        if matches!(msg, PanelMsg::Close(_) | PanelMsg::OpenUnder(_) | PanelMsg::ShowAlone(_) | PanelMsg::Hide(_)) {
+            self.panel.tab_menu = None;
+        }
         match msg {
+            PanelMsg::OpenUnder(s) => self.panel.open_under(s),
+            PanelMsg::ShowAlone(s) => self.panel.show_alone(s),
+            PanelMsg::Hide(s) => self.panel.hide(s),
+            PanelMsg::ToggleStack => self.panel.toggle_stack(),
+            PanelMsg::TabMenu(s) => self.panel.tab_menu = Some((s, self.cursor)),
+            PanelMsg::CloseTabMenu => self.panel.tab_menu = None,
             PanelMsg::Open(s) => {
-                if !self.panel.tabs.contains(&s) {
-                    self.panel.tabs.push(s);
-                }
-                self.panel.active = Some(s);
+                self.panel.open(s);
                 if self.popup.as_ref().is_some_and(|p| p.kind == PopupKind::Surfaces) {
                     self.popup = None;
                 }
             }
             PanelMsg::Close(s) => {
-                self.panel.active = close_tab(&mut self.panel.tabs, self.panel.active, s);
+                self.panel.close(s);
                 if self.panel.tab_hover == Some(s) {
                     self.panel.tab_hover = None;
                 }
@@ -531,7 +619,8 @@ impl App {
     /// the window's buttons at their end), and under them the surface in view.
     pub(crate) fn right_panel<'a>(&'a self, t: Tokens, p: &'a Project, thread: &'a Thread, controls: El<'a>) -> El<'a> {
         let content: El<'a> = match self.panel.active {
-            Some(s) => self.surface_view(t, s, p, thread),
+            Some(_) if self.panel.stacked() => self.stack_view(t, p, thread),
+            Some(s) => self.surface_view(t, s, p, thread, false),
             None => self.launcher(t, p),
         };
         let mut body = Column::new().push(self.tab_bar(t, p, thread, controls));
@@ -566,10 +655,15 @@ impl App {
             };
             tabs = tabs.push(self.tab(t, *s, live));
         }
-        if !self.panel.tabs.is_empty() {
-            let open = self.popup.as_ref().is_some_and(|p| p.kind == PopupKind::Surfaces);
-            let plus = IconBtn::new("plus").small().active(open).on(Msg::OpenPopup(PopupKind::Surfaces)).el(t, "Add panel surface", None, Position::Bottom);
-            tabs = tabs.push(crate::anim::probe(plus, |r| Msg::PillAt(PopupKind::Surfaces, r)));
+        let open = self.popup.as_ref().is_some_and(|p| p.kind == PopupKind::Surfaces);
+        let plus = IconBtn::new("plus").small().active(open).on(Msg::OpenPopup(PopupKind::Surfaces)).el(t, "Add panel surface", None, Position::Bottom);
+        let plus = crate::anim::probe(plus, |r| Msg::PillAt(PopupKind::Surfaces, r));
+        // Several tabs could push the plus out of sight: it then stands beside the strip.
+        let mut pinned = None;
+        match self.panel.tabs.len() {
+            0 => {}
+            1 => tabs = tabs.push(plus),
+            _ => pinned = Some(plus),
         }
         let hidden = scrollable::Scrollbar::new().width(0).scroller_width(0);
         let strip = scrollable(container(tabs).center_y(t.s(BAR))).direction(scrollable::Direction::Horizontal(hidden)).width(Length::Fill);
@@ -580,14 +674,19 @@ impl App {
         } else {
             line.push(space().width(8))
         };
-        let line = line.push(strip).push(space().width(8)).push(controls).push(space().width(12)).push(caption_buttons(t));
+        let mut line = line.push(strip).push(space().width(8));
+        if let Some(plus) = pinned {
+            let on = self.panel.stacked();
+            line = line.push(plus).push(space().width(4)).push(IconBtn::new("rows-3").active(on).on(Msg::Panel(PanelMsg::ToggleStack)).el(t, if on { "Show one tab at a time" } else { "Show all tabs under each other" }, None, Position::Bottom)).push(space().width(4));
+        }
+        let line = line.push(controls).push(space().width(12)).push(caption_buttons(t));
         mouse_area(container(line).center_y(t.s(BAR)).width(Length::Fill)).on_press(Msg::DragWindow).on_double_click(Msg::ToggleMaximize).into()
     }
 
     /// One tab: the surface's icon (its close mark under the pointer) and its name. A dot on the
     /// icon says something is going on in it.
     fn tab<'a>(&'a self, t: Tokens, s: Surface, live: bool) -> El<'a> {
-        let active = self.panel.active == Some(s);
+        let active = self.panel.shown().contains(&s);
         let hovered = self.panel.tab_hover == Some(s);
         let ink = if active || hovered { t.foreground } else { t.muted_foreground };
         let glyph: El<'a> = if hovered {
@@ -610,7 +709,58 @@ impl App {
             .on_enter(Msg::Panel(PanelMsg::TabHover(s, true)))
             .on_exit(Msg::Panel(PanelMsg::TabHover(s, false)))
             .on_middle_press(Msg::Panel(PanelMsg::Close(s)))
+            .on_right_press(Msg::Panel(PanelMsg::TabMenu(s)))
             .into()
+    }
+
+    /// Right-click on a tab: show it under the others or alone, or close it.
+    pub(crate) fn tab_menu_overlay<'a>(&'a self, t: Tokens, s: Surface, at: iced::Point) -> El<'a> {
+        let (shown, stacked) = (self.panel.shown(), self.panel.stacked());
+        let it = |name: &'static str, label: &'static str, msg: PanelMsg| ui::item(label).icon(name).on(Msg::Panel(msg)).el(t);
+        let mut rows = vec![];
+        if !shown.contains(&s) {
+            rows.push(it("rows-3", "Open below", PanelMsg::OpenUnder(s)));
+        }
+        if stacked {
+            rows.push(it("maximize-2", "Show only this tab", PanelMsg::ShowAlone(s)));
+            if shown.contains(&s) {
+                rows.push(it("eye-off", "Hide, keep the tab", PanelMsg::Hide(s)));
+            }
+        }
+        rows.push(it("x", "Close tab", PanelMsg::Close(s)));
+        let height = rows.len() as f32 * ui::CONTROL + 10.0;
+        ui::floating(t, self.window, ui::menu(t, 200.0, rows), at, iced::Size::new(t.s(200.0), t.s(height)), Msg::Panel(PanelMsg::CloseTabMenu))
+    }
+
+    /// The surfaces under each other. With more than fit, the whole panel scrolls.
+    fn stack_view<'a>(&'a self, t: Tokens, p: &'a Project, thread: &'a Thread) -> El<'a> {
+        let shown = self.panel.shown();
+        let at = shown.iter().position(|s| self.panel.active == Some(*s)).unwrap_or_default();
+        let cards = shown.into_iter().map(|s| self.stacked_surface(t, s, p, thread)).collect();
+        let room = self.window.height - 2.0 - t.s(BAR) - STACK_GAP;
+        let stack = crate::stacked::stacked(cards, room, t.s(STACK_LEAST));
+        let bar = Color { a: 0.5, ..t.muted_foreground };
+        container(crate::anim::smooth_scroll_to(stack, key_of(&("panel", "stack", &p.id)), bar, (self.panel.asked, at))).height(Length::Fill).into()
+    }
+
+    /// One of several surfaces under each other: a card that starts with its title, and a button
+    /// that takes it out.
+    fn stacked_surface<'a>(&'a self, t: Tokens, s: Surface, p: &'a Project, thread: &'a Thread) -> El<'a> {
+        let name = match self.sub_shown().filter(|_| s == Surface::Subagent) {
+            Some((_, sub)) => sub.title.as_str(),
+            None => s.title(),
+        };
+        let title = row![icon(s.icon(), t.s(16.0), t.foreground), fit(name, t.s(14.0)).font(uifont::semibold()).color(t.foreground).width(Length::Fill)].spacing(8).align_y(Alignment::Center);
+        let head = row![title, IconBtn::new("x").small().on(Msg::Panel(PanelMsg::Hide(s))).el(t, "Hide, keep the tab", None, Position::Left)].spacing(8).align_y(Alignment::Center);
+        let band = ui::fade(t.foreground, 0.05);
+        let head = container(head).center_y(t.s(38.0)).padding(Padding { left: 12.0, right: 6.0, ..Padding::ZERO }).width(Length::Fill).style(move |_| container::Style {
+            background: Some(Background::Color(band)),
+            border: Border { radius: iced::border::top(ui::CARD_RADIUS - 1.0), ..Default::default() },
+            ..Default::default()
+        });
+        let view = container(self.surface_view(t, s, p, thread, true)).padding(Padding { top: 4.0, bottom: 4.0, ..Padding::ZERO });
+        let card = container(column![head, ui::rule_of(t.border), view]).padding(1).width(Length::Fill).style(move |_| surface(ui::fade(t.card, 0.4), t.border, ui::CARD_RADIUS));
+        container(card).padding(Padding { left: 8.0, right: 8.0, bottom: STACK_GAP, top: 0.0 }).into()
     }
 
     /// The plus button's menu: every surface, with its letter.
@@ -648,11 +798,12 @@ impl App {
         container(block).center(Length::Fill).padding(Padding { left: 24.0, right: 24.0, bottom: t.s(BAR), top: 0.0 }).into()
     }
 
-    fn surface_view<'a>(&'a self, t: Tokens, s: Surface, p: &'a Project, thread: &'a Thread) -> El<'a> {
-        let listed = |body: El<'a>| -> El<'a> { container(smooth(t, container(body).padding(8).width(Length::Fill), key_of(&("panel", s.key(), &p.id)), false)).height(Length::Fill).into() };
+    /// `fits`: only as tall as its content, for several under each other.
+    fn surface_view<'a>(&'a self, t: Tokens, s: Surface, p: &'a Project, thread: &'a Thread, fits: bool) -> El<'a> {
+        let listed = |body: El<'a>| -> El<'a> { scrolled(t, container(body).padding(8).width(Length::Fill), key_of(&("panel", s.key(), &p.id)), fits) };
         match s {
-            Surface::Files => self.files_view(t, p),
-            Surface::Git => self.git_view(t, p),
+            Surface::Files => self.files_view(t, p, fits),
+            Surface::Git => self.git_view(t, p, fits),
             Surface::Agents => listed(self.agents_view(t, thread)),
             Surface::Context => listed(self.context_view(t, thread)),
             Surface::Activity => listed(self.activity_view(t, thread)),
@@ -802,7 +953,7 @@ impl App {
 
     /// The project's files (`FileBrowserPanel.tsx`): refresh, a search and folding in the bar,
     /// then the tree, or what the search found.
-    fn files_view<'a>(&'a self, t: Tokens, p: &'a Project) -> El<'a> {
+    fn files_view<'a>(&'a self, t: Tokens, p: &'a Project, fits: bool) -> El<'a> {
         if p.remote.is_some() {
             return note(t, "The folder is on another machine.");
         }
@@ -838,7 +989,7 @@ impl App {
                 mouse_area(tree).on_enter(Msg::Panel(PanelMsg::TreeHover(true))).on_exit(Msg::Panel(PanelMsg::TreeHover(false))).into()
             }
         };
-        column![Self::subheader(t, tools), container(smooth(t, body, key_of(&("panel", "files", &p.id)), false)).height(Length::Fill)].into()
+        column![Self::subheader(t, tools), scrolled(t, body, key_of(&("panel", "files", &p.id)), fits)].into()
     }
 
     /// Search results: name, then the folder it is in. A file opens; a folder opens in the tree.
@@ -918,7 +1069,7 @@ impl App {
 
     /// Git: the branch (a click lists the others) and refresh in the bar, then each uncommitted
     /// file and the recent commits. A click on any of them shows its diff.
-    fn git_view<'a>(&'a self, t: Tokens, p: &'a Project) -> El<'a> {
+    fn git_view<'a>(&'a self, t: Tokens, p: &'a Project, fits: bool) -> El<'a> {
         if p.remote.is_some() {
             return note(t, "Git is not read on other machines.");
         }
@@ -1009,7 +1160,7 @@ impl App {
             col = col.push(container(ui::btn(label).ghost().small().on(Msg::Panel(PanelMsg::MoreCommits)).el(t)).padding([4, 0]));
         }
         let body = container(col).padding(Padding { top: 4.0, right: 8.0, bottom: 8.0, left: 8.0 }).width(Length::Fill);
-        column![Self::subheader(t, tools), container(smooth(t, body, key_of(&("panel", "git", &p.id)), false)).height(Length::Fill)].into()
+        column![Self::subheader(t, tools), scrolled(t, body, key_of(&("panel", "git", &p.id)), fits)].into()
     }
 
     fn context_view<'a>(&'a self, t: Tokens, thread: &'a Thread) -> El<'a> {
@@ -1147,6 +1298,11 @@ impl App {
     }
 }
 
+/// A surface's list: over the height there is, or (`fits`) only as tall as its content.
+fn scrolled<'a>(t: Tokens, body: impl Into<El<'a>>, key: u64, fits: bool) -> El<'a> {
+    if fits { smooth_fit(t, body, key) } else { container(smooth(t, body, key, false)).height(Length::Fill).into() }
+}
+
 /// A quiet line that says how things stand ("Loading files…").
 fn note<'a>(t: Tokens, s: &str) -> El<'a> {
     container(text(s.to_owned()).size(t.s(12.0)).color(t.muted_foreground).wrapping(Wrapping::WordOrGlyph)).padding([4, 12]).into()
@@ -1203,6 +1359,36 @@ mod tests {
         assert!(tabs.is_empty());
         let mut tabs = vec![Files, Git];
         assert_eq!(close_tab(&mut tabs, Some(Files), Git), Some(Files), "closing another tab keeps the one in view");
+    }
+
+    #[test]
+    fn tabs_can_show_under_each_other() {
+        use Surface::*;
+        let mut p = Panel::default();
+        assert!(p.shown().is_empty());
+        p.open(Files);
+        p.open(Git);
+        assert_eq!(p.shown(), [Git], "one at a time until asked");
+        p.open_under(Context);
+        assert_eq!((p.shown(), p.active), (vec![Git, Context], Some(Context)));
+        assert_eq!(p.tabs, [Files, Git, Context]);
+        p.open(Files);
+        assert_eq!(p.shown(), [Git, Context, Files], "a tab opened now joins them");
+        p.open(Git);
+        assert_eq!((p.shown().len(), p.active), (3, Some(Git)), "one in sight already stays where it is");
+        p.hide(Git);
+        assert_eq!((p.shown(), p.active), (vec![Context, Files], Some(Context)));
+        assert_eq!(p.tabs.len(), 3, "its tab stays");
+        p.close(Context);
+        assert_eq!((p.shown(), p.stacked()), (vec![Files], false));
+        assert_eq!(p.tabs, [Files, Git]);
+        p.toggle_stack();
+        assert_eq!(p.shown(), [Files, Git]);
+        p.show_alone(Git);
+        assert_eq!(p.shown(), [Git]);
+        p.close(Git);
+        p.close(Files);
+        assert!(p.shown().is_empty() && p.tabs.is_empty());
     }
 
     #[test]
