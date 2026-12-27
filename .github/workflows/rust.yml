@@ -156,7 +156,17 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    # One at a time: two merges close together must not mix their files in the release.
+    concurrency:
+      group: rust-latest-release
+      cancel-in-progress: false
     steps:
+      - name: Checkout (history and tags, for the notes)
+        uses: actions/checkout@v6
+        with:
+          path: src
+          fetch-depth: 0
+          filter: blob:none
       - name: Download the built files
         uses: actions/download-artifact@v4
         with:
@@ -169,15 +179,32 @@ jobs:
           SHA: ${{ github.sha }}
         run: |
           # rust-latest always holds the newest main build, so install.sh has a
-          # stable URL. It is never marked "Latest" (the Electron app's own
-          # releases use that) and stays a pre-release.
+          # stable URL. A new one starts as a pre-release that is not "Latest";
+          # how it is marked after that is left as it is.
           if ! gh release view rust-latest --repo "$REPO" >/dev/null 2>&1; then
             gh release create rust-latest --repo "$REPO" --target "$SHA" \
               --title "Polaris Rust (latest main build)" \
               --notes "Latest build of main for Linux, macOS and Windows. Install on Linux with: curl -fsSL https://polaris.sstarvfx.com/install.sh | sh" \
               --latest=false --prerelease
           fi
+          # An older build that finishes late leaves a newer one alone. The notes name
+          # the commit the release holds (see release-notes.sh).
+          held=$(gh release view rust-latest --repo "$REPO" --json body --jq .body | sed -n 's|.*/commit/\([0-9a-f]\{40\}\)).*|\1|p' | head -n 1)
+          if [ -n "$held" ] && [ "$held" != "$SHA" ] && git -C src merge-base --is-ancestor "$SHA" "$held" 2>/dev/null; then
+            echo "::notice::rust-latest holds the build of $held, which is newer than $SHA: left as it is"
+            exit 0
+          fi
           gh release upload rust-latest dist/* --repo "$REPO" --clobber
+          # The page says what its files are: the title and the notes name the commit
+          # they were built from, and the tag moves there, so the page's commit and
+          # source archives match. The files come first: nothing below can keep a
+          # build out of the release.
+          (cd src && sh rust/packaging/release-notes.sh notes "$REPO" "$SHA") > "$RUNNER_TEMP/notes.md"
+          title=$(cd src && sh rust/packaging/release-notes.sh title "$REPO" "$SHA")
+          gh release edit rust-latest --repo "$REPO" --title "$title" --notes-file "$RUNNER_TEMP/notes.md"
+          # GitHub may refuse this token a tag that moves past a change to a workflow.
+          gh api -X PATCH "repos/$REPO/git/refs/tags/rust-latest" -f sha="$SHA" -F force=true --silent \
+            || echo "::warning::The rust-latest tag could not be moved to $SHA. The release's notes name the right commit; move the tag by hand."
 
   release:
     name: Draft release
