@@ -132,6 +132,8 @@ pub fn spec(access: Access) -> AcpSpec {
         asks: acp::Asks::Plain,
         calls: acp::Calls::InputLater,
         stop: acp::Stop::Cancel,
+        // Its question tool asks with a form.
+        forms: true,
     }
 }
 
