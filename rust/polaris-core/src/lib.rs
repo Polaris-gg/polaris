@@ -45,6 +45,7 @@ pub mod settle;
 pub mod skills;
 pub mod snapshot;
 pub mod store;
+pub mod streaming;
 pub mod subagent;
 pub mod team;
 pub mod themes;

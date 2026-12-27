@@ -512,6 +512,10 @@ pub struct Settings {
     /// A note inside the window when another thread finishes, fails or needs the user.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub in_app_notifications: bool,
+    /// When the text of a running turn shows ([`crate::streaming`]): by finished paragraphs
+    /// unless another way is chosen.
+    #[serde(default, skip_serializing_if = "crate::streaming::Mode::is_default")]
+    pub response_streaming: crate::streaming::Mode,
     /// Keywords over the composer ([`crate::keywords`]): off until they are asked for.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keywords_on: bool,
