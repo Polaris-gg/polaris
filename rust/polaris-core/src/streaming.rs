@@ -56,8 +56,19 @@ impl Mode {
     }
 }
 
+impl std::fmt::Display for Mode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
 /// At least this long between two showings of one message, in milliseconds.
 pub const PACE: u64 = 400;
+
+/// A message that has not grown for this long shows as far as it goes, in milliseconds. Not
+/// every agent says when it has finished a piece of text (the Electron app's adapters always
+/// do), and what was written must not wait out of sight on a sentence that does not come.
+pub const STALL: u64 = 1500;
 
 /// How much of a message that is still being written shows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -66,22 +77,35 @@ pub struct Gate {
     pub shown: usize,
     /// When more of it last showed, in milliseconds.
     at: Option<u64>,
+    /// How long the text was when it was last seen to grow, and when that was.
+    fed: Option<(usize, u64)>,
 }
 
 impl Gate {
-    /// The message grew to `text`, at `now` (milliseconds on any steady clock). Returns how much
-    /// of it shows from now on, which is never less than before.
+    /// For a message of which `shown` bytes show already: what an agent adds to text that was
+    /// there before it was watched.
+    pub fn after(shown: usize) -> Self {
+        Self { shown, ..Self::default() }
+    }
+
+    /// The message is `text` at `now` (milliseconds on any steady clock): call it when the text
+    /// grows, and now and then while it does not. Returns how much of it shows from now on,
+    /// which is never less than before.
     pub fn grew(&mut self, mode: Mode, text: &str, now: u64) -> usize {
+        if self.fed.is_none_or(|(len, _)| len != text.len()) {
+            self.fed = Some((text.len(), now));
+        }
         match mode {
             Mode::Turn => {}
             Mode::Token => self.shown = text.len(),
             Mode::Paragraph => {
-                if self.at.is_some_and(|at| now.saturating_sub(at) < PACE) {
-                    return self.shown;
-                }
-                let ready = boundary(text);
-                if ready > self.shown {
-                    (self.shown, self.at) = (ready, Some(now));
+                if self.fed.is_some_and(|(_, at)| now.saturating_sub(at) >= STALL) {
+                    self.shown = text.len();
+                } else if self.at.is_none_or(|at| now.saturating_sub(at) >= PACE) {
+                    let ready = boundary(text);
+                    if ready > self.shown {
+                        (self.shown, self.at) = (ready, Some(now));
+                    }
                 }
             }
         }
@@ -301,6 +325,13 @@ mod tests {
         assert_eq!(gate.grew(Mode::Paragraph, "First", 0), 0);
         assert_eq!(gate.grew(Mode::Paragraph, "First\n\n", 1), 7);
 
+        // A paragraph that was finished during the wait shows when that is over, without more text.
+        let mut gate = Gate::default();
+        assert_eq!(gate.grew(Mode::Paragraph, "First\n\nSec", 0), 7);
+        assert_eq!(gate.grew(Mode::Paragraph, "First\n\nSecond\n\nThi", 100), 7);
+        assert_eq!(gate.grew(Mode::Paragraph, "First\n\nSecond\n\nThi", 399), 7);
+        assert_eq!(gate.grew(Mode::Paragraph, "First\n\nSecond\n\nThi", 400), 15);
+
         let mut whole = Gate::default();
         assert_eq!(whole.grew(Mode::Turn, "First\n\nSecond\n\n", 500), 0);
         assert_eq!(whole.done("First\n\nSecond\n\nThird"), 20);
@@ -308,6 +339,33 @@ mod tests {
         let mut live = Gate::default();
         assert_eq!(live.grew(Mode::Token, "Fir", 0), 3);
         assert_eq!(live.grew(Mode::Token, "First\n\nSec", 1), 10);
+    }
+
+    #[test]
+    fn a_writer_that_stops_shows_what_it_has() {
+        // No end was told and nothing more comes: the half sentence shows after a moment.
+        let mut gate = Gate::default();
+        assert_eq!(gate.grew(Mode::Paragraph, "First\n\nSecond is not fin", 0), 7);
+        assert_eq!(gate.grew(Mode::Paragraph, "First\n\nSecond is not fin", STALL - 1), 7);
+        assert_eq!(gate.grew(Mode::Paragraph, "First\n\nSecond is not fin", STALL), 24);
+        // It writes on: paragraphs again, and never less than shows.
+        assert_eq!(gate.grew(Mode::Paragraph, "First\n\nSecond is not finished", STALL + 10), 24);
+        assert_eq!(gate.grew(Mode::Paragraph, "First\n\nSecond is not finished.\n\nThird", STALL + 500), 32);
+        // The wait is counted from the last growth, not from the first.
+        let mut gate = Gate::default();
+        assert_eq!(gate.grew(Mode::Paragraph, "One", 0), 0);
+        assert_eq!(gate.grew(Mode::Paragraph, "One two", STALL - 1), 0);
+        assert_eq!(gate.grew(Mode::Paragraph, "One two", STALL), 0);
+        assert_eq!(gate.grew(Mode::Paragraph, "One two", 2 * STALL - 1), 7);
+        // Who asked for whole answers waits for the end, however long.
+        let mut whole = Gate::default();
+        assert_eq!(whole.grew(Mode::Turn, "First", 0), 0);
+        assert_eq!(whole.grew(Mode::Turn, "First", 10 * STALL), 0);
+
+        // What was there before the agent wrote on shows from the start.
+        let mut gate = Gate::after(5);
+        assert_eq!(gate.grew(Mode::Paragraph, "FirstSec", 0), 5);
+        assert_eq!(gate.grew(Mode::Paragraph, "FirstSecond\n\nThi", 500), 13);
     }
 
     #[test]

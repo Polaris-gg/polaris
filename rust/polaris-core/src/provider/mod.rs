@@ -19,6 +19,10 @@ pub enum AgentEvent {
     /// The provider's own session id (save it to resume later).
     Session(String),
     Text(String),
+    /// The agent finished the piece of text it was writing, which more may follow: what it
+    /// wrote shows whole from here (`crate::streaming`). Not every agent tells; what it does
+    /// next, or the end of the turn, says the same.
+    Said,
     Thinking(String),
     ToolUse { id: String, name: String, summary: String },
     ToolResult { id: String, output: String, is_error: bool },

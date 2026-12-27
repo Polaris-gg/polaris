@@ -119,6 +119,9 @@ fn map_event(e: &Value, tally: &mut Tally) -> Vec<AgentEvent> {
     match e["type"].as_str() {
         Some("message_update") => {
             let part = &e["assistantMessageEvent"];
+            if part["type"] == "text_end" {
+                return vec![AgentEvent::Said];
+            }
             let Some(delta) = part["delta"].as_str().filter(|d| !d.is_empty()) else { return vec![] };
             match part["type"].as_str() {
                 Some("text_delta") => vec![AgentEvent::Text(delta.to_owned())],
@@ -321,6 +324,9 @@ mod tests {
         let mut on = |e: Value| map_event(&e, &mut t);
         assert_eq!(on(json!({"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":"let me"}})), [AgentEvent::Thinking("let me".into())]);
         assert_eq!(on(json!({"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":1,"delta":"done"}})), [AgentEvent::Text("done".into())]);
+        // The text is complete: what was written shows whole (`streaming.rs`).
+        assert_eq!(on(json!({"type":"message_update","assistantMessageEvent":{"type":"text_end","contentIndex":1,"content":"done"}})), [AgentEvent::Said]);
+        assert!(on(json!({"type":"message_update","assistantMessageEvent":{"type":"thinking_end","contentIndex":0,"content":"let me"}})).is_empty());
         assert!(on(json!({"type":"message_update","assistantMessageEvent":{"type":"toolcall_delta","delta":"{"}})).is_empty());
         assert_eq!(on(json!({"type":"tool_execution_start","toolCallId":"c1","toolName":"bash","args":{"command":"ls"}})), [AgentEvent::ToolUse { id: "c1".into(), name: "Bash".into(), summary: "ls".into() }]);
         assert_eq!(on(json!({"type":"tool_execution_end","toolCallId":"c1","toolName":"bash","result":{"content":[{"type":"text","text":"hi"}]},"isError":false})), [AgentEvent::ToolResult { id: "c1".into(), output: "hi".into(), is_error: false }]);
