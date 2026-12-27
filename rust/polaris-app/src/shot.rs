@@ -58,7 +58,12 @@ pub fn boot() -> Option<Task<Msg>> {
     };
     // POLARIS_SHOT_SEND=<ms> presses Enter that long after the start, which sends what
     // POLARIS_SHOT_TYPE wrote. POLARIS_SHOT_STEER=<text> is written while that turn runs and sent
-    // at POLARIS_SHOT_STEER_AT=<ms>, which steers it.
+    // at POLARIS_SHOT_STEER_AT=<ms>, which steers it; with POLARIS_SHOT_STEER_AS=queue it waits
+    // behind the turn instead.
+    let follow_up = match std::env::var("POLARIS_SHOT_STEER_AS").as_deref() {
+        Ok("queue") => polaris_core::queue::Mode::Queue,
+        _ => polaris_core::queue::Mode::Steer,
+    };
     let at = |name: &str| std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok());
     let sent = match at("POLARIS_SHOT_SEND") {
         Some(ms) => Task::perform(tokio::time::sleep(Duration::from_millis(ms)), |_| Msg::Send),
@@ -67,7 +72,7 @@ pub fn boot() -> Option<Task<Msg>> {
     let steered = match (std::env::var("POLARIS_SHOT_STEER"), at("POLARIS_SHOT_STEER_AT")) {
         (Ok(words), Some(ms)) if !words.is_empty() => Task::batch([
             Task::perform(tokio::time::sleep(Duration::from_millis(ms.saturating_sub(300))), move |_| Msg::PasteText(Some(words.clone()))),
-            Task::perform(tokio::time::sleep(Duration::from_millis(ms)), |_| Msg::Send),
+            Task::perform(tokio::time::sleep(Duration::from_millis(ms)), move |_| Msg::SendAs(follow_up)),
         ]),
         _ => Task::none(),
     };

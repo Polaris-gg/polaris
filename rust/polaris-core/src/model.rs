@@ -198,6 +198,48 @@ pub struct Thread {
     /// Where this thread branched off another one ("Fork from this response").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fork: Option<Fork>,
+    /// Messages sent while a turn ran: they go one by one as turns end (`queue.rs`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub queued: Vec<Queued>,
+    /// The queue waits for "Resume": a turn was stopped by hand or failed, or the app was closed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub queue_held: bool,
+}
+
+/// A message that waits behind a thread's running turn.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Queued {
+    /// What was typed.
+    pub text: String,
+    /// The replies quoted with it: they go ahead of the text, as in a message sent at once.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quotes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<crate::attachment::Attachment>,
+}
+
+/// What sending does while a turn runs (the Electron app's `followUpBehavior`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FollowUp {
+    /// The message waits, and goes when the turn has ended.
+    #[default]
+    Queue,
+    /// The turn is stopped where it is and goes on with the message.
+    Steer,
+}
+
+impl FollowUp {
+    pub const ALL: [FollowUp; 2] = [FollowUp::Queue, FollowUp::Steer];
+}
+
+impl std::fmt::Display for FollowUp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            FollowUp::Queue => "Queue",
+            FollowUp::Steer => "Steer",
+        })
+    }
 }
 
 /// Where a thread branched off another one.
@@ -246,7 +288,7 @@ pub struct WorktreeRef {
 impl Thread {
     /// An empty thread.
     pub fn new(id: String, project_id: String, provider: ProviderKind, title: String, updated_at: u64) -> Thread {
-        Thread { id, project_id, provider, title, session_id: None, model: None, effort: None, fast: false, access: Default::default(), messages: vec![], updated_at, seed: None, settled: None, snoozed_until: None, snoozed_at: None, draft: String::new(), lead: None, worktree: None, unread: false, fork: None }
+        Thread { id, project_id, provider, title, session_id: None, model: None, effort: None, fast: false, access: Default::default(), messages: vec![], updated_at, seed: None, settled: None, snoozed_until: None, snoozed_at: None, draft: String::new(), lead: None, worktree: None, unread: false, fork: None, queued: vec![], queue_held: false }
     }
 
     /// The reasoning level a turn runs with: the picked one, or the closest its model offers.
@@ -379,6 +421,9 @@ pub struct Settings {
     /// Tell each agent which other agents work in the same project (`team.rs`).
     #[serde(default = "yes")]
     pub team_briefing: bool,
+    /// What sending does while a turn runs: queue the message, or steer the turn with it.
+    #[serde(default)]
+    pub follow_up: FollowUp,
     /// The activity orb's look per state, as (state, variant); a state not listed uses its default.
     #[serde(default)]
     pub orb_looks: Vec<(String, String)>,

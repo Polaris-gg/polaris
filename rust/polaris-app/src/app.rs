@@ -265,6 +265,28 @@ pub struct CiteAt {
     pub shown: bool,
 }
 
+/// What the list of queued messages over the composer asks for (`QueuedRunsControl.tsx`).
+#[derive(Debug, Clone)]
+pub enum QueueMsg {
+    /// Folds or unfolds the list.
+    Toggle,
+    Remove(usize),
+    /// Sends the message now, as a steer of the running turn.
+    Steer(usize),
+    /// Puts the message in the composer to be rewritten.
+    Edit(usize),
+    CancelEdit,
+}
+
+/// A queued message that is being rewritten in the composer.
+#[derive(Debug, Clone)]
+pub struct QueueEdit {
+    pub thread_id: String,
+    pub index: usize,
+    /// What the composer held before: its text, attachments and quotes come back afterwards.
+    draft: (String, Vec<polaris_core::attachment::Attachment>, Vec<String>),
+}
+
 #[derive(Debug, Clone)]
 pub enum Msg {
     Star(crate::companion::Control),
@@ -505,6 +527,12 @@ pub enum Msg {
     CiteReady(u64),
     /// Quotes the selected text of a reply in the composer.
     Cite,
+    /// Sends the other way while a turn runs: steers where sending queues, queues where it steers.
+    SendOther,
+    /// Sends one way, whatever the setting says (the scripted sends of a screenshot run).
+    SendAs(polaris_core::queue::Mode),
+    Queue(QueueMsg),
+    SetFollowUp(polaris_core::model::FollowUp),
     /// A file is being dragged over the window.
     DropHover(bool),
     /// Ctrl+V in the composer: files or an image on the clipboard attach, text pastes.
@@ -642,6 +670,10 @@ pub struct App {
     /// Selected text of a reply that can be cited, and the button for it.
     pub cite: Option<CiteAt>,
     cite_n: u64,
+    /// The list of queued messages over the composer is unfolded.
+    pub queue_open: bool,
+    /// The queued message that is being rewritten in the composer.
+    pub queue_edit: Option<QueueEdit>,
     /// Quotes waiting in other threads (kept until the app closes).
     quotes_of: HashMap<String, Vec<String>>,
     /// A draft or the layout changed since the state was last saved (saved on the next tick).
@@ -825,6 +857,8 @@ impl App {
             quotes: vec![],
             cite: None,
             cite_n: 0,
+            queue_open: true,
+            queue_edit: None,
             quotes_of: HashMap::new(),
             save_soon: false,
             computer_from: HashMap::new(),
@@ -1078,6 +1112,10 @@ impl App {
         };
         if let Some(id) = app.active_thread.clone() {
             app.markdown_for(&id);
+        }
+        // Messages still queued from the last run wait for "Resume": no turn runs now.
+        if polaris_core::queue::hold_all(&mut app.store.state.threads) {
+            app.save_soon = true;
         }
         let custom = app.settings().custom_font.as_ref().and_then(polaris_core::font::load).map(|b| iced::font::load(b).map(|r| Msg::FontLoaded(r.map_err(|e| format!("{e:?}")))));
         let open = app.load_pulls(Default::default(), Default::default());
@@ -1341,7 +1379,7 @@ impl App {
     /// Every message goes through here: when a dialog opens, the window is
     /// captured first (the dialog hidden for that frame) and blurred behind it.
     fn update(&mut self, msg: Msg) -> Task<Msg> {
-        if matches!(msg, Msg::CursorMoved(_) | Msg::Editor(_) | Msg::DocEditor(_) | Msg::Send) { self.companion.control(crate::companion::Control::Activity); }
+        if matches!(msg, Msg::CursorMoved(_) | Msg::Editor(_) | Msg::DocEditor(_) | Msg::Send | Msg::SendOther) { self.companion.control(crate::companion::Control::Activity); }
         let was = self.modal_open();
         let stepping = matches!(msg, Msg::NavBack | Msg::NavForward);
         let (page_before, thread_before, text_before) = (self.page, self.active_thread.clone(), self.editor.text());
@@ -1352,6 +1390,11 @@ impl App {
         // A selection is of the thread it was made in: its button does not follow elsewhere.
         if self.page != page_before || self.active_thread != thread_before {
             self.cite = None;
+        }
+        // A queued message is rewritten in its own thread's composer: elsewhere what was typed
+        // stays behind as that thread's draft, and the message as it was.
+        if self.active_thread != thread_before {
+            self.queue_edit = None;
         }
         self.swap_draft(thread_before, text_before);
         self.quota_low.step(self.usage_left(), Instant::now());
@@ -1789,6 +1832,8 @@ impl App {
                     }
                     self.persist();
                 }
+                // The turn is whole now: what waited behind it goes.
+                return self.queue_next(&id);
             }
             Msg::OpenPopup(kind) => {
                 self.popup = Some(Popup { kind });
@@ -2491,6 +2536,11 @@ impl App {
             Msg::SkillOpen(skill) => self.reading = Some(crate::skills_view::Reading::open(skill)),
             Msg::SkillFilter(q) => self.skill_filter = q,
             Msg::SkillSource(source) => self.skill_source = source,
+            Msg::SetFollowUp(how) => {
+                self.store.state.settings.follow_up = how;
+                let r = self.store.save();
+                self.report(r);
+            }
             Msg::SetAutoSettle(days) => {
                 self.store.state.settings.auto_settle_days = days;
                 let r = self.store.save();
@@ -2578,12 +2628,14 @@ impl App {
                     if let Some(h) = self.running.remove(&id) {
                         h.abort();
                         self.companion.cancel(&id);
-                        self.task_stopped(&id, "Stopped.");
-                        self.finish_turn(&id);
+                        self.turn_stopped(&id);
                     }
                 }
             }
-            Msg::Send => return self.send(),
+            Msg::Send => return self.send(polaris_core::queue::mode(self.settings().follow_up, false)),
+            Msg::SendOther => return self.send(polaris_core::queue::mode(self.settings().follow_up, true)),
+            Msg::SendAs(mode) => return self.send(mode),
+            Msg::Queue(msg) => return self.queue_update(msg),
             Msg::Isolate(project_id, on) => {
                 if on && self.project(&project_id).is_some_and(|p| p.remote.is_some()) {
                     self.menu = None;
@@ -2818,6 +2870,11 @@ impl App {
                     self.persist();
                 }
                 if done {
+                    // What is queued goes on after a turn that ended well, and waits after one that failed.
+                    if let Some(t) = self.store.thread_mut(&thread_id) {
+                        let how = polaris_core::queue::ended(&t.messages);
+                        t.turn_ended(how);
+                    }
                     let before = self.snapshots.remove(&thread_id);
                     let dir = self.thread_dir(&thread_id);
                     let git = self.refresh_git();
@@ -2834,9 +2891,10 @@ impl App {
                             },
                             move |files| Msg::TurnChanges(id.clone(), files),
                         );
+                        // The queue goes on once the turn's changed files are noted (`Msg::TurnChanges`).
                         return Task::batch([git, changes]);
                     }
-                    return git;
+                    return Task::batch([git, self.queue_next(&thread_id)]);
                 }
             }
         }
@@ -2902,42 +2960,182 @@ impl App {
         Some(th.worktree.as_ref().map_or_else(|| project.path.clone(), |w| w.path.clone()))
     }
 
-    fn send(&mut self) -> Task<Msg> {
-        // The replies quoted in the composer go ahead of what was typed.
-        let prompt = polaris_core::context::with_quotes(&self.quotes, self.editor.text().trim());
+    /// The composer's button, or Enter. `mode`: what that does while a turn runs.
+    fn send(&mut self, mode: polaris_core::queue::Mode) -> Task<Msg> {
         let Some(thread_id) = self.active_thread.clone() else { return Task::none() };
-        if prompt.is_empty() && self.attachments.is_empty() {
-            return Task::none();
+        let typed = self.editor.text().trim().to_owned();
+        let nothing = typed.is_empty() && self.quotes.is_empty() && self.attachments.is_empty();
+        // A queued message is being rewritten in the composer: sending saves it.
+        if self.queue_edit.as_ref().is_some_and(|e| e.thread_id == thread_id) {
+            return if nothing { Task::none() } else { self.queue_end_edit(true) };
+        }
+        let running = self.running.contains_key(&thread_id);
+        if nothing {
+            // Nothing to send: the button lets a queue that waits go on (`showResume`).
+            return if running { Task::none() } else { self.queue_resume(&thread_id) };
         }
         let Some(project) = self.thread(&thread_id).and_then(|t| self.project(&t.project_id)) else { return Task::none() };
         if project.remote.is_some() && !self.attachments.is_empty() {
             self.notice = Some("Attachments cannot be sent to a project on another machine yet. Remove them to send.".into());
             return Task::none();
         }
-        // Sent while the turn runs, it steers it (`ComposerPrimaryActions.tsx`): the agent is
-        // stopped where it is and goes on in the same session with what was said. The turn
-        // stays open, so its clock and the files it has changed so far carry over.
-        let steer = match self.running.remove(&thread_id) {
+        if running && mode == polaris_core::queue::Mode::Queue {
+            // It waits behind the running turn (`QueuedRunsControl.tsx`), in the thread's queue.
+            let message = polaris_core::model::Queued { text: typed, quotes: std::mem::take(&mut self.quotes), attachments: std::mem::take(&mut self.attachments) };
+            if let Some(t) = self.store.thread_mut(&thread_id) {
+                t.queued.push(message);
+            }
+            self.editor = text_editor::Content::new();
+            self.queue_open = true;
+            self.persist();
+            return Task::none();
+        }
+        // The replies quoted in the composer go ahead of what was typed.
+        let prompt = polaris_core::context::with_quotes(&self.quotes, &typed);
+        // The box clears only once the prompt is in the thread: a send that fails keeps the text.
+        let (task, went) = self.send_now(&thread_id, prompt, self.attachments.clone());
+        if went {
+            self.editor = text_editor::Content::new();
+            self.attachments.clear();
+            self.quotes.clear();
+        }
+        task
+    }
+
+    /// Sends `prompt` in the thread now. Sent while a turn runs, it steers it
+    /// (`ComposerPrimaryActions.tsx`): the agent is stopped where it is and goes on in the same
+    /// session with what was said. The turn stays open, so its clock and the files it has
+    /// changed so far carry over. `false`: the prompt did not go.
+    fn send_now(&mut self, thread_id: &str, prompt: String, attachments: Vec<polaris_core::attachment::Attachment>) -> (Task<Msg>, bool) {
+        let steer = match self.running.remove(thread_id) {
             Some(h) => {
                 h.abort();
-                self.companion.cancel(&thread_id);
+                self.companion.cancel(thread_id);
                 true
             }
             None => false,
         };
-        // The box clears only once the prompt is in the thread: a send that fails keeps the text.
-        let before = self.thread(&thread_id).map_or(0, |t| t.messages.len());
-        let task = self.start_turn_with(thread_id.clone(), prompt, self.attachments.clone(), steer);
-        if self.thread(&thread_id).is_some_and(|t| t.messages.len() > before) {
-            self.editor = text_editor::Content::new();
-            self.attachments.clear();
-            self.quotes.clear();
-        } else if steer {
+        let before = self.thread(thread_id).map_or(0, |t| t.messages.len());
+        let task = self.start_turn_with(thread_id.to_owned(), prompt, attachments, steer);
+        let went = self.thread(thread_id).is_some_and(|t| t.messages.len() > before);
+        if steer && !went {
             // It could not go on: the turn that was stopped for it is over, as if stopped by hand.
-            self.task_stopped(&thread_id, "Stopped.");
-            self.finish_turn(&thread_id);
+            self.turn_stopped(thread_id);
         }
+        (task, went)
+    }
+
+    /// The turn was stopped by hand: it is over, and what is queued behind it waits for "Resume".
+    fn turn_stopped(&mut self, thread_id: &str) {
+        self.task_stopped(thread_id, "Stopped.");
+        if let Some(t) = self.store.thread_mut(thread_id) {
+            t.turn_ended(polaris_core::queue::Ended::Stopped);
+        }
+        self.finish_turn(thread_id);
+    }
+
+    /// Sends the thread's next queued message, if its turn is over and nothing holds the queue.
+    fn queue_next(&mut self, thread_id: &str) -> Task<Msg> {
+        if self.running.contains_key(thread_id) {
+            return Task::none();
+        }
+        // The message that goes next is being rewritten: it goes once that is done.
+        if self.queue_edit.as_ref().is_some_and(|e| e.thread_id == thread_id && e.index == 0) {
+            return Task::none();
+        }
+        let Some(next) = self.store.thread_mut(thread_id).and_then(Thread::next_queued) else { return Task::none() };
+        let before = self.thread(thread_id).map_or(0, |t| t.messages.len());
+        let prompt = polaris_core::context::with_quotes(&next.quotes, &next.text);
+        let task = self.start_turn(thread_id.to_owned(), prompt, next.attachments.clone());
+        if self.thread(thread_id).is_some_and(|t| t.messages.len() > before) {
+            self.queue_shifted(thread_id, 0);
+        } else if let Some(t) = self.store.thread_mut(thread_id) {
+            // It could not start (the notice says why): it is first in line again, and the queue waits.
+            t.requeue(next);
+        }
+        self.persist();
         task
+    }
+
+    /// Message `gone` left the thread's queue: the one being rewritten keeps its place.
+    fn queue_shifted(&mut self, thread_id: &str, gone: usize) {
+        if let Some(e) = self.queue_edit.as_mut().filter(|e| e.thread_id == thread_id && e.index > gone) {
+            e.index -= 1;
+        }
+    }
+
+    /// "Resume": a queue that waits goes on.
+    fn queue_resume(&mut self, thread_id: &str) -> Task<Msg> {
+        match self.store.thread_mut(thread_id) {
+            Some(t) if t.queue_waits() => t.queue_held = false,
+            _ => return Task::none(),
+        }
+        self.queue_next(thread_id)
+    }
+
+    /// Ends the rewriting of a queued message. `save`: what the composer holds becomes the
+    /// message. Either way the composer gets back what it held before.
+    fn queue_end_edit(&mut self, save: bool) -> Task<Msg> {
+        let Some(edit) = self.queue_edit.take() else { return Task::none() };
+        let (text, attachments, quotes) = edit.draft;
+        let message = polaris_core::model::Queued {
+            text: self.editor.text().trim().to_owned(),
+            quotes: std::mem::replace(&mut self.quotes, quotes),
+            attachments: std::mem::replace(&mut self.attachments, attachments),
+        };
+        self.editor = text_editor::Content::with_text(&text);
+        if save && let Some(slot) = self.store.thread_mut(&edit.thread_id).and_then(|t| t.queued.get_mut(edit.index)) {
+            *slot = message;
+        }
+        self.persist();
+        // It may have been first in line with its turn over: now it goes.
+        self.queue_next(&edit.thread_id)
+    }
+
+    fn queue_update(&mut self, msg: QueueMsg) -> Task<Msg> {
+        let Some(id) = self.active_thread.clone() else { return Task::none() };
+        match msg {
+            QueueMsg::Toggle => self.queue_open = !self.queue_open,
+            QueueMsg::Remove(i) => {
+                // The one being rewritten has "Cancel" in place of this.
+                if self.queue_edit.as_ref().is_some_and(|e| e.thread_id == id && e.index == i) {
+                    return Task::none();
+                }
+                if self.store.thread_mut(&id).and_then(|t| t.unqueue(i)).is_some() {
+                    self.queue_shifted(&id, i);
+                    self.persist();
+                }
+            }
+            QueueMsg::Steer(i) => {
+                if !self.running.contains_key(&id) || self.queue_edit.as_ref().is_some_and(|e| e.thread_id == id && e.index == i) {
+                    return Task::none();
+                }
+                let Some(q) = self.thread(&id).and_then(|t| t.queued.get(i).cloned()) else { return Task::none() };
+                let (task, went) = self.send_now(&id, polaris_core::context::with_quotes(&q.quotes, &q.text), q.attachments);
+                if went {
+                    if let Some(t) = self.store.thread_mut(&id) {
+                        t.unqueue(i);
+                    }
+                    self.queue_shifted(&id, i);
+                }
+                self.persist();
+                return task;
+            }
+            QueueMsg::Edit(i) => {
+                if self.queue_edit.is_some() {
+                    return Task::none();
+                }
+                let Some(q) = self.thread(&id).and_then(|t| t.queued.get(i).cloned()) else { return Task::none() };
+                let draft = (draft_of(&self.editor.text()), std::mem::replace(&mut self.attachments, q.attachments), std::mem::replace(&mut self.quotes, q.quotes));
+                self.editor = text_editor::Content::with_text(&q.text);
+                self.editor.perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
+                self.queue_edit = Some(QueueEdit { thread_id: id, index: i, draft });
+                self.queue_open = true;
+                return iced::widget::operation::focus(COMPOSER_ID);
+            }
+            QueueMsg::CancelEdit => return self.queue_end_edit(false),
+        }
+        Task::none()
     }
 
     /// Sends a prompt in a thread, whether or not it is the one on screen.
@@ -3116,7 +3314,8 @@ impl App {
         self.editor = text_editor::Content::new();
         if mode == Fresh::Init {
             self.editor = text_editor::Content::with_text(polaris_core::context::INIT_PROMPT);
-            return self.send();
+            // A thread just made: no turn runs in it, so how follow-ups go does not matter.
+            return self.send(polaris_core::queue::Mode::Steer);
         }
         Task::none()
     }

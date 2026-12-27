@@ -958,7 +958,8 @@ impl App {
                     }
                 }
                 if matches!(kp.key, Key::Named(Named::Enter)) && !kp.modifiers.shift() && matches!(kp.status, text_editor::Status::Focused { .. }) {
-                    return Some(text_editor::Binding::Custom(Msg::Send));
+                    // Ctrl or ⌘ sends the other way while a turn runs (`alternateModifier`).
+                    return Some(text_editor::Binding::Custom(if kp.modifiers.command() { Msg::SendOther } else { Msg::Send }));
                 }
                 if matches!(kp.key, Key::Named(Named::Enter)) && kp.modifiers.shift() && matches!(kp.status, text_editor::Status::Focused { .. }) {
                     return Some(text_editor::Binding::Custom(Msg::NewLine));
@@ -992,9 +993,21 @@ impl App {
 
         let ready = !self.editor.text().trim().is_empty() || !self.attachments.is_empty() || !self.quotes.is_empty();
         // `ComposerPrimaryActions.tsx`: send, steer the running turn with what is typed, or stop it.
-        let what = crate::send::primary(running, ready);
-        let on = ready || what == crate::send::Primary::Stop;
-        let send = ui::tip(t, crate::send::button(t, what, ready, self.settings().calm), if on { what.label() } else { "" }, (what != crate::send::Primary::Stop).then_some("Enter"), Position::Top);
+        let editing = self.queue_edit.as_ref().is_some_and(|e| e.thread_id == thread.id);
+        let queues = self.settings().follow_up == FollowUp::Queue;
+        let what = crate::send::primary(crate::send::Scene { running, ready, editing, held: thread.queue_waits(), queues });
+        let on = ready || what.always_on();
+        // While a turn runs the button says both ways of sending (`submitTooltip`).
+        let says = match crate::send::other(what) {
+            _ if !on => String::new(),
+            Some(_) => {
+                let (this, that) = if queues { ("queue", "steer") } else { ("steer", "queue") };
+                let key = if cfg!(target_os = "macos") { "⌘" } else { "Ctrl" };
+                format!("Click to {this}, {key}-click or {key}+Enter to {that}")
+            }
+            None => what.label().to_owned(),
+        };
+        let send = ui::tip(t, crate::send::button(t, what, ready, self.settings().calm), says, (what != crate::send::Primary::Stop && crate::send::other(what).is_none()).then_some("Enter"), Position::Top);
         // The usage button. Under 20 % left (or always, if the setting says so) it shows the
         // percent left in place of the bare gauge; amber under 20 %, red under 5 %.
         let left_pct = self.usage_left();
@@ -1053,7 +1066,11 @@ impl App {
         card = crate::anim::probe(card, Msg::ComposerAt);
 
         let mut all = Column::new();
-        // What sits on the composer's top edge: the usage limit, or that the thread is put away.
+        // What sits on the composer's top edge: the messages queued behind the running turn,
+        // then the usage limit, or that the thread is put away.
+        if let Some(queue) = self.queue_banner(t, thread, running) {
+            all = all.push(queue);
+        }
         if !running && self.out_of_usage() {
             all = all.push(self.limit_bar(t, thread));
         } else if let Some(banner) = self.put_away_banner(t, thread).filter(|_| !thread.messages.is_empty()) {
@@ -1112,6 +1129,63 @@ impl App {
             ..Default::default()
         });
         container(strip).padding([0, 22]).into()
+    }
+
+    /// The messages that wait behind the running turn, on the composer's top edge
+    /// (`QueuedRunsControl.tsx`): a header that folds the list, and for each message what it
+    /// says, with buttons to rewrite it in the composer, to steer with it now, and to drop it.
+    fn queue_banner<'a>(&'a self, t: Tokens, thread: &'a Thread, running: bool) -> Option<El<'a>> {
+        if thread.queued.is_empty() {
+            return None;
+        }
+        let muted = t.muted_foreground;
+        let editing = self.queue_edit.as_ref().filter(|e| e.thread_id == thread.id).map(|e| e.index);
+        let small = |s: &'static str, ink: Color| text(s).size(t.s(12.0)).color(ink);
+        let mut title = row![container(icon("list-ordered", t.s(12.0), muted)).center_x(t.s(28.0)), small("Queued", muted)].spacing(4).align_y(Alignment::Center);
+        if thread.queue_held && !running {
+            // Not in the Electron app's list: why nothing goes, and what makes it go on.
+            title = title.push(small("·", fade(muted, 0.4))).push(small("Paused: the round button resumes", muted));
+        }
+        let count = container(text(thread.queued.len().to_string()).size(t.s(12.0)).font(uifont::medium()).color(muted)).center_x(t.s(28.0));
+        let fold = container(icon(if self.queue_open { "chevron-down" } else { "chevron-up" }, t.s(14.0), muted)).center(t.s(24.0));
+        // The pet stands on this edge, at its right end: the count keeps clear of its feet.
+        let feet = space().width(if self.pet_perches() { t.s(58.0) } else { 0.0 });
+        let head = quiet(container(row![title, space::horizontal(), count, fold, feet].align_y(Alignment::Center)).center_y(t.s(28.0)).width(Length::Fill), Msg::Queue(QueueMsg::Toggle), Color::TRANSPARENT, 6.0);
+        let mut list = Column::new().push(head);
+        if self.queue_open {
+            let mut rows = Column::new().spacing(1);
+            for (i, q) in thread.queued.iter().enumerate() {
+                let says = polaris_core::queue::preview(q);
+                let more: String = says.chars().take(400).collect();
+                let words = ui::tip(t, fit(says, t.s(12.0)).color(fade(t.foreground, 0.8)).width(Length::Fill), more, None, Position::Top);
+                let actions: El<'a> = if editing == Some(i) {
+                    ui::btn("Cancel").ghost().small().on(Msg::Queue(QueueMsg::CancelEdit)).el(t)
+                } else {
+                    let steer = ui::btn("Steer").icon("corner-up-right").ghost().small().on_maybe(running.then_some(Msg::Queue(QueueMsg::Steer(i)))).el(t);
+                    row![
+                        IconBtn::new("pencil").small().on(editing.is_none().then_some(Msg::Queue(QueueMsg::Edit(i)))).el(t, "Edit in the composer", None, Position::Top),
+                        ui::tip(t, steer, if running { "Send as a steer instead" } else { "There is no active run to steer" }, None, Position::Top),
+                        IconBtn::new("x").small().on(Msg::Queue(QueueMsg::Remove(i))).el(t, "Remove from queue", None, Position::Top),
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center)
+                    .into()
+                };
+                let line = row![space().width(t.s(28.0)), words, actions].spacing(4).align_y(Alignment::Center);
+                let lit = editing == Some(i);
+                rows = rows.push(container(line).center_y(t.s(24.0)).width(Length::Fill).style(move |_| if lit { surface(t.accent, Color::TRANSPARENT, 4.0) } else { container::Style::default() }));
+            }
+            // `max-h-32`: more than five scroll.
+            list = list.push(container(iced::widget::scrollable(rows).height(Length::Shrink)).max_height(t.s(128.0)));
+        }
+        let bg = Color { a: t.card.a * 0.8, ..t.card };
+        let edge = if t.dark { Color { a: 0.07, ..Color::WHITE } } else { t.border };
+        let strip = container(list).padding(Padding { top: 2.0, right: 4.0, bottom: 4.0, left: 4.0 }).width(Length::Fill).style(move |_| container::Style {
+            background: Some(Background::Color(bg)),
+            border: Border { color: crate::theme::edge(t.background, edge), width: 1.0, radius: iced::border::top(16.0) },
+            ..Default::default()
+        });
+        Some(container(strip).padding([0, 22]).into())
     }
 
     /// Over the composer of a settled or snoozed thread: that it is put away, and how to get it back.
