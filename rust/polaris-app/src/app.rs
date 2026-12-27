@@ -2565,8 +2565,7 @@ impl App {
                 self.menu = None;
                 if let Some(p) = self.project(&id) {
                     let path = if p.remote.is_some() { self.location(p) } else { self.checkout_path(p).display().to_string() };
-                    self.panel.note = Some((format!("Copied {path}"), false));
-                    return iced::clipboard::write(path);
+                    return Task::batch([iced::clipboard::write(path), self.show_toast("Path copied".into())]);
                 }
             }
             Msg::DuplicateProject(id) => {

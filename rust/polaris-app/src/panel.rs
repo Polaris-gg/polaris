@@ -52,6 +52,8 @@ const TREE_STEP: f32 = 19.0;
 /// What a tab of the panel shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Surface {
+    /// The project itself: its folder, version control and threads (`details.rs`).
+    Project,
     Files,
     Git,
     Agents,
@@ -64,11 +66,12 @@ pub enum Surface {
 
 impl Surface {
     /// In the order the launcher lists them.
-    pub const ALL: [Surface; 5] = [Surface::Files, Surface::Git, Surface::Agents, Surface::Context, Surface::Activity];
+    pub const ALL: [Surface; 6] = [Surface::Project, Surface::Files, Surface::Git, Surface::Agents, Surface::Context, Surface::Activity];
 
     /// The name kept in the saved layout.
     pub fn key(self) -> &'static str {
         match self {
+            Surface::Project => "project",
             Surface::Files => "files",
             Surface::Git => "git",
             Surface::Agents => "agents",
@@ -84,6 +87,7 @@ impl Surface {
 
     pub fn title(self) -> &'static str {
         match self {
+            Surface::Project => "Project",
             Surface::Files => "Files",
             Surface::Git => "Git",
             Surface::Agents => "Agents",
@@ -95,6 +99,7 @@ impl Surface {
 
     fn icon(self) -> &'static str {
         match self {
+            Surface::Project => "info",
             Surface::Files => "files",
             Surface::Git => "git-branch",
             Surface::Agents => "bot",
@@ -107,6 +112,7 @@ impl Surface {
     /// The key that opens it while the launcher is in sight.
     pub fn letter(self) -> char {
         match self {
+            Surface::Project => 'P',
             Surface::Files => 'F',
             Surface::Git => 'G',
             Surface::Agents => 'A',
@@ -154,6 +160,8 @@ pub struct GitFacts {
     pub changes: Vec<FileChange>,
     /// Commits ahead of and behind the upstream, from the last fetch.
     pub ahead_behind: Option<(usize, usize)>,
+    /// The repository's page on GitHub or a Forgejo server.
+    pub web: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -254,7 +262,7 @@ pub fn tokens_short(n: u64) -> String {
 }
 
 /// A file's name and the folder it is in, for two-tone rows.
-fn split_path(p: &str) -> (&str, &str) {
+pub(crate) fn split_path(p: &str) -> (&str, &str) {
     match p.rfind(['/', '\\']) {
         Some(i) => (&p[i + 1..], &p[..i]),
         None => (p, ""),
@@ -269,7 +277,7 @@ fn chain(root: &std::path::Path, dir: &std::path::Path) -> Vec<PathBuf> {
 }
 
 /// The icon in front of a file's name, by what kind of file it is.
-fn file_icon(name: &str) -> &'static str {
+pub(crate) fn file_icon(name: &str) -> &'static str {
     let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
     match ext.as_str() {
         "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "ico" | "bmp" | "avif" => "image",
@@ -295,6 +303,7 @@ impl App {
                     commits: polaris_core::git::commits(&d, COMMITS),
                     changes: polaris_core::git::changes(&d),
                     ahead_behind: polaris_core::git::ahead_behind(&d),
+                    web: polaris_core::pulls::web_page(&d),
                 })
                 .await
                 .unwrap_or_default()
@@ -656,6 +665,7 @@ impl App {
             Surface::Agents => listed(self.agents_view(t, thread)),
             Surface::Context => listed(self.context_view(t, thread)),
             Surface::Activity => listed(self.activity_view(t, thread)),
+            Surface::Project => listed(self.project_view(t, p)),
             Surface::Subagent => listed(self.subagent_view(t, thread)),
         }
     }
@@ -1153,7 +1163,7 @@ fn note<'a>(t: Tokens, s: &str) -> El<'a> {
 }
 
 /// The quiet name of a part of a surface, as over a part of a menu.
-fn sub<'a>(t: Tokens, s: &'static str) -> El<'a> {
+pub(crate) fn sub<'a>(t: Tokens, s: &'static str) -> El<'a> {
     container(text(s).size(t.s(12.0)).font(uifont::medium()).color(t.muted_foreground)).padding(Padding { top: 6.0, right: 8.0, bottom: 4.0, left: 8.0 }).into()
 }
 
