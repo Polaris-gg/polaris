@@ -28,6 +28,8 @@ pub fn spec(agent: &AcpAgent) -> AcpSpec {
         init_meta: serde_json::Value::Null,
         effort: acp::Effort::None,
         asks: acp::Asks::Plain,
+        calls: acp::Calls::Plain,
+        stop: acp::Stop::Kill,
     }
 }
 

@@ -9,6 +9,11 @@
 //! A permission request goes to the user where somebody is there and the access level asks
 //! (see [`needs_user`], after the Electron app's `acpPermissionDisposition`); otherwise the
 //! access level answers it: see [`pick_option`].
+//!
+//! A turn that is stopped ends with its process, which is killed; an agent that keeps a record
+//! of its sessions is told first and left to finish ([`Stop::Cancel`]). Such agents are counted
+//! while they are at a turn ([`left`]): a turn that goes on in a session waits for the agent of
+//! the turn before, and an app that closes waits for them all.
 
 use super::{AgentEvent, Answer, Ask, AskKind, Choice, Decision, Offer, Question, TurnRequest, next_answer, short};
 use crate::catalog::Access;
@@ -47,6 +52,32 @@ pub struct AcpSpec {
     pub init_meta: Value,
     pub effort: Effort,
     pub asks: Asks,
+    pub calls: Calls,
+    pub stop: Stop,
+}
+
+/// When an agent says what a tool call is about.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Calls {
+    /// With the call, as ACP has it.
+    #[default]
+    Plain,
+    /// OpenCode announces a call while the model still writes its input (`pending`, under the
+    /// tool's bare name), and says what it does when it starts: the step waits for that.
+    InputLater,
+}
+
+/// How a turn that is stopped ends for the agent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Stop {
+    /// Its process is killed.
+    #[default]
+    Kill,
+    /// It is told (`session/cancel`) and left to finish ([`wind_down`]). OpenCode records a
+    /// turn that was told as interrupted. One whose process just died it takes for unfinished
+    /// work: its background service takes the turn up again the next time it starts in that
+    /// folder, and runs it to its end with nobody there (seen with 2.6.7).
+    Cancel,
 }
 
 /// How an agent's permission requests differ from the plain protocol.
@@ -73,25 +104,55 @@ pub enum Effort {
     ConfigOption,
 }
 
+/// How a turn ended, for a driver that tells more of it than the protocol has words for.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Ended {
+    pub session: String,
+    /// Tokens in and out, as the prompt's answer counts them.
+    pub tokens: Option<(u64, u64)>,
+    /// What the session has cost so far, where the agent says so (`usage_update`).
+    pub spent: Option<f64>,
+    /// The context window: the tokens in it and its size, as far as the agent said.
+    pub context: (Option<u64>, Option<u64>),
+}
+
 pub async fn run(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>, spec: &AcpSpec) -> Result<()> {
+    let ended = drive(req, tx, spec).await?;
+    if let Some((input, output)) = ended.tokens {
+        let model = req.model.clone().unwrap_or_else(|| spec.name.to_ascii_lowercase());
+        let _ = tx.send(AgentEvent::Cost { model, cost_usd: 0.0, input_tokens: input, output_tokens: output });
+    }
+    Ok(())
+}
+
+/// One turn, from starting the agent to its leaving. What the turn cost is the caller's to say.
+pub async fn drive(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>, spec: &AcpSpec) -> Result<Ended> {
     let name = spec.command.as_deref().unwrap_or(req.provider.binary());
     let program = super::program_named(req, name)
         .with_context(|| format!("`{name}` was not found on PATH. Install {} first.", spec.name))?;
     let envs: Vec<(&str, String)> = spec.env.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
     let mut cmd = super::spawn_command(req, &program, &spec.args, &envs)?;
-    let mut child = cmd
+    let child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .spawn()
         .with_context(|| format!("could not start {}", spec.name))?;
-    let mut conn = Conn::new(&mut child)?;
+    let mut link = Link::new(child, spec.stop)?;
+    let conn = link.conn.as_mut().context("no connection")?;
     let mut turn = Turn::of(tx, req, spec.asks);
+    turn.tools = Tools::new(spec.calls);
 
-    let init = hello(&mut conn, &mut turn, spec).await?;
-    sign_in(&mut conn, &mut turn, spec, &init).await?;
+    let init = hello(conn, &mut turn, spec).await?;
+    sign_in(conn, &mut turn, spec, &init).await?;
 
+    // A message sent into a running turn stops that turn and goes on in its session at once:
+    // the agent that is on its way out of the session leaves first, so two of them are never
+    // at it together.
+    if let (Some(held), Some(session)) = (&link.held, &req.session_id) {
+        held.alone_in(session, SESSION_LIMIT).await;
+    }
     let cwd = req.project_dir.to_string_lossy().into_owned();
     let caps = &init["agentCapabilities"];
     let (method, mut params) = match (&req.session_id, session_resume_method(caps)) {
@@ -112,13 +173,16 @@ pub async fn run(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>, spec: &Acp
     let session_id = started["sessionId"].as_str().or(req.session_id.as_deref()).context("the agent returned no session id")?.to_owned();
     let _ = tx.send(AgentEvent::Session(session_id.clone()));
     turn.session = Some(session_id.clone());
+    if let Some(held) = &link.held {
+        held.enter(&session_id);
+    }
 
     if let Some(model) = req.model.as_deref().filter(|m| !matches!(*m, "default" | "Default")) {
         let meta = match (spec.effort, req.effort.as_deref()) {
             (Effort::WithModel, Some(level)) => json!({"reasoningEffort": level}),
             _ => Value::Null,
         };
-        let answer = select_model(&mut conn, &mut turn, &session_id, &started, model, meta).await?;
+        let answer = select_model(conn, &mut turn, &session_id, &started, model, meta).await?;
         // Another model has other options.
         if answer["configOptions"].is_array() {
             started["configOptions"] = answer["configOptions"].clone();
@@ -135,18 +199,19 @@ pub async fn run(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>, spec: &Acp
     }
 
     req.ready().await;
-    let result = conn.call("session/prompt", json!({"sessionId": session_id, "prompt": prompt_blocks(req)?}), &mut turn).await?;
+    let result = conn.call("session/prompt", json!({"sessionId": session_id, "prompt": prompt_blocks(req)?}), &mut turn).await;
+    // Over either way: what still waited for an answer is no longer asked.
     turn.forget();
-    if let Some((input, output)) = usage_of(&result) {
-        let model = req.model.clone().unwrap_or_else(|| spec.name.to_ascii_lowercase());
-        let _ = tx.send(AgentEvent::Cost { model, cost_usd: 0.0, input_tokens: input, output_tokens: output });
-    }
+    let result = match result {
+        Err(e) if needs_auth(&format!("{e:#}")) => bail!("{} is not signed in. {}", spec.name, spec.sign_in_hint),
+        other => other?,
+    };
     if let Some(note) = stop_note(result["stopReason"].as_str()) {
         let _ = tx.send(AgentEvent::Error(note.to_owned()));
     }
-    drop(conn);
-    let _ = child.kill().await;
-    Ok(())
+    let ended = Ended { session: session_id, tokens: usage_of(&result), spent: turn.spent, context: turn.context };
+    link.close().await;
+    Ok(ended)
 }
 
 async fn hello(conn: &mut Conn, turn: &mut Turn<'_>, spec: &AcpSpec) -> Result<Value> {
@@ -320,14 +385,184 @@ struct Conn {
     stdin: ChildStdin,
     lines: Lines<BufReader<ChildStdout>>,
     next_id: u64,
+    /// The prompt that waits for its answer: its session and its request id.
+    prompt: Option<(String, u64)>,
+    /// The agent's requests for leave that the user has not answered yet, by request id.
+    asked: Vec<Value>,
+}
+
+/// The agents that are told of a stop ([`Stop::Cancel`]) and are at a turn or on their way out
+/// of one, each with the session its turn is in once that is known.
+static TOLD: std::sync::LazyLock<std::sync::Mutex<HashMap<u64, Option<String>>>> = std::sync::LazyLock::new(Default::default);
+
+fn told() -> std::sync::MutexGuard<'static, HashMap<u64, Option<String>>> {
+    TOLD.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// One of them, from the start of its turn until it has left.
+struct Held(u64);
+
+impl Held {
+    fn new() -> Held {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        told().insert(id, None);
+        Held(id)
+    }
+
+    /// Its turn is in `session`.
+    fn enter(&self, session: &str) {
+        told().insert(self.0, Some(session.to_owned()));
+    }
+
+    /// Waits until no other such agent is in `session`, `limit` at most.
+    async fn alone_in(&self, session: &str, limit: Duration) -> bool {
+        wait(limit, || !told().iter().any(|(id, s)| *id != self.0 && s.as_deref() == Some(session))).await
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        told().remove(&self.0);
+    }
+}
+
+async fn wait(limit: Duration, done: impl Fn() -> bool) -> bool {
+    let until = tokio::time::Instant::now() + limit;
+    loop {
+        if done() {
+            return true;
+        }
+        if tokio::time::Instant::now() >= until {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+/// Waits until every agent that is told of a stop has left, `limit` at most; `false` when one
+/// was still there then. An app that closes while such a turn runs stops the turn and waits
+/// here before it goes: the agent's process dies with the app, and OpenCode goes on with a
+/// turn that just died the next time its service starts.
+pub async fn left(limit: Duration) -> bool {
+    wait(limit, || told().is_empty()).await
+}
+
+/// How long a turn waits for the agent of the turn before to leave its session.
+const SESSION_LIMIT: Duration = Duration::from_secs(12);
+
+/// The agent's process and the line to it, for as long as the turn runs. Dropped before the
+/// turn is over (the user stopped it, or it failed), an agent that is to be told of a stop
+/// ([`Stop::Cancel`]) is wound down on the side; any other dies with its process.
+struct Link {
+    conn: Option<Conn>,
+    child: Option<tokio::process::Child>,
+    stop: Stop,
+    /// Counted among those that are told ([`left`]) until it has gone.
+    held: Option<Held>,
+}
+
+impl Link {
+    fn new(mut child: tokio::process::Child, stop: Stop) -> Result<Link> {
+        Ok(Link { conn: Some(Conn::new(&mut child)?), child: Some(child), stop, held: (stop == Stop::Cancel).then(Held::new) })
+    }
+
+    /// The turn is over: the agent goes.
+    async fn close(mut self) {
+        let (Some(conn), Some(mut child)) = (self.conn.take(), self.child.take()) else { return };
+        match self.stop {
+            Stop::Kill => {
+                drop(conn);
+                let _ = child.kill().await;
+            }
+            Stop::Cancel => leave(conn, child).await,
+        }
+    }
+}
+
+impl Drop for Link {
+    fn drop(&mut self) {
+        let (Some(conn), Some(child)) = (self.conn.take(), self.child.take()) else { return };
+        // Somewhere that outlives the turn. Where there is no such place, or the agent is not
+        // one to be told, `child` is killed as it drops here.
+        if self.stop == Stop::Cancel && let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let held = self.held.take();
+            runtime.spawn(async move {
+                wind_down(conn, child).await;
+                drop(held);
+            });
+        }
+    }
+}
+
+/// How long a stopped agent may take to say that its prompt is over, and how long to leave
+/// once its input is closed. OpenCode gives its own tools five seconds to stop.
+const CANCEL_LIMIT: Duration = Duration::from_secs(8);
+const LEAVE_LIMIT: Duration = Duration::from_secs(3);
+
+/// Ends a turn the agent's own way: it is told that the prompt is cancelled, its answer to the
+/// prompt is waited for (closing its input before that would cut the stop short), and then
+/// it is left to go.
+async fn wind_down(mut conn: Conn, child: tokio::process::Child) {
+    if let Some((session, prompt)) = conn.prompt.take() {
+        let answered = async {
+            conn.send(json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": session}})).await.ok()?;
+            // What it had asked leave for is turned down with the prompt, as the protocol says.
+            for rpc in std::mem::take(&mut conn.asked) {
+                conn.send(json!({"jsonrpc": "2.0", "id": rpc, "result": settled(None)})).await.ok()?;
+            }
+            while let Ok(Some(line)) = conn.lines.next_line().await {
+                let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
+                if msg["method"].is_string() {
+                    let Some(id) = msg.get("id") else { continue };
+                    let reply = match msg["method"].as_str() {
+                        Some("session/request_permission") => json!({"jsonrpc": "2.0", "id": id, "result": settled(None)}),
+                        _ => json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": "not supported"}}),
+                    };
+                    conn.send(reply).await.ok()?;
+                } else if msg["id"] == prompt {
+                    return Some(());
+                }
+            }
+            None
+        };
+        let _ = tokio::time::timeout(CANCEL_LIMIT, answered).await;
+    }
+    leave(conn, child).await;
+}
+
+/// Closes the agent's input, which is how it is told to go, and kills it only if it stays.
+async fn leave(conn: Conn, mut child: tokio::process::Child) {
+    drop(conn);
+    if tokio::time::timeout(LEAVE_LIMIT, child.wait()).await.is_err() {
+        let _ = child.kill().await;
+    }
+}
+
+/// The tool calls of a turn.
+#[derive(Debug, Default)]
+pub struct Tools {
+    /// Calls already announced.
+    seen: HashSet<String>,
+    /// Calls that wait for their input ([`Calls::InputLater`]), as they came.
+    held: HashMap<String, Value>,
+    calls: Calls,
+}
+
+impl Tools {
+    pub fn new(calls: Calls) -> Tools {
+        Tools { calls, ..Tools::default() }
+    }
 }
 
 /// What a running turn needs to answer the agent and report to the UI.
 struct Turn<'a> {
     tx: &'a UnboundedSender<AgentEvent>,
     access: Access,
-    /// Tool calls already announced.
-    tools: HashSet<String>,
+    tools: Tools,
+    /// What the agent last said of the session's cost and of its context window (`usage_update`).
+    spent: Option<f64>,
+    context: (Option<u64>, Option<u64>),
     /// Updates are history being replayed, not output.
     replaying: bool,
     /// The open session: updates of others (an agent's own sub-agents) are not this turn's output.
@@ -354,7 +589,7 @@ struct Pending {
 
 impl<'a> Turn<'a> {
     fn new(tx: &'a UnboundedSender<AgentEvent>, access: Access) -> Turn<'a> {
-        Turn { tx, access, tools: HashSet::new(), replaying: false, session: None, req: None, asks: Asks::Plain, asked: HashMap::new(), answering: false }
+        Turn { tx, access, tools: Tools::default(), spent: None, context: (None, None), replaying: false, session: None, req: None, asks: Asks::Plain, asked: HashMap::new(), answering: false }
     }
 
     /// A thread's turn: the user may be there to answer what the agent asks.
@@ -448,6 +683,8 @@ impl Conn {
             stdin: child.stdin.take().context("no stdin")?,
             lines: BufReader::new(child.stdout.take().context("no stdout")?).lines(),
             next_id: 0,
+            prompt: None,
+            asked: vec![],
         })
     }
 
@@ -462,6 +699,16 @@ impl Conn {
     async fn call(&mut self, method: &str, params: Value, turn: &mut Turn<'_>) -> Result<Value> {
         self.next_id += 1;
         let id = self.next_id;
+        // Still set when this is dropped half-way: the prompt was stopped ([`wind_down`]).
+        if method == "session/prompt" {
+            self.prompt = params["sessionId"].as_str().map(|session| (session.to_owned(), id));
+        }
+        let result = self.exchange(id, method, params, turn).await;
+        self.prompt = None;
+        result
+    }
+
+    async fn exchange(&mut self, id: u64, method: &str, params: Value, turn: &mut Turn<'_>) -> Result<Value> {
         self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})).await?;
         // Some Grok builds announce the end of a prompt and never answer the request itself.
         let mut complete: Option<(tokio::time::Instant, Value)> = None;
@@ -482,6 +729,7 @@ impl Conn {
                     match answer {
                         Some(answer) => {
                             for message in turn.answered(answer) {
+                                self.asked.retain(|rpc| *rpc != message["id"]);
                                 self.send(message).await?;
                             }
                         }
@@ -500,7 +748,10 @@ impl Conn {
                             Some("session/request_permission") => match turn.permission(&msg["params"], req_id) {
                                 Some(result) => json!({"jsonrpc": "2.0", "id": req_id, "result": result}),
                                 // The user answers it.
-                                None => continue,
+                                None => {
+                                    self.asked.push(req_id.clone());
+                                    continue;
+                                }
                             },
                             _ => json!({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": "not supported"}}),
                         };
@@ -732,17 +983,30 @@ fn outcome_of(pending: &Pending, answer: &Answer, asks: Asks) -> Option<Value> {
     Some(settled(picked["optionId"].as_str().map(str::to_owned)))
 }
 
+/// OpenCode marks what a subagent did, where it tells it in the session that started it.
+const CHILD_SESSION: &str = "opencode/child-session";
+
 fn notification(msg: &Value, turn: &mut Turn<'_>) {
     if msg["method"] != "session/update" || turn.replaying || !turn.is_ours(&msg["params"]) {
         return;
     }
-    for e in map_update(&msg["params"]["update"], &mut turn.tools) {
+    let update = &msg["params"]["update"];
+    // A subagent's words are not the reply. (They come this way only to a client that did
+    // not ask to be told of subagents apart, which this one does: `opencode::spec`.)
+    if !update["_meta"][CHILD_SESSION].is_null() {
+        return;
+    }
+    if update["sessionUpdate"] == "usage_update" {
+        turn.spent = update["cost"]["amount"].as_f64().or(turn.spent);
+        turn.context = (update["used"].as_u64().or(turn.context.0), update["size"].as_u64().or(turn.context.1));
+    }
+    for e in map_update(update, &mut turn.tools) {
         let _ = turn.tx.send(e);
     }
 }
 
 /// One `session/update` as events. `tools` remembers which calls were announced.
-pub fn map_update(u: &Value, tools: &mut HashSet<String>) -> Vec<AgentEvent> {
+pub fn map_update(u: &Value, tools: &mut Tools) -> Vec<AgentEvent> {
     let text = || u["content"]["text"].as_str().filter(|t| !t.is_empty()).map(str::to_owned);
     match u["sessionUpdate"].as_str() {
         Some("agent_message_chunk") => text().map(AgentEvent::Text).into_iter().collect(),
@@ -761,11 +1025,19 @@ pub fn map_update(u: &Value, tools: &mut HashSet<String>) -> Vec<AgentEvent> {
     }
 }
 
-fn tool_events(u: &Value, tools: &mut HashSet<String>) -> Vec<AgentEvent> {
+fn tool_events(u: &Value, tools: &mut Tools) -> Vec<AgentEvent> {
     let Some(id) = u["toolCallId"].as_str() else { return vec![] };
     let mut out = vec![];
-    if tools.insert(id.to_owned()) {
-        out.push(AgentEvent::ToolUse { id: id.to_owned(), name: tool_name(u), summary: tool_summary(u) });
+    if !tools.seen.contains(id) {
+        // The agent has not said yet what the call does: the step waits for its next update.
+        if tools.calls == Calls::InputLater && u["sessionUpdate"] == "tool_call" && u["status"] == "pending" {
+            tools.held.insert(id.to_owned(), u.clone());
+            return out;
+        }
+        let whole = tools.held.remove(id).map(|call| completed_by(call, u));
+        let call = whole.as_ref().unwrap_or(u);
+        tools.seen.insert(id.to_owned());
+        out.push(AgentEvent::ToolUse { id: id.to_owned(), name: tool_name(call), summary: tool_summary(call) });
     }
     let failed = u["status"] == "failed";
     if failed || u["status"] == "completed" {
@@ -774,8 +1046,30 @@ fn tool_events(u: &Value, tools: &mut HashSet<String>) -> Vec<AgentEvent> {
     out
 }
 
+/// A call that was announced without its input, as a later update completes it: what the
+/// update says replaces what the call said.
+fn completed_by(mut call: Value, update: &Value) -> Value {
+    let says = |value: &Value| match value {
+        Value::Null => false,
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(fields) => !fields.is_empty(),
+        _ => true,
+    };
+    for (key, value) in update.as_object().into_iter().flatten().filter(|(_, value)| says(value)) {
+        call[key.as_str()] = value.clone();
+    }
+    call
+}
+
 /// The names the UI already knows from Claude Code, by ACP's tool kind.
 fn tool_name(u: &Value) -> String {
+    // OpenCode names its tool beside the kind: a search for files is not one for text, and
+    // its tool of the thinking kind starts a subagent.
+    match (u["name"].as_str(), u["kind"].as_str()) {
+        (Some("glob"), _) => return "Glob".into(),
+        (Some("subagent" | "task"), Some("think")) => return "Task".into(),
+        _ => {}
+    }
     match u["kind"].as_str() {
         Some("execute") => "Bash".into(),
         Some("edit" | "delete" | "move") => "Edit".into(),
@@ -789,7 +1083,7 @@ fn tool_name(u: &Value) -> String {
 
 fn tool_summary(u: &Value) -> String {
     let raw = &u["rawInput"];
-    for key in ["command", "CommandLine", "command_line", "commandLine", "path", "file_path", "url", "query"] {
+    for key in ["command", "CommandLine", "command_line", "commandLine", "pattern", "path", "file_path", "filePath", "url", "query", "description", "code"] {
         if let Some(s) = raw[key].as_str().filter(|s| !s.is_empty()) {
             return short(s, 160);
         }
@@ -805,7 +1099,12 @@ fn tool_output(u: &Value) -> String {
     for c in u["content"].as_array().into_iter().flatten() {
         match c["type"].as_str() {
             Some("content") => out.push_str(c["content"]["text"].as_str().unwrap_or_default()),
-            Some("diff") => out.push_str(&format!("{}\n", c["path"].as_str().unwrap_or_default())),
+            Some("diff") => {
+                if !out.is_empty() && !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                out.push_str(&format!("{}\n", c["path"].as_str().unwrap_or_default()));
+            }
             Some("terminal") => {}
             _ => {}
         }
@@ -824,8 +1123,8 @@ fn tool_output(u: &Value) -> String {
 mod tests {
     use super::*;
 
-    fn tools() -> HashSet<String> {
-        HashSet::new()
+    fn tools() -> Tools {
+        Tools::default()
     }
 
     #[test]
@@ -1155,6 +1454,166 @@ done"#;
         let both = async { tokio::join!(conn.call("session/prompt", json!({}), &mut turn), user).0 };
         let result = tokio::time::timeout(Duration::from_secs(30), both).await.expect("the agent got its answer").unwrap();
         assert_eq!(result["stopReason"], "r1");
+    }
+
+    /// As OpenCode 2.6 sends them (from a recorded run): the call while the model still writes
+    /// its input, then what it does.
+    #[test]
+    fn a_call_announced_without_its_input_waits_for_it() {
+        let mut calls = Tools::new(Calls::InputLater);
+        let cwd = "C:/work/repo";
+        let first = json!({"sessionUpdate":"tool_call","toolCallId":"c1","name":"shell","title":"shell","kind":"execute","status":"pending","locations":[{"path":cwd}],"rawInput":{"cwd":cwd}});
+        assert!(map_update(&first, &mut calls).is_empty(), "nothing to show yet");
+        let starts = json!({"sessionUpdate":"tool_call_update","toolCallId":"c1","status":"in_progress","kind":"execute","title":"git status --short","locations":[{"path":cwd}],"rawInput":{"command":"git status --short","workdir":cwd}});
+        assert_eq!(map_update(&starts, &mut calls), vec![AgentEvent::ToolUse { id: "c1".into(), name: "Bash".into(), summary: "git status --short".into() }]);
+        assert!(map_update(&starts, &mut calls).is_empty(), "announced once");
+        let done = json!({"sessionUpdate":"tool_call_update","toolCallId":"c1","status":"completed","locations":[{"path":cwd}],"content":[{"type":"content","content":{"type":"text","text":" M a.rs\n"}}],"rawOutput":{"metadata":{"exit":0}}});
+        assert_eq!(map_update(&done, &mut calls), vec![AgentEvent::ToolResult { id: "c1".into(), output: " M a.rs\n".into(), is_error: false }]);
+
+        // One that is over before it said more: it shows as what it was announced as.
+        let read = json!({"sessionUpdate":"tool_call","toolCallId":"c2","name":"read","title":"read","kind":"read","status":"pending","locations":[],"rawInput":{}});
+        assert!(map_update(&read, &mut calls).is_empty());
+        let failed = json!({"sessionUpdate":"tool_call_update","toolCallId":"c2","status":"failed","locations":[],"content":[{"type":"content","content":{"type":"text","text":"No such file"}}]});
+        assert_eq!(map_update(&failed, &mut calls), vec![
+            AgentEvent::ToolUse { id: "c2".into(), name: "Read".into(), summary: "read".into() },
+            AgentEvent::ToolResult { id: "c2".into(), output: "No such file".into(), is_error: true },
+        ]);
+
+        // Any other agent says what a call does with the call.
+        let said = json!({"sessionUpdate":"tool_call","toolCallId":"t1","kind":"execute","title":"Run ls","status":"pending","rawInput":{"command":"ls"}});
+        assert_eq!(map_update(&said, &mut tools()), vec![AgentEvent::ToolUse { id: "t1".into(), name: "Bash".into(), summary: "ls".into() }]);
+    }
+
+    #[test]
+    fn opencodes_tools_go_by_the_names_the_ui_knows() {
+        let call = |name: &str, kind: &str, input: Value| json!({"toolCallId":"c","name":name,"title":name,"kind":kind,"rawInput":input});
+        let shown = |call: &Value| (tool_name(call), tool_summary(call));
+        assert_eq!(shown(&call("glob", "search", json!({"pattern":"**/*.rs","path":"/repo"}))), ("Glob".into(), "**/*.rs".into()));
+        assert_eq!(shown(&call("grep", "search", json!({"pattern":"fn main","path":"/repo"}))), ("Grep".into(), "fn main".into()));
+        assert_eq!(shown(&call("subagent", "think", json!({"description":"check the tests","prompt":"Run them all."}))), ("Task".into(), "check the tests".into()));
+        assert_eq!(tool_name(&call("task", "think", json!({}))), "Task");
+        assert_eq!(tool_name(&call("ponder", "think", json!({}))), "Think", "another tool of that kind is no subagent");
+        assert_eq!(shown(&call("edit", "edit", json!({"path":"/repo/a.rs","oldString":"a","newString":"b"}))), ("Edit".into(), "/repo/a.rs".into()));
+        assert_eq!(shown(&call("execute", "other", json!({"code":"print(1)\nprint(2)"}))), ("execute".into(), "print(1) print(2)".into()));
+        // An agent that names no tool keeps ACP's kinds.
+        assert_eq!(tool_name(&json!({"kind":"think","title":"Thinking"})), "Think");
+
+        // What an edit says, and the file it changed on a line of its own.
+        let edited = json!({"content":[{"type":"content","content":{"type":"text","text":"Edited NOTES.md (1 replacement)"}},{"type":"diff","path":"/repo/NOTES.md","oldText":"a","newText":"b"}]});
+        assert_eq!(tool_output(&edited), "Edited NOTES.md (1 replacement)\n/repo/NOTES.md\n");
+    }
+
+    #[test]
+    fn a_subagents_words_stay_out_and_the_sessions_cost_is_kept() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut turn = Turn::new(&tx, Access::Full);
+        let update = |update: Value| json!({"method": "session/update", "params": {"sessionId": "s", "update": update}});
+        notification(&update(json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"from below"},"_meta":{"opencode/child-session":{"id":"c","parentID":"s","depth":1}}})), &mut turn);
+        notification(&update(json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"mine"}})), &mut turn);
+        notification(&update(json!({"sessionUpdate":"usage_update","used":6406,"size":200000,"cost":{"amount":0.25,"currency":"USD"}})), &mut turn);
+        // A later one that says less takes nothing back.
+        notification(&update(json!({"sessionUpdate":"usage_update","used":7000})), &mut turn);
+        assert_eq!((turn.spent, turn.context), (Some(0.25), (Some(7000), Some(200000))));
+        assert_eq!(rx.try_recv(), Ok(AgentEvent::Text("mine".into())));
+        assert_eq!(rx.try_recv(), Ok(AgentEvent::Context { used: Some(6406), window: Some(200000) }));
+    }
+
+    /// The "agent" notes what it is told and what happens to it: a stopped prompt is cancelled
+    /// by message, its answer is waited for, and only then is its input closed.
+    #[tokio::test]
+    async fn a_stopped_turn_is_told_and_left_to_finish() {
+        if cfg!(windows) {
+            return;
+        }
+        let script = r#"while read -r line; do
+  case "$line" in
+    *'"session/request_permission"'*) ;;
+    *'"session/prompt"'*) printf '%s\n' "$2";;
+    *'"session/cancel"'*) echo cancel >> "$1"; sleep 0.3; printf '{"jsonrpc":"2.0","id":1,"result":{"stopReason":"cancelled"}}\n'; echo answered >> "$1";;
+    *'"cancelled"'*) echo refused >> "$1";;
+  esac
+done
+echo left >> "$1""#;
+        let run = |stop: Stop, log: std::path::PathBuf| async move {
+            let _ = std::fs::remove_file(&log);
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let (_answer_tx, answers) = super::super::Answers::channel();
+            let mut req = turn_request(crate::model::ProviderKind::Acp, Access::Supervised, false);
+            req.answers = Some(answers);
+            let mut turn = Turn::of(&tx, &req, Asks::Plain);
+            let asks = json!({"jsonrpc": "2.0", "id": 77, "method": "session/request_permission", "params": command_request()}).to_string();
+            let child = tokio::process::Command::new("sh").args(["-c", script, "sh"]).arg(&log).arg(&asks).stdin(Stdio::piped()).stdout(Stdio::piped()).kill_on_drop(true).spawn().unwrap();
+            let mut link = Link::new(child, stop).unwrap();
+            let conn = link.conn.as_mut().unwrap();
+            // The prompt never answers: the user stops it once the agent's request for leave
+            // has reached them.
+            let asked = async {
+                while let Some(event) = rx.recv().await {
+                    if matches!(event, AgentEvent::Ask(_)) {
+                        return true;
+                    }
+                }
+                false
+            };
+            let stopped = tokio::time::timeout(Duration::from_secs(20), async {
+                tokio::select! {
+                    _ = conn.call("session/prompt", json!({"sessionId": "s"}), &mut turn) => false,
+                    asked = asked => asked,
+                }
+            })
+            .await;
+            assert_eq!(stopped, Ok(true), "the request reached the user while the prompt waited");
+            assert!(conn.prompt.is_some() && conn.asked == [json!(77)]);
+            drop(link);
+            // The agent goes on the side: until it has left, or for as long as a killed one
+            // would have needed to note anything.
+            let until = std::time::Instant::now() + if stop == Stop::Cancel { Duration::from_secs(20) } else { Duration::from_secs(1) };
+            loop {
+                let noted = std::fs::read_to_string(&log).unwrap_or_default();
+                if noted.ends_with("left\n") || std::time::Instant::now() > until {
+                    return noted;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let dir = std::env::temp_dir();
+        let told = run(Stop::Cancel, dir.join(format!("polaris-acp-stop-{}-told", std::process::id()))).await;
+        // In the order the agent got to them: the stop, its own answer to the prompt, the
+        // refusal of what it had asked, and the end of its input.
+        assert_eq!(told, "cancel\nanswered\nrefused\nleft\n");
+        // An agent that is not told is gone before it could note anything.
+        let killed = run(Stop::Kill, dir.join(format!("polaris-acp-stop-{}-killed", std::process::id()))).await;
+        assert_eq!(killed, "");
+    }
+
+    /// What the app waits for before it closes, and a turn before it goes on in a session.
+    #[tokio::test]
+    async fn those_that_are_told_are_waited_for() {
+        let brief = Duration::from_millis(60);
+        let (before, next) = (Held::new(), Held::new());
+        before.enter("held-test-1");
+        assert!(!next.alone_in("held-test-1", brief).await, "the agent of the turn before is still in it");
+        assert!(next.alone_in("held-test-2", brief).await, "another session is no reason to wait");
+        assert!(before.alone_in("held-test-1", brief).await, "it does not wait for itself");
+        assert!(!left(brief).await, "two are still there");
+        drop(before);
+        assert!(next.alone_in("held-test-1", Duration::from_secs(1)).await);
+        drop(next);
+        // Other tests' agents may be on their way out.
+        assert!(left(Duration::from_secs(30)).await);
+    }
+
+    /// A turn that ended by itself: the agent that is told of stops goes when its input closes.
+    #[tokio::test]
+    async fn an_agent_that_is_told_of_stops_leaves_by_itself_at_the_end() {
+        if cfg!(windows) {
+            return;
+        }
+        let log = std::env::temp_dir().join(format!("polaris-acp-leave-{}", std::process::id()));
+        let _ = std::fs::remove_file(&log);
+        let child = tokio::process::Command::new("sh").args(["-c", "cat > /dev/null; echo left >> \"$1\"", "sh"]).arg(&log).stdin(Stdio::piped()).stdout(Stdio::piped()).kill_on_drop(true).spawn().unwrap();
+        Link::new(child, Stop::Cancel).unwrap().close().await;
+        assert_eq!(std::fs::read_to_string(&log).unwrap_or_default(), "left\n");
     }
 
     #[test]

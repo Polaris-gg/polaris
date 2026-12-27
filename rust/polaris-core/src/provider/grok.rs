@@ -40,6 +40,8 @@ pub fn spec(access: Access, api_key: bool) -> AcpSpec {
         init_meta: json!({"clientType": "extension"}),
         effort: Effort::WithModel,
         asks: acp::Asks::Grok,
+        calls: acp::Calls::Plain,
+        stop: acp::Stop::Kill,
     }
 }
 

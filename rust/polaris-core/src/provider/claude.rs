@@ -678,9 +678,9 @@ mod tests {
             assert!(!a.iter().any(|x| x == "--permission-prompt-tool" || x == "--input-format"), "{access:?}");
             assert!(!request(access, false).two_way() && !request(access, false).can_ask());
         }
-        // Only Claude Code and Codex are spoken to this way.
+        // Pi is the one agent that is not spoken to this way yet.
         let mut other = request(Access::Supervised, true);
-        other.provider = crate::model::ProviderKind::OpenCode;
+        other.provider = crate::model::ProviderKind::Pi;
         assert!(!other.two_way() && other.read_only());
         other.provider = crate::model::ProviderKind::Codex;
         assert!(other.two_way() && other.can_ask() && !other.read_only());

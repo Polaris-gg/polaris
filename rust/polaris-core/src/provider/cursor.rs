@@ -42,6 +42,8 @@ pub fn spec(access: Access) -> AcpSpec {
         init_meta: Value::Null,
         effort: Effort::ConfigOption,
         asks: acp::Asks::Plain,
+        calls: acp::Calls::Plain,
+        stop: acp::Stop::Kill,
     }
 }
 

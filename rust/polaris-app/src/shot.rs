@@ -104,7 +104,8 @@ pub fn save(s: iced::window::Screenshot) -> Task<Msg> {
         out.extend_from_slice(&s.rgba);
         let _ = std::fs::write(path, out);
     }
-    iced::window::latest().and_then(iced::window::close)
+    // The way out a person takes: a turn that still runs is told that it is over.
+    Task::done(Msg::CloseWindow)
 }
 
 /// `POLARIS_SHOT_GLOW` forces the composer's beam for screenshots: a reasoning level

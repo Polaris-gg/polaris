@@ -296,10 +296,11 @@ impl TurnRequest {
     }
 
     /// The agent can turn to the user while it works: for leave to act, or with questions of
-    /// its own. Claude Code, Codex and the agents that speak ACP are spoken to this way so far.
+    /// its own. Claude Code, Codex and the agents that speak ACP are spoken to this way so far:
+    /// OpenCode from 2.0 on is one of those (its driver takes the answers away for 1.x).
     pub fn two_way(&self) -> bool {
-        use ProviderKind::{Acp, Antigravity, Claude, Codex, Cursor, Grok};
-        self.answers.is_some() && matches!(self.provider, Claude | Codex | Antigravity | Cursor | Grok | Acp)
+        use ProviderKind::{Acp, Antigravity, Claude, Codex, Cursor, Grok, OpenCode};
+        self.answers.is_some() && matches!(self.provider, Claude | Codex | OpenCode | Antigravity | Cursor | Grok | Acp)
     }
 
     /// The agent asks before it acts, and the user answers.
