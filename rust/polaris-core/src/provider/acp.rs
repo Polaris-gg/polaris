@@ -1580,11 +1580,28 @@ mod tests {
         assert!(stop_note(Some("end_turn")).is_none() && stop_note(Some("refusal")).is_some());
     }
 
+    /// The tests that play an agent with `sh` stay out on Windows unless they are asked for
+    /// (`POLARIS_TEST_SH=1`, with Git's `sh` and its tools on `PATH`).
+    fn no_sh() -> bool {
+        cfg!(windows) && std::env::var_os("POLARIS_TEST_SH").is_none()
+    }
+
+    /// `sh` running `script`, which finds `lines` as `$L1`, `$L2`, …: a line of JSON handed
+    /// over as an argument does not arrive whole under Git's `sh`.
+    fn scripted(script: &str, lines: impl IntoIterator<Item = Value>) -> tokio::process::Command {
+        let mut agent = tokio::process::Command::new("sh");
+        agent.args(["-c", script, "sh"]).stdin(Stdio::piped()).stdout(Stdio::piped()).kill_on_drop(true);
+        for (at, line) in lines.into_iter().enumerate() {
+            agent.env(format!("L{}", at + 1), line.to_string());
+        }
+        agent
+    }
+
     /// `cat` echoes what it is sent, so the "agent" is a transcript written up front.
     #[tokio::test]
     async fn call_handles_notifications_while_waiting() {
         use tokio::io::AsyncWriteExt;
-        if cfg!(windows) {
+        if no_sh() {
             return;
         }
         let mut child = tokio::process::Command::new("cat").stdin(Stdio::piped()).stdout(Stdio::piped()).kill_on_drop(true).spawn().unwrap();
@@ -1600,7 +1617,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_prompt_can_end_by_notice_and_other_sessions_stay_out() {
-        if cfg!(windows) {
+        if no_sh() {
             return;
         }
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1608,16 +1625,9 @@ mod tests {
         turn.session = Some("s".into());
         let say = |session: &str, text: &str| json!({"method": "session/update", "params": {"sessionId": session, "update": {"sessionUpdate": "agent_message_chunk", "content": {"text": text}}}});
         let done = |session: &str, why: &str| json!({"method": "_x.ai/session/prompt_complete", "params": {"sessionId": session, "stopReason": why}});
-        let lines = [say("child", "not mine"), done("child", "refusal"), say("s", "mine"), done("s", "end_turn"), say("s", " too")].map(|l| l.to_string());
-        // No answer to the request ever comes.
-        let mut child = tokio::process::Command::new("sh")
-            .args(["-c", "printf '%s\\n' \"$@\"; exec sleep 30", "sh"])
-            .args(lines)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
+        let lines = [say("child", "not mine"), done("child", "refusal"), say("s", "mine"), done("s", "end_turn"), say("s", " too")];
+        // No answer to the request ever comes: the agent only stays for as long as it is listened to.
+        let mut child = scripted("printf '%s\\n' \"$L1\" \"$L2\" \"$L3\" \"$L4\" \"$L5\"; cat > /dev/null", lines).spawn().unwrap();
         let mut conn = Conn::new(&mut child).unwrap();
         let result = conn.call("session/prompt", json!({}), &mut turn).await.unwrap();
         assert_eq!(result["stopReason"], "end_turn");
@@ -1630,7 +1640,7 @@ mod tests {
     /// with the option it was given.
     #[tokio::test]
     async fn the_users_answer_reaches_the_agent_while_the_prompt_runs() {
-        if cfg!(windows) {
+        if no_sh() {
             return;
         }
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1638,7 +1648,7 @@ mod tests {
         let mut req = turn_request(crate::model::ProviderKind::Acp, Access::Supervised, false);
         req.answers = Some(answers);
         let mut turn = Turn::of(&tx, &req, Asks::Plain);
-        let script = r#"printf '%s\n' "$1"
+        let script = r#"printf '%s\n' "$L1"
 while read -r line; do
   case "$line" in *'"id":77'*)
     option=$(printf '%s' "$line" | sed 's/.*"optionId":"\([^"]*\)".*/\1/')
@@ -1646,8 +1656,8 @@ while read -r line; do
     exit 0;;
   esac
 done"#;
-        let asks = json!({"jsonrpc": "2.0", "id": 77, "method": "session/request_permission", "params": command_request()}).to_string();
-        let mut child = tokio::process::Command::new("sh").args(["-c", script, "sh", &asks]).stdin(Stdio::piped()).stdout(Stdio::piped()).kill_on_drop(true).spawn().unwrap();
+        let asks = json!({"jsonrpc": "2.0", "id": 77, "method": "session/request_permission", "params": command_request()});
+        let mut child = scripted(script, [asks]).spawn().unwrap();
         let mut conn = Conn::new(&mut child).unwrap();
         // The user declines as soon as the request shows.
         let user = async {
@@ -1729,13 +1739,13 @@ done"#;
     /// by message, its answer is waited for, and only then is its input closed.
     #[tokio::test]
     async fn a_stopped_turn_is_told_and_left_to_finish() {
-        if cfg!(windows) {
+        if no_sh() {
             return;
         }
         let script = r#"while read -r line; do
   case "$line" in
     *'"session/request_permission"'*) ;;
-    *'"session/prompt"'*) printf '%s\n' "$2";;
+    *'"session/prompt"'*) printf '%s\n' "$L1";;
     *'"session/cancel"'*) echo cancel >> "$1"; sleep 0.3; printf '{"jsonrpc":"2.0","id":1,"result":{"stopReason":"cancelled"}}\n'; echo answered >> "$1";;
     *'"cancelled"'*) echo refused >> "$1";;
   esac
@@ -1748,8 +1758,8 @@ echo left >> "$1""#;
             let mut req = turn_request(crate::model::ProviderKind::Acp, Access::Supervised, false);
             req.answers = Some(answers);
             let mut turn = Turn::of(&tx, &req, Asks::Plain);
-            let asks = json!({"jsonrpc": "2.0", "id": 77, "method": "session/request_permission", "params": command_request()}).to_string();
-            let child = tokio::process::Command::new("sh").args(["-c", script, "sh"]).arg(&log).arg(&asks).stdin(Stdio::piped()).stdout(Stdio::piped()).kill_on_drop(true).spawn().unwrap();
+            let asks = json!({"jsonrpc": "2.0", "id": 77, "method": "session/request_permission", "params": command_request()});
+            let child = scripted(script, [asks]).arg(&log).spawn().unwrap();
             let mut link = Link::new(child, stop).unwrap();
             let conn = link.conn.as_mut().unwrap();
             // The prompt never answers: the user stops it once the agent's request for leave
@@ -1813,12 +1823,12 @@ echo left >> "$1""#;
     /// A turn that ended by itself: the agent that is told of stops goes when its input closes.
     #[tokio::test]
     async fn an_agent_that_is_told_of_stops_leaves_by_itself_at_the_end() {
-        if cfg!(windows) {
+        if no_sh() {
             return;
         }
         let log = std::env::temp_dir().join(format!("polaris-acp-leave-{}", std::process::id()));
         let _ = std::fs::remove_file(&log);
-        let child = tokio::process::Command::new("sh").args(["-c", "cat > /dev/null; echo left >> \"$1\"", "sh"]).arg(&log).stdin(Stdio::piped()).stdout(Stdio::piped()).kill_on_drop(true).spawn().unwrap();
+        let child = scripted("cat > /dev/null; echo left >> \"$1\"", []).arg(&log).spawn().unwrap();
         Link::new(child, Stop::Cancel).unwrap().close().await;
         assert_eq!(std::fs::read_to_string(&log).unwrap_or_default(), "left\n");
     }
