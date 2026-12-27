@@ -48,6 +48,8 @@ pub async fn run(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>) -> Result<
     // The files of the changes that were announced, by the item: a request for leave names
     // only the item.
     let mut files: HashMap<String, Vec<String>> = HashMap::new();
+    // The message whose words went out last, while nothing else has since (see `piece`).
+    let mut writing: Option<String> = None;
     let mut answering = req.two_way();
 
     loop {
@@ -146,9 +148,11 @@ pub async fn run(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>) -> Result<
         let p = &msg["params"];
         match msg["method"].as_str() {
             Some("item/agentMessage/delta") => {
-                let _ = tx.send(AgentEvent::Text(p["delta"].as_str().unwrap_or_default().into()));
+                let words = piece(&mut writing, p["itemId"].as_str().unwrap_or_default(), p["delta"].as_str().unwrap_or_default());
+                let _ = tx.send(AgentEvent::Text(words));
             }
             Some("item/reasoning/summaryTextDelta") | Some("item/reasoning/textDelta") => {
+                writing = None;
                 let _ = tx.send(AgentEvent::Thinking(p["delta"].as_str().unwrap_or_default().into()));
             }
             // The agent's list of steps (its `update_plan` tool), whole each time.
@@ -161,6 +165,7 @@ pub async fn run(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>) -> Result<
                     if p["item"]["type"] == "fileChange" && !paths.is_empty() {
                         files.insert(id.clone(), paths);
                     }
+                    writing = None;
                     let _ = tx.send(AgentEvent::ToolUse { id, name, summary });
                 }
             }
@@ -420,6 +425,16 @@ pub async fn fetch_models(program: &std::path::Path) -> Result<crate::catalog::C
     Ok(crate::catalog::parse_codex_models(&json!({"data": data})))
 }
 
+/// What goes on for a piece of an agent message. Codex sends each of its messages as an item
+/// of its own, and what an agent writes on end is one reply here: a message that follows
+/// another begins a new paragraph, where its words used to be glued to the last of the one
+/// before. After a thought or a step (`writing` is `None` then) the reply begins anew anyway.
+fn piece(writing: &mut Option<String>, item: &str, delta: &str) -> String {
+    let apart = writing.as_deref().is_some_and(|last| last != item);
+    *writing = Some(item.to_owned());
+    if apart { format!("\n\n{delta}") } else { delta.to_owned() }
+}
+
 /// Items that are tool calls rather than chat text: (id, name, summary).
 fn tool_item(item: &Value) -> Option<(String, String, String)> {
     let ty = item["type"].as_str()?;
@@ -578,6 +593,18 @@ mod tests {
             crate::todo::written(&frame["params"]["plan"], "step"),
             Op::Write(vec![step("Inspect package.json", Status::Running), step("Inspect tsconfig.json", Status::Pending), step("Report completion", Status::Completed)])
         );
+    }
+
+    #[test]
+    fn a_message_that_follows_another_begins_a_paragraph() {
+        let mut writing = None;
+        assert_eq!(piece(&mut writing, "m1", "Looking at it."), "Looking at it.");
+        assert_eq!(piece(&mut writing, "m1", " One moment."), " One moment.");
+        assert_eq!(piece(&mut writing, "m2", "Found it."), "\n\nFound it.");
+        assert_eq!(piece(&mut writing, "m2", " Fixed."), " Fixed.");
+        // After a thought or a step the app begins a new reply by itself.
+        writing = None;
+        assert_eq!(piece(&mut writing, "m3", "Done."), "Done.");
     }
 
     #[test]
