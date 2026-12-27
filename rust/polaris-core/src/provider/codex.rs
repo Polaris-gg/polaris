@@ -282,7 +282,7 @@ enum Asked {
 /// of the changes announced so far, by the item.
 fn ask_of(method: &str, p: &Value, files: &HashMap<String, Vec<String>>) -> Option<(Ask, Asked, Vec<String>)> {
     let words = |v: &Value| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
-    let leave = |id: String, kind: AskKind, tool: &str, detail: Option<String>| Ask { id, kind, tool: tool.to_owned(), detail: detail.unwrap_or_default(), questions: vec![] };
+    let leave = |id: String, kind: AskKind, tool: &str, detail: Option<String>| Ask { id, kind, tool: tool.to_owned(), detail: detail.unwrap_or_default(), questions: vec![], offers: vec![] };
     Some(match method {
         "item/commandExecution/requestApproval" => {
             let id = words(&p["approvalId"]).or_else(|| words(&p["itemId"]))?;
@@ -318,12 +318,12 @@ fn ask_of(method: &str, p: &Value, files: &HashMap<String, Vec<String>>) -> Opti
                 let options = q["options"].as_array().into_iter().flatten();
                 let options = options.filter_map(|o| Some(Choice { label: words(&o["label"])?, description: words(&o["description"]).unwrap_or_default() })).collect();
                 ids.push((question.clone(), name));
-                questions.push(Question { header: words(&q["header"]).unwrap_or_default(), question, options, multi: false });
+                questions.push(Question { header: words(&q["header"]).unwrap_or_default(), question, options, multi: false, choices_only: false });
             }
             if questions.is_empty() {
                 return None;
             }
-            (Ask { id, kind: AskKind::Questions, tool: "request_user_input".into(), detail: String::new(), questions }, Asked::Questions(ids), vec![])
+            (Ask { id, kind: AskKind::Questions, tool: "request_user_input".into(), detail: String::new(), questions, offers: vec![] }, Asked::Questions(ids), vec![])
         }
         _ => return None,
     })
@@ -471,7 +471,7 @@ mod tests {
         let none = HashMap::new();
         let p = json!({"threadId":"t","turnId":"u","itemId":"call_1","approvalId":null,"command":"npm test -- checkout","cwd":"/p","reason":"Run the tests outside the sandbox?","startedAtMs":1});
         let (ask, kind, rules) = ask_of("item/commandExecution/requestApproval", &p, &none).unwrap();
-        assert_eq!(ask, Ask { id: "call_1".into(), kind: AskKind::Command, tool: "Bash".into(), detail: "npm test -- checkout".into(), questions: vec![] });
+        assert_eq!(ask, Ask { id: "call_1".into(), kind: AskKind::Command, tool: "Bash".into(), detail: "npm test -- checkout".into(), questions: vec![], offers: vec![] });
         assert_eq!(kind, Asked::Approval);
         assert_eq!(rules, ["codex-command:npm test -- checkout"]);
         // A request of its own name is answered under that; without a command the reason says
@@ -495,7 +495,7 @@ mod tests {
         let files = HashMap::from([("fc_1".to_owned(), vec!["src/a.rs".to_owned(), "src/b.rs".to_owned()])]);
         let p = json!({"threadId":"t","turnId":"u","itemId":"fc_1","reason":null,"startedAtMs":1});
         let (ask, kind, rules) = ask_of("item/fileChange/requestApproval", &p, &files).unwrap();
-        assert_eq!(ask, Ask { id: "fc_1".into(), kind: AskKind::FileChange, tool: "Edit".into(), detail: "src/a.rs, src/b.rs".into(), questions: vec![] });
+        assert_eq!(ask, Ask { id: "fc_1".into(), kind: AskKind::FileChange, tool: "Edit".into(), detail: "src/a.rs, src/b.rs".into(), questions: vec![], offers: vec![] });
         assert_eq!((kind, rules), (Asked::Approval, vec!["codex-file:src/a.rs".to_owned(), "codex-file:src/b.rs".to_owned()]));
         // A change whose files are not known says why it asks, and is asked each time.
         let unknown = json!({"itemId":"fc_9","reason":"Write outside the workspace","grantRoot":"/etc"});
@@ -553,6 +553,7 @@ mod tests {
             question: "Which test runner should the script use?".into(),
             options: vec![Choice { label: "vitest".into(), description: "Already a dev dependency".into() }, Choice { label: "jest".into(), description: String::new() }],
             multi: false,
+            choices_only: false,
         });
         assert!(ask.questions[1].options.is_empty() && rules.is_empty());
         // The answers come under the questions' words and go back under their ids.

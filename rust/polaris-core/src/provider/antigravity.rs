@@ -27,6 +27,7 @@ pub fn spec() -> AcpSpec {
         client_meta: serde_json::Value::Null,
         init_meta: serde_json::Value::Null,
         effort: acp::Effort::None,
+        asks: acp::Asks::Antigravity,
     }
 }
 

@@ -12,7 +12,9 @@ use tokio::sync::mpsc::UnboundedSender;
 
 const SIGN_IN: &str = "Run `cursor-agent login` (Settings → Providers → Sign in).";
 
-/// `ask` neither edits nor runs commands, which is what Supervised means where nobody can be asked.
+/// `ask` neither edits nor runs commands. Supervised stays that mode for Cursor even where
+/// somebody could be asked: its `agent` mode is not known to ask before it changes a file
+/// (see `TurnRequest::can_ask`).
 fn mode_for(access: Access) -> Option<&'static str> {
     Some(if access == Access::Supervised { "ask" } else { "agent" })
 }
@@ -39,6 +41,7 @@ pub fn spec(access: Access) -> AcpSpec {
         client_meta: json!({"parameterizedModelPicker": true}),
         init_meta: Value::Null,
         effort: Effort::ConfigOption,
+        asks: acp::Asks::Plain,
     }
 }
 

@@ -52,7 +52,7 @@ pub fn args(req: &TurnRequest) -> Vec<OsString> {
         a.extend(["--add-dir".into(), crate::attachment::dir().into()]);
     }
     // A thread can change agents: what Codex was allowed there has words of its own.
-    let allowed: Vec<&str> = req.allowed.iter().map(String::as_str).filter(|rule| !rule.starts_with(super::codex::RULE)).collect();
+    let allowed: Vec<&str> = req.allowed.iter().map(String::as_str).filter(|rule| !super::own_rule(rule)).collect();
     if asks(req.access) && !allowed.is_empty() {
         a.extend(["--allowedTools".into(), allowed.join(",").into()]);
     }
@@ -119,7 +119,7 @@ pub fn ask_of(id: &str, request: &Value) -> Ask {
     if tool == QUESTION_TOOL {
         let questions = questions_of(input);
         let detail = questions.first().map(|q| q.question.clone()).unwrap_or_default();
-        return Ask { id: id.to_owned(), kind: AskKind::Questions, tool, detail, questions };
+        return Ask { id: id.to_owned(), kind: AskKind::Questions, tool, detail, questions, offers: vec![] };
     }
     // The thing itself: the command, the file, or the arguments as they are.
     let subject = ["command", "cmd", "script", "file_path", "path", "filename", "fileName"].iter().find_map(|k| input[*k].as_str()).map(str::to_owned);
@@ -131,7 +131,7 @@ pub fn ask_of(id: &str, request: &Value) -> Ask {
         Some(said) => format!("{said}\n{what}"),
         None => what,
     };
-    Ask { id: id.to_owned(), kind: kind_of(&tool), tool, detail, questions: vec![] }
+    Ask { id: id.to_owned(), kind: kind_of(&tool), tool, detail, questions: vec![], offers: vec![] }
 }
 
 /// The questions in the input of an `AskUserQuestion` call (`claudeUserInputQuestions`): a
@@ -145,7 +145,7 @@ pub fn questions_of(input: &Value) -> Vec<Question> {
         let header = Some(words(&q["header"])).filter(|h| !h.is_empty()).unwrap_or_else(|| format!("Question {}", i + 1));
         let options = q["options"].as_array().into_iter().flatten();
         let options = options.map(|o| Choice { label: words(&o["label"]), description: words(&o["description"]) }).filter(|o| !o.label.is_empty()).collect();
-        (!question.is_empty()).then_some(Question { header, question, options, multi: q["multiSelect"] == true })
+        (!question.is_empty()).then_some(Question { header, question, options, multi: q["multiSelect"] == true, choices_only: false })
     })
     .collect()
 }
@@ -699,7 +699,7 @@ mod tests {
         assert!(!args(&req).iter().any(|x| x == "--allowedTools"));
         // What Codex was allowed in the same thread is not Claude's to read.
         req.access = Access::Supervised;
-        req.allowed = vec!["codex-command:git push, then more".into(), "Edit".into(), "codex-file:src/a.rs".into()];
+        req.allowed = vec!["codex-command:git push, then more".into(), "Edit".into(), "codex-file:src/a.rs".into(), "acp-edits".into()];
         assert!(has(&args(&req), "--allowedTools", "Edit"));
         req.allowed.remove(1);
         assert!(!args(&req).iter().any(|x| x == "--allowedTools"));
@@ -712,7 +712,7 @@ mod tests {
         let v: Value = serde_json::from_str(ASK).unwrap();
         assert_eq!(control(&v), Some(Control::Ask { id: "req_1".into() }));
         let ask = ask_of("req_1", &v["request"]);
-        assert_eq!(ask, Ask { id: "req_1".into(), kind: AskKind::Command, tool: "Bash".into(), detail: "npm test".into(), questions: vec![] });
+        assert_eq!(ask, Ask { id: "req_1".into(), kind: AskKind::Command, tool: "Bash".into(), detail: "npm test".into(), questions: vec![], offers: vec![] });
         // What the CLI says of the request comes first; the thing itself follows unless named.
         let titled = serde_json::json!({"tool_name": "Write", "input": {"file_path": "src/a.rs", "content": "x"}, "title": "Claude wants to write a file"});
         let ask = ask_of("r", &titled);
@@ -778,9 +778,9 @@ mod tests {
             ask.questions,
             vec![
                 // Words are trimmed; an option without a label is left out.
-                Question { header: "Library".into(), question: "Which library should format dates?".into(), options: vec![choice("date-fns", "Small, tree-shakeable."), choice("dayjs", "")], multi: false },
+                Question { header: "Library".into(), question: "Which library should format dates?".into(), options: vec![choice("date-fns", "Small, tree-shakeable."), choice("dayjs", "")], multi: false, choices_only: false },
                 // A question without a header is numbered; one without words is left out.
-                Question { header: "Question 2".into(), question: "Which outputs do you want?".into(), options: vec![choice("CSV", ""), choice("JSON", "For scripts.")], multi: true },
+                Question { header: "Question 2".into(), question: "Which outputs do you want?".into(), options: vec![choice("CSV", ""), choice("JSON", "For scripts.")], multi: true, choices_only: false },
             ]
         );
         // Input that is no list of questions holds none: such a call is refused, not shown.

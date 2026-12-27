@@ -182,11 +182,14 @@ impl App {
 
     /// The answers that are no buttons of the approval itself (`ComposerPendingApprovalActions`).
     fn approval_popup<'a>(&'a self, t: Tokens, thread: &'a Thread) -> El<'a> {
-        use polaris_core::provider::Decision;
         let Some(ask) = self.approval_ask(&thread.id) else { return space().into() };
         let mut list = Column::new().spacing(1);
-        for decision in [Decision::Cancel, Decision::ApproveForSession] {
-            list = list.push(ui::item(decision.label()).on(Msg::Answer(thread.id.clone(), ask.id.clone(), decision)).el(t));
+        for offer in ask.offered().into_iter().filter(|offer| crate::chat::in_approval_menu(offer.decision)) {
+            let mut item = ui::item(offer.label).on(Msg::Answer(thread.id.clone(), ask.id.clone(), offer.decision));
+            if !offer.warning.is_empty() {
+                item = item.icon("triangle-alert");
+            }
+            list = list.push(ui::tip(t, item.el(t), offer.warning, None, Position::Top));
         }
         list.into()
     }
@@ -319,7 +322,11 @@ impl App {
             PopupKind::Tune => crate::tune::popup_height(thread),
             PopupKind::Access => 194.0,
             PopupKind::Usage => 300.0,
-            PopupKind::Approval => 64.0,
+            // A row for each answer in the menu.
+            PopupKind::Approval => {
+                let rows = self.approval_ask(&thread.id).map_or(2, |ask| ask.offered().iter().filter(|offer| crate::chat::in_approval_menu(offer.decision)).count());
+                8.0 + 28.0 * rows as f32
+            }
             PopupKind::Implement => 36.0,
             PopupKind::DraftProject | PopupKind::Checkout | PopupKind::Branch | PopupKind::Surfaces | PopupKind::Details | PopupKind::Tools => 0.0,
         }
