@@ -555,7 +555,9 @@ pub fn sidebar_frame<'a>(app: &App, t: Tokens, head: El<'a>, body: El<'a>) -> El
     if !st.sidebar_artwork || st.calm {
         return col.into();
     }
-    let source = match app.banner_path() {
+    let own = app.banner_path();
+    let fades = own.is_some();
+    let source = match own {
         Some(path) => crate::cover::Source::File(path),
         None => crate::cover::Source::Bytes(header_art(&st.theme, t.dark)),
     };
@@ -565,7 +567,8 @@ pub fn sidebar_frame<'a>(app: &App, t: Tokens, head: El<'a>, body: El<'a>) -> El
         // No solid color to fade into: the picture itself thins out.
         return stack![col].push_under(column![picture.fading()].width(Length::Fill).height(Length::Fill)).into();
     }
-    let picture: El<'a> = picture.into();
+    // The artwork's file thins out by itself; your own picture is made to.
+    let picture: El<'a> = if fades { picture.fading().into() } else { picture.into() };
     // The web darkens the picture toward its lower edge (`sidebar-stage-backdrop`) and thins both
     // out with a mask; the picture file carries the mask, these stops are the darkening times it.
     let bg = t.sidebar_stage;
