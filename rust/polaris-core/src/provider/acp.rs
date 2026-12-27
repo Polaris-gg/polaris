@@ -15,8 +15,9 @@
 //! while they are at a turn ([`left`]): a turn that goes on in a session waits for the agent of
 //! the turn before, and an app that closes waits for them all.
 
-use super::{AgentEvent, Answer, Ask, AskKind, Choice, Decision, Offer, Question, TurnRequest, next_answer, short};
+use super::{AgentEvent, Answer, Ask, AskKind, Choice, Decision, Offer, Question, SubState, TurnRequest, next_answer, short};
 use crate::catalog::Access;
+use crate::model::SubStatus;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -734,6 +735,139 @@ struct Turn<'a> {
     /// the message that is being written.
     paragraphs: bool,
     writing: Option<String>,
+    /// What the agent's sub-agents do ([`Family`]).
+    subs: Subs,
+}
+
+/// The sub-agents of a turn, as the thread is told of them (`subagent.rs`): the call that
+/// started one makes its row, and what it does goes there under the name of its session,
+/// which the agent gives when that call returns.
+#[derive(Default)]
+struct Subs {
+    /// Calls of theirs, apart from the turn's own.
+    tools: Tools,
+    /// The calls that made a row.
+    rows: HashSet<String>,
+    /// Sessions whose row knows them.
+    known: HashSet<String>,
+    /// What came of a session before that.
+    held: HashMap<String, Vec<AgentEvent>>,
+    /// The message each is writing: its id, whether it is a thought, and its words so far. A
+    /// sub-agent's messages are handed on whole.
+    writing: HashMap<String, (String, bool, String)>,
+}
+
+impl Subs {
+    /// The turn's own call `u`, as it became `events`: one that starts a sub-agent.
+    fn call(&mut self, u: &Value, events: &[AgentEvent]) -> Vec<AgentEvent> {
+        let Some(id) = u["toolCallId"].as_str() else { return vec![] };
+        let said = |value: &Value| value.as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+        let row = |state: SubState| AgentEvent::SubState { id: id.to_owned(), state };
+        let mut out = vec![];
+        let input = &u["rawInput"];
+        if events.iter().any(|e| matches!(e, AgentEvent::ToolUse { name, .. } if name == "Task")) && input["prompt"].is_string() {
+            self.rows.insert(id.to_owned());
+            out.push(row(SubState {
+                // One that is given more to do is named; its row is there already.
+                task: said(&input["sessionID"]),
+                title: said(&input["description"]).or_else(|| Some("Subagent".to_owned())),
+                kind: said(&input["agent"]),
+                prompt: said(&input["prompt"]),
+                status: Some(SubStatus::Running),
+                background: true,
+                ..Default::default()
+            }));
+        }
+        if !self.rows.contains(id) {
+            return out;
+        }
+        match (u["status"].as_str(), said(&u["rawOutput"]["metadata"]["sessionID"])) {
+            (Some("completed"), Some(session)) => {
+                out.push(row(SubState { task: Some(session.clone()), ..Default::default() }));
+                out.extend(self.held.remove(&session).unwrap_or_default());
+                self.known.insert(session);
+            }
+            (Some("completed"), None) => out.push(row(SubState { status: Some(SubStatus::Completed), ..Default::default() })),
+            (Some("failed"), _) => out.push(row(SubState { status: Some(SubStatus::Failed), ..Default::default() })),
+            _ => {}
+        }
+        out
+    }
+
+    /// News of a sub-agent's session (`opencode/session/child_update`). One that a sub-agent
+    /// started has no row: the call that did is a step of that sub-agent's.
+    fn news(&mut self, told: &Value) -> Vec<AgentEvent> {
+        let Some(session) = told["childSessionId"].as_str().filter(|_| told["parentSessionId"] == told["rootSessionId"]) else { return vec![] };
+        let under = |event: AgentEvent| AgentEvent::Sub { parent: session.to_owned(), event: Box::new(event) };
+        let state = |state: SubState| AgentEvent::SubState { id: session.to_owned(), state: SubState { task: Some(session.to_owned()), ..state } };
+        let mut out = vec![];
+        if told["type"] == "status" {
+            out.extend(self.wrote(session).map(under));
+            if let Some(error) = [&told["error"]["message"], &told["error"]["data"]["message"], &told["error"]].into_iter().find_map(|e| e.as_str()) {
+                out.push(under(AgentEvent::Error(short(error, 400))));
+            }
+            let status = match told["status"].as_str() {
+                Some("created" | "running") => SubStatus::Running,
+                Some("completed") => SubStatus::Completed,
+                Some("failed") => SubStatus::Failed,
+                _ => SubStatus::Stopped,
+            };
+            out.push(state(SubState { status: Some(status), ..Default::default() }));
+        } else {
+            let mut update = told["update"].clone();
+            // The title of a step is led by the sub-agent's, which its row has.
+            if let (Some(title), Some(own)) = (update["title"].as_str(), told["title"].as_str())
+                && let Some(rest) = title.strip_prefix(own).and_then(|rest| rest.strip_prefix(": "))
+            {
+                update["title"] = json!(rest);
+            }
+            let message = update["messageId"].as_str().unwrap_or_default();
+            for event in map_update(&update, &mut self.tools) {
+                let (thought, words) = match event {
+                    AgentEvent::Text(words) => (false, words),
+                    AgentEvent::Thinking(words) => (true, words),
+                    AgentEvent::ToolUse { .. } | AgentEvent::ToolResult { .. } => {
+                        out.extend(self.wrote(session).map(under));
+                        if let AgentEvent::ToolUse { name, summary, .. } = &event {
+                            out.push(state(SubState { doing: Some(doing(name, summary)), ..Default::default() }));
+                        }
+                        out.push(under(event));
+                        continue;
+                    }
+                    _ => continue,
+                };
+                if self.writing.get(session).is_some_and(|(id, was, _)| id != message || *was != thought) {
+                    out.extend(self.wrote(session).map(under));
+                }
+                self.writing.entry(session.to_owned()).or_insert_with(|| (message.to_owned(), thought, String::new())).2.push_str(&words);
+            }
+        }
+        if self.known.contains(session) {
+            return out;
+        }
+        self.held.entry(session.to_owned()).or_default().extend(out);
+        vec![]
+    }
+
+    /// The message the sub-agent was writing, which is whole.
+    fn wrote(&mut self, session: &str) -> Option<AgentEvent> {
+        let (_, thought, words) = self.writing.remove(session)?;
+        Some(if thought { AgentEvent::Thinking(words) } else { AgentEvent::Text(words) })
+    }
+}
+
+/// What a sub-agent is at, from the step it began: "Reading README.md".
+fn doing(tool: &str, summary: &str) -> String {
+    let file = || summary.rsplit(['/', '\\']).next().unwrap_or(summary);
+    match tool {
+        "Read" => format!("Reading {}", file()),
+        "Edit" => format!("Editing {}", file()),
+        "Bash" => format!("Running {summary}"),
+        "Grep" | "Glob" => format!("Searching for {summary}"),
+        "WebFetch" => format!("Fetching {summary}"),
+        _ if summary.is_empty() => tool.to_owned(),
+        _ => summary.to_owned(),
+    }
 }
 
 /// A request the agent waits on.
@@ -749,7 +883,7 @@ struct Pending {
 
 impl<'a> Turn<'a> {
     fn new(tx: &'a UnboundedSender<AgentEvent>, access: Access) -> Turn<'a> {
-        Turn { tx, access, tools: Tools::default(), spent: None, context: (None, None), replaying: false, session: None, req: None, asks: Asks::Plain, asked: HashMap::new(), answering: false, paragraphs: false, writing: None }
+        Turn { tx, access, tools: Tools::default(), spent: None, context: (None, None), replaying: false, session: None, req: None, asks: Asks::Plain, asked: HashMap::new(), answering: false, paragraphs: false, writing: None, subs: Subs { tools: Tools::new(Calls::InputLater), ..Default::default() } }
     }
 
     /// A thread's turn: the user may be there to answer what the agent asks.
@@ -1355,6 +1489,12 @@ const CHILD_SESSION: &str = "opencode/child-session";
 const CHILD_UPDATE: &str = "opencode/session/child_update";
 
 fn notification(msg: &Value, turn: &mut Turn<'_>) {
+    if msg["method"] == CHILD_UPDATE && !turn.replaying && turn.session.as_deref().is_none_or(|ours| msg["params"]["rootSessionId"] == ours) {
+        for e in turn.subs.news(&msg["params"]) {
+            let _ = turn.tx.send(e);
+        }
+        return;
+    }
     if msg["method"] != "session/update" || turn.replaying || !turn.is_ours(&msg["params"]) {
         return;
     }
@@ -1381,6 +1521,7 @@ fn notification(msg: &Value, turn: &mut Turn<'_>) {
             (Some(AgentEvent::ToolUse { .. } | AgentEvent::ToolResult { .. } | AgentEvent::Thinking(_)), _) => turn.writing = None,
             _ => {}
         }
+        events.extend(turn.subs.call(update, &events));
     }
     for e in events {
         let _ = turn.tx.send(e);
@@ -2093,6 +2234,69 @@ echo left >> "$1""#;
         assert_eq!(std::fs::read_to_string(&log).unwrap_or_default(), "left\n");
     }
 
+    /// As OpenCode 2.6.7 tells it (from a recorded run): the call returns at once and names the
+    /// session, and the sub-agent's news comes apart.
+    #[test]
+    fn a_background_sub_agent_has_a_row_and_its_own_steps() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut turn = Turn::new(&tx, Access::Full);
+        (turn.session, turn.paragraphs, turn.tools) = (Some("s".into()), true, Tools::new(Calls::InputLater));
+        let own = |update: Value| json!({"method": "session/update", "params": {"sessionId": "s", "update": update}});
+        let kid = |fields: Value| {
+            let mut params = json!({"rootSessionId": "s", "childSessionId": "k", "parentSessionId": "s", "depth": 1, "title": "Read the notes"});
+            params.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+            json!({"method": CHILD_UPDATE, "params": params})
+        };
+        let does = |update: Value| kid(json!({"type": "update", "update": update}));
+        let is = |status: &str| kid(json!({"type": "status", "status": status}));
+        let words = |kind: &str, id: &str, text: &str| does(json!({"sessionUpdate": kind, "messageId": id, "content": {"type": "text", "text": text}}));
+        let input = json!({"agent": "general", "description": "Read the notes", "prompt": "Read NOTES.md."});
+        let mut thread = crate::model::Thread::new("t".into(), "p".into(), crate::model::ProviderKind::OpenCode, "x".into(), 0);
+        let mut told = |messages: Vec<Value>, turn: &mut Turn<'_>| {
+            messages.iter().for_each(|message| notification(message, turn));
+            while let Ok(event) = rx.try_recv() {
+                match event {
+                    AgentEvent::SubState { id, state } => thread.sub_state(&id, state, 5),
+                    AgentEvent::Sub { parent, event } => assert!(thread.sub_event(&parent, *event), "news of an agent without a row"),
+                    AgentEvent::ToolUse { .. } | AgentEvent::ToolResult { .. } => {}
+                    other => panic!("not of the turn's own reply: {other:?}"),
+                }
+            }
+            thread.subagents.clone()
+        };
+        let subs = told(vec![
+            own(json!({"sessionUpdate": "tool_call", "toolCallId": "c", "name": "subagent", "title": "subagent", "kind": "think", "status": "pending", "rawInput": {}})),
+            own(json!({"sessionUpdate": "tool_call_update", "toolCallId": "c", "status": "in_progress", "kind": "think", "title": "subagent", "rawInput": input})),
+            is("created"),
+            own(json!({"sessionUpdate": "tool_call_update", "toolCallId": "c", "status": "completed", "rawOutput": {"metadata": {"sessionID": "k", "status": "running"}}})),
+            is("running"),
+            does(json!({"sessionUpdate": "tool_call", "toolCallId": "k:r", "name": "read", "title": "Read the notes: read", "kind": "read", "status": "pending", "rawInput": {}})),
+            does(json!({"sessionUpdate": "tool_call_update", "toolCallId": "k:r", "status": "in_progress", "kind": "read", "title": "Read the notes: read", "rawInput": {"path": "C:\\repo\\NOTES.md"}})),
+        ], &mut turn);
+        assert_eq!(subs.len(), 1);
+        assert_eq!((subs[0].id.as_str(), subs[0].title.as_str(), subs[0].kind.as_deref(), subs[0].prompt.as_str()), ("c", "Read the notes", Some("general"), "Read NOTES.md."));
+        assert_eq!((subs[0].status, subs[0].doing.as_deref()), (SubStatus::Running, Some("Reading NOTES.md")));
+        // It is over when it says so, not when the call that started it returned.
+        let subs = told(vec![
+            does(json!({"sessionUpdate": "tool_call_update", "toolCallId": "k:r", "status": "completed", "content": [{"type": "content", "content": {"type": "text", "text": "two lines"}}]})),
+            words("agent_thought_chunk", "m:reasoning:0", "Two "),
+            words("agent_thought_chunk", "m:reasoning:0", "lines."),
+            words("agent_message_chunk", "m", "High tide "),
+            words("agent_message_chunk", "m", "twice a day."),
+            // What a sub-agent of the sub-agent does stays out.
+            json!({"method": CHILD_UPDATE, "params": {"rootSessionId": "s", "childSessionId": "kk", "parentSessionId": "k", "depth": 2, "type": "status", "status": "running"}}),
+            is("completed"),
+        ], &mut turn);
+        use crate::model::Message;
+        assert!(matches!(&subs[0].steps[..], [Message::Tool { name, output: Some(out), .. }, Message::Thinking { text: thought }, Message::Assistant { text: said, .. }]
+            if name == "Read" && out == "two lines" && thought == "Two lines." && said == "High tide twice a day."), "{:?}", subs[0].steps);
+        assert_eq!((subs.len(), subs[0].status, crate::subagent::detail(&subs[0]).as_deref()), (1, SubStatus::Completed, Some("High tide twice a day.")));
+        // Given more to do it works again, in the same row.
+        let more = json!({"agent": "general", "description": "Read on", "prompt": "And the rest.", "sessionID": "k"});
+        let subs = told(vec![own(json!({"sessionUpdate": "tool_call_update", "toolCallId": "c2", "name": "subagent", "status": "in_progress", "kind": "think", "title": "subagent", "rawInput": more})), is("failed")], &mut turn);
+        assert_eq!((subs.len(), subs[0].title.as_str(), subs[0].status), (1, "Read on", SubStatus::Failed));
+    }
+
     fn child(session: &str, status: &str) -> Value {
         json!({"jsonrpc": "2.0", "method": "opencode/session/child_update", "params": {"rootSessionId": "s", "childSessionId": session, "parentSessionId": "s", "depth": 1, "type": "status", "status": status}})
     }
@@ -2224,7 +2428,8 @@ echo left >> "$1""#;
     }
 
     /// The "agent" notes which sessions it is told to close. Its sub-agent, once closed,
-    /// wakes the session that started it, as OpenCode's do.
+    /// wakes the session that started it, as OpenCode's do. A slow machine may see one told
+    /// twice, which does nothing where there is no work left.
     #[tokio::test]
     async fn a_stop_reaches_the_sub_agents_and_the_session_they_wake() {
         if no_sh() {
@@ -2235,8 +2440,8 @@ echo left >> "$1""#;
         let script = r#"while read -r line; do
   case "$line" in
     *'"session/prompt"'*) touch "$1/stop-child"; printf '%s\n' "$L1" '{"jsonrpc":"2.0","id":1,"result":{"stopReason":"end_turn"}}';;
-    *'"session/close"'*'"stop-child"'*) echo "close child" >> "$2"; touch "$1/stop-session"; rm -f "$1/stop-child"; printf '%s\n' "$L2";;
-    *'"session/close"'*'"stop-session"'*) echo "close session" >> "$2"; rm -f "$1/stop-session";;
+    *'"session/close"'*'"stop-child"'*) [ -e "$1/stop-child" ] || continue; echo "close child" >> "$2"; touch "$1/stop-session"; rm -f "$1/stop-child"; printf '%s\n' "$L2";;
+    *'"session/close"'*'"stop-session"'*) [ -e "$1/stop-session" ] || continue; echo "close session" >> "$2"; rm -f "$1/stop-session";;
   esac
 done
 echo left >> "$2""#;

@@ -14,6 +14,11 @@ impl Thread {
         self.subagents.iter().find(|s| s.id == id)
     }
 
+    /// The subagent that goes by `name`: that of the call that started it, or the provider's.
+    pub fn sub_named(&self, name: &str) -> Option<&Subagent> {
+        self.subagent(name).or_else(|| self.subagents.iter().rev().find(|s| s.task.as_deref() == Some(name)))
+    }
+
     /// A subagent began, or how it is doing changed. One that is not known yet is noted when
     /// the news says what it is (a title); news of an agent that was resumed under another
     /// call reaches it through the provider's own name for it (`task`).
@@ -44,10 +49,11 @@ impl Thread {
         }
     }
 
-    /// Something the subagent started by call `parent` did: it goes to that agent's own steps.
+    /// Something the subagent `parent` ([`Thread::sub_named`]) did: it goes to its own steps.
     /// `false`: there is no such subagent.
     pub fn sub_event(&mut self, parent: &str, event: AgentEvent) -> bool {
-        let Some(sub) = self.subagents.iter_mut().find(|s| s.id == parent) else { return false };
+        let Some(id) = self.sub_named(parent).map(|s| s.id.clone()) else { return false };
+        let Some(sub) = self.subagents.iter_mut().find(|s| s.id == id) else { return false };
         match event {
             AgentEvent::Text(text) => match sub.steps.last_mut() {
                 Some(Message::Assistant { text: said, .. }) => {
