@@ -54,6 +54,53 @@ pub struct Combo {
     pub shift: bool,
 }
 
+impl Combo {
+    /// The keys of a press: the character as the keyboard gives it without its modifiers, in
+    /// lower case.
+    pub fn of(key: &str, command: bool, alt: bool, shift: bool) -> Combo {
+        Combo { key: key.to_lowercase(), command, alt, shift }
+    }
+
+    /// Its keys one by one, for key caps: `["Ctrl", "Alt", "K"]`. `command` is what this
+    /// system calls its command key ("Ctrl", or "Cmd" on a Mac).
+    pub fn caps(&self, command: &str) -> Vec<String> {
+        let mut caps = Vec::new();
+        if self.command {
+            caps.push(command.to_owned());
+        }
+        if self.alt {
+            caps.push("Alt".to_owned());
+        }
+        if self.shift {
+            caps.push("Shift".to_owned());
+        }
+        caps.push(self.key.to_uppercase());
+        caps
+    }
+
+    /// "Ctrl+Alt+K".
+    pub fn label(&self, command: &str) -> String {
+        self.caps(command).join("+")
+    }
+
+    /// What is wrong with it as a shortcut by itself, whatever else is bound: it must be one
+    /// letter, digit or sign, held with the command key or Alt. Shift alone would only type
+    /// the capital.
+    pub fn fault(&self, command: &str) -> Option<String> {
+        let mut chars = self.key.chars();
+        let one = matches!((chars.next(), chars.next()), (Some(c), None) if !c.is_whitespace() && !c.is_control());
+        if !one {
+            return Some("A shortcut is one letter, digit or sign, with its modifiers.".to_owned());
+        }
+        (!self.command && !self.alt).then(|| format!("A shortcut needs {command} or Alt held with the key."))
+    }
+}
+
+/// The keyword that has a shortcut already, other than the one at `except`.
+pub fn holder<'a>(list: &'a [Keyword], combo: &Combo, except: Option<usize>) -> Option<&'a Keyword> {
+    list.iter().enumerate().find(|(i, k)| Some(*i) != except && k.shortcut.as_ref() == Some(combo)).map(|(_, k)| k)
+}
+
 /// Why a keyword was not taken into the list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refused {
@@ -231,6 +278,38 @@ mod tests {
         // Without one, only the text is written.
         assert_eq!(serde_json::to_string(&Keyword { text: "x".into(), shortcut: None }).unwrap(), r#"{"text":"x"}"#);
         assert_eq!(serde_json::from_str::<Keyword>(r#"{"text":"x"}"#).unwrap().shortcut, None);
+    }
+
+    #[test]
+    fn a_shortcut_says_its_keys() {
+        let combo = Combo::of("K", true, true, false);
+        assert_eq!(combo.key, "k", "the key is kept in lower case, however it was pressed");
+        assert_eq!(combo.caps("Ctrl"), ["Ctrl", "Alt", "K"]);
+        assert_eq!(combo.label("Cmd"), "Cmd+Alt+K");
+        assert_eq!(Combo::of("1", false, true, true).label("Ctrl"), "Alt+Shift+1");
+    }
+
+    #[test]
+    fn a_shortcut_needs_a_modifier_that_types_nothing() {
+        assert_eq!(Combo::of("1", false, true, false).fault("Ctrl"), None);
+        assert_eq!(Combo::of("k", true, false, true).fault("Ctrl"), None);
+        // Shift alone types the capital; no modifier at all types the letter.
+        assert_eq!(Combo::of("k", false, false, true).fault("Ctrl").as_deref(), Some("A shortcut needs Ctrl or Alt held with the key."));
+        assert_eq!(Combo::of("k", false, false, false).fault("Cmd").as_deref(), Some("A shortcut needs Cmd or Alt held with the key."));
+        // One key, and one that shows.
+        assert!(Combo::of("", true, false, false).fault("Ctrl").is_some());
+        assert!(Combo::of("ab", true, false, false).fault("Ctrl").is_some());
+        assert!(Combo::of(" ", true, false, false).fault("Ctrl").is_some());
+    }
+
+    #[test]
+    fn a_shortcut_belongs_to_one_keyword() {
+        let alt1 = Combo::of("1", false, true, false);
+        let list = [Keyword { text: "one".into(), shortcut: Some(alt1.clone()) }, Keyword { text: "two".into(), shortcut: None }];
+        assert_eq!(holder(&list, &alt1, None).map(|k| k.text.as_str()), Some("one"));
+        assert_eq!(holder(&list, &alt1, Some(1)).map(|k| k.text.as_str()), Some("one"), "taken, seen from another keyword");
+        assert_eq!(holder(&list, &alt1, Some(0)), None, "a keyword does not clash with itself");
+        assert_eq!(holder(&list, &Combo::of("2", false, true, false), None), None);
     }
 
     #[test]
