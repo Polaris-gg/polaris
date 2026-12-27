@@ -41,10 +41,25 @@ pub enum Status {
     Limited,
     Failed,
     Working,
-    /// The agent has questions for the user (the Electron app's "Awaiting Input").
+    /// The agent has questions for the user: "Input" in a row here, "Awaiting Input" on the
+    /// dashboard, as in the Electron app.
     Input,
-    /// The agent waits for leave to go on (the Electron app's "Pending Approval").
+    /// The agent waits for leave to go on: "Approval" here, "Pending Approval" there.
     Approval,
+}
+
+/// A state's icon and word in a row of the sidebar (`topStatus` in the Electron app's
+/// `Sidebar.tsx`). The dashboard has longer words of its own.
+pub fn status_face(status: Status) -> (&'static str, &'static str) {
+    match status {
+        Status::Approval => ("shield-question-mark", "Approval"),
+        Status::Input => ("message-circle-question-mark", "Input"),
+        Status::Working => ("circle-dashed", "Working"),
+        Status::Failed => ("circle-alert", "Failed"),
+        Status::Limited => ("circle-alert", "Limited"),
+        Status::Done => ("circle-check", "Done"),
+        Status::PlanReady => ("pencil-ruler", "Plan Ready"),
+    }
 }
 
 /// The state of one agent's thread. `waits`: what its agent waits for from the user, leave or
@@ -336,14 +351,16 @@ impl App {
 
     /// "Working 4m" and its kin, in the state's color.
     fn status_label<'a>(&self, t: Tokens, status: Status, crew: &[&Thread]) -> El<'a> {
-        let (name, word, ink) = match status {
-            Status::Approval => ("shield", "Pending Approval", t.warning),
-            Status::Input => ("message-circle-question-mark", "Awaiting Input", t.attention),
-            Status::Working => ("circle-dashed", "Working", t.info),
-            Status::Failed => ("circle-alert", "Failed", t.error),
-            Status::Limited => ("circle-alert", "Limited", t.warning),
-            Status::Done => ("circle-check", "Done", t.success),
-            Status::PlanReady => ("pencil-ruler", "Plan Ready", t.plan),
+        let (name, word) = status_face(status);
+        // `text-warning-foreground` for leave, indigo for answers, `text-info` for work.
+        let ink = match status {
+            Status::Approval => t.warning_text,
+            Status::Input => t.attention,
+            Status::Working => t.info,
+            Status::Failed => t.error,
+            Status::Limited => t.warning,
+            Status::Done => t.success,
+            Status::PlanReady => t.plan,
         };
         let since = crew.iter().filter_map(|a| self.started.get(&a.id)).map(|at| at.elapsed().as_secs()).max();
         let label = match since.map(elapsed).filter(|e| status == Status::Working && !e.is_empty()) {
@@ -581,6 +598,18 @@ mod tests {
         assert_eq!(status_of(&t, true, Some(Status::Approval)), Some(Status::Approval));
         assert_eq!(status_of(&t, true, Some(Status::Input)), Some(Status::Input));
         assert!(Status::Approval > Status::Input && Status::Input > Status::Working);
+    }
+
+    #[test]
+    fn a_row_says_its_state_in_the_electron_apps_short_words() {
+        assert_eq!(status_face(Status::Approval), ("shield-question-mark", "Approval"));
+        assert_eq!(status_face(Status::Input), ("message-circle-question-mark", "Input"));
+        assert_eq!(status_face(Status::Working).1, "Working");
+        // Each has an icon of its own that the list knows: a misspelt name would show as a dot.
+        for status in [Status::Done, Status::PlanReady, Status::Limited, Status::Failed, Status::Working, Status::Input, Status::Approval] {
+            let (icon, word) = status_face(status);
+            assert!(crate::icons::known(icon), "{word}: no icon named {icon}");
+        }
     }
 
     #[test]

@@ -8,8 +8,21 @@ use iced::advanced::widget::Tree;
 use iced::advanced::{Widget, image, renderer};
 use iced::{Color, Element, Length, Rectangle, Size, mouse};
 
+/// What is drawn for a name the list does not have.
+const MISSING: &str = r#"<circle cx="12" cy="12" r="2"/>"#;
+
 fn body(name: &str) -> &'static str {
-    match name {
+    drawing(name).unwrap_or(MISSING)
+}
+
+/// Whether the list has an icon of this name: one it does not have shows as a dot.
+#[cfg(test)]
+pub fn known(name: &str) -> bool {
+    drawing(name).is_some()
+}
+
+fn drawing(name: &str) -> Option<&'static str> {
+    Some(match name {
         "git-pull-request-draft" => r#"<circle cx="18" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><path d="M18 6V5"/><path d="M18 11v-1"/><line x1="6" x2="6" y1="9" y2="21"/>"#,
         "git-pull-request-closed" => r#"<circle cx="6" cy="6" r="3"/><path d="M6 9v12"/><path d="m21 3-6 6"/><path d="m21 9-6-6"/><path d="M18 11.5V15"/><circle cx="18" cy="18" r="3"/>"#,
         "git-merge" => r#"<circle cx="18" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><path d="M6 21V9a9 9 0 0 0 9 9"/>"#,
@@ -201,8 +214,9 @@ fn body(name: &str) -> &'static str {
         "message-circle-question-mark" => r#"<path d="M2.992 16.342a2 2 0 0 1 .094 1.167l-1.065 3.29a1 1 0 0 0 1.236 1.168l3.413-.998a2 2 0 0 1 1.099.092 10 10 0 1 0-4.777-4.719"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><path d="M12 17h.01"/>"#,
         "chevron-left" => r#"<path d="m15 18-6-6 6-6"/>"#,
         "pencil-ruler" => r#"<path d="M13 7 8.7 2.7a2.41 2.41 0 0 0-3.4 0L2.7 5.3a2.41 2.41 0 0 0 0 3.4L7 13"/><path d="m8 6 2-2"/><path d="m18 16 2-2"/><path d="m17 11 4.3 4.3c.94.94.94 2.46 0 3.4l-2.6 2.6c-.94.94-2.46.94-3.4 0L11 17"/><path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z"/><path d="m15 5 4 4"/>"#,
-        _ => r#"<circle cx="12" cy="12" r="2"/>"#,
-    }
+        "shield-question-mark" => r#"<path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="M9.1 9a3 3 0 0 1 5.82 1c0 2-3 3-3 3"/><path d="M12 17h.01"/>"#,
+        _ => return None,
+    })
 }
 
 /// The Polaris mark: the green star, or its pale twin for dark artwork.
