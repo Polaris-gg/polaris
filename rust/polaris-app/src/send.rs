@@ -67,6 +67,26 @@ pub fn other(what: Primary) -> Option<Primary> {
     }
 }
 
+/// What the composer offers in place of the round button while a plan waits for the user's
+/// word (`showPlanFollowUpPrompt` in `ComposerPrimaryActions.tsx`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlanAnswer {
+    /// Words are typed: they go to the agent, which plans on.
+    Refine,
+    /// Nothing is typed: the plan is carried out, here or in a thread of its own.
+    Implement,
+}
+
+/// `typed`: there are words in the composer. `held`: messages are queued and wait for "Resume",
+/// which the idle round button is then for.
+pub fn plan_answer(typed: bool, held: bool) -> Option<PlanAnswer> {
+    match (typed, held) {
+        (true, _) => Some(PlanAnswer::Refine),
+        (false, false) => Some(PlanAnswer::Implement),
+        (false, true) => None,
+    }
+}
+
 impl Primary {
     /// The tooltip, in the Electron app's words.
     pub fn label(self) -> &'static str {
@@ -456,6 +476,15 @@ mod tests {
         assert!(Primary::Stop.always_on() && Primary::Resume.always_on() && !Primary::Update.always_on() && !Primary::Queue.always_on());
         assert_eq!([Primary::Send.label(), Primary::Steer.label(), Primary::Stop.label()], ["Submit message", "Steer message", "Interrupt"]);
         assert_eq!([Primary::Queue.label(), Primary::Resume.label(), Primary::Update.label()], ["Queue message", "Resume thread", "Update queued message"]);
+    }
+
+    #[test]
+    fn a_plan_that_waits_is_refined_with_words_and_carried_out_without() {
+        assert_eq!(plan_answer(true, false), Some(PlanAnswer::Refine));
+        assert_eq!(plan_answer(false, false), Some(PlanAnswer::Implement));
+        // A queue that waits keeps the idle button for "Resume"; words still refine.
+        assert_eq!(plan_answer(false, true), None);
+        assert_eq!(plan_answer(true, true), Some(PlanAnswer::Refine));
     }
 
     /// WCAG contrast of white on `c`.
