@@ -1,8 +1,8 @@
 //! OpenCode: `opencode run --format json`, one JSON event per line on stdout.
 //! One process per turn; the conversation continues with `--session <id>`.
-//! A stopped turn gets SIGTERM, not SIGKILL: OpenCode 2.x marks a session as running
-//! while a turn is going, and resumes every session still marked that way the next time
-//! its server starts, so a killed turn would start again on its own later.
+//! A stopped turn is asked to stop (SIGTERM; Ctrl+C on Windows) and not killed: OpenCode 2.x
+//! marks a session as running while a turn is going, and resumes every session still marked
+//! that way the next time its server starts, so a killed turn would start again on its own later.
 
 use super::{AgentEvent, TurnRequest, short};
 use anyhow::{Context, Result};
