@@ -463,6 +463,18 @@ pub struct Settings {
     /// window and on the Discord card.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub model_nicknames: std::collections::BTreeMap<String, String>,
+    /// Keywords over the composer ([`crate::keywords`]): off until they are asked for.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keywords_on: bool,
+    /// The words and sentences kept at hand, in the order of the strip.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keywords: Vec<crate::keywords::Keyword>,
+    /// Whether long words the user types often are offered as keywords.
+    #[serde(default = "yes")]
+    pub keyword_offers: bool,
+    /// Offered words the user turned down: they are not offered again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keywords_dismissed: Vec<String>,
     /// A font the user uploaded; replaces the interface font (not code or diffs).
     #[serde(default)]
     pub custom_font: Option<CustomFont>,
@@ -931,6 +943,23 @@ mod layout_tests {
         st.set_nickname("default", "Mine");
         assert_eq!(st.model_label(ProviderKind::OpenCode, Some("default")), "OpenCode");
         assert_eq!(st.model_label(ProviderKind::OpenCode, None), "OpenCode");
+    }
+
+    #[test]
+    fn keywords_are_an_optional_part_of_the_settings() {
+        // A state file from before keywords reads: they are off, with nothing in the list.
+        let old: Settings = serde_json::from_str("{}").unwrap();
+        assert!(!old.keywords_on && old.keywords.is_empty() && old.keyword_offers && old.keywords_dismissed.is_empty());
+        let written = serde_json::to_string(&old).unwrap();
+        assert!(!written.contains("keywords_on") && !written.contains("\"keywords\"") && !written.contains("keywords_dismissed"));
+        let mut st = old;
+        st.keywords_on = true;
+        crate::keywords::add(&mut st.keywords, "polaris-core").unwrap();
+        st.keywords_dismissed.push("something".into());
+        let back: Settings = serde_json::from_str(&serde_json::to_string(&st).unwrap()).unwrap();
+        assert!(back.keywords_on);
+        assert_eq!(back.keywords, st.keywords);
+        assert_eq!(back.keywords_dismissed, ["something"]);
     }
 
     #[test]
