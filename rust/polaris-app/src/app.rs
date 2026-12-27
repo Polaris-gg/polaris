@@ -3359,6 +3359,10 @@ impl App {
         self.running.remove(thread_id);
         self.turns.end(thread_id);
         self.live.remove(thread_id);
+        // A subagent still at work went with the turn.
+        if let Some(t) = self.store.thread_mut(thread_id) {
+            t.subs_stop(now_secs());
+        }
         if let Some(start) = self.started.remove(thread_id) {
             let secs = start.elapsed().as_secs();
             if secs >= 1 {
@@ -3453,7 +3457,14 @@ impl App {
                         }
                     }
                 }
+                // The call that started a subagent: with its result a foreground agent is done.
+                t.sub_result(&id, is_error, now_secs());
             }
+            // What a subagent did is kept with the subagent (`subagent.rs`), not in the reply.
+            AgentEvent::Sub { parent, event } => {
+                t.sub_event(&parent, *event);
+            }
+            AgentEvent::SubState { id, state } => t.sub_state(&id, state, now_secs()),
             AgentEvent::Error(text) => {
                 t.messages.push(Message::Error { text });
                 cache.push(None);

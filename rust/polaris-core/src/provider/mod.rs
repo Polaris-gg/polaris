@@ -29,8 +29,28 @@ pub enum AgentEvent {
     /// Tokens in the context window now, and the window's size; either may be unknown.
     Context { used: Option<u64>, window: Option<u64> },
     OpenCodeContext { used: u64, window: Option<u64>, cache_hit: Option<f64> },
+    /// Something a subagent did: `event`, as the agent started by tool call `parent` reported it.
+    Sub { parent: String, event: Box<AgentEvent> },
+    /// A subagent began, or how it is doing changed. `id`: the tool call that started it.
+    SubState { id: String, state: SubState },
     Done,
     Error(String),
+}
+
+/// News of a subagent: only what the provider said this time is set.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SubState {
+    /// The provider's own name for the agent.
+    pub task: Option<String>,
+    pub title: Option<String>,
+    pub kind: Option<String>,
+    pub prompt: Option<String>,
+    /// What it is doing now.
+    pub doing: Option<String>,
+    pub status: Option<crate::model::SubStatus>,
+    pub tokens: Option<u64>,
+    /// It works on while the agent that started it goes on.
+    pub background: bool,
 }
 
 #[derive(Clone, Debug)]

@@ -1,7 +1,8 @@
 //! Claude Code: `claude -p --output-format stream-json`, one process per turn,
 //! continued with `--resume <session>`.
 
-use super::{AgentEvent, TurnRequest, short};
+use super::{AgentEvent, SubState, TurnRequest, short};
+use crate::model::SubStatus;
 use anyhow::{Context, Result};
 use serde_json::Value;
 use std::ffi::OsString;
@@ -156,6 +157,36 @@ pub fn parse_line(line: &str) -> Vec<AgentEvent> {
                 });
             }
         }
+        // A subagent's words as they come are not the reply's: its whole messages follow.
+        Some("stream_event") if v["parent_tool_use_id"].is_string() => {}
+        Some("system") if matches!(v["subtype"].as_str(), Some("task_started" | "task_progress" | "task_notification")) => {
+            // The life of a subagent (`local_agent`), told under the tool call that started it.
+            let text = |key: &str| v[key].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+            if let Some(id) = text("tool_use_id").filter(|_| v["task_type"].is_null() || v["task_type"] == "local_agent") {
+                let state = match v["subtype"].as_str() {
+                    Some("task_started") => SubState {
+                        task: text("task_id"),
+                        title: text("description"),
+                        kind: text("subagent_type"),
+                        prompt: text("prompt"),
+                        status: Some(SubStatus::Running),
+                        background: v["is_backgrounded"].as_bool().unwrap_or(false),
+                        ..Default::default()
+                    },
+                    Some("task_progress") => SubState { task: text("task_id"), doing: text("description"), tokens: v["usage"]["total_tokens"].as_u64(), ..Default::default() },
+                    _ => SubState {
+                        task: text("task_id"),
+                        status: Some(match v["status"].as_str() {
+                            Some("completed") => SubStatus::Completed,
+                            Some("failed") => SubStatus::Failed,
+                            _ => SubStatus::Stopped,
+                        }),
+                        ..Default::default()
+                    },
+                };
+                out.push(AgentEvent::SubState { id, state });
+            }
+        }
         Some("stream_event") => {
             let d = &v["event"]["delta"];
             if v["event"]["type"] == "content_block_delta" {
@@ -173,23 +204,50 @@ pub fn parse_line(line: &str) -> Vec<AgentEvent> {
                 let used = ["input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens"].iter().map(|k| u[*k].as_u64().unwrap_or(0)).sum();
                 out.push(AgentEvent::Context { used: Some(used), window: None });
             }
+            // A subagent's message: what it thought, said and did goes to it, not to the reply.
+            let parent = v["parent_tool_use_id"].as_str();
+            let mut tell = |event: AgentEvent| match parent {
+                Some(parent) => out.push(AgentEvent::Sub { parent: parent.to_owned(), event: Box::new(event) }),
+                None => out.push(event),
+            };
             for block in v["message"]["content"].as_array().into_iter().flatten() {
-                if block["type"] == "tool_use" {
-                    out.push(AgentEvent::ToolUse {
-                        id: str_of(&block["id"]),
-                        name: str_of(&block["name"]),
-                        summary: tool_summary(&block["input"]),
-                    });
+                match block["type"].as_str() {
+                    Some("tool_use") => {
+                        let (id, name, input) = (str_of(&block["id"]), str_of(&block["name"]), &block["input"]);
+                        tell(AgentEvent::ToolUse { id: id.clone(), name: name.clone(), summary: tool_summary(input) });
+                        // The call that starts a subagent (`Agent`; `Task` in earlier versions).
+                        if parent.is_none() && matches!(name.as_str(), "Agent" | "Task") && input["prompt"].is_string() {
+                            let text = |key: &str| input[key].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+                            let state = SubState {
+                                title: text("description").or_else(|| Some("Subagent".to_owned())),
+                                kind: text("subagent_type"),
+                                prompt: text("prompt"),
+                                status: Some(SubStatus::Running),
+                                background: input["run_in_background"].as_bool().unwrap_or(false),
+                                ..Default::default()
+                            };
+                            tell(AgentEvent::SubState { id, state });
+                        }
+                    }
+                    // The reply's own text and thinking came as deltas already.
+                    Some("text") if parent.is_some() => tell(AgentEvent::Text(str_of(&block["text"]))),
+                    Some("thinking") if parent.is_some() => tell(AgentEvent::Thinking(str_of(&block["thinking"]))),
+                    _ => {}
                 }
             }
         }
         Some("user") => {
+            let parent = v["parent_tool_use_id"].as_str();
             for block in v["message"]["content"].as_array().into_iter().flatten() {
                 if block["type"] == "tool_result" {
-                    out.push(AgentEvent::ToolResult {
+                    let event = AgentEvent::ToolResult {
                         id: str_of(&block["tool_use_id"]),
                         output: content_text(&block["content"]),
                         is_error: block["is_error"].as_bool().unwrap_or(false),
+                    };
+                    out.push(match parent {
+                        Some(parent) => AgentEvent::Sub { parent: parent.to_owned(), event: Box::new(event) },
+                        None => event,
                     });
                 }
             }
@@ -233,6 +291,46 @@ fn tool_summary(input: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Frames as Claude Code 2.1 writes them for a subagent (shortened from a recorded run).
+    #[test]
+    fn a_subagents_frames_go_to_the_subagent() {
+        let sub = |event: AgentEvent| AgentEvent::Sub { parent: "toolu_A".into(), event: Box::new(event) };
+        // The call that starts it is a step of the main agent, and the start of a subagent.
+        let call = r#"{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"tool_use","id":"toolu_A","name":"Agent","input":{"description":"Audit src/math.ts","prompt":"Read it and report.","subagent_type":"general-purpose","run_in_background":true}}]}}"#;
+        assert_eq!(
+            parse_line(call),
+            vec![
+                AgentEvent::ToolUse { id: "toolu_A".into(), name: "Agent".into(), summary: "Audit src/math.ts".into() },
+                AgentEvent::SubState {
+                    id: "toolu_A".into(),
+                    state: SubState { title: Some("Audit src/math.ts".into()), kind: Some("general-purpose".into()), prompt: Some("Read it and report.".into()), status: Some(SubStatus::Running), background: true, ..Default::default() },
+                },
+            ]
+        );
+        let started = r#"{"type":"system","subtype":"task_started","task_id":"a44c","tool_use_id":"toolu_A","description":"Audit src/math.ts","subagent_type":"general-purpose","is_backgrounded":true,"task_type":"local_agent","prompt":"Read it and report."}"#;
+        assert!(matches!(&parse_line(started)[..], [AgentEvent::SubState { id, state }] if id == "toolu_A" && state.task.as_deref() == Some("a44c") && state.background && state.status == Some(SubStatus::Running)));
+        // Its own messages carry the call's id, and are whole: thinking, steps, results, words.
+        let step = r#"{"type":"assistant","parent_tool_use_id":"toolu_A","message":{"content":[{"type":"thinking","thinking":"Look first."},{"type":"tool_use","id":"toolu_c1","name":"Bash","input":{"command":"ls src"}}],"usage":{"input_tokens":9}}}"#;
+        assert_eq!(parse_line(step), vec![sub(AgentEvent::Thinking("Look first.".into())), sub(AgentEvent::ToolUse { id: "toolu_c1".into(), name: "Bash".into(), summary: "ls src".into() })]);
+        let result = r#"{"type":"user","parent_tool_use_id":"toolu_A","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_c1","content":"math.ts"}]}}"#;
+        assert_eq!(parse_line(result), vec![sub(AgentEvent::ToolResult { id: "toolu_c1".into(), output: "math.ts".into(), is_error: false })]);
+        let said = r#"{"type":"assistant","parent_tool_use_id":"toolu_A","message":{"content":[{"type":"text","text":"One bug, fixed."}]}}"#;
+        assert_eq!(parse_line(said), vec![sub(AgentEvent::Text("One bug, fixed.".into()))]);
+        // Its words as they come are not the reply's.
+        let delta = r#"{"type":"stream_event","parent_tool_use_id":"toolu_A","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"One"}}}"#;
+        assert_eq!(parse_line(delta), vec![]);
+        let progress = r#"{"type":"system","subtype":"task_progress","task_id":"a44c","tool_use_id":"toolu_A","description":"Reading src/math.ts","usage":{"total_tokens":58177,"tool_uses":3}}"#;
+        assert_eq!(parse_line(progress), vec![AgentEvent::SubState { id: "toolu_A".into(), state: SubState { task: Some("a44c".into()), doing: Some("Reading src/math.ts".into()), tokens: Some(58177), ..Default::default() } }]);
+        let done = r#"{"type":"system","subtype":"task_notification","task_id":"a44c","tool_use_id":"toolu_A","status":"completed"}"#;
+        assert_eq!(parse_line(done), vec![AgentEvent::SubState { id: "toolu_A".into(), state: SubState { task: Some("a44c".into()), status: Some(SubStatus::Completed), ..Default::default() } }]);
+        // The main agent's own text in a whole message is still left to the deltas.
+        let own = r#"{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"text","text":"Both agents run."}]}}"#;
+        assert_eq!(parse_line(own), vec![]);
+        // A tool named Task that starts nothing (a to-do tool, say) is a plain step.
+        let todo = r#"{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"tool_use","id":"t9","name":"Task","input":{"subject":"Write tests"}}]}}"#;
+        assert_eq!(parse_line(todo).len(), 1);
+    }
 
     #[test]
     fn reads_model_and_cost() {
