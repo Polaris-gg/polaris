@@ -107,7 +107,9 @@ New and cloned projects go in Polaris's own folder, `~/Documents/Polaris` (or `~
 
 **Import active projects** (same card) moves the projects that have a thread not settled (not snoozed away either) into the projects folder as `<name>-#<n>`, after a confirmation that names them (`App::import_candidates`, `Store::move_project_into`). It is a rename, so nothing is copied; a folder on another drive is left where it is and the notice says so. Projects inside a moved folder and worktrees in it follow; a project with an agent at work is skipped. Settled, hidden and remote projects stay where they are. Claude Code files its sessions by folder, so a Claude thread in a moved project may not resume its old session.
 
-## Project menu (right-click a project)
+## Project menu
+
+Every project is in the list behind the sidebar's folder button, which also narrows the thread list to one project; the gear beside a project there opens its menu, and so does the ⋯ in a thread's details card (a hidden project: right-click it under "Hidden"). A project without a thread has no row in the thread list, as in the Electron app: the list says "No threads yet", or "No threads in _name_ yet" when it is narrowed to that project, and **New thread** then starts one there.
 
 New thread, Duplicate in a new thread, Rename, Roblox Studio setup (in projects for it), Isolate (or turn isolation off), Copy path, Open folder, Create pull request (see below), Hide/Show, Delete. Hidden projects keep their threads and sit under "Hidden" in the sidebar. Delete removes the project and its threads from Polaris only; it never touches files on disk.
 

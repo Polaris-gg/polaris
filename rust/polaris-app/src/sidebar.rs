@@ -87,6 +87,15 @@ pub fn status_with_plan(th: &Thread, running: bool, waits: Option<Status>, plan_
     }
 }
 
+/// What the list says when it has no thread to show (`Sidebar.tsx`). `scoped`: the one project
+/// the list is narrowed to.
+pub fn empty_words(scoped: Option<&str>) -> String {
+    match scoped {
+        Some(project) => format!("No threads in {project} yet"),
+        None => "No threads yet".to_owned(),
+    }
+}
+
 /// How long a turn has run, once that is worth telling: "4m", "2h 1m".
 pub fn elapsed(secs: u64) -> String {
     match secs {
@@ -115,8 +124,10 @@ impl App {
     pub fn sidebar(&self, t: Tokens) -> El<'_> {
         let head = self.sidebar_head(t);
 
-        let new_thread = self.active_project_id().map(Msg::NewThread).unwrap_or(Msg::OpenAdd);
         let shown = self.project_filter.as_deref().and_then(|id| self.project(id)).filter(|p| !p.hidden);
+        // In the project the list is narrowed to, where it is: a thread started in another
+        // would not show in the list.
+        let new_thread = shown.map(|p| p.id.clone()).or_else(|| self.active_project_id()).map(Msg::NewThread).unwrap_or(Msg::OpenAdd);
         let filter_hint = shown.map_or("Filter threads by project".to_owned(), |p| format!("Showing {}", p.name));
         let side_btn = |name: &'static str, hint: String, on: bool, msg: Msg| IconBtn::new(name).ink(if on { t.sidebar_foreground } else { t.sidebar_icon }).active(on).on(msg).el(t, hint, None, Position::Bottom);
         let field = row![
@@ -183,21 +194,7 @@ impl App {
                 list = list.push(container(text("No thread matches.").size(t.s(13.0)).color(t.sidebar_muted)).padding([10, 10]));
             }
         }
-        // Projects with no thread yet still need a row to reach their menu.
         let visible = || self.store.state.projects.iter().filter(|p| !p.hidden);
-        for p in visible().filter(|p| !searching && shown.is_none_or(|s| s.id == p.id)) {
-            if !self.store.state.threads.iter().any(|th| th.project_id == p.id) {
-                let line = row![
-                    project_bot(t, &p.name, t.s(BOT), crate::bot::Mood::Idle, false),
-                    fit(&p.name, t.s(14.0)).color(t.sidebar_muted).width(Length::Fill),
-                    text("New thread").size(t.s(12.0)).font(uifont::medium()).color(t.primary_text),
-                ]
-                .spacing(10)
-                .align_y(Alignment::Center);
-                let face = button(container(line).center_y(t.s(36.0)).padding([0, 10]).width(Length::Fill)).padding(0).on_press(Msg::NewThread(p.id.clone())).width(Length::Fill).flat(None, t.row_hover, t.sidebar_foreground, 8.0);
-                list = list.push(mouse_area(face).on_right_press(Msg::OpenMenu(p.id.clone())));
-            }
-        }
         if visible().next().is_none() && !searching {
             list = list.push(
                 container(
@@ -211,6 +208,11 @@ impl App {
                 .center_x(Length::Fill)
                 .padding([28, 0]),
             );
+        } else if !searching && inbox.is_empty() && working.is_empty() && snoozed.is_empty() && settled.is_empty() {
+            // A project with no thread has no row of its own, as on the web: the folder button
+            // lists every project, and the list says that it is empty (`Sidebar.tsx`).
+            let words = text(empty_words(shown.map(|p| p.name.as_str()))).size(t.s(12.0)).color(ui::fade(t.muted_foreground, 0.6)).align_x(Alignment::Center).width(Length::Fill);
+            list = list.push(container(words).padding([24, 8]));
         }
 
         let mut shelves = Column::new().spacing(1).padding(Padding { top: 0.0, right: 8.0, bottom: 8.0, left: 8.0 });
@@ -593,6 +595,12 @@ mod tests {
         let mut t = Thread::new("t".into(), "p".into(), ProviderKind::Claude, "Title".into(), 0);
         t.messages = messages;
         t
+    }
+
+    #[test]
+    fn an_empty_list_says_so_and_names_the_project_it_is_narrowed_to() {
+        assert_eq!(empty_words(None), "No threads yet");
+        assert_eq!(empty_words(Some("Sims")), "No threads in Sims yet");
     }
 
     #[test]
