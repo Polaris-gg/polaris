@@ -88,6 +88,17 @@ impl Thread {
     }
 }
 
+/// The app has started and no turn runs: an agent that was still at work when the app closed
+/// went with its turn, when the thread last changed. `true`: there was one.
+pub fn stop_all(threads: &mut [Thread]) -> bool {
+    let mut changed = false;
+    for t in threads.iter_mut().filter(|t| t.subagents.iter().any(|s| s.status == SubStatus::Running)) {
+        t.subs_stop(t.updated_at);
+        changed = true;
+    }
+    changed
+}
+
 /// How a group of subagents is doing, as its row says it (`summarizeSubagentStatuses`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tone {
@@ -190,6 +201,19 @@ mod tests {
         assert_eq!(t.subagents.len(), 1);
         let sub = t.subagent("call1").unwrap();
         assert_eq!((sub.status, sub.ended_at), (SubStatus::Running, None));
+    }
+
+    #[test]
+    fn nothing_is_left_running_when_the_app_starts() {
+        let mut t = thread();
+        t.sub_state("done", SubState { status: Some(SubStatus::Completed), ..started("Check the build") }, 10);
+        t.sub_state("cut", started("Watch the logs"), 12);
+        t.updated_at = 30;
+        let mut all = vec![t, thread()];
+        assert!(stop_all(&mut all));
+        assert_eq!(all[0].subagent("cut").map(|s| (s.status, s.ended_at)), Some((SubStatus::Stopped, Some(30))), "stopped when the thread last changed");
+        assert_eq!(all[0].subagent("done").map(|s| (s.status, s.ended_at)), Some((SubStatus::Completed, Some(10))));
+        assert!(!stop_all(&mut all), "nothing left to change");
     }
 
     #[test]
