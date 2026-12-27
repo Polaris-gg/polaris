@@ -143,13 +143,16 @@ enum Act {
     Move(Point),
     Press(mouse::Button),
     Release(mouse::Button),
+    /// So many clicks of the left button in one frame: frames may be too slow for two clicks to
+    /// count as a double click.
+    Taps(u8),
     /// Lines of the wheel; down is negative.
     Wheel(f32),
 }
 
 /// A pointer script as acts. Its steps are separated by spaces: `wait:<ms>`, `move:<x>,<y>`,
-/// `click:<x>,<y>`, `double:<x>,<y>`, `right:<x>,<y>`, `drag:<x0>,<y0>,<x1>,<y1>` and
-/// `wheel:<x>,<y>,<lines>`. A step that does not read is left out.
+/// `click:<x>,<y>`, `double:<x>,<y>`, `triple:<x>,<y>`, `right:<x>,<y>`,
+/// `drag:<x0>,<y0>,<x1>,<y1>` and `wheel:<x>,<y>,<lines>`. A step that does not read is left out.
 fn acts(script: &str) -> Vec<Act> {
     use mouse::Button::{Left, Right};
     let mut out = Vec::new();
@@ -161,7 +164,8 @@ fn acts(script: &str) -> Vec<Act> {
             ("wait", 1) => out.push(Act::Wait(n[0] as u64)),
             ("move", 2) => out.push(Act::Move(at(0))),
             ("click", 2) => out.extend([Act::Move(at(0)), Act::Press(Left), Act::Release(Left)]),
-            ("double", 2) => out.extend([Act::Move(at(0)), Act::Press(Left), Act::Release(Left), Act::Press(Left), Act::Release(Left)]),
+            ("double", 2) => out.extend([Act::Move(at(0)), Act::Taps(2)]),
+            ("triple", 2) => out.extend([Act::Move(at(0)), Act::Taps(3)]),
             ("right", 2) => out.extend([Act::Move(at(0)), Act::Press(Right), Act::Release(Right)]),
             ("drag", 4) => {
                 out.extend([Act::Move(at(0)), Act::Press(Left)]);
@@ -245,7 +249,7 @@ impl Widget<Msg, iced::Theme, iced::Renderer> for Puppet<'_> {
             return;
         }
         let st = tree.state.downcast_mut::<PuppetState>();
-        let mut acted = None;
+        let mut acted = Vec::new();
         if let Event::Window(iced::window::Event::RedrawRequested(now)) = event
             && st.next < self.acts.len()
         {
@@ -253,15 +257,17 @@ impl Widget<Msg, iced::Theme, iced::Renderer> for Puppet<'_> {
                 let act = self.acts[st.next];
                 st.next += 1;
                 st.due = Some(*now + Duration::from_millis(if let Act::Wait(ms) = act { ms } else { 0 }));
+                let left = mouse::Button::Left;
                 acted = match act {
-                    Act::Wait(_) => None,
+                    Act::Wait(_) => vec![],
                     Act::Move(position) => {
                         st.at = Some(position);
-                        Some(mouse::Event::CursorMoved { position })
+                        vec![mouse::Event::CursorMoved { position }]
                     }
-                    Act::Press(button) => Some(mouse::Event::ButtonPressed(button)),
-                    Act::Release(button) => Some(mouse::Event::ButtonReleased(button)),
-                    Act::Wheel(y) => Some(mouse::Event::WheelScrolled { delta: mouse::ScrollDelta::Lines { x: 0.0, y } }),
+                    Act::Press(button) => vec![mouse::Event::ButtonPressed(button)],
+                    Act::Release(button) => vec![mouse::Event::ButtonReleased(button)],
+                    Act::Taps(n) => (0..n).flat_map(|_| [mouse::Event::ButtonPressed(left), mouse::Event::ButtonReleased(left)]).collect(),
+                    Act::Wheel(y) => vec![mouse::Event::WheelScrolled { delta: mouse::ScrollDelta::Lines { x: 0.0, y } }],
                 };
             }
             match st.due.filter(|due| due > now) {
@@ -272,7 +278,7 @@ impl Widget<Msg, iced::Theme, iced::Renderer> for Puppet<'_> {
         let cursor = st.cursor();
         let child = &mut tree.children[0];
         self.content.as_widget_mut().update(child, event, layout, cursor, renderer, clipboard, shell, viewport);
-        if let Some(act) = acted {
+        for act in acted {
             self.content.as_widget_mut().update(child, &Event::Mouse(act), layout, cursor, renderer, clipboard, shell, viewport);
         }
     }
@@ -315,5 +321,6 @@ mod tests {
         let drag = acts("drag:0,0,80,40");
         assert_eq!((drag.len(), drag[1], drag[10]), (11, Act::Press(Left), Act::Release(Left)));
         assert_eq!(drag[9], Act::Move(Point::new(80.0, 40.0)), "it ends where it was told to");
+        assert_eq!(acts("double:5,6 triple:7,8"), [Act::Move(Point::new(5.0, 6.0)), Act::Taps(2), Act::Move(Point::new(7.0, 8.0)), Act::Taps(3)]);
     }
 }
