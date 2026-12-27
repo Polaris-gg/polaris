@@ -34,7 +34,7 @@ More in the app: a composer beam in the colours of the reasoning level while the
 
 ## Downloads
 
-Every push to `main` updates the rolling [`rust-latest` release](https://github.com/staraepp/polaris/releases/tag/rust-latest) and the _Rust_ workflow under [Actions](https://github.com/staraepp/polaris/actions/workflows/rust.yml); tagged `rust-v*` builds collect into a release there too (the first is [`rust-v0.1.0`](https://github.com/staraepp/polaris/releases/tag/rust-v0.1.0)).
+Every push to `main` updates the rolling [`rust-latest` release](https://github.com/staraepp/polaris/releases/tag/rust-latest), whose title and notes name the commit its files were built from and list what changed since the last numbered release ([`rust/packaging/release-notes.sh`](./rust/packaging/release-notes.sh)), and the _Rust_ workflow under [Actions](https://github.com/staraepp/polaris/actions/workflows/rust.yml); tagged `rust-v*` builds collect into a release there too (the first is [`rust-v0.1.0`](https://github.com/staraepp/polaris/releases/tag/rust-v0.1.0)).
 
 | System                       | File                                               |
 | ---------------------------- | -------------------------------------------------- |
