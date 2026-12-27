@@ -31,7 +31,8 @@ pub enum Row {
     /// A prompt, an answer, a changes card or an error. An answer is `settled` when its turn is
     /// over and it is the turn's last: only then does it get its footer and the wider gap.
     Message { at: usize, settled: bool },
-    /// The thread's latest thought, kept in sight while the steps around it are out of sight.
+    /// A thought on a line of its own: one with no step around it, or the thread's latest, kept
+    /// in sight while the steps around it are out of sight.
     Thought { at: usize },
     /// One tool call with nothing around it.
     Step { at: usize },
@@ -244,8 +245,11 @@ pub fn rows_with(msgs: &[Message], start: usize, live: bool, open: &dyn Fn(usize
                 out.extend(thought(None));
                 out.push(Row::Live { range, show, open: is_open });
                 busy = true;
-            } else if seen.len() == 1 && matches!(msgs[seen[0]], Message::Tool { .. }) {
-                out.push(Row::Step { at: seen[0] });
+            } else if let &[only] = seen.as_slice() {
+                // One step with nothing around it is a row of its own (the Electron app's lone
+                // `work` row): a call, or a thought, which its own words stand for. A group
+                // around it would only say "Thought" again.
+                out.push(if matches!(msgs[only], Message::Tool { .. }) { Row::Step { at: only } } else { Row::Thought { at: only } });
             } else if !seen.is_empty() {
                 out.extend(thought(None));
                 out.push(Row::Group { range, open: is_open });
@@ -683,6 +687,24 @@ mod tests {
         assert_eq!(shut(&[user(), tool("Bash"), done("Read")], true)[2], Row::Live { range: 1..3, show: 1, open: false });
         // Steps the turn has written past, with one still out, keep a live line.
         assert_eq!(shut(&[user(), tool("Task"), say("meanwhile")], true), vec![msg(0), Row::Working, Row::Live { range: 1..2, show: 1, open: false }, Row::Message { at: 2, settled: false }]);
+    }
+
+    #[test]
+    fn a_thought_with_no_step_around_it_is_one_row() {
+        // The answer is written under the thought that led to it: the thought's own line, and no
+        // group that would say "Thought" under it.
+        let msgs = vec![user(), think("plan"), say("a")];
+        assert_eq!(shut(&msgs, true), vec![msg(0), Row::Working, Row::Thought { at: 1 }, Row::Message { at: 2, settled: false }, Row::Thinking { range: None, open: false }]);
+        assert_eq!(shut(&msgs, false), vec![msg(0), Row::Thought { at: 1 }, msg(2)]);
+        // So is one that is not the thread's latest.
+        let msgs = vec![user(), think("a"), say("x"), think("b"), say("y")];
+        assert_eq!(shut(&msgs, false), vec![msg(0), Row::Thought { at: 1 }, Row::Message { at: 2, settled: false }, Row::Thought { at: 3 }, msg(4)]);
+        // One without words is no row at all, and does not make a group of the other.
+        let msgs = vec![user(), think(" "), think("b"), say("y")];
+        assert_eq!(shut(&msgs, false), vec![msg(0), Row::Thought { at: 2 }, msg(3)]);
+        // Several keep their group, with the latest over it.
+        let msgs = vec![user(), think("a"), think("b"), say("y")];
+        assert_eq!(shut(&msgs, false), vec![msg(0), Row::Thought { at: 2 }, Row::Group { range: 1..3, open: false }, msg(3)]);
     }
 
     #[test]
