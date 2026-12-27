@@ -252,22 +252,44 @@ impl Client {
         Ok(())
     }
 
+    /// Puts a window in its place, in front of the others.
+    fn show(&mut self, window: u32, windows: &mut Vec<Window>) -> Result<()> {
+        let Some(size) = self.ask(14, 0, &[&window.to_ne_bytes()])? else { return Ok(()) };
+        self.configure(window, placed(u16_at(&size, 16).into(), u16_at(&size, 18).into()))?;
+        self.send(8, 0, &[&window.to_ne_bytes()])?;
+        // Before it is shown it cannot get the keys: `ask` waits until it is.
+        let title = self.title(window)?;
+        self.raise(window)?;
+        windows.retain(|w| w.id != window);
+        windows.push(Window { id: window, title });
+        Ok(())
+    }
+
+    /// Whether a window is in sight and not a menu or the like, which places itself.
+    fn stands(&mut self, window: u32) -> Result<bool> {
+        const VIEWABLE: u8 = 2;
+        Ok(self.ask(3, 0, &[&window.to_ne_bytes()])?.is_some_and(|a| a[26] == VIEWABLE && a[27] == 0))
+    }
+
+    /// Whoever was quicker than Polaris to show a window did so where it liked: these are put in
+    /// their places. One that is not shown yet asks from now on.
+    fn adopt(&mut self) -> Result<Vec<Window>> {
+        let mut windows = vec![];
+        for id in self.children()? {
+            if self.stands(id)? {
+                self.show(id, &mut windows)?;
+            }
+        }
+        Ok(windows)
+    }
+
     fn on_event(&mut self, event: &[u8; 32], windows: &mut Vec<Window>) -> Result<()> {
         let window = u32_at(event, 8);
         match event[0] & 0x7f {
             // UnmapNotify, DestroyNotify
             17 | 18 => windows.retain(|w| w.id != window),
             // MapRequest: a program wants to show a window.
-            20 => {
-                let Some(size) = self.ask(14, 0, &[&window.to_ne_bytes()])? else { return Ok(()) };
-                self.configure(window, placed(u16_at(&size, 16).into(), u16_at(&size, 18).into()))?;
-                self.send(8, 0, &[&window.to_ne_bytes()])?;
-                // Before it is shown it cannot get the keys: `ask` waits until it is.
-                let title = self.title(window)?;
-                self.raise(window)?;
-                windows.retain(|w| w.id != window);
-                windows.push(Window { id: window, title });
-            }
+            20 => self.show(window, windows)?,
             // ConfigureRequest: it wants another size (or place, which is not its to choose).
             23 => {
                 let Some(now) = self.ask(14, 0, &[&window.to_ne_bytes()])? else { return Ok(()) };
@@ -305,11 +327,7 @@ impl Client {
         const GRAY: u32 = 0x0050_5050;
         self.send(2, 0, &[&[self.root, BACKGROUND | EVENT_MASK, GRAY, REDIRECT_AND_NOTIFY].map(u32::to_ne_bytes).concat()])?;
         self.send(61, 0, &[&[self.root, 0, 0].map(u32::to_ne_bytes).concat()])?;
-        // Whoever was quicker than Polaris to show a window did so without being asked.
-        let mut windows: Vec<Window> = vec![];
-        for id in self.children()? {
-            windows.push(Window { id, title: self.title(id)? });
-        }
+        let mut windows = self.adopt()?;
         let mut busy = Instant::now();
         loop {
             let watched = looked.lock().unwrap().elapsed() < WATCHED;
@@ -376,6 +394,48 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
         }
         panic!("{what}: {:?}", look.borrow().windows);
+    }
+
+    /// Windows that were there before Polaris was: one in sight, one not shown yet, one that
+    /// places itself.
+    #[test]
+    fn a_window_that_was_quicker_is_put_in_its_place_too() {
+        if !supported() {
+            return;
+        }
+        let screen = Screen::open(&std::env::temp_dir().join(format!("polaris-test-quick-{}", std::process::id()))).unwrap();
+        let auth = std::fs::read(&screen.seat.auth).unwrap();
+        let socket = Path::new("/tmp/.X11-unix").join(format!("X{}", &screen.seat.display[1..]));
+        let mut app = Client::connect(&socket, &auth[auth.len() - 16..]).unwrap();
+        let mut make = |n: u32, own_place: u32, shown: bool| {
+            let window = app.base + n;
+            let ints = [window, app.root].map(u32::to_ne_bytes).concat();
+            let shape = [0u16, 0, 200, 100, 0, 1].map(u16::to_ne_bytes).concat();
+            app.send(1, 0, &[&ints, &shape, &[0u32, 1 << 9, own_place].map(u32::to_ne_bytes).concat()]).unwrap();
+            if shown {
+                app.send(8, 0, &[&window.to_ne_bytes()]).unwrap();
+            }
+            window
+        };
+        let (quick, hidden, menu) = (make(1, 0, true), make(2, 0, false), make(3, 1, true));
+        // Another client that comes later finds the one that stands there, and only that.
+        let mut late = Client::connect(&socket, &auth[auth.len() - 16..]).unwrap();
+        let mut soon = |what: &str, ok: &mut dyn FnMut(&mut Client) -> bool| {
+            for _ in 0..100 {
+                if ok(&mut late) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            panic!("{what}");
+        };
+        soon("shown", &mut |c| c.stands(quick).unwrap());
+        soon("in the middle", &mut |c| {
+            let at = c.ask(14, 0, &[&quick.to_ne_bytes()]).unwrap().unwrap();
+            (u16_at(&at, 12), u16_at(&at, 14)) == (540, 350)
+        });
+        soon("on its own", &mut |c| c.children().unwrap().len() == 3 && c.adopt().unwrap().iter().map(|w| w.id).eq([quick]));
+        assert!(!late.stands(hidden).unwrap() && !late.stands(menu).unwrap());
     }
 
     /// The whole way with a real server, where there is one: a program opens a window, it is

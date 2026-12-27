@@ -27,15 +27,24 @@ pub fn listen() -> Result<(UnixListener, u32)> {
         std::fs::create_dir(SOCKETS)?;
         std::fs::set_permissions(SOCKETS, std::fs::Permissions::from_mode(0o1777))?;
     }
-    // Not found out by connecting: that would start the server of a screen nobody uses.
-    let live = std::fs::read_to_string("/proc/net/unix")?;
+    // Two screens that open at once must not take a number from each other.
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     for number in NUMBERS {
         let path = socket(number);
-        // Another user's cannot be removed: it is passed over.
-        if !live.lines().any(|l| l.split_whitespace().last().is_some_and(|p| Path::new(p) == path)) {
-            let _ = std::fs::remove_file(&path);
-        }
         if let Ok(listener) = UnixListener::bind(&path) {
+            return Ok((listener, number));
+        }
+        // Taken, or left behind. Not found out by connecting: that would start the server of a
+        // screen nobody uses.
+        let live = std::fs::read_to_string("/proc/net/unix")?;
+        if live.lines().any(|l| l.split_whitespace().last().is_some_and(|p| Path::new(p) == path)) {
+            continue;
+        }
+        // Another user's cannot be removed: it is passed over.
+        if std::fs::remove_file(&path).is_ok()
+            && let Ok(listener) = UnixListener::bind(&path)
+        {
             return Ok((listener, number));
         }
     }
