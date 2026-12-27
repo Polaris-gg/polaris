@@ -172,7 +172,8 @@ pub struct Thread {
     pub messages: Vec<Message>,
     #[serde(default)]
     pub updated_at: u64,
-    /// Compressed context from an earlier chat, sent once ahead of the first prompt.
+    /// What the agent's session does not know of the talk before it: sent ahead of the next
+    /// prompt, and kept until the agent answered.
     #[serde(default)]
     pub seed: Option<String>,
     /// The context this thread began with (the summary of the chat it took the place of). It

@@ -48,6 +48,16 @@ pub enum AgentEvent {
     Error(String),
 }
 
+impl AgentEvent {
+    /// The agent took its prompt in: it says, thinks, does or asks something. Before that a
+    /// turn can still fail without the prompt ever having arrived (no sign-in, a limit, a
+    /// process that would not start), and a session's id alone does not say that it has: some
+    /// agents hand it out before they are given the prompt.
+    pub fn heard(&self) -> bool {
+        matches!(self, Self::Text(_) | Self::Thinking(_) | Self::ToolUse { .. } | Self::Sub { .. } | Self::SubState { .. } | Self::Ask(_) | Self::Plan { .. } | Self::Todo(_))
+    }
+}
+
 /// News of a subagent: only what the provider said this time is set.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SubState {
@@ -385,6 +395,23 @@ pub(crate) fn short(s: &str, max: usize) -> String {
     } else {
         let cut: String = one_line.chars().take(max).collect();
         format!("{cut}…")
+    }
+}
+
+#[cfg(test)]
+mod heard_tests {
+    use super::*;
+
+    #[test]
+    fn an_agent_took_its_prompt_in_once_it_says_or_does_something() {
+        let tool = || AgentEvent::ToolUse { id: "t1".into(), name: "Read".into(), summary: "a.rs".into() };
+        for said in [AgentEvent::Text("Hi".into()), AgentEvent::Thinking("Hm".into()), tool(), AgentEvent::Sub { parent: "t1".into(), event: Box::new(tool()) }, AgentEvent::Plan { id: "p".into(), markdown: "# Plan".into() }] {
+            assert!(said.heard(), "{said:?}");
+        }
+        // A session's id, the model's name, the window's size and a failure come without it.
+        for bare in [AgentEvent::Session("s1".into()), AgentEvent::Model("m".into()), AgentEvent::Context { used: Some(1), window: None }, AgentEvent::Error("Not signed in".into()), AgentEvent::Done] {
+            assert!(!bare.heard(), "{bare:?}");
+        }
     }
 }
 
