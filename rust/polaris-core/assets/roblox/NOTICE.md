@@ -1,0 +1,1 @@
+`roblox-studio-mcp` is from https://github.com/Jecobe/roblox-mcp-on-vinegar (commit `429d05b`, MIT, see `LICENSE`), unchanged. It runs the `StudioMCP.exe` that Roblox Studio brings along with Vinegar's own Wine. The project's `install.sh` is not used: it downloads the launcher again from an unpinned branch and changes Claude Code's settings for every project.

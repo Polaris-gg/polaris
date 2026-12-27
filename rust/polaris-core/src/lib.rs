@@ -37,6 +37,7 @@ pub mod quota;
 pub mod recall;
 pub mod remote;
 pub mod rewind;
+pub mod roblox;
 pub mod sandbox;
 pub mod screen;
 pub mod setup;

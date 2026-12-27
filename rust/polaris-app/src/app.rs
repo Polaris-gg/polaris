@@ -659,6 +659,7 @@ pub enum Msg {
     Note(crate::notes::NoteMsg),
     /// "Edit from here": a thread goes back to before one of its prompts (`rewind.rs`).
     Rewind(crate::rewind::RewindMsg),
+    Roblox(crate::roblox_view::RobloxMsg),
     OpenIn(crate::open_in::OpenInMsg),
     /// Shows what a subagent did in the panel at the right: the thread it is of, and its id.
     OpenSubagent(String, String),
@@ -875,6 +876,9 @@ pub struct App {
     pub notes: crate::notes::Notes,
     /// The dialog of "Edit from here", while it is open.
     pub rewind: Option<crate::rewind::Rewind>,
+    /// The open guide to connecting Roblox Studio, and how many checks it has made.
+    pub roblox: Option<crate::roblox_view::Guide>,
+    pub roblox_runs: u64,
     /// The editors a project can be opened in (`open_in.rs`).
     pub open_in: crate::open_in::OpenIn,
     /// The window has the keyboard: what happens is told inside it, not by the system.
@@ -1100,6 +1104,8 @@ impl App {
             keywords: Default::default(),
             notes: Default::default(),
             rewind: None,
+            roblox: None,
+            roblox_runs: 0,
             open_in: Default::default(),
             focused: true,
             rail: Rail::Of(ProviderKind::Claude),
@@ -1559,7 +1565,7 @@ impl App {
     /// A dialog (new chat, add project, new pull request, diff, palette, saving a plan, going
     /// back to before a prompt) is open.
     pub fn modal_open(&self) -> bool {
-        self.fresh_open || self.add.is_some() || self.new_pull.is_some() || self.diff.is_some() || self.palette.is_some() || self.plan_save.is_some() || self.rewind.is_some()
+        self.fresh_open || self.add.is_some() || self.new_pull.is_some() || self.diff.is_some() || self.palette.is_some() || self.plan_save.is_some() || self.rewind.is_some() || self.roblox.is_some()
     }
 
     /// Every message goes through here: when a dialog opens, the window is
@@ -1649,6 +1655,7 @@ impl App {
             Layer::Popup => self.popup.is_some(),
             Layer::PlanSave => self.plan_save.is_some(),
             Layer::Rewind => self.rewind.is_some(),
+            Layer::Roblox => self.roblox.is_some(),
             Layer::NewPull => self.new_pull.is_some(),
             Layer::Add => self.add.is_some(),
             Layer::PlanMenu => self.plan_menu.is_some(),
@@ -1682,6 +1689,7 @@ impl App {
             Layer::PlanSave => Msg::Plan(PlanMsg::SaveClose),
             Layer::Rewind if self.rewind.as_ref().is_some_and(|r| r.busy) => return None,
             Layer::Rewind => Msg::Rewind(crate::rewind::RewindMsg::Close),
+            Layer::Roblox => Msg::Roblox(crate::roblox_view::RobloxMsg::Close),
             Layer::PlanMenu => Msg::Plan(PlanMsg::CloseMenu),
             Layer::NewPull if self.new_pull.as_ref().is_some_and(|np| np.busy) => return None,
             Layer::NewPull => Msg::NewPull(crate::new_pull::NewPullMsg::Close),
@@ -2283,7 +2291,7 @@ impl App {
                         }
                         return Task::done(Msg::AddFinished(Ok(p)));
                     }
-                    AddSource::New => {
+                    AddSource::New | AddSource::Roblox => {
                         return Task::done(Msg::AddFinished(polaris_core::clone::create_folder(&parent, &input, true).map_err(|e| format!("{e:#}"))));
                     }
                     AddSource::Clone(host) => {
@@ -2303,7 +2311,9 @@ impl App {
             }
             Msg::AddFinished(Ok(path)) => {
                 // A clone that worked is offered again next time.
-                if let Some(AddProject { source: Some(AddSource::Clone(host)), input, .. }) = self.add.take()
+                let added = self.add.take();
+                let roblox = added.as_ref().is_some_and(|a| a.source == Some(AddSource::Roblox));
+                if let Some(AddProject { source: Some(AddSource::Clone(host)), input, .. }) = added
                     && let Ok(url) = polaris_core::clone::clone_url(host, &input)
                 {
                     self.store.state.note_clone(&url);
@@ -2313,6 +2323,14 @@ impl App {
                         self.page = Page::Chat;
                         self.active_thread = self.latest_thread_of(&id).or_else(|| self.store.add_thread(&id, self.provider).ok());
                         self.notice = None;
+                        if roblox {
+                            if let Some(p) = self.store.project_mut(&id) {
+                                p.roblox = true;
+                            }
+                            self.persist();
+                            let guide = self.roblox_update(crate::roblox_view::RobloxMsg::Open(id));
+                            return Task::batch([self.refresh_git(), guide]);
+                        }
                         return self.refresh_git();
                     }
                     Err(e) => self.notice = Some(format!("Could not add project: {e:#}")),
@@ -2618,12 +2636,12 @@ impl App {
                 self.notice = Some(format!("Could not duplicate {name}: {e}"));
             }
             Msg::Duplicated(from, Ok(path)) => {
-                let isolated = self.project(&from).is_some_and(|p| p.isolated);
+                let (isolated, roblox) = self.project(&from).map_or((false, false), |p| (p.isolated, p.roblox));
                 match self.store.add_project(&path) {
                     Ok(id) => {
                         // The copy keeps the original's isolation, whatever new projects get.
                         if let Some(p) = self.store.state.projects.iter_mut().find(|p| p.id == id) {
-                            p.isolated = isolated;
+                            (p.isolated, p.roblox) = (isolated, roblox);
                         }
                         self.page = Page::Chat;
                         self.active_thread = self.store.add_thread(&id, self.provider).ok();
@@ -2905,6 +2923,7 @@ impl App {
             Msg::WindowFocus(focused) => self.focused = focused,
             Msg::Note(msg) => return self.note_update(msg),
             Msg::Rewind(msg) => return self.rewind_update(msg),
+            Msg::Roblox(msg) => return self.roblox_update(msg),
             Msg::OpenIn(msg) => return self.open_in_update(msg),
             Msg::SetFollowUp(how) => {
                 self.store.state.settings.follow_up = how;
@@ -3895,6 +3914,18 @@ impl App {
         if let Some(b) = briefing {
             told = format!("{b}---\n{told}");
         }
+        if project.roblox && thread.session_id.is_none() {
+            told = format!("{}---\n{told}", polaris_core::roblox::BRIEFING);
+        }
+        // Claude Code takes the server from us; a sandbox would keep it from Studio anyway.
+        let studio = project.roblox && thread.provider == ProviderKind::Claude && !project.isolated && remote.is_none();
+        let mcp = match studio.then(polaris_core::roblox::server).flatten().map(|s| s.waiting().config()) {
+            Some(Err(e)) => {
+                self.notice = Some(format!("{e:#}"));
+                None
+            }
+            other => other.and_then(Result::ok),
+        };
         let sent = now_secs();
         // The folder as it is before the agent touches it, for "Edit from here" (`rewind.rs`):
         // recorded off this thread while the agent's program starts, with the prompt held back
@@ -3950,6 +3981,7 @@ impl App {
             plan: polaris_core::plan::on(self.settings().plan_mode, &thread),
             hold,
             seat,
+            mcp,
         };
         self.live.insert(thread_id.clone(), Live { thinking: true, tool: None, since: now_secs(), model: thread.model.clone() });
         // A steered turn keeps its clock and its picture of the files from before it began.
@@ -4579,6 +4611,8 @@ enum Layer {
     Popup,
     /// "Edit from here?"
     Rewind,
+    /// "Connect Roblox Studio".
+    Roblox,
     PlanSave,
     NewPull,
     Add,
@@ -4595,7 +4629,7 @@ enum Layer {
 /// closes.
 fn topmost(open: impl Fn(Layer) -> bool) -> Option<Layer> {
     use Layer::*;
-    [KeywordListen, Palette, Fresh, Diff, ModelMenu, Popup, Rewind, PlanSave, NewPull, Add, PlanMenu, Filter, ThreadMenu, ProjectMenu, KeywordMenu, KeywordField].into_iter().find(|layer| open(*layer))
+    [KeywordListen, Palette, Fresh, Diff, ModelMenu, Popup, Roblox, Rewind, PlanSave, NewPull, Add, PlanMenu, Filter, ThreadMenu, ProjectMenu, KeywordMenu, KeywordField].into_iter().find(|layer| open(*layer))
 }
 
 #[cfg(test)]
