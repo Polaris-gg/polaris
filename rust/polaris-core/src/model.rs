@@ -210,6 +210,10 @@ pub struct Thread {
     /// The plans the agent proposed here before building (`plan.rs`), oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub plans: Vec<Plan>,
+    /// The agent plans before it builds: it looks around and proposes a plan (`plan.rs`). It
+    /// counts only while the plan mode setting is on and the agent has such a mode.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub plan_mode: bool,
 }
 
 /// A plan the agent proposed before it builds.
@@ -363,7 +367,7 @@ pub struct WorktreeRef {
 impl Thread {
     /// An empty thread.
     pub fn new(id: String, project_id: String, provider: ProviderKind, title: String, updated_at: u64) -> Thread {
-        Thread { id, project_id, provider, title, session_id: None, model: None, effort: None, fast: false, access: Default::default(), messages: vec![], updated_at, seed: None, settled: None, snoozed_until: None, snoozed_at: None, draft: String::new(), lead: None, worktree: None, unread: false, fork: None, queued: vec![], queue_held: false, subagents: vec![], plans: vec![] }
+        Thread { id, project_id, provider, title, session_id: None, model: None, effort: None, fast: false, access: Default::default(), messages: vec![], updated_at, seed: None, settled: None, snoozed_until: None, snoozed_at: None, draft: String::new(), lead: None, worktree: None, unread: false, fork: None, queued: vec![], queue_held: false, subagents: vec![], plans: vec![], plan_mode: false }
     }
 
     /// The plan that the tool call under `id` proposed.
@@ -387,6 +391,13 @@ impl Thread {
     /// The plan that waits for the user's word: the latest one, until it is carried out.
     pub fn open_plan(&self) -> Option<&Plan> {
         self.plans.last().filter(|p| p.status == PlanStatus::Active)
+    }
+
+    /// The plan under `id` went to an agent to be carried out: it waits no longer.
+    pub fn carried_out(&mut self, id: &str) {
+        if let Some(plan) = self.plans.iter_mut().find(|p| p.id == id) {
+            plan.status = PlanStatus::Completed;
+        }
     }
 
     /// The reasoning level a turn runs with: the picked one, or the closest its model offers.
@@ -522,6 +533,10 @@ pub struct Settings {
     /// What sending does while a turn runs: queue the message, or steer the turn with it.
     #[serde(default)]
     pub follow_up: FollowUp,
+    /// Plan mode, a legacy feature that is off unless asked for (as in the Electron app):
+    /// Build/Plan in the composer, `/plan`, `/default` and Shift+Tab.
+    #[serde(default)]
+    pub plan_mode: bool,
     /// The activity orb's look per state, as (state, variant); a state not listed uses its default.
     #[serde(default)]
     pub orb_looks: Vec<(String, String)>,

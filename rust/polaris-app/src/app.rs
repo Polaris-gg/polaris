@@ -3579,6 +3579,7 @@ impl App {
             acp: thread.model.as_deref().and_then(|m| m.strip_prefix("acp:")).and_then(|id| self.store.state.acp_agents.iter().find(|a| a.id == id)).cloned(),
             answers: Some(answers),
             allowed: self.allowed.get(&thread_id).cloned().unwrap_or_default(),
+            plan: polaris_core::plan::on(self.settings().plan_mode, &thread),
         };
         self.live.insert(thread_id.clone(), Live { thinking: true, tool: None, since: now_secs(), model: thread.model.clone() });
         // A steered turn keeps its clock and its picture of the files from before it began.
