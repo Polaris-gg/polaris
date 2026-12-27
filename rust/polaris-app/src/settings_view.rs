@@ -143,6 +143,7 @@ impl App {
                     ghost_pick(t, polaris_core::model::FollowUp::ALL.to_vec(), Some(st.follow_up), Msg::SetFollowUp).into(),
                 )]
             ),
+            self.keywords_card(t),
             self.projects_card(t),
             card(
                 t,
@@ -554,6 +555,8 @@ const SEARCHABLE: &[(&str, Section)] = &[
     ("Agent for new threads", Section::General),
     ("Isolate new projects", Section::General),
     ("Follow-up behavior", Section::General),
+    ("Keywords", Section::General),
+    ("Offer words I type often", Section::General),
     ("Settle quiet threads", Section::General),
     ("Open last thread on launch", Section::General),
     ("Confirm before deleting a project", Section::General),

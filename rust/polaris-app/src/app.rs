@@ -214,6 +214,8 @@ pub enum Flag {
     DiscordNames,
     TeamBriefing,
     PlanMode,
+    Keywords,
+    KeywordOffers,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -474,6 +476,7 @@ pub enum Msg {
     ToggleCells(u64),
     /// The list a word in the composer asks for (`@`, `/`, `$`).
     Mention(crate::mention::MentionMsg),
+    Keyword(crate::keywords::KeywordMsg),
     /// Where the composer's card stands in the window.
     ComposerAt(iced::Rectangle),
     ImportTab(crate::pages::ImportTab),
@@ -847,6 +850,8 @@ pub struct App {
     pub model_menu: Option<ModelMenu>,
     /// Where a walk through the open thread's sent prompts stands (`polaris_core::recall`).
     pub recall: Option<polaris_core::recall::Position>,
+    /// The keywords over the composer (`keywords.rs`).
+    pub keywords: crate::keywords::Keywords,
     pub rail: Rail,
     pub expanded: HashSet<(String, usize)>,
     pub panel: crate::panel::Panel,
@@ -1064,6 +1069,7 @@ impl App {
             model_query: String::new(),
             model_menu: None,
             recall: None,
+            keywords: Default::default(),
             rail: Rail::Of(ProviderKind::Claude),
             copied: None,
             toast: None,
@@ -1117,6 +1123,7 @@ impl App {
             ticks: 0,
         };
         app.refresh_matugen();
+        app.refresh_keyword_offers();
         crate::uifont::set(ui_family(app.settings()).as_deref());
         crate::uifont::set_code(app.settings().code_font_family.as_deref());
         // Before the first glyph is drawn: the glyph cache keeps whatever it rasterized first.
@@ -1639,6 +1646,8 @@ impl App {
             Layer::Filter => self.filter_open,
             Layer::ThreadMenu => self.thread_menu.is_some(),
             Layer::ProjectMenu => self.menu.is_some(),
+            Layer::KeywordMenu => self.keywords.menu.is_some(),
+            Layer::KeywordField => self.keywords.adding.is_some() && self.settings().keywords_on && self.page == Page::Chat,
         };
         Some(match topmost(open)? {
             Layer::Palette => Msg::Palette(crate::palette::PaletteMsg::Close),
@@ -1655,6 +1664,8 @@ impl App {
             Layer::Filter => Msg::FilterMenu(false),
             Layer::ThreadMenu => Msg::CloseThreadMenu,
             Layer::ProjectMenu => Msg::CloseMenu,
+            Layer::KeywordMenu => Msg::Keyword(crate::keywords::KeywordMsg::CloseMenu),
+            Layer::KeywordField => Msg::Keyword(crate::keywords::KeywordMsg::Adding(None)),
         })
     }
 
@@ -2366,6 +2377,12 @@ impl App {
                     Flag::DiscordProject => s.discord_show_project = !s.discord_show_project,
                     Flag::DiscordNames => s.discord_show_names = !s.discord_show_names,
                     Flag::PlanMode => s.plan_mode = !s.plan_mode,
+                    Flag::Keywords => s.keywords_on = !s.keywords_on,
+                    Flag::KeywordOffers => s.keyword_offers = !s.keyword_offers,
+                }
+                if matches!(flag, Flag::Keywords | Flag::KeywordOffers) {
+                    self.keywords.adding = None;
+                    self.refresh_keyword_offers();
                 }
                 self.persist();
                 self.sync_presence();
@@ -2793,6 +2810,7 @@ impl App {
                 }
             }
             Msg::Mention(m) => return self.mention_update(m),
+            Msg::Keyword(m) => return self.keyword_update(m),
             Msg::ComposerAt(r) => self.composer_at = Some(r),
             Msg::ToggleCells(key) => {
                 if !self.blocks.collapsed.remove(&key) {
@@ -3808,6 +3826,8 @@ impl App {
         }
         self.touch_lead(&thread_id, true);
         self.md.entry(thread_id.clone()).or_default().push(None);
+        // One more prompt to read for the words typed often.
+        self.refresh_keyword_offers();
         self.persist();
 
         // What the agent asks before it acts is answered through here. A steer starts the
@@ -4409,13 +4429,16 @@ enum Layer {
     Filter,
     ThreadMenu,
     ProjectMenu,
+    /// The menu of a keyword's chip, and under everything the strip's own field.
+    KeywordMenu,
+    KeywordField,
 }
 
 /// The topmost of the layers that are open, in the order `view.rs` stacks them: the one Escape
 /// closes.
 fn topmost(open: impl Fn(Layer) -> bool) -> Option<Layer> {
     use Layer::*;
-    [Palette, Fresh, Diff, ModelMenu, Popup, PlanSave, NewPull, Add, PlanMenu, Filter, ThreadMenu, ProjectMenu].into_iter().find(|layer| open(*layer))
+    [Palette, Fresh, Diff, ModelMenu, Popup, PlanSave, NewPull, Add, PlanMenu, Filter, ThreadMenu, ProjectMenu, KeywordMenu, KeywordField].into_iter().find(|layer| open(*layer))
 }
 
 #[cfg(test)]
@@ -4426,6 +4449,9 @@ mod frost_tests {
     fn escape_closes_what_is_on_top() {
         assert_eq!(topmost(|_| false), None, "nothing open: Escape is nobody's");
         assert_eq!(topmost(|l| l == Layer::ProjectMenu), Some(Layer::ProjectMenu));
+        // The field of the keyword strip is part of the page: Escape closes it last of all.
+        assert_eq!(topmost(|l| matches!(l, Layer::KeywordField | Layer::KeywordMenu)), Some(Layer::KeywordMenu));
+        assert_eq!(topmost(|l| matches!(l, Layer::KeywordField | Layer::ThreadMenu)), Some(Layer::ThreadMenu));
         // A model's menu is over the picker it was opened from.
         assert_eq!(topmost(|l| matches!(l, Layer::Popup | Layer::ModelMenu)), Some(Layer::ModelMenu));
         // A pop-up opened from a dialog goes before the dialog, and the palette before everything.
