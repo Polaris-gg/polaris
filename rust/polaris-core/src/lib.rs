@@ -35,6 +35,7 @@ pub mod queue;
 pub mod quota;
 pub mod recall;
 pub mod remote;
+pub mod rewind;
 pub mod sandbox;
 pub mod setup;
 pub mod schedule;

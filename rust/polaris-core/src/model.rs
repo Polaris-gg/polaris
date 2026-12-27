@@ -175,6 +175,11 @@ pub struct Thread {
     /// Compressed context from an earlier chat, sent once ahead of the first prompt.
     #[serde(default)]
     pub seed: Option<String>,
+    /// The context this thread began with (the summary of the chat it took the place of). It
+    /// goes ahead of the first prompt again whenever the agent's session starts anew, as after
+    /// "Edit from here".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
     /// Settled (or un-settled) by hand; `None` settles after quiet days.
     #[serde(default)]
     pub settled: Option<bool>,
@@ -328,6 +333,10 @@ pub struct Fork {
     pub from: String,
     /// How many of that thread's messages came along: they are the start of this one.
     pub at: usize,
+    /// The thread it came from has gone back to before that point ("Edit from here"), so it
+    /// shows no mark for this fork any more.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub detached: bool,
 }
 
 /// The app's mascot (Settings → Appearance → Mascot).
@@ -367,7 +376,7 @@ pub struct WorktreeRef {
 impl Thread {
     /// An empty thread.
     pub fn new(id: String, project_id: String, provider: ProviderKind, title: String, updated_at: u64) -> Thread {
-        Thread { id, project_id, provider, title, session_id: None, model: None, effort: None, fast: false, access: Default::default(), messages: vec![], updated_at, seed: None, settled: None, snoozed_until: None, snoozed_at: None, draft: String::new(), lead: None, worktree: None, unread: false, fork: None, queued: vec![], queue_held: false, subagents: vec![], plans: vec![], plan_mode: false }
+        Thread { id, project_id, provider, title, session_id: None, model: None, effort: None, fast: false, access: Default::default(), messages: vec![], updated_at, seed: None, base: None, settled: None, snoozed_until: None, snoozed_at: None, draft: String::new(), lead: None, worktree: None, unread: false, fork: None, queued: vec![], queue_held: false, subagents: vec![], plans: vec![], plan_mode: false }
     }
 
     /// The plan that the tool call under `id` proposed.

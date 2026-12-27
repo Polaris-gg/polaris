@@ -78,7 +78,7 @@ pub enum ForkMark {
 /// order they show: where the thread came from, then what was forked from it.
 pub fn fork_marks(thread: &Thread, all: &[Thread]) -> Vec<(usize, ForkMark)> {
     let from = thread.fork.as_ref().map(|f| (f.at, ForkMark::From(all.iter().any(|o| o.id == f.from).then(|| f.from.clone()))));
-    let to = all.iter().filter_map(|o| o.fork.as_ref().filter(|f| f.from == thread.id).map(|f| (f.at, ForkMark::To(o.id.clone()))));
+    let to = all.iter().filter_map(|o| o.fork.as_ref().filter(|f| f.from == thread.id && !f.detached).map(|f| (f.at, ForkMark::To(o.id.clone()))));
     let mut out: Vec<(usize, ForkMark)> = from.into_iter().chain(to).collect();
     out.sort_by_key(|(at, _)| *at);
     out
@@ -603,7 +603,7 @@ mod tests {
         use polaris_core::model::{Fork, ProviderKind};
         let thread = |id: &str, fork: Option<(&str, usize)>| {
             let mut t = Thread::new(id.into(), "p".into(), ProviderKind::Claude, id.into(), 0);
-            t.fork = fork.map(|(from, at)| Fork { from: from.into(), at });
+            t.fork = fork.map(|(from, at)| Fork { from: from.into(), at, detached: false });
             t
         };
         let all = [thread("a", None), thread("b", Some(("a", 4))), thread("c", Some(("b", 4))), thread("d", Some(("a", 2))), thread("e", Some(("gone", 6)))];

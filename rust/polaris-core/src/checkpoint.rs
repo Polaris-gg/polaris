@@ -19,8 +19,9 @@ type Paths = BTreeSet<Vec<u8>>;
 
 const PREFIX: &str = "refs/polaris/checkpoints";
 
-/// The ref for a thread's checkpoint `name`: `turn/0` is before its first turn, `turn/3` after its
-/// third, `safety` the state just before the last restore.
+/// The ref for a thread's checkpoint `name`: `turn/<n>` is the folder as a turn began (`n` is when
+/// its prompt was sent, see `rewind::checkpoint_of`), `manual` the one saved by hand, `safety` the
+/// state just before the last restore.
 pub fn ref_for(thread_id: &str, name: &str) -> String {
     let safe: String = thread_id.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
     format!("{PREFIX}/{safe}/{name}")
