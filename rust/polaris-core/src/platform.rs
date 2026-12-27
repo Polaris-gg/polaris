@@ -424,6 +424,54 @@ pub fn font_list_command() -> Command {
     }
 }
 
+/// The programs that play a sound file given as their last argument; the first that is installed
+/// plays. Windows plays from memory and needs none.
+pub fn sound_players(os: &str) -> Vec<(&'static str, Vec<&'static str>)> {
+    match os {
+        "windows" => vec![],
+        "macos" => vec![("afplay", vec![])],
+        _ => vec![("pw-play", vec![]), ("paplay", vec![]), ("aplay", vec!["-q"])],
+    }
+}
+
+/// Plays a short sound, a WAV file's bytes, and does not wait for its end.
+#[cfg(windows)]
+pub fn play_sound(_name: &str, wav: &'static [u8]) {
+    const SND_ASYNC: u32 = 0x0001;
+    const SND_NODEFAULT: u32 = 0x0002;
+    const SND_MEMORY: u32 = 0x0004;
+    #[link(name = "winmm")]
+    unsafe extern "system" {
+        fn PlaySoundW(sound: *const u8, module: *mut std::ffi::c_void, flags: u32) -> i32;
+    }
+    // SAFETY: with SND_MEMORY the first argument is the file's bytes and no name. They are
+    // static, so they are still there while the sound plays on after the call (SND_ASYNC).
+    unsafe {
+        PlaySoundW(wav.as_ptr(), std::ptr::null_mut(), SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
+    }
+}
+
+/// Plays a short sound, a WAV file's bytes, and does not wait for its end. The players want a
+/// file: it is kept as `sounds/<name>.wav` in Polaris's folder.
+#[cfg(not(windows))]
+pub fn play_sound(name: &str, wav: &'static [u8]) {
+    let file = crate::store::home_dir().join("sounds").join(format!("{name}.wav"));
+    if std::fs::metadata(&file).map(|m| m.len()).ok() != Some(wav.len() as u64) {
+        let written = file.parent().map(std::fs::create_dir_all).and_then(Result::ok).and_then(|_| std::fs::write(&file, wav).ok());
+        if written.is_none() {
+            return;
+        }
+    }
+    for (program, args) in sound_players(std::env::consts::OS) {
+        let started = cmd(program).args(args).arg(&file).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
+        if let Ok(mut player) = started {
+            // Its end is waited for, so that it does not stay behind as a zombie.
+            std::thread::spawn(move || player.wait());
+            return;
+        }
+    }
+}
+
 /// Local time minus UTC, in seconds.
 #[cfg(windows)]
 pub fn local_offset() -> i64 {

@@ -216,6 +216,7 @@ pub enum Flag {
     PlanMode,
     Keywords,
     KeywordOffers,
+    InAppNotifications,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -647,6 +648,11 @@ pub enum Msg {
     /// Folds and unfolds the agent's list of steps over the composer.
     ToggleTasks,
     SetFollowUp(polaris_core::model::FollowUp),
+    SetNotificationMode(polaris_core::notify::Mode),
+    /// The window got or lost the keyboard.
+    WindowFocus(bool),
+    /// The notes in the window's corner (`notes.rs`).
+    Note(crate::notes::NoteMsg),
     /// Shows what a subagent did in the panel at the right: the thread it is of, and its id.
     OpenSubagent(String, String),
     /// Answers what a running agent asked: the thread, the request's id, the answer.
@@ -855,6 +861,11 @@ pub struct App {
     pub recall: Option<polaris_core::recall::Position>,
     /// The keywords over the composer (`keywords.rs`).
     pub keywords: crate::keywords::Keywords,
+    /// The notes in the window's corner, and what the threads were last told to wait for
+    /// (`notes.rs`).
+    pub notes: crate::notes::Notes,
+    /// The window has the keyboard: what happens is told inside it, not by the system.
+    pub focused: bool,
     pub rail: Rail,
     pub expanded: HashSet<(String, usize)>,
     pub panel: crate::panel::Panel,
@@ -1073,6 +1084,8 @@ impl App {
             model_menu: None,
             recall: None,
             keywords: Default::default(),
+            notes: Default::default(),
+            focused: true,
             rail: Rail::Of(ProviderKind::Claude),
             copied: None,
             toast: None,
@@ -1543,6 +1556,9 @@ impl App {
         if self.page == Page::Chat && (page_before != Page::Chat || self.active_thread != thread_before) {
             self.mark_read();
         }
+        // What a thread's agent no longer waits for is forgotten: its next wait is news again.
+        let asks = &self.asks;
+        self.notes.forget_waits(|thread| asks.get(thread).is_some_and(|waiting| !waiting.is_empty()));
         // Settings listens for a keyword's shortcut only while its page is in sight.
         if self.page != page_before {
             self.keywords.listening = None;
@@ -2363,6 +2379,7 @@ impl App {
                     Flag::PlanMode => s.plan_mode = !s.plan_mode,
                     Flag::Keywords => s.keywords_on = !s.keywords_on,
                     Flag::KeywordOffers => s.keyword_offers = !s.keyword_offers,
+                    Flag::InAppNotifications => s.in_app_notifications = !s.in_app_notifications,
                 }
                 if matches!(flag, Flag::Keywords | Flag::KeywordOffers) {
                     self.keywords.adding = None;
@@ -2850,6 +2867,12 @@ impl App {
             Msg::SkillOpen(skill) => self.reading = Some(crate::skills_view::Reading::open(skill)),
             Msg::SkillFilter(q) => self.skill_filter = q,
             Msg::SkillSource(source) => self.skill_source = source,
+            Msg::SetNotificationMode(mode) => {
+                self.store.state.settings.notification_mode = mode;
+                self.persist();
+            }
+            Msg::WindowFocus(focused) => self.focused = focused,
+            Msg::Note(msg) => return self.note_update(msg),
             Msg::SetFollowUp(how) => {
                 self.store.state.settings.follow_up = how;
                 let r = self.store.save();
@@ -3199,6 +3222,8 @@ impl App {
                 self.companion.event(&thread_id, &ev);
                 let done = ev == AgentEvent::Done;
                 self.apply_event(&thread_id, ev);
+                // A request for leave or a question that is new is told (`notes.rs`).
+                let waits = self.waits_news(&thread_id);
                 // Save while the answer streams (at most twice a second), so a restart keeps it.
                 if !done && self.last_save.elapsed().as_millis() >= 500 {
                     self.last_save = Instant::now();
@@ -3206,10 +3231,14 @@ impl App {
                 }
                 if done {
                     // What is queued goes on after a turn that ended well, and waits after one that failed.
+                    let mut news = None;
                     if let Some(t) = self.store.thread_mut(&thread_id) {
                         let how = polaris_core::queue::ended(&t.messages);
                         t.turn_ended(how);
+                        let limit = t.messages.iter().rev().find_map(|m| if let Message::Error { text } = m { Some(is_limit_error(text)) } else { None }).unwrap_or(false);
+                        news = polaris_core::notify::ended_news(how, !t.queued.is_empty() && !t.queue_held, limit);
                     }
+                    let told = news.map_or(Task::none(), |news| self.tell(&thread_id, news));
                     let before = self.snapshots.remove(&thread_id);
                     let dir = self.thread_dir(&thread_id);
                     let git = self.refresh_git();
@@ -3227,10 +3256,11 @@ impl App {
                             move |files| Msg::TurnChanges(id.clone(), files),
                         );
                         // The queue goes on once the turn's changed files are noted (`Msg::TurnChanges`).
-                        return Task::batch([git, changes]);
+                        return Task::batch([git, changes, told]);
                     }
-                    return Task::batch([git, self.queue_next(&thread_id)]);
+                    return Task::batch([git, self.queue_next(&thread_id), told]);
                 }
+                return waits;
             }
         }
         Task::none()
@@ -4461,6 +4491,8 @@ pub(crate) fn hear_rest(ev: event::Event, status: event::Status, _window: iced::
         {
             Some(Msg::TypeAhead(txt.to_string()))
         }
+        event::Event::Window(iced::window::Event::Focused) => Some(Msg::WindowFocus(true)),
+        event::Event::Window(iced::window::Event::Unfocused) => Some(Msg::WindowFocus(false)),
         event::Event::Window(iced::window::Event::FileDropped(path)) => Some(Msg::AttachPaths(vec![path])),
         event::Event::Window(iced::window::Event::FileHovered(_)) => Some(Msg::DropHover(true)),
         event::Event::Window(iced::window::Event::FilesHoveredLeft) => Some(Msg::DropHover(false)),

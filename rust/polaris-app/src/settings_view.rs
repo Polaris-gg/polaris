@@ -143,6 +143,19 @@ impl App {
                     ghost_pick(t, polaris_core::model::FollowUp::ALL.to_vec(), Some(st.follow_up), Msg::SetFollowUp).into(),
                 )]
             ),
+            card(
+                t,
+                Some("Behavior"),
+                vec![
+                    setting_row(
+                        t,
+                        "Thread notifications",
+                        "System alerts when a thread finishes, fails, or needs input or approval. Applies to this device while Polaris is open.",
+                        ghost_pick(t, polaris_core::notify::Mode::ALL.to_vec(), Some(st.notification_mode), Msg::SetNotificationMode).into(),
+                    ),
+                    toggle("In-app notifications", "Show a toast when another thread finishes, fails, or needs input or approval while this app has focus.", st.in_app_notifications, Flag::InAppNotifications),
+                ]
+            ),
             self.keywords_card(t),
             self.projects_card(t),
             card(
@@ -570,6 +583,8 @@ const SEARCHABLE: &[(&str, Section)] = &[
     ("Keywords", Section::General),
     ("Offer words I type often", Section::General),
     ("Keyword shortcuts", Section::General),
+    ("Thread notifications", Section::General),
+    ("In-app notifications", Section::General),
     ("Settle quiet threads", Section::General),
     ("Open last thread on launch", Section::General),
     ("Confirm before deleting a project", Section::General),

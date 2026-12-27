@@ -407,6 +407,9 @@ impl App {
         if let Some(p) = self.palette.as_ref().filter(|_| !capturing) {
             layers = layers.push(self.palette_overlay(t, p));
         }
+        if let Some(notes) = self.notes_overlay(t) {
+            layers = layers.push(notes);
+        }
         if let Some((note, n)) = &self.toast {
             let pill = container(row![icon("check", t.s(13.0), t.success), text(note.clone()).size(t.s(12.0)).wrapping(Wrapping::None)].spacing(8).align_y(Alignment::Center))
                 .padding([8, 14])

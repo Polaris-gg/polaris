@@ -260,6 +260,20 @@ A feature of this app alone, off until you turn it on under **Settings → Gener
 
 **A shortcut for a keyword.** In Settings each keyword has _Set shortcut_: press it, then the keys, and from then on those keys put the keyword into the composer from wherever you are in the chat. A shortcut is a character key held with Ctrl (Cmd on a Mac) or Alt, with or without Shift: `Alt+1`, `Ctrl+Alt+K`. Keys that already do something are refused, and Settings says what they do: the app's own shortcuts (Settings → Keybindings: `Ctrl+B`, `Ctrl+1`…`9` for the models, …), what every text field does with the command key (copy, cut, paste, undo, redo, select all), and the shortcut of another keyword (`keys::clash`, with a test over the whole table). While Settings listens, the keys you press do nothing else, and Escape or _Cancel_ ends it. A click on the keys listens for new ones and ✕ beside them takes the shortcut away; a chip's tooltip names its keys, and Settings → Keybindings lists them under _Keywords_. A shortcut works while the chat is in front (not behind a dialog or a menu, and not while another field took the key), types nothing of its own into the text, and a key held down counts once. A key that types a character through AltGr (`@`, `€` on many keyboards) stays typing.
 
+## Thread notifications
+
+As in the Electron app (`ThreadNotificationCoordinator.tsx`), and off until you ask for it under **Settings → General → Behavior**. _Thread notifications_ chooses how a thread tells of itself: _Off_, _Notifications only_, _Sound only_ or _Notifications with sound_. _In-app notifications_ is a switch of its own for notes inside the window.
+
+**What is told** (`polaris-core/src/notify.rs`): a turn that **completed**, once nothing queued goes on behind it; a turn that **failed**; one the **usage limit** cut short; an agent that waits for **approval**; an agent that has **questions**. A wait is told once, and again only after it was answered or became another one. A turn you stopped yourself is not told. The titles are the Electron app's ("Thread completed", "Approval needed", "Input needed", "Thread failed", "Usage limit reached"), with the thread's title under them; an agent added to a thread tells under that thread's name.
+
+**Where it goes** (`notify::route`):
+
+- A **sound** plays whenever sounds are on, also for the thread you are looking at: the Electron app's two, one for a turn that is done and one for everything that needs you (`assets/sounds`, see `assets/sounds-NOTICE.md`). Windows plays them from memory; macOS uses `afplay`, Linux `pw-play`, `paplay` or `aplay`, whichever is there, from `sounds/` in Polaris's folder.
+- A **note** shows in the window's top right corner while the window has the keyboard and the thread is not the one on screen (`notes.rs`, after the Electron app's `ui/toast.tsx`): the news with its icon, the thread's title, **Open thread**, and a round button on its corner that takes it away. It stays five seconds, and for as long as the pointer is on it. A thread has one note, its latest news, and three show at once.
+- While the window does not have the keyboard, _Notifications_ make the **taskbar's button flash** (the dock's icon jump on a Mac), until the window is used again.
+
+Not ported yet: the system's own notification with a click that opens the thread, and the count on the taskbar's or the dock's icon. The mode and the switch are optional fields of the settings, so older builds read the file as before.
+
 ## Composer lists and copying
 
 Shift+Enter on a list line (`- `, `* `, `+ `, `- [ ] `, `1. `) starts the next item with the same indent and marker (numbers count up); on an empty item it removes the marker and ends the list (`composer_lists.rs`). Every reply has a **Copy** button for its Markdown text, and every code block in a reply has its own **Copy** button (a custom `markdown::Viewer` in `view.rs`); the button shows "Copied" for the last thing copied.
