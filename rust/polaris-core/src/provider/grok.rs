@@ -44,6 +44,7 @@ pub fn spec(access: Access, api_key: bool) -> AcpSpec {
         stop: acp::Stop::Kill,
         forms: false,
         family: None,
+        plan: None,
     }
 }
 

@@ -273,8 +273,8 @@ pub struct TurnRequest {
     pub answers: Option<Answers>,
     /// What the user allowed for the session in earlier turns (see [`AgentEvent::Allowed`]).
     pub allowed: Vec<String>,
-    /// Plan first: the agent looks around and proposes a plan, and builds nothing (Claude
-    /// Code's plan mode; the other agents take no notice yet).
+    /// Plan first: the agent looks around and proposes a plan, and builds nothing (the
+    /// agents of `plan::offered`; the others take no notice).
     pub plan: bool,
     /// The prompt waits behind this until it is open. `None`: there is nothing to wait for.
     pub hold: Option<Gate>,
