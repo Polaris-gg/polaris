@@ -23,6 +23,7 @@ pub mod import;
 pub mod keywords;
 pub mod instance;
 pub mod model;
+pub mod notify;
 pub mod platform;
 #[cfg(target_os = "linux")]
 pub mod portal;
