@@ -17,5 +17,7 @@ glam = "0.25"
 cosmic-text = { version = "0.15", default-features = false }
 iced = { version = "0.14", features = ["tokio", "markdown", "advanced", "svg", "canvas", "lazy", "image"] }
 image = { version = "0.25", default-features = false, features = ["webp", "png", "jpeg", "gif"] }
+# The rasterizer iced draws vector pictures with, for the ones with gradients (icons.rs).
+resvg = { version = "0.45", default-features = false }
 tokio.workspace = true
 anyhow.workspace = true

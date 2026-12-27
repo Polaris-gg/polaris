@@ -336,16 +336,20 @@ pub(crate) fn fitted(b: Rectangle, natural: Size, k: f32) -> Option<Rectangle> {
 ///
 /// A picture with colours of its own is drawn colour by colour (`layers`), each as a tinted
 /// picture: iced blends an untinted one as if its colours were not already multiplied by their
-/// opacity, which darkens every soft edge until the picture looks cut out with scissors.
+/// opacity, which darkens every soft edge until the picture looks cut out with scissors. One
+/// that cannot be taken apart (a gradient, a mask) is rasterized here for the same reason
+/// (`painted`) and drawn as an image.
 pub struct Vector {
     /// Bottom first; `None` keeps the picture's own colours.
     layers: Vec<(svg::Handle, Option<Color>)>,
+    /// The picture to rasterize here, in place of `layers`.
+    whole: Option<&'static [u8]>,
     size: f32,
 }
 
 impl Vector {
     fn one(handle: svg::Handle, tint: Option<Color>, size: f32) -> Self {
-        Self { layers: vec![(handle, tint)], size }
+        Self { layers: vec![(handle, tint)], whole: None, size }
     }
 }
 
@@ -364,6 +368,13 @@ impl<M, T> Widget<M, T, iced::Renderer> for Vector {
             return;
         }
         let k = crate::bot::scale();
+        if let Some(doc) = self.whole {
+            let (x, y, px, _) = device_box(b, k);
+            if let Some(handle) = painted(doc, px as u32) {
+                stamp(renderer, handle, (x, y, px), k, viewport);
+            }
+            return;
+        }
         for (handle, tint) in &self.layers {
             let natural = renderer.measure_svg(handle);
             let Some(room) = fitted(b, Size::new(natural.width as f32, natural.height as f32), k) else { continue };
@@ -412,10 +423,63 @@ fn coloured(doc: &'static [u8], size: f32, ink: Color) -> Vector {
                     (handle.clone(), Some(tint))
                 })
                 .collect(),
+            whole: None,
             size,
         },
-        None => Vector::one(svg::Handle::from_memory(doc), None, size),
+        None => Vector { layers: Vec::new(), whole: Some(doc), size },
     }
+}
+
+/// A picture that is not flat at `px` device pixels square.
+fn painted(doc: &'static [u8], px: u32) -> Option<image::Handle> {
+    type Sized = std::collections::HashMap<(usize, u32), Option<image::Handle>>;
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Sized>> = std::sync::OnceLock::new();
+    // Bundled pictures: where one lies in memory tells it from the others.
+    let key = (doc.as_ptr() as usize, px);
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some(known) = cache.lock().ok()?.get(&key) {
+        return known.clone();
+    }
+    let made = raster(doc, px).map(|rgba| image::Handle::from_rgba(px, px, rgba));
+    let mut cache = cache.lock().ok()?;
+    if cache.len() > 256 {
+        cache.clear();
+    }
+    cache.insert(key, made.clone());
+    made
+}
+
+/// The pixels of a vector picture at `px` square, the picture as large as fits and in the
+/// middle: four bytes each, the colours not multiplied by their opacity (what an image holds).
+fn raster(doc: &[u8], px: u32) -> Option<Vec<u8>> {
+    use resvg::{tiny_skia, usvg};
+    let tree = usvg::Tree::from_data(doc, &usvg::Options::default()).ok()?;
+    let (wide, high, side) = (tree.size().width(), tree.size().height(), px as f32);
+    let mut pixels = tiny_skia::Pixmap::new(px, px)?;
+    let scale = (side / wide).min(side / high);
+    let place = tiny_skia::Transform::from_scale(scale, scale).post_translate((side - wide * scale) / 2.0, (side - high * scale) / 2.0);
+    resvg::render(&tree, place, &mut pixels.as_mut());
+    let mut rgba = pixels.take();
+    rgba.chunks_exact_mut(4).for_each(straight);
+    Some(rgba)
+}
+
+/// Gives a pixel its own colour back: the rasterizer keeps colours multiplied by their opacity.
+fn straight(pixel: &mut [u8]) {
+    let opacity = u32::from(pixel[3]);
+    if opacity > 0 && opacity < 255 {
+        for colour in &mut pixel[..3] {
+            *colour = ((u32::from(*colour) * 255 + opacity / 2) / opacity).min(255) as u8;
+        }
+    }
+}
+
+/// Draws a picture made for `px` device pixels square on exactly those, from (x, y) on.
+fn stamp(renderer: &mut iced::Renderer, handle: image::Handle, (x, y, px): (f32, f32, f32), k: f32, viewport: &Rectangle) {
+    let mut picture = image::Image::new(handle);
+    picture.filter_method = image::FilterMethod::Nearest;
+    picture.snap = true;
+    image::Renderer::draw_image(renderer, picture, Rectangle { x: x / k, y: y / k, width: px / k, height: px / k }, *viewport);
 }
 
 /// What a shape is painted with.
@@ -554,11 +618,9 @@ impl<M, T> Widget<M, T, iced::Renderer> for Bitmap {
         }
         let k = crate::bot::scale();
         let (x, y, px, _) = device_box(b, k);
-        let Some(handle) = self.at(px as u32) else { return };
-        let mut picture = image::Image::new(handle);
-        picture.filter_method = image::FilterMethod::Nearest;
-        picture.snap = true;
-        image::Renderer::draw_image(renderer, picture, Rectangle { x: x / k, y: y / k, width: px / k, height: px / k }, *viewport);
+        if let Some(handle) = self.at(px as u32) {
+            stamp(renderer, handle, (x, y, px), k, viewport);
+        }
     }
 }
 
@@ -671,6 +733,44 @@ mod tests {
         assert!(layers(r##"<svg viewBox="0 0 4 4"><path fill="rebeccapurple" d="M0 0h4v4z"/></svg>"##).is_none(), "a name not known here");
         assert!(layers(r##"<svg viewBox="0 0 4 4"><path fill="#fff" fill-opacity=".5" d="M0 0h4v4z"/></svg>"##).is_none(), "see-through");
         assert!(layers(r##"<svg viewBox="0 0 4 4"></svg>"##).is_none(), "nothing to draw");
+    }
+
+    #[test]
+    fn pictures_that_are_not_flat_are_painted_at_the_size_asked() {
+        for whole in [
+            include_bytes!("../assets/models/gemini-color.svg").as_slice(),
+            include_bytes!("../assets/models/gemma-color.svg"),
+            include_bytes!("../assets/models/meta-color.svg"),
+            include_bytes!("../assets/models/minimax-color.svg"),
+        ] {
+            for px in [14, 16, 20, 35] {
+                let rgba = raster(whole, px).unwrap();
+                assert_eq!(rgba.len(), (px * px * 4) as usize);
+                // A logo of thin lines has no pixel to itself at the small sizes.
+                let drawn = rgba.chunks_exact(4).filter(|p| p[3] > 0).count() as u32;
+                assert!(drawn > px * px / 4 && drawn < px * px, "{drawn} of {} pixels", px * px);
+            }
+        }
+        assert!(raster(b"not a picture", 16).is_none());
+        assert!(raster(include_bytes!("../assets/models/gemini-color.svg"), 0).is_none());
+    }
+
+    #[test]
+    fn a_soft_edge_keeps_the_colour_of_its_shape() {
+        // Half of a red pixel, as the rasterizer keeps it and as an image holds it.
+        let mut edge = [64, 0, 0, 128];
+        straight(&mut edge);
+        assert_eq!(edge, [128, 0, 0, 128]);
+        for same in [[10, 20, 30, 255], [0, 0, 0, 0]] {
+            let mut pixel = same;
+            straight(&mut pixel);
+            assert_eq!(pixel, same);
+        }
+        // A red square, half of its left column covered: the column is as red as the rest.
+        let doc = br##"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4" viewBox="0 0 4 4"><path fill="#ff0000" d="M0.5 0h3.5v4h-3.5z"/></svg>"##;
+        let rgba = raster(doc, 4).unwrap();
+        assert_eq!(rgba[..4], [255, 0, 0, 128]);
+        assert_eq!(rgba[4..8], [255, 0, 0, 255]);
     }
 
     #[test]
