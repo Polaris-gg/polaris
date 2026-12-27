@@ -195,7 +195,7 @@ Menus and composer pop-ups share one shape (`ui::MENU_RADIUS`, `MENU_PAD`, `ROW_
 
 Menus take the keyboard (`anim::Keys`, around every menu made with `ui::menu` and every composer pop-up): the down and up arrows light the rows one after the other and go round the ends, starting from the row under the mouse or the choice in effect; Enter runs the lit row; a list that scrolls follows it; moving the mouse takes the highlight back. A row is whatever `ui::item` or `popups::menu_row` builds. Escape closes the topmost thing open over the window, in the order `view.rs` stacks them (`App::escape`): the command palette, a dialog, a pop-up, a menu. A dialog that is at work stays.
 
-Iced's quad shader replaces the fill with the border color instead of blending, so translucent borders punched dark rings into rounded corners; `theme::edge` composites them first. Use it for every border.
+Iced's quad shader replaces the fill with the border color instead of blending, so translucent borders punched dark rings into rounded corners; `theme::edge` composites them first. Use it for every border. A theme whose button words are (nearly) the button's own color gets black or white ones instead (`theme::ink_on`).
 
 For screenshots without a screen grabber: `POLARIS_HOME=/tmp/copy POLARIS_SHOT=/tmp/x.rgba [POLARIS_SHOT_PAGE=chat] cargo run --release` captures the window after 2.5 s to `"<w> <h>\n"` + RGBA and quits (`shot.rs`). `POLARIS_SHOT_SCALE=1.5` draws it as a 150 % screen would, to check that pictures stay sharp there.
 
