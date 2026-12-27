@@ -764,6 +764,9 @@ pub struct State {
     /// Clone URLs used last, newest first, offered again in Add project.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recent_clones: Vec<String>,
+    /// Prompts put aside from the composer (`stash.rs`), newest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stash: Vec<crate::stash::Stashed>,
 }
 
 /// How many clone URLs `recent_clones` keeps.

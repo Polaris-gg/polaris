@@ -42,7 +42,8 @@ impl App {
         self.settings().mascot != Mascot::Star || self.star_visible()
     }
 
-    pub fn perched<'a>(&'a self, t: Tokens, thread: &'a Thread, running: bool, composer: El<'a>) -> El<'a> {
+    /// The composer with the pet on its top edge, `aside` px further in than at its right end.
+    pub fn perched<'a>(&'a self, t: Tokens, thread: &'a Thread, running: bool, composer: El<'a>, aside: f32) -> El<'a> {
         if !self.pet_perches() {
             return composer;
         }
@@ -58,7 +59,7 @@ impl App {
         });
         seat = seat.push(self.pet(t, thread, running, size, 2));
         // The chat puts all of this in its column: the pet keeps to the column's right end.
-        let layer = container(seat).width(Length::Fill).align_right(Length::Fill).padding(Padding { right: t.s(26.0), ..Padding::ZERO });
+        let layer = container(seat).width(Length::Fill).align_right(Length::Fill).padding(Padding { right: t.s(26.0) + aside, ..Padding::ZERO });
         let lowered = column![space().height(size - sink), composer];
         let menu: El<'a> = if self.settings().mascot == Mascot::Star { container(self.star_menu(t)).width(Length::Fill).align_right(Length::Fill).into() } else { space().height(0).into() };
         column![menu, stack![lowered, layer]].into()

@@ -364,6 +364,9 @@ impl App {
         if let Some(list) = self.mention_layer(t) {
             layers = layers.push(list);
         }
+        if let Some(list) = self.stash_layer(t) {
+            layers = layers.push(list);
+        }
         if let Some(cite) = self.cite_layer(t) {
             layers = layers.push(cite);
         }

@@ -406,7 +406,7 @@ impl App {
             if let Some(strip) = self.crew_strip(t, thread) {
                 body = body.push(strip);
             }
-            let composer = container(place(self.perched(t, thread, running, self.composer(t, thread, project, running, width)))).padding(Padding { top: 8.0, bottom: 19.0, ..Padding::ZERO });
+            let composer = container(place(self.composer(t, thread, project, running, width, true))).padding(Padding { top: 8.0, bottom: 19.0, ..Padding::ZERO });
             body.push(feed).push(composer).into()
         };
         let crumbs = self.crumbs(t, thread, project, running);
@@ -587,7 +587,7 @@ impl App {
         };
         let heading = column![container(question).center_y(size * 1.2), below].spacing(10).align_x(Alignment::Center);
         let heading = crate::anim::reveal(heading, t.background, 0.0).rise(10.0).duration(0.3);
-        let block = column![container(heading).center_x(Length::Fill), self.composer(t, thread, project, running, width)].spacing(18);
+        let block = column![container(heading).center_x(Length::Fill), self.composer(t, thread, project, running, width, false)].spacing(18);
         // The Electron app puts the block 52 px above the middle: equal room over and under it,
         // and 104 px more under. The pet stands in the room over it, on the heading.
         let pet = container(self.hero_pet(t, thread)).center_x(Length::Fill).height(Length::Fill).align_y(Alignment::End).padding(Padding { bottom: 22.0, ..Padding::ZERO }).clip(true);
@@ -1140,12 +1140,15 @@ impl App {
     // ----------------------------------------------------------- the composer
 
     /// The composer (`ChatComposer.tsx`): the text, then model, reasoning and access at the left,
-    /// attaching and sending at the right. `width` is the chat column's.
-    pub(crate) fn composer<'a>(&'a self, t: Tokens, thread: &'a Thread, project: Option<&'a Project>, running: bool, width: f32) -> El<'a> {
+    /// attaching and sending at the right. `width` is the chat column's. `perch`: the pet stands
+    /// on its edge.
+    pub(crate) fn composer<'a>(&'a self, t: Tokens, thread: &'a Thread, project: Option<&'a Project>, running: bool, width: f32, perch: bool) -> El<'a> {
+        let turn = running;
         let running = running || crate::shot::forced_running();
         let hint = fade(t.muted_foreground, 0.75);
         // While a list is open over the composer (`mention.rs`), these keys are the list's.
         let (listing, rows) = (self.mention.is_some(), self.mention.as_ref().is_some_and(|m| !m.items.is_empty()));
+        let stashed = self.stash_walks();
         // Build or Plan (`ComposerFooterModeControls`), where plan mode is offered.
         let plans = self.plan_offered(thread);
         // The up arrow in an empty composer brings back the thread's prompts, and the down arrow
@@ -1182,6 +1185,18 @@ impl App {
                         Key::Named(Named::ArrowUp) if rows => return list(MentionMsg::Nudge(-1)),
                         Key::Named(Named::Enter) if rows => return list(MentionMsg::Take(None)),
                         Key::Named(Named::Tab) if rows && !kp.modifiers.shift() => return list(MentionMsg::Take(None)),
+                        _ => {}
+                    }
+                }
+                // The same for the open list of stashed prompts (`stash.rs`).
+                if stashed && matches!(kp.status, text_editor::Status::Focused { .. }) {
+                    use crate::stash::StashMsg;
+                    let list = |m: StashMsg| Some(text_editor::Binding::Custom(Msg::Stash(m)));
+                    match &kp.key {
+                        Key::Named(Named::ArrowDown) => return list(StashMsg::Nudge(1)),
+                        Key::Named(Named::ArrowUp) => return list(StashMsg::Nudge(-1)),
+                        Key::Named(Named::Enter) => return list(StashMsg::Take(None)),
+                        Key::Named(Named::Backspace) if kp.modifiers.command() => return list(StashMsg::Drop(None)),
                         _ => {}
                     }
                 }
@@ -1389,14 +1404,27 @@ impl App {
         }
         // Snow lies on whatever is topmost: the first strip, or else the composer itself.
         let bare = strips.is_empty();
-        let mut all = Column::with_children(strips.into_iter().enumerate().map(|(i, s)| crate::winter::frost(s, 16.0).inset(22.0).ice(0.8).snow(if i == 0 { 7.0 } else { 0.0 }).el()));
+        let strips = Column::with_children(strips.into_iter().enumerate().map(|(i, s)| crate::winter::frost(s, 16.0).inset(22.0).ice(0.8).snow(if i == 0 { 7.0 } else { 0.0 }).el()));
+        // The prompts put aside have a tab of their own at the right end, beside the strips.
+        let pet = perch && self.pet_perches();
+        let (mut all, mut aside) = (Column::new(), 0.0);
+        if self.stash_shown(&thread.id) {
+            let tab = container(crate::winter::frost(self.stash_tab(t, pet && bare), 16.0).ice(0.8).el()).padding(Padding { right: 22.0, ..Padding::ZERO });
+            // The strips end 22 px before their own right edge: the tab comes 4 px after them.
+            all = all.push(row![strips.width(Length::Fill), tab].spacing(-18.0).align_y(Alignment::End));
+            if !bare {
+                aside = t.s(crate::stash::TAB) + 4.0;
+            }
+        } else if !bare {
+            all = all.push(strips);
+        }
         let snow = if bare { 9.0 } else { 0.0 };
         all = all.push(crate::winter::frost(card, COMPOSER_RADIUS).snow(snow).key(crate::view::key_of(&"composer")));
         // Under a new thread's composer: where it will work (`composer-context-strip`).
         if thread.messages.is_empty() && project.is_some_and(|p| !p.computer) {
             all = all.push(self.context_strip(t, thread, project));
         }
-        all.into()
+        if perch { self.perched(t, thread, turn, all.into(), aside) } else { all.into() }
     }
 
     /// The strip tucked under a new thread's composer (`composer-context-strip`): where it will
@@ -1436,6 +1464,8 @@ impl App {
         if let Some(action) = action {
             words = words.push(action);
         }
+        // The pet stands on this edge, at its right end: the button keeps clear of its feet.
+        words = words.push(space().width(if self.pet_perches() { t.s(58.0) } else { 0.0 }));
         banner_strip(t, words.into())
     }
 
