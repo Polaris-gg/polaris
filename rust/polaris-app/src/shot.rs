@@ -240,8 +240,9 @@ fn strokes(pressed: Pressed, held: keyboard::Modifiers) -> Vec<Event> {
         Pressed::Char(c) => {
             let plain: String = c.to_lowercase().collect();
             let cased: String = if held.shift() { c.to_uppercase().collect() } else { plain.clone() };
-            // With Ctrl, Alt or the logo key held, a letter is a shortcut and writes nothing.
-            let writes = !held.intersects(Modifiers::CTRL | Modifiers::ALT | Modifiers::LOGO);
+            // With Ctrl or the logo key held, a letter is a shortcut and writes nothing. With
+            // Alt alone it still writes its character, as Windows and Linux report it.
+            let writes = !held.intersects(Modifiers::CTRL | Modifiers::LOGO);
             (Key::Character(plain.as_str().into()), Key::Character(cased.as_str().into()), writes.then(|| cased.as_str().into()))
         }
     };
@@ -405,7 +406,24 @@ impl Widget<Msg, iced::Theme, iced::Renderer> for Puppet<'_> {
         let child = &mut tree.children[0];
         self.content.as_widget_mut().update(child, event, layout, cursor, renderer, clipboard, shell, viewport);
         for act in acted {
-            self.content.as_widget_mut().update(child, &act, layout, cursor, renderer, clipboard, shell, viewport);
+            if !matches!(act, Event::Keyboard(_)) {
+                self.content.as_widget_mut().update(child, &act, layout, cursor, renderer, clipboard, shell, viewport);
+                continue;
+            }
+            // A key goes to the widgets first, and then to the window's own listeners with
+            // what the widgets made of it, as the runtime hands a real key on: a shell of its
+            // own tells whether this one key was taken.
+            let mut said = Vec::new();
+            let mut own = Shell::new(&mut said);
+            self.content.as_widget_mut().update(child, &act, layout, cursor, renderer, clipboard, &mut own, viewport);
+            let status = own.event_status();
+            shell.merge(own, std::convert::identity);
+            let window = iced::window::Id::unique();
+            for hear in [crate::app::hear_keys, crate::app::hear_rest] {
+                if let Some(msg) = hear(act.clone(), status, window) {
+                    shell.publish(msg);
+                }
+            }
         }
     }
     fn mouse_interaction(&self, tree: &Tree, layout: Layout<'_>, _cursor: mouse::Cursor, viewport: &Rectangle, renderer: &iced::Renderer) -> mouse::Interaction {

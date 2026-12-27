@@ -1108,6 +1108,8 @@ impl App {
         // walks forward again (`polaris_core::recall`). Not while the agent waits for an answer,
         // and not into a composer that holds a file, an image or a quote: the old prompt would
         // go out with the new context.
+        // The keys of the user's keywords are theirs: the text takes nothing from them.
+        let keyword_keys: Vec<polaris_core::keywords::Combo> = self.settings().keywords.iter().filter(|_| self.settings().keywords_on).filter_map(|k| k.shortcut.clone()).collect();
         let walking = self.recall.is_some();
         let recalls = (walking || self.editor.is_empty())
             && self.attachments.is_empty()
@@ -1143,6 +1145,11 @@ impl App {
                     if c.as_str().eq_ignore_ascii_case("v") && kp.modifiers.command() && !kp.modifiers.shift() && matches!(kp.status, text_editor::Status::Focused { .. }) {
                         return Some(text_editor::Binding::Custom(Msg::Paste));
                     }
+                }
+                // A keyword's shortcut (Alt+1, say) must not also type its character: the
+                // window's own listener puts the keyword in.
+                if !keyword_keys.is_empty() && crate::keys::combo(&kp.key, kp.modifiers, kp.text.as_deref()).is_some_and(|combo| keyword_keys.contains(&combo)) {
+                    return None;
                 }
                 if recalls && kp.modifiers.is_empty() && matches!(kp.status, text_editor::Status::Focused { .. }) {
                     use polaris_core::recall::Direction;

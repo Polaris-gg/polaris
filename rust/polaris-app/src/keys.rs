@@ -79,7 +79,64 @@ pub const SHORTCUTS: &[Shortcut] = &[
 ];
 
 /// The name of the command key on this system.
-const COMMAND: &str = if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" };
+pub const COMMAND: &str = if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" };
+
+/// Keys every text field keeps for itself, with the command key held: (key, with Shift, what
+/// it does). On a Mac the system's own window keys too.
+const EDITING: &[(&str, bool, &str)] = &[
+    ("a", false, "Select all"),
+    ("c", false, "Copy"),
+    ("x", false, "Cut"),
+    ("v", false, "Paste"),
+    ("v", true, "Paste"),
+    ("z", false, "Undo"),
+    ("z", true, "Redo"),
+    ("y", false, "Redo"),
+    #[cfg(target_os = "macos")]
+    ("q", false, "Quit Polaris"),
+    #[cfg(target_os = "macos")]
+    ("h", false, "Hide Polaris"),
+    #[cfg(target_os = "macos")]
+    ("m", false, "Minimize the window"),
+];
+
+/// The keys of a shortcut, when a key press is one: a character key with the command key or Alt
+/// held. AltGr is Ctrl+Alt on Windows: a key that types a character there is not a shortcut.
+pub fn combo(key: &iced::keyboard::Key, modifiers: iced::keyboard::Modifiers, text: Option<&str>) -> Option<polaris_core::keywords::Combo> {
+    let iced::keyboard::Key::Character(c) = key else { return None };
+    if !(modifiers.command() || modifiers.alt()) {
+        return None;
+    }
+    if modifiers.command() && modifiers.alt() && text.is_some_and(|typed| typed.chars().any(|c| !c.is_control())) {
+        return None;
+    }
+    Some(polaris_core::keywords::Combo::of(c, modifiers.command(), modifiers.alt(), modifiers.shift()))
+}
+
+/// What a combination of keys does in the app already: a shortcut of the table above, or a
+/// key of every text field. `None`: nothing, it is free.
+pub fn taken(combo: &polaris_core::keywords::Combo) -> Option<&'static str> {
+    if !combo.command {
+        return None;
+    }
+    if let Some(s) = SHORTCUTS.iter().find(|s| s.key.eq_ignore_ascii_case(&combo.key) && s.shift == combo.shift && s.alt == combo.alt) {
+        return Some(s.what);
+    }
+    EDITING.iter().find(|(key, shift, _)| !combo.alt && *key == combo.key && *shift == combo.shift).map(|e| e.2)
+}
+
+/// Why the keyword at `at` cannot have these keys as its shortcut: they are no shortcut at all,
+/// they are a key of the app, or another keyword has them. `None`: it can.
+pub fn clash(combo: &polaris_core::keywords::Combo, keywords: &[polaris_core::keywords::Keyword], at: usize) -> Option<String> {
+    if let Some(fault) = combo.fault(COMMAND) {
+        return Some(fault);
+    }
+    let keys = combo.label(COMMAND);
+    if let Some(what) = taken(combo) {
+        return Some(format!("{keys} is taken: “{what}”."));
+    }
+    polaris_core::keywords::holder(keywords, combo, Some(at)).map(|k| format!("{keys} already puts in “{}”.", crate::chat::clip_chars(&k.text, 40)))
+}
 
 impl Shortcut {
     /// "Ctrl+Shift+M".
@@ -149,6 +206,51 @@ mod tests {
         // Shift makes it another key: Ctrl+Shift+[ is not Back.
         assert_eq!(action_for("[", true, false), None);
         assert_eq!(action_for("m", false, false), None);
+    }
+
+    #[test]
+    fn a_key_press_is_a_shortcut_with_the_command_key_or_alt() {
+        use iced::keyboard::{Key, Modifiers, key::Named};
+        use polaris_core::keywords::Combo;
+        let k = |c: &str| Key::Character(c.into());
+        assert_eq!(combo(&k("k"), Modifiers::COMMAND, None), Some(Combo::of("k", true, false, false)));
+        // Alt with a key types that key's character on Windows and Linux: a shortcut all the same.
+        assert_eq!(combo(&k("1"), Modifiers::ALT, Some("1")), Some(Combo::of("1", false, true, false)));
+        assert_eq!(combo(&k("K"), Modifiers::ALT | Modifiers::SHIFT, Some("K")), Some(Combo::of("k", false, true, true)));
+        assert_eq!(combo(&k("b"), Modifiers::COMMAND | Modifiers::ALT, None), Some(Combo::of("b", true, true, false)));
+        // AltGr with a key that types a character (@ on a German keyboard) is typing.
+        assert_eq!(combo(&k("q"), Modifiers::COMMAND | Modifiers::ALT, Some("@")), None);
+        // A control character is no typing.
+        assert_eq!(combo(&k("b"), Modifiers::COMMAND | Modifiers::ALT, Some("\u{2}")), Some(Combo::of("b", true, true, false)));
+        // No modifier, Shift alone, or no character key: no shortcut.
+        assert_eq!(combo(&k("k"), Modifiers::empty(), Some("k")), None);
+        assert_eq!(combo(&k("k"), Modifiers::SHIFT, Some("K")), None);
+        assert_eq!(combo(&Key::Named(Named::Enter), Modifiers::COMMAND, None), None);
+    }
+
+    #[test]
+    fn a_keyword_cannot_take_a_key_of_the_app() {
+        use polaris_core::keywords::{Combo, Keyword};
+        let list = [Keyword { text: "polaris-core".into(), shortcut: Some(Combo::of("1", false, true, false)) }, Keyword { text: "second".into(), shortcut: None }];
+        // Free: Alt with a digit, the command key with Alt and a letter nobody has.
+        assert_eq!(clash(&Combo::of("2", false, true, false), &list, 1), None);
+        assert_eq!(clash(&Combo::of("k", true, true, false), &list, 1), None);
+        // The app's own shortcuts, with the words Settings lists them under.
+        assert_eq!(clash(&Combo::of("b", true, false, false), &list, 1), Some(format!("{COMMAND}+B is taken: “Show or hide the sidebar”.")));
+        assert_eq!(clash(&Combo::of("M", true, false, true), &list, 1), Some(format!("{COMMAND}+Shift+M is taken: “Choose the model”.")));
+        assert_eq!(clash(&Combo::of("1", true, false, false), &list, 1), Some(format!("{COMMAND}+1 is taken: “Switch to the first model of the list”.")));
+        assert_eq!(clash(&Combo::of("b", true, true, false), &list, 1), Some(format!("{COMMAND}+Alt+B is taken: “Show or hide the right panel”.")));
+        // What every text field does with the command key.
+        for (key, shift, what) in [("c", false, "Copy"), ("v", false, "Paste"), ("z", true, "Redo"), ("a", false, "Select all")] {
+            assert_eq!(taken(&Combo::of(key, true, false, shift)), Some(what));
+        }
+        assert_eq!(taken(&Combo::of("c", true, true, false)), None, "with Alt as well it is another key");
+        assert_eq!(taken(&Combo::of("c", false, true, false)), None, "and so it is without the command key");
+        // Another keyword's shortcut; its own is no clash.
+        assert_eq!(clash(&Combo::of("1", false, true, false), &list, 1).as_deref(), Some("Alt+1 already puts in “polaris-core”."));
+        assert_eq!(clash(&Combo::of("1", false, true, false), &list, 0), None);
+        // No modifier that types nothing: no shortcut.
+        assert!(clash(&Combo::of("k", false, false, true), &list, 1).unwrap().starts_with("A shortcut needs"));
     }
 
     #[test]

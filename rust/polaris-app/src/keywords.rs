@@ -56,6 +56,11 @@ pub enum KeywordMsg {
     /// Settings: what is typed into "Add a keyword", and its button.
     New(String),
     NewSubmit,
+    /// Settings: the keys pressed next become this keyword's shortcut; `None` ends listening.
+    Listen(Option<usize>),
+    /// The keys pressed while Settings listens.
+    Pressed(rules::Combo),
+    ClearShortcut(usize),
 }
 
 /// What the app keeps of the keywords while it runs. The list itself is in the settings.
@@ -70,6 +75,10 @@ pub struct Keywords {
     /// Why the last keyword was not taken.
     pub trouble: Option<&'static str>,
     pub menu: Option<ChipMenu>,
+    /// The keyword whose shortcut Settings is listening for.
+    pub listening: Option<usize>,
+    /// Why the keys pressed could not be the shortcut of the keyword at that place.
+    pub clash: Option<(usize, String)>,
 }
 
 fn clipped(typed: String) -> String {
@@ -153,12 +162,39 @@ impl App {
                 }
                 Err(refused) => self.keywords.trouble = Some(refused.words()),
             },
+            KeywordMsg::Listen(at) => {
+                self.keywords.clash = None;
+                self.keywords.listening = at.filter(|i| *i < self.settings().keywords.len());
+            }
+            KeywordMsg::Pressed(combo) => {
+                let Some(at) = self.keywords.listening else { return Task::none() };
+                match crate::keys::clash(&combo, &self.settings().keywords, at) {
+                    // It goes on listening: the next keys may be free.
+                    Some(why) => self.keywords.clash = Some((at, why)),
+                    None => {
+                        if let Some(k) = self.store.state.settings.keywords.get_mut(at) {
+                            k.shortcut = Some(combo);
+                        }
+                        (self.keywords.listening, self.keywords.clash) = (None, None);
+                        self.persist();
+                    }
+                }
+            }
+            KeywordMsg::ClearShortcut(i) => {
+                if let Some(k) = self.store.state.settings.keywords.get_mut(i) {
+                    k.shortcut = None;
+                }
+                (self.keywords.listening, self.keywords.clash) = (None, None);
+                self.persist();
+            }
         }
         Task::none()
     }
 
     /// The list or what is turned down changed: it is saved, and the offer is made anew.
     fn keywords_changed(&mut self) {
+        // The places in the list may have moved.
+        (self.keywords.listening, self.keywords.clash) = (None, None);
         self.persist();
         self.refresh_keyword_offers();
     }
@@ -224,7 +260,12 @@ impl App {
                 .style(|_, _| button::Style::default());
             let chip = crate::anim::hover(face, t.accent, 6.0).base(base, Some(line), Shadow::default());
             let chip = mouse_area(chip).on_right_press(send(KeywordMsg::Menu(Chip::Own(i))));
-            chips.push(ui::tip(t, chip, k.text.clone(), None, Position::Top));
+            // The whole keyword, and the keys that put it in when it has some.
+            let says = match &k.shortcut {
+                Some(combo) => format!("{}  ({})", k.text, combo.label(crate::keys::COMMAND)),
+                None => k.text.clone(),
+            };
+            chips.push(ui::tip(t, chip, says, None, Position::Top));
         }
         for word in &self.keywords.offered {
             // A word typed often: quieter than a keyword, with a spark before it and "+" to keep it.
@@ -301,9 +342,32 @@ impl App {
                 sw(t, st.keyword_offers, |_| Msg::Toggle(Flag::KeywordOffers)),
             ));
             for (i, k) in st.keywords.iter().enumerate() {
-                let remove = ui::IconBtn::new("x").on(Msg::Keyword(KeywordMsg::Remove(i))).el(t, "Remove keyword", None, Position::Top);
+                let remove = ui::IconBtn::new("trash").on(Msg::Keyword(KeywordMsg::Remove(i))).el(t, "Remove keyword", None, Position::Top);
                 let words = fit(k.text.as_str(), t.s(14.0)).color(t.foreground).width(Length::Fill);
-                rows.push(container(row![words, remove].spacing(12).align_y(Alignment::Center)).padding([6, 16]).width(Length::Fill).into());
+                let listening = self.keywords.listening == Some(i);
+                // The keyword's shortcut: its keys (a click listens for new ones), or the
+                // button that starts listening; while listening, what to press.
+                let keys: El<'_> = match (&k.shortcut, listening) {
+                    (_, true) => {
+                        let ask = container(text(format!("Press {} or Alt with a key…", crate::keys::COMMAND)).size(t.s(12.0)).color(t.primary_text).wrapping(Wrapping::None))
+                            .center_y(t.s(24.0))
+                            .padding([0, 8])
+                            .style(move |_| surface(fade(t.primary, 0.1), fade(t.primary_text, 0.55), 6.0));
+                        row![ask, ui::btn("Cancel").small().ghost().on(Msg::Keyword(KeywordMsg::Listen(None))).el(t)].spacing(6).align_y(Alignment::Center).into()
+                    }
+                    (Some(combo), false) => {
+                        let caps = Row::with_children(combo.caps(crate::keys::COMMAND).iter().map(|cap| crate::settings_view::key_cap(t, cap))).spacing(6).align_y(Alignment::Center);
+                        let change = button(container(caps).center_y(t.s(24.0)).padding([0, 4])).padding(0).on_press(Msg::Keyword(KeywordMsg::Listen(Some(i)))).flat(None, t.accent, t.foreground, 6.0);
+                        let clear = ui::IconBtn::new("x").on(Msg::Keyword(KeywordMsg::ClearShortcut(i))).el(t, "Remove the shortcut", None, Position::Top);
+                        row![ui::tip(t, change, "Change the shortcut", None, Position::Top), clear].spacing(2).align_y(Alignment::Center).into()
+                    }
+                    (None, false) => ui::btn("Set shortcut").small().ghost().icon("keyboard").on(Msg::Keyword(KeywordMsg::Listen(Some(i)))).el(t),
+                };
+                let mut line = iced::widget::column![row![words, keys, remove].spacing(12).align_y(Alignment::Center)].spacing(4);
+                if let Some((_, why)) = self.keywords.clash.as_ref().filter(|(at, _)| *at == i) {
+                    line = line.push(text(why.as_str()).size(t.s(12.0)).color(t.error_text));
+                }
+                rows.push(container(line).padding([6, 16]).width(Length::Fill).into());
             }
             let field = crate::fields::input("A word or a sentence", &self.keywords.new, |s| Msg::Keyword(KeywordMsg::New(s)), |i| {
                 i.font(uifont::current()).on_submit(Msg::Keyword(KeywordMsg::NewSubmit)).size(t.s(14.0)).padding(6).style(move |_, s| input_style(t, s))
