@@ -328,6 +328,76 @@ pub async fn pick(kind: Pick, title: &str, extensions: &[&str]) -> Vec<PathBuf> 
     vec![]
 }
 
+/// One "Save as" dialog to try, with its arguments. `name` is the file name it starts with:
+/// only letters, digits, dots, dashes, underscores and blanks of it reach the dialog's script.
+pub fn save_dialogs(os: &str, title: &str, name: &str) -> Vec<(&'static str, Vec<String>)> {
+    let name: String = name.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ' ')).collect();
+    match os {
+        "macos" => vec![("osascript", vec!["-e".into(), format!("POSIX path of (choose file name with prompt \"{title}\" default name \"{name}\")")])],
+        "windows" => {
+            let kinds = match name.rsplit_once('.') {
+                Some((_, ext)) if !ext.is_empty() => format!("{ext} files|*.{ext}|All files|*.*"),
+                _ => "All files|*.*".to_owned(),
+            };
+            let body = format!("$d = New-Object System.Windows.Forms.SaveFileDialog; $d.Title = '{title}'; $d.FileName = '{name}'; $d.Filter = '{kinds}'; if ($d.ShowDialog() -ne 'OK') {{ exit 1 }}; $d.FileName");
+            let script = format!("[Console]::OutputEncoding = [Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; {body}");
+            vec![("powershell", vec!["-NoProfile".into(), "-STA".into(), "-Command".into(), script])]
+        }
+        _ => vec![
+            ("kdialog", vec!["--title".into(), title.to_owned(), "--getsavefilename".into(), name.clone()]),
+            ("zenity", vec!["--file-selection".into(), "--save".into(), "--confirm-overwrite".into(), format!("--title={title}"), format!("--filename={name}")]),
+        ],
+    }
+}
+
+/// How asking where to save a file ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SaveAs {
+    /// The file to write.
+    Picked(PathBuf),
+    Cancelled,
+    /// This system has no dialog to ask with.
+    NoDialog,
+}
+
+/// Shows the system's "Save as" dialog, starting at the file name `name`.
+pub async fn save_as(title: &str, name: &str) -> SaveAs {
+    for (program, args) in save_dialogs(std::env::consts::OS, title, name) {
+        let Ok(out) = acmd(program).args(args).output().await else { continue };
+        if out.status.success() {
+            let picked = String::from_utf8_lossy(&out.stdout).lines().map(str::trim).find(|l| !l.is_empty()).map(PathBuf::from);
+            return picked.map_or(SaveAs::Cancelled, SaveAs::Picked);
+        }
+        // Exit 1 is "cancelled"; other codes mean this dialog is broken, try the next.
+        if out.status.code() == Some(1) {
+            return SaveAs::Cancelled;
+        }
+    }
+    SaveAs::NoDialog
+}
+
+/// A file named `name` in `dir` that is not there yet: `plan.md`, then `plan (2).md`, and so on.
+pub fn free_name(dir: &Path, name: &str) -> PathBuf {
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => (stem, format!(".{ext}")),
+        _ => (name, String::new()),
+    };
+    let mut at = dir.join(name);
+    let mut n = 2;
+    while at.exists() {
+        at = dir.join(format!("{stem} ({n}){ext}"));
+        n += 1;
+    }
+    at
+}
+
+/// Where a file goes that is saved without asking: the Downloads folder, or the home folder
+/// when there is none.
+pub fn downloads() -> PathBuf {
+    let dir = home().join("Downloads");
+    if dir.is_dir() { dir } else { home() }
+}
+
 pub fn has_dialog() -> bool {
     #[cfg(target_os = "linux")]
     if crate::portal::available() {
@@ -572,6 +642,35 @@ mod tests {
         let linux = dialogs("linux", Pick::Folder, "Choose", &[]);
         assert_eq!((linux[0].0, linux[1].0), ("kdialog", "zenity"));
         assert!(linux[1].1.contains(&"--directory".to_owned()));
+    }
+
+    #[test]
+    fn every_system_asks_where_to_save() {
+        let mac = save_dialogs("macos", "Save plan", "sync-offline-edits.md");
+        assert_eq!(mac[0].1[1], r#"POSIX path of (choose file name with prompt "Save plan" default name "sync-offline-edits.md")"#);
+        let win = save_dialogs("windows", "Save plan", "plan.md");
+        assert!(win[0].1[3].contains("$d.FileName = 'plan.md'") && win[0].1[3].contains("$d.Filter = 'md files|*.md|All files|*.*'"));
+        let linux = save_dialogs("linux", "Save plan", "plan.md");
+        assert_eq!((linux[0].0, linux[1].0), ("kdialog", "zenity"));
+        assert!(linux[0].1.ends_with(&["--getsavefilename".to_owned(), "plan.md".to_owned()]));
+        assert!(linux[1].1.contains(&"--save".to_owned()) && linux[1].1.contains(&"--filename=plan.md".to_owned()));
+        // A name can not end the script's text and go on as a command.
+        let odd = save_dialogs("windows", "Save plan", "a'; rm -r x; '.md");
+        assert!(odd[0].1[3].contains("$d.FileName = 'a rm -r x .md'"));
+        assert!(save_dialogs("macos", "Save plan", "a\" & (do shell script \"x\") & \"")[0].1[1].contains(r#"default name "a  do shell script x  ")"#));
+    }
+
+    #[test]
+    fn a_saved_file_takes_no_other_files_place() {
+        let dir = std::env::temp_dir().join(format!("polaris-free-name-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(free_name(&dir, "plan.md"), dir.join("plan.md"));
+        std::fs::write(dir.join("plan.md"), "").unwrap();
+        assert_eq!(free_name(&dir, "plan.md"), dir.join("plan (2).md"));
+        std::fs::write(dir.join("plan (2).md"), "").unwrap();
+        assert_eq!(free_name(&dir, "plan.md"), dir.join("plan (3).md"));
+        assert_eq!(free_name(&dir, "notes"), dir.join("notes"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
