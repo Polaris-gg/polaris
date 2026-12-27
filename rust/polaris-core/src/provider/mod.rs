@@ -70,6 +70,8 @@ pub struct Ask {
     pub tool: String,
     /// What it wants to do: the command, the file, what the provider says of it.
     pub detail: String,
+    /// What it wants to know from the user ([`AskKind::Questions`]).
+    pub questions: Vec<Question>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,6 +79,27 @@ pub enum AskKind {
     Command,
     FileRead,
     FileChange,
+    /// Not leave to act: the agent has questions of its own for the user.
+    Questions,
+}
+
+/// A question an agent puts to the user (the Electron app's pending user input,
+/// `ComposerPendingUserInputPanel`). Its text is also its name: the answer is given under it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Question {
+    /// A word or two over the question.
+    pub header: String,
+    pub question: String,
+    pub options: Vec<Choice>,
+    /// Several options may be picked.
+    pub multi: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Choice {
+    pub label: String,
+    /// What picking it means; may be empty.
+    pub description: String,
 }
 
 impl AskKind {
@@ -86,6 +109,7 @@ impl AskKind {
             AskKind::Command => "Command approval",
             AskKind::FileRead => "File read approval",
             AskKind::FileChange => "File change approval",
+            AskKind::Questions => "Question",
         }
     }
 }
@@ -116,6 +140,8 @@ impl Decision {
 pub struct Answer {
     pub id: String,
     pub decision: Decision,
+    /// To an agent's questions: each question's text with the answer to it.
+    pub answers: Vec<(String, String)>,
 }
 
 /// Where a running turn gets the user's answers from.
@@ -166,9 +192,15 @@ pub struct TurnRequest {
 }
 
 impl TurnRequest {
+    /// The agent can turn to the user while it works: for leave to act, or with questions of
+    /// its own.
+    pub fn two_way(&self) -> bool {
+        self.answers.is_some() && self.provider == ProviderKind::Claude
+    }
+
     /// The agent asks before it acts, and the user answers.
     pub fn can_ask(&self) -> bool {
-        self.answers.is_some() && self.provider == ProviderKind::Claude && claude::asks(self.access)
+        self.two_way() && claude::asks(self.access)
     }
 
     /// Supervised means "look, do not touch" where nobody can be asked: the project is then

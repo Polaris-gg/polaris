@@ -102,6 +102,10 @@ impl App {
 
     /// The composer's hint, naming the agent when the thread has several.
     pub fn composer_hint(&self, thread: &Thread) -> String {
+        // An agent's questions wait: the composer takes the answer (`ChatComposer.tsx`).
+        if self.question_of(&thread.id).is_some() && !self.queue_edit.as_ref().is_some_and(|e| e.thread_id == thread.id) {
+            return "Type your own answer, or leave this blank to use the selected option".into();
+        }
         let crew = self.store.state.crew(&thread.id);
         match crew.iter().position(|a| a.id == thread.id) {
             Some(i) if crew.len() > 1 => format!("Message {}, the others keep their own chats", agent_label(&crew, i)),

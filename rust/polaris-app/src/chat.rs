@@ -1037,12 +1037,16 @@ impl App {
         let editor = crate::fields::editor(editor, &format!("composer:{}", thread.id), &self.editor, Msg::Editor);
 
         let open = |kind: PopupKind| self.popup.as_ref().is_some_and(|p| p.kind == kind);
+        // An agent's questions wait: the buttons for them are wider than Send, and the labels
+        // at the left make room sooner.
+        let asking = self.question_of(&thread.id).filter(|_| !self.queue_edit.as_ref().is_some_and(|e| e.thread_id == thread.id));
+        let (effort_from, access_from) = if asking.is_some() { (860.0, 860.0) } else { (560.0, 660.0) };
         // A narrow column keeps the icons and drops labels from the right, so Send stays in view.
         let model = control(t, crate::popups::model_mark_at(t, thread.provider, thread.model.as_deref(), 16.0), Some(polaris_core::catalog::model_name(thread.provider, thread.model.as_deref())), open(PopupKind::Model), PopupKind::Model, "Model", keys::hint(Action::ModelPicker));
         let effort_ink = if open(PopupKind::Tune) { t.foreground } else { t.muted_foreground };
-        let effort = control(t, icon("brain", t.s(16.0), effort_ink).into(), (width >= 560.0).then(|| thread.reasoning_label()), open(PopupKind::Tune), PopupKind::Tune, "Reasoning", keys::hint(Action::Effort));
+        let effort = control(t, icon("brain", t.s(16.0), effort_ink).into(), (width >= effort_from).then(|| thread.reasoning_label()), open(PopupKind::Tune), PopupKind::Tune, "Reasoning", keys::hint(Action::Effort));
         let access_ink = if open(PopupKind::Access) { t.foreground } else { t.muted_foreground };
-        let access = control(t, icon(crate::popups::access_icon_name(thread.access), t.s(16.0), access_ink).into(), (width >= 660.0).then(|| thread.access.label().to_owned()), open(PopupKind::Access), PopupKind::Access, "Access", keys::hint(Action::Access));
+        let access = control(t, icon(crate::popups::access_icon_name(thread.access), t.s(16.0), access_ink).into(), (width >= access_from).then(|| thread.access.label().to_owned()), open(PopupKind::Access), PopupKind::Access, "Access", keys::hint(Action::Access));
         let sep = || -> El<'a> { container(container(space().width(1).height(16)).style(move |_| surface(t.border, Color::TRANSPARENT, 0.0))).padding([0, 6]).into() };
         let mut left = row![model, sep(), effort, sep(), access].align_y(Alignment::Center);
         // Where the project runs: isolated or not, or on another machine.
@@ -1089,7 +1093,32 @@ impl App {
         if self.settings().snapshots {
             right = right.push(IconBtn::new("camera").on(Msg::Snap(crate::snapshots::SnapMsg::Take(polaris_core::snapshot::Mode::Region))).el(t, "Take a snapshot", None, Position::Top));
         }
-        right = right.push(usage).push(IconBtn::new("paperclip").on(Msg::PickAttachments).el(t, "Attach files", None, Position::Top)).push(send);
+        right = right.push(usage).push(IconBtn::new("paperclip").on(Msg::PickAttachments).el(t, "Attach files", None, Position::Top));
+        // An agent's questions wait (`pendingAction` in `ComposerPrimaryActions.tsx`): the
+        // button goes on to the next question or hands the answers in, "Previous" goes back,
+        // and the turn can still be stopped.
+        match asking {
+            Some((ask, q)) => {
+                let (at, resting) = (q.draft.at(&ask.questions), self.answered.contains(&ask.id));
+                // In a narrow composer the buttons are the short ones (`compact`).
+                let compact = width < polaris_core::questions::COMPACT_UNDER;
+                // Words in the composer answer the question on show, or an option picked for it.
+                let answered = !self.editor.text().trim().is_empty() || q.draft.can_advance(&ask.questions);
+                if running {
+                    right = right.push(ui::tip(t, crate::send::button(t, crate::send::Primary::Stop, false, self.settings().calm), crate::send::Primary::Stop.label(), None, Position::Top));
+                }
+                if at > 0 {
+                    let back = (!resting).then_some(Msg::Question(QuestionMsg::Previous));
+                    right = right.push(match compact {
+                        true => ui::tip(t, ui::btn("").icon("chevron-left").on_maybe(back).el(t), "Previous question", None, Position::Top),
+                        false => ui::btn("Previous").on_maybe(back).el(t),
+                    });
+                }
+                let label = polaris_core::questions::action_label(at, q.draft.is_last(&ask.questions), resting, compact);
+                right = right.push(answer_pill(t, label, (answered && !resting).then_some(Msg::Send), compact));
+            }
+            None => right = right.push(send),
+        }
         let controls = row![left, space::horizontal(), right].align_y(Alignment::Center).height(t.s(32.0));
 
         let mut body = Column::new();
@@ -1140,6 +1169,8 @@ impl App {
         }
         if let Some(approval) = self.approval_banner(t, thread) {
             all = all.push(approval);
+        } else if let Some(question) = self.question_banner(t, thread) {
+            all = all.push(question);
         }
         if !running && self.out_of_usage() {
             all = all.push(self.limit_bar(t, thread));
@@ -1261,15 +1292,15 @@ impl App {
     /// What the agent waits for leave to do (`ComposerPendingApprovalPanel` and its actions):
     /// what kind of leave, the thing itself, and the answers. The first of several is shown.
     fn approval_banner<'a>(&'a self, t: Tokens, thread: &'a Thread) -> Option<El<'a>> {
-        use polaris_core::provider::Decision;
-        let asks = self.asks.get(&thread.id)?;
-        let ask = asks.first()?;
+        use polaris_core::provider::{AskKind, Decision};
+        let ask = self.approval_ask(&thread.id)?;
+        let waiting = self.asks.get(&thread.id)?.iter().filter(|a| a.kind != AskKind::Questions).count();
         // Answered, and the agent has not gone on yet: the buttons rest.
         let resting = self.answered.contains(&ask.id);
         let say = |decision: Decision| (!resting).then(|| Msg::Answer(thread.id.clone(), ask.id.clone(), decision));
         let mut head = row![text(ask.kind.label()).size(t.s(11.0)).font(uifont::medium()).color(t.warning_text)].align_y(Alignment::Center);
-        if asks.len() > 1 {
-            head = head.push(space::horizontal()).push(text(format!("1/{}", asks.len())).size(t.s(11.0)).color(t.muted_foreground));
+        if waiting > 1 {
+            head = head.push(space::horizontal()).push(text(format!("1/{waiting}")).size(t.s(11.0)).color(t.muted_foreground));
         }
         // The thing itself, whole: it scrolls rather than being cut (`max-h-20`).
         let detail = text(ask.detail.as_str()).size(t.s(12.0)).font(uifont::code_font()).color(t.foreground).wrapping(Wrapping::WordOrGlyph);
@@ -1298,6 +1329,72 @@ impl App {
         Some(container(strip).padding([0, 22]).into())
     }
 
+    /// The questions an agent has for the user (`ComposerPendingUserInputPanel.tsx`), one at a
+    /// time: a header that folds the question away, the question, and its options to pick
+    /// from, each with the digit that picks it. The composer under it takes an answer in the
+    /// user's own words, which then counts in place of the options.
+    fn question_banner<'a>(&'a self, t: Tokens, thread: &'a Thread) -> Option<El<'a>> {
+        let (ask, state) = self.question_of(&thread.id)?;
+        let at = state.draft.at(&ask.questions);
+        let q = ask.questions.get(at)?;
+        let muted = t.muted_foreground;
+        let folded = state.folded == Some(at);
+        // The answers went, and the agent has not gone on yet: the options rest.
+        let resting = self.answered.contains(&ask.id);
+        let mut title = row![space().width(t.s(28.0)), text(q.header.as_str()).size(t.s(12.0)).font(uifont::medium()).color(muted).wrapping(Wrapping::None)].spacing(4).align_y(Alignment::Center);
+        title = match folded {
+            true => title.push(fit(q.question.clone(), t.s(12.0)).color(muted).width(Length::Fill)),
+            false => title.push(space::horizontal()),
+        };
+        if ask.questions.len() > 1 {
+            title = title.push(text(format!("{}/{}", at + 1, ask.questions.len())).size(t.s(10.0)).font(uifont::medium()).color(muted));
+        }
+        title = title.push(container(icon(if folded { "chevron-up" } else { "chevron-down" }, t.s(14.0), muted)).center(t.s(24.0)));
+        // The pet stands on this edge, at its right end: the fold keeps clear of its feet.
+        title = title.push(space().width(if self.pet_perches() { t.s(58.0) } else { 0.0 }));
+        let head = quiet(container(title).center_y(t.s(24.0)).width(Length::Fill), Msg::Question(QuestionMsg::Fold), Color::TRANSPARENT, 6.0);
+        let mut list = Column::new().push(head);
+        if !folded {
+            let mut body = column![text(q.question.as_str()).size(t.s(14.0)).color(fade(t.foreground, 0.85)).wrapping(Wrapping::WordOrGlyph)];
+            if q.multi {
+                body = body.push(container(text("Select one or more options.").size(t.s(12.0)).color(muted)).padding(Padding { top: 4.0, ..Padding::ZERO }));
+            }
+            // Words in the composer are the answer: then no option counts as picked.
+            let own = !self.editor.text().trim().is_empty();
+            let picked = state.draft.picked(at);
+            let mut options = Column::new().spacing(2);
+            for (i, o) in q.options.iter().enumerate() {
+                let on = !own && picked.contains(&o.label);
+                let ink = if on { t.foreground } else { fade(t.foreground, 0.85) };
+                let mut words = column![text(o.label.as_str()).size(t.s(14.0)).font(uifont::medium()).color(ink).wrapping(Wrapping::WordOrGlyph)].spacing(2).width(Length::Fill);
+                if !o.description.is_empty() && o.description != o.label {
+                    words = words.push(text(o.description.as_str()).size(t.s(11.0)).color(muted).wrapping(Wrapping::WordOrGlyph));
+                }
+                // Picked: a check. Else the digit that picks it, for the first nine.
+                let mark: El<'a> = match (on, i < 9) {
+                    (true, _) => container(icon("check", t.s(14.0), t.primary)).center_y(t.s(20.0)).into(),
+                    (false, true) => container(text((i + 1).to_string()).size(t.s(10.0)).font(uifont::medium()).color(muted)).center(t.s(20.0)).into(),
+                    (false, false) => space().width(0).into(),
+                };
+                let line = container(row![words, mark].spacing(8).align_y(Alignment::Center)).padding([8, 10]).width(Length::Fill);
+                let pick = (!resting).then(|| Msg::Question(QuestionMsg::Pick(ask.id.clone(), i)));
+                options = options.push(quiet(line, pick, fade(t.muted, 0.3), 6.0).selected(on, fade(t.muted, 0.55), None));
+            }
+            body = body.push(container(options).padding(Padding { top: 8.0, ..Padding::ZERO }).width(Length::Fill));
+            let body = container(body).padding(Padding { top: 0.0, right: 4.0, bottom: 4.0, left: t.s(32.0) }).width(Length::Fill);
+            // `max-h-[min(24rem,40dvh)]`: a long list of options scrolls.
+            list = list.push(container(iced::widget::scrollable(body).height(Length::Shrink)).max_height(t.s(384.0).min(self.window.height * 0.4)));
+        }
+        let bg = Color { a: t.card.a * 0.8, ..t.card };
+        let edge = if t.dark { Color { a: 0.07, ..Color::WHITE } } else { t.border };
+        let strip = container(list).padding(4).width(Length::Fill).style(move |_| container::Style {
+            background: Some(Background::Color(bg)),
+            border: Border { color: crate::theme::edge(t.background, edge), width: 1.0, radius: iced::border::top(16.0) },
+            ..Default::default()
+        });
+        Some(container(strip).padding([0, 22]).into())
+    }
+
     /// Over the composer of a settled or snoozed thread: that it is put away, and how to get it back.
     fn put_away_banner<'a>(&'a self, t: Tokens, thread: &'a Thread) -> Option<El<'a>> {
         let lead = self.store.state.lead_of(&thread.id).to_owned();
@@ -1321,6 +1418,29 @@ impl App {
         let go = ui::btn("Continue").icon("play").ghost().small().on(Msg::ContinueAfterLimit).el(t);
         self.banner(t, "gauge", t.warning, "Usage limit reached".into(), note, Some(go))
     }
+}
+
+/// The composer's button while an agent's questions wait (`messageActionPillClassName`): the
+/// send button's colour as a pill, with what pressing it does in words.
+fn answer_pill<'a>(t: Tokens, label: &'a str, msg: Option<Msg>, compact: bool) -> El<'a> {
+    let on = msg.is_some();
+    let (base, hover) = crate::send::body(t, crate::send::Primary::Send);
+    let words = text(label).size(t.s(14.0)).font(uifont::medium()).wrapping(Wrapping::None);
+    button(container(words).center_y(t.s(28.0)).padding([0, if compact { 12 } else { 16 }]))
+        .padding(0)
+        .on_press_maybe(msg)
+        .style(move |_, status| {
+            let fill = if matches!(status, button::Status::Hovered | button::Status::Pressed) { hover } else { base };
+            // `disabled:opacity-64`
+            let dim = if on { 1.0 } else { 0.64 };
+            button::Style {
+                background: Some(Background::Color(Color { a: fill.a * dim, ..fill })),
+                text_color: Color { a: dim, ..t.primary_foreground },
+                border: Border { radius: 999.0.into(), ..Default::default() },
+                ..Default::default()
+            }
+        })
+        .into()
 }
 
 /// A subagent's mark (`SubagentAvatar`): the provider's logo in a round tile, with a ring of the

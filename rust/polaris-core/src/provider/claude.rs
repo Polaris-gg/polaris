@@ -1,13 +1,17 @@
 //! Claude Code: `claude -p --output-format stream-json`, one process per turn,
 //! continued with `--resume <session>`.
 //!
-//! In the access modes that ask first, the CLI puts its permission questions to us
-//! (`--permission-prompt-tool stdio`, the way the Claude Agent SDK's `canUseTool` gets them):
+//! Where somebody can answer, the CLI puts what it needs from the user to us
+//! (`--permission-prompt-tool stdio`, the way the Claude Agent SDK's `canUseTool` gets it):
 //! a `control_request` line on its stdout, answered by a `control_response` line on its
-//! stdin. The shapes are the SDK's (`SDKControlPermissionRequest`, `PermissionResult`), the
-//! answers the Electron app's (`permissionResultFromDecision`).
+//! stdin. That is leave to use a tool in the access modes that ask first, and in every mode
+//! the questions of its `AskUserQuestion` tool. The shapes are the SDK's
+//! (`SDKControlPermissionRequest`, `PermissionResult`), the answers the Electron app's
+//! (`permissionResultFromDecision`, `claudeSdkUserInputAnswers`). Nothing else is needed for
+//! it: the CLI's own description of its input says that "initialize is optional", and that
+//! "closing the stream tells the CLI to finish the current turn and exit".
 
-use super::{AgentEvent, Answer, Ask, AskKind, Decision, SubState, TurnRequest, short};
+use super::{AgentEvent, Answer, Ask, AskKind, Choice, Decision, Question, SubState, TurnRequest, short};
 use crate::catalog::Access;
 use crate::model::SubStatus;
 use anyhow::{Context, Result};
@@ -47,20 +51,24 @@ pub fn args(req: &TurnRequest) -> Vec<OsString> {
     if asks(req.access) && !req.allowed.is_empty() {
         a.extend(["--allowedTools".into(), req.allowed.join(",").into()]);
     }
-    if req.can_ask() {
+    if req.two_way() {
         a.extend(["--permission-prompt-tool".into(), "stdio".into()]);
     }
-    if req.can_ask() || req.attachments.iter().any(|x| x.inline_image()) {
+    if req.two_way() || req.attachments.iter().any(|x| x.inline_image()) {
         a.extend(["--input-format".into(), "stream-json".into()]);
     }
     a
 }
 
-/// The access modes in which Claude Code asks before it acts (the Electron app installs its
-/// permission callback for the same two).
+/// The access modes in which the user is asked before Claude Code acts. Under Auto that is
+/// only what its own check of an action did not clear. Under full access nothing is asked: what
+/// the CLI still puts to us there is allowed at once, as the Electron app does it.
 pub fn asks(access: Access) -> bool {
-    matches!(access, Access::Supervised | Access::AutoEdits)
+    access != Access::Full
 }
+
+/// The tool Claude Code puts questions to the user with.
+const QUESTION_TOOL: &str = "AskUserQuestion";
 
 /// A line of the CLI that is about the conversation between it and us, not part of the turn.
 #[derive(Debug, PartialEq)]
@@ -89,6 +97,11 @@ pub fn control(v: &Value) -> Option<Control> {
 pub fn ask_of(id: &str, request: &Value) -> Ask {
     let tool = str_of(&request["tool_name"]);
     let input = &request["input"];
+    if tool == QUESTION_TOOL {
+        let questions = questions_of(input);
+        let detail = questions.first().map(|q| q.question.clone()).unwrap_or_default();
+        return Ask { id: id.to_owned(), kind: AskKind::Questions, tool, detail, questions };
+    }
     // The thing itself: the command, the file, or the arguments as they are.
     let subject = ["command", "cmd", "script", "file_path", "path", "filename", "fileName"].iter().find_map(|k| input[*k].as_str()).map(str::to_owned);
     let what = subject.clone().unwrap_or_else(|| format!("{tool}: {}", short(&input.to_string(), 400)));
@@ -99,7 +112,23 @@ pub fn ask_of(id: &str, request: &Value) -> Ask {
         Some(said) => format!("{said}\n{what}"),
         None => what,
     };
-    Ask { id: id.to_owned(), kind: kind_of(&tool), tool, detail }
+    Ask { id: id.to_owned(), kind: kind_of(&tool), tool, detail, questions: vec![] }
+}
+
+/// The questions in the input of an `AskUserQuestion` call (`claudeUserInputQuestions`): a
+/// question without words is left out, as is an option without a label; a question without a
+/// header is "Question N".
+pub fn questions_of(input: &Value) -> Vec<Question> {
+    let words = |v: &Value| v.as_str().map(str::trim).unwrap_or_default().to_owned();
+    let list = input["questions"].as_array().into_iter().flatten().enumerate();
+    list.filter_map(|(i, q)| {
+        let question = words(&q["question"]);
+        let header = Some(words(&q["header"])).filter(|h| !h.is_empty()).unwrap_or_else(|| format!("Question {}", i + 1));
+        let options = q["options"].as_array().into_iter().flatten();
+        let options = options.map(|o| Choice { label: words(&o["label"]), description: words(&o["description"]) }).filter(|o| !o.label.is_empty()).collect();
+        (!question.is_empty()).then_some(Question { header, question, options, multi: q["multiSelect"] == true })
+    })
+    .collect()
 }
 
 /// What kind of leave a tool needs (`classifyClaudeNativeTool`).
@@ -172,8 +201,30 @@ pub fn permission_response(id: &str, request: &Value, decision: Decision) -> Str
     line
 }
 
-/// What the agent is told when it wants to put questions to the user through its own tool.
-const NO_QUESTIONS: &str = "This app cannot show questions yet. Ask the user in your reply instead, and end your turn there.";
+/// The line that answers the questions of an `AskUserQuestion` call: the tool goes on with
+/// its questions and, under each question's text, the user's answer.
+pub fn answers_response(id: &str, request: &Value, answers: &[(String, String)]) -> String {
+    let answers: serde_json::Map<String, Value> = answers.iter().map(|(question, answer)| (question.clone(), answer.as_str().into())).collect();
+    let allow = serde_json::json!({
+        "behavior": "allow",
+        "updatedInput": {"questions": request["input"]["questions"], "answers": answers},
+        "toolUseID": request["tool_use_id"],
+    });
+    let mut line = serde_json::json!({"type": "control_response", "response": {"subtype": "success", "request_id": id, "response": allow}}).to_string();
+    line.push('\n');
+    line
+}
+
+/// The line that lets a tool go on unasked, in an access mode that does not ask.
+pub fn allow_response(id: &str, request: &Value) -> String {
+    let allow = serde_json::json!({"behavior": "allow", "updatedInput": request["input"], "toolUseID": request["tool_use_id"]});
+    let mut line = serde_json::json!({"type": "control_response", "response": {"subtype": "success", "request_id": id, "response": allow}}).to_string();
+    line.push('\n');
+    line
+}
+
+/// What the agent is told when its questions cannot be shown.
+const NO_QUESTIONS: &str = "The questions could not be read. Ask the user in your reply instead, and end your turn there.";
 
 /// The line that refuses a `can_use_tool` request for a reason of ours.
 pub fn refusal(id: &str, request: &Value, why: &str) -> String {
@@ -218,7 +269,28 @@ pub fn user_message(text: &str, attachments: &[crate::attachment::Attachment]) -
     Ok(line)
 }
 
+/// The agent ended in failure before it wrote a line: nothing of the turn has happened.
+#[derive(Debug)]
+struct Unheard(String);
+
+impl std::fmt::Display for Unheard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Unheard {}
+
 pub async fn run(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>) -> Result<()> {
+    match turn(req, tx).await {
+        // A Claude Code that does not take the two-way flags ends before it says anything.
+        // The turn is then started the plain way: it works, without questions and approvals.
+        Err(e) if req.two_way() && e.is::<Unheard>() => turn(&TurnRequest { answers: None, ..req.clone() }, tx).await,
+        other => other,
+    }
+}
+
+async fn turn(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>) -> Result<()> {
     let program = super::program(req)
         .context("`claude` was not found on PATH. Install Claude Code first.")?;
     let mut cmd = super::spawn_command(req, &program, &args(req), &[])?;
@@ -235,13 +307,15 @@ pub async fn run(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>) -> Result<
     let mut stdin = child.stdin.take().unwrap();
     // Every attachment is named by path (the agent can open it); images also go inline.
     let prompt = crate::attachment::prompt_with_paths(&req.prompt, &req.attachments);
-    let two_way = req.can_ask();
+    let two_way = req.two_way();
+    // A program that ended at once takes no prompt: why it ended is told below.
+    let mut unsent = None;
     if two_way || req.attachments.iter().any(|a| a.inline_image()) {
         let text = match keyword {
             Some(k) => format!("{k}\n\n{prompt}"),
             None => prompt,
         };
-        stdin.write_all(user_message(&text, &req.attachments)?.as_bytes()).await?;
+        unsent = stdin.write_all(user_message(&text, &req.attachments)?.as_bytes()).await.err();
     } else {
         if let Some(k) = keyword {
             stdin.write_all(format!("{k}\n\n").as_bytes()).await?;
@@ -261,6 +335,7 @@ pub async fn run(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>) -> Result<
 
     let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
     let mut saw_result_error = false;
+    let mut heard = false;
     // What the CLI asked and still waits for, by the request's id.
     let mut asked: std::collections::HashMap<String, Value> = Default::default();
     let mut answering = two_way;
@@ -269,18 +344,28 @@ pub async fn run(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>) -> Result<
             line = lines.next_line() => {
                 let Some(line) = line? else { break };
                 let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+                heard = true;
                 match control(&v) {
                     Some(Control::Ask { id }) => {
-                        if v["request"]["tool_name"] == "AskUserQuestion" {
-                            // There is no panel for an agent's questions yet: it asks in its reply.
-                            if let Some(stdin) = stdin.as_mut() {
-                                stdin.write_all(refusal(&id, &v["request"], NO_QUESTIONS).as_bytes()).await?;
+                        let request = &v["request"];
+                        let ask = ask_of(&id, request);
+                        // What needs no user: questions nobody could read, and, where the mode
+                        // does not ask, leave to use a tool.
+                        let ours = match ask.kind {
+                            AskKind::Questions => ask.questions.is_empty().then(|| refusal(&id, request, NO_QUESTIONS)),
+                            _ => (!asks(req.access)).then(|| allow_response(&id, request)),
+                        };
+                        match (ours, stdin.as_mut()) {
+                            (Some(line), Some(stdin)) => {
+                                stdin.write_all(line.as_bytes()).await?;
                                 stdin.flush().await?;
                             }
-                            continue;
+                            (Some(_), None) => {}
+                            (None, _) => {
+                                let _ = tx.send(AgentEvent::Ask(ask));
+                                asked.insert(id, request.clone());
+                            }
                         }
-                        let _ = tx.send(AgentEvent::Ask(ask_of(&id, &v["request"])));
-                        asked.insert(id, v["request"].clone());
                     }
                     Some(Control::Cancel { id }) => {
                         if asked.remove(&id).is_some() {
@@ -314,9 +399,14 @@ pub async fn run(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>) -> Result<
                 // Nobody is left to answer: what is asked from now on stays open.
                 let Some(answer) = answer else { answering = false; continue };
                 let (Some(request), Some(stdin)) = (asked.remove(&answer.id), stdin.as_mut()) else { continue };
-                stdin.write_all(permission_response(&answer.id, &request, answer.decision).as_bytes()).await?;
+                let question = request["tool_name"] == QUESTION_TOOL;
+                let line = match answer.decision {
+                    Decision::Approve | Decision::ApproveForSession if question => answers_response(&answer.id, &request, &answer.answers),
+                    decision => permission_response(&answer.id, &request, decision),
+                };
+                stdin.write_all(line.as_bytes()).await?;
                 stdin.flush().await?;
-                if answer.decision == Decision::ApproveForSession {
+                if answer.decision == Decision::ApproveForSession && !question {
                     let _ = tx.send(AgentEvent::Allowed(allowed_rules(&request)));
                 }
                 let _ = tx.send(AgentEvent::AskGone(answer.id));
@@ -326,7 +416,14 @@ pub async fn run(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>) -> Result<
     let status = child.wait().await?;
     let stderr = err_task.await.unwrap_or_default();
     if !status.success() && !saw_result_error {
-        anyhow::bail!("claude exited with {status}: {}", short(&stderr, 400));
+        let why = format!("claude exited with {status}: {}", short(&stderr, 400));
+        if !heard {
+            return Err(Unheard(why).into());
+        }
+        anyhow::bail!(why);
+    }
+    if let Some(e) = unsent {
+        return Err(e).context("claude did not take the prompt");
     }
     Ok(())
 }
@@ -499,6 +596,10 @@ fn tool_summary(input: &Value) -> String {
             return short(s, 160);
         }
     }
+    // Questions for the user: the first one says what it is about.
+    if let Some(s) = input["questions"][0]["question"].as_str() {
+        return short(s, 160);
+    }
     short(&input.to_string(), 160)
 }
 
@@ -530,19 +631,23 @@ mod tests {
     }
 
     #[test]
-    fn a_turn_asks_only_when_the_mode_asks_and_somebody_answers() {
-        for access in [Access::Supervised, Access::AutoEdits] {
+    fn a_turn_turns_to_the_user_where_somebody_answers() {
+        for access in [Access::Supervised, Access::AutoEdits, Access::Auto, Access::Full] {
+            // Its questions reach the user in every mode.
             let a = args(&request(access, true));
             assert!(has(&a, "--permission-prompt-tool", "stdio") && has(&a, "--input-format", "stream-json"), "{access:?}");
-            assert!(request(access, true).can_ask());
+            assert!(request(access, true).two_way());
+            // Leave to act is asked for in every mode but full access.
+            assert_eq!(request(access, true).can_ask(), access != Access::Full, "{access:?}");
             // Nobody to ask (a pull request's description is written that way): as before.
             let a = args(&request(access, false));
             assert!(!a.iter().any(|x| x == "--permission-prompt-tool" || x == "--input-format"), "{access:?}");
+            assert!(!request(access, false).two_way() && !request(access, false).can_ask());
         }
-        for access in [Access::Auto, Access::Full] {
-            let a = args(&request(access, true));
-            assert!(!a.iter().any(|x| x == "--permission-prompt-tool" || x == "--input-format"), "{access:?}");
-        }
+        // Only Claude Code is spoken to this way.
+        let mut other = request(Access::Supervised, true);
+        other.provider = crate::model::ProviderKind::Codex;
+        assert!(!other.two_way());
         // The project is read-only in the sandbox only where Supervised cannot ask.
         assert!(request(Access::Supervised, false).read_only());
         assert!(!request(Access::Supervised, true).read_only());
@@ -553,6 +658,8 @@ mod tests {
     fn what_was_allowed_for_the_session_is_allowed_in_later_turns() {
         let mut req = request(Access::Supervised, true);
         req.allowed = vec!["Bash(npm test:*)".into(), "Edit".into()];
+        assert!(has(&args(&req), "--allowedTools", "Bash(npm test:*),Edit"));
+        req.access = Access::Auto;
         assert!(has(&args(&req), "--allowedTools", "Bash(npm test:*),Edit"));
         // Where nothing is asked there is nothing to allow.
         req.access = Access::Full;
@@ -566,7 +673,7 @@ mod tests {
         let v: Value = serde_json::from_str(ASK).unwrap();
         assert_eq!(control(&v), Some(Control::Ask { id: "req_1".into() }));
         let ask = ask_of("req_1", &v["request"]);
-        assert_eq!(ask, Ask { id: "req_1".into(), kind: AskKind::Command, tool: "Bash".into(), detail: "npm test".into() });
+        assert_eq!(ask, Ask { id: "req_1".into(), kind: AskKind::Command, tool: "Bash".into(), detail: "npm test".into(), questions: vec![] });
         // What the CLI says of the request comes first; the thing itself follows unless named.
         let titled = serde_json::json!({"tool_name": "Write", "input": {"file_path": "src/a.rs", "content": "x"}, "title": "Claude wants to write a file"});
         let ask = ask_of("r", &titled);
@@ -617,6 +724,56 @@ mod tests {
         // A request we cannot serve is told so.
         let out: Value = serde_json::from_str(&error_response("req_9", "no")).unwrap();
         assert_eq!(out, serde_json::json!({"type": "control_response", "response": {"subtype": "error", "request_id": "req_9", "error": "no"}}));
+    }
+
+    const QUESTIONS: &str = r#"{"type":"control_request","request_id":"req_7","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[{"question":" Which library should format dates? ","header":"Library","options":[{"label":"date-fns","description":"Small, tree-shakeable."},{"label":" dayjs "},{"description":"no label"}],"multiSelect":false},{"question":"Which outputs do you want?","options":[{"label":"CSV","description":""},{"label":"JSON","description":"For scripts."}],"multiSelect":true},{"question":"  ","header":"Empty","options":[]}],"metadata":{"source":"x"}},"tool_use_id":"toolu_7"}}"#;
+
+    #[test]
+    fn an_agents_questions_are_put_to_the_user() {
+        let v: Value = serde_json::from_str(QUESTIONS).unwrap();
+        assert_eq!(control(&v), Some(Control::Ask { id: "req_7".into() }));
+        let ask = ask_of("req_7", &v["request"]);
+        assert_eq!((ask.kind, ask.tool.as_str(), ask.detail.as_str()), (AskKind::Questions, "AskUserQuestion", "Which library should format dates?"));
+        let choice = |label: &str, description: &str| Choice { label: label.into(), description: description.into() };
+        assert_eq!(
+            ask.questions,
+            vec![
+                // Words are trimmed; an option without a label is left out.
+                Question { header: "Library".into(), question: "Which library should format dates?".into(), options: vec![choice("date-fns", "Small, tree-shakeable."), choice("dayjs", "")], multi: false },
+                // A question without a header is numbered; one without words is left out.
+                Question { header: "Question 2".into(), question: "Which outputs do you want?".into(), options: vec![choice("CSV", ""), choice("JSON", "For scripts.")], multi: true },
+            ]
+        );
+        // Input that is no list of questions holds none: such a call is refused, not shown.
+        assert!(questions_of(&serde_json::json!({"questions": "?"})).is_empty());
+        assert!(ask_of("r", &serde_json::json!({"tool_name": "AskUserQuestion", "input": {}})).questions.is_empty());
+        // The step in the timeline is named by the first question.
+        let call = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_7","name":"AskUserQuestion","input":{"questions":[{"question":"Which library should format dates?","header":"Library","options":[]}]}}]}}"#;
+        assert_eq!(parse_line(call), vec![AgentEvent::ToolUse { id: "toolu_7".into(), name: "AskUserQuestion".into(), summary: "Which library should format dates?".into() }]);
+    }
+
+    #[test]
+    fn answers_to_questions_go_back_under_each_questions_text() {
+        let v: Value = serde_json::from_str(QUESTIONS).unwrap();
+        let answers = vec![("Which library should format dates?".to_owned(), "dayjs".to_owned()), ("Which outputs do you want?".to_owned(), "CSV, JSON".to_owned())];
+        let line = answers_response("req_7", &v["request"], &answers);
+        assert!(line.ends_with('\n') && !line.trim_end().contains('\n'), "one line");
+        let out: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!((out["type"].as_str(), out["response"]["subtype"].as_str(), out["response"]["request_id"].as_str()), (Some("control_response"), Some("success"), Some("req_7")));
+        let result = &out["response"]["response"];
+        assert_eq!((result["behavior"].as_str(), result["toolUseID"].as_str()), (Some("allow"), Some("toolu_7")));
+        // The questions go back as they came, with the answers beside them.
+        assert_eq!(result["updatedInput"]["questions"], v["request"]["input"]["questions"]);
+        assert_eq!(result["updatedInput"]["answers"], serde_json::json!({"Which library should format dates?": "dayjs", "Which outputs do you want?": "CSV, JSON"}));
+        assert_eq!(result["updatedInput"].as_object().map(|o| o.len()), Some(2));
+    }
+
+    #[test]
+    fn a_mode_that_does_not_ask_lets_the_tool_go_on() {
+        let v: Value = serde_json::from_str(ASK).unwrap();
+        let out: Value = serde_json::from_str(&allow_response("req_1", &v["request"])).unwrap();
+        assert_eq!(out["response"]["response"], serde_json::json!({"behavior": "allow", "updatedInput": {"command": "npm test", "description": "Run the tests"}, "toolUseID": "toolu_1"}));
+        assert!(asks(Access::Supervised) && asks(Access::AutoEdits) && asks(Access::Auto) && !asks(Access::Full));
     }
 
     /// Frames as Claude Code 2.1 writes them for a subagent (shortened from a recorded run).
