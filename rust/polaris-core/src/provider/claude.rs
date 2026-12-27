@@ -1,7 +1,14 @@
 //! Claude Code: `claude -p --output-format stream-json`, one process per turn,
 //! continued with `--resume <session>`.
+//!
+//! In the access modes that ask first, the CLI puts its permission questions to us
+//! (`--permission-prompt-tool stdio`, the way the Claude Agent SDK's `canUseTool` gets them):
+//! a `control_request` line on its stdout, answered by a `control_response` line on its
+//! stdin. The shapes are the SDK's (`SDKControlPermissionRequest`, `PermissionResult`), the
+//! answers the Electron app's (`permissionResultFromDecision`).
 
-use super::{AgentEvent, SubState, TurnRequest, short};
+use super::{AgentEvent, Answer, Ask, AskKind, Decision, SubState, TurnRequest, short};
+use crate::catalog::Access;
 use crate::model::SubStatus;
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -37,10 +44,158 @@ pub fn args(req: &TurnRequest) -> Vec<OsString> {
         // The copies live outside the project; let the agent read them.
         a.extend(["--add-dir".into(), crate::attachment::dir().into()]);
     }
-    if req.attachments.iter().any(|x| x.inline_image()) {
+    if asks(req.access) && !req.allowed.is_empty() {
+        a.extend(["--allowedTools".into(), req.allowed.join(",").into()]);
+    }
+    if req.can_ask() {
+        a.extend(["--permission-prompt-tool".into(), "stdio".into()]);
+    }
+    if req.can_ask() || req.attachments.iter().any(|x| x.inline_image()) {
         a.extend(["--input-format".into(), "stream-json".into()]);
     }
     a
+}
+
+/// The access modes in which Claude Code asks before it acts (the Electron app installs its
+/// permission callback for the same two).
+pub fn asks(access: Access) -> bool {
+    matches!(access, Access::Supervised | Access::AutoEdits)
+}
+
+/// A line of the CLI that is about the conversation between it and us, not part of the turn.
+#[derive(Debug, PartialEq)]
+pub enum Control {
+    /// May the agent use this tool? The request stays open under `id` until it is answered.
+    Ask { id: String },
+    /// The CLI no longer waits for the answer to the request under this id.
+    Cancel { id: String },
+    /// A request we have no answer to.
+    Other { id: String, subtype: String },
+}
+
+pub fn control(v: &Value) -> Option<Control> {
+    let id = || v["request_id"].as_str().map(str::to_owned);
+    match v["type"].as_str()? {
+        "control_request" => Some(match v["request"]["subtype"].as_str() {
+            Some("can_use_tool") => Control::Ask { id: id()? },
+            other => Control::Other { id: id()?, subtype: other.unwrap_or("unknown").to_owned() },
+        }),
+        "control_cancel_request" => Some(Control::Cancel { id: id()? }),
+        _ => None,
+    }
+}
+
+/// What a `can_use_tool` request asks, for the user to read.
+pub fn ask_of(id: &str, request: &Value) -> Ask {
+    let tool = str_of(&request["tool_name"]);
+    let input = &request["input"];
+    // The thing itself: the command, the file, or the arguments as they are.
+    let subject = ["command", "cmd", "script", "file_path", "path", "filename", "fileName"].iter().find_map(|k| input[*k].as_str()).map(str::to_owned);
+    let what = subject.clone().unwrap_or_else(|| format!("{tool}: {}", short(&input.to_string(), 400)));
+    // What the CLI says of it, over the thing itself unless it names it already.
+    let said = ["title", "description", "decision_reason"].iter().find_map(|k| request[*k].as_str().map(str::trim).filter(|s| !s.is_empty()));
+    let detail = match said {
+        Some(said) if subject.as_deref().is_some_and(|s| said.contains(s)) => said.to_owned(),
+        Some(said) => format!("{said}\n{what}"),
+        None => what,
+    };
+    Ask { id: id.to_owned(), kind: kind_of(&tool), tool, detail }
+}
+
+/// What kind of leave a tool needs (`classifyClaudeNativeTool`).
+fn kind_of(tool: &str) -> AskKind {
+    let name: String = tool.chars().filter(|c| !c.is_whitespace() && !matches!(c, '_' | '-')).flat_map(char::to_lowercase).collect();
+    match name.as_str() {
+        "edit" | "multiedit" | "notebookedit" | "write" => AskKind::FileChange,
+        "glob" | "grep" | "ls" | "read" => AskKind::FileRead,
+        _ => AskKind::Command,
+    }
+}
+
+/// The rules that allow the like of this request from now on, as `--allowedTools` takes them:
+/// what the CLI itself suggests, or the whole tool.
+pub fn allowed_rules(request: &Value) -> Vec<String> {
+    let suggested = request["permission_suggestions"].as_array().into_iter().flatten().filter(|s| s["type"] == "addRules" && s["behavior"] == "allow");
+    let rules: Vec<String> = suggested
+        .flat_map(|s| s["rules"].as_array().into_iter().flatten())
+        .filter_map(|r| {
+            let tool = r["toolName"].as_str().filter(|t| !t.is_empty())?;
+            Some(match r["ruleContent"].as_str().filter(|c| !c.is_empty()) {
+                Some(content) => format!("{tool}({content})"),
+                None => tool.to_owned(),
+            })
+        })
+        .collect();
+    if rules.is_empty() { request["tool_name"].as_str().map(str::to_owned).into_iter().collect() } else { rules }
+}
+
+/// The line that answers a `can_use_tool` request.
+pub fn permission_response(id: &str, request: &Value, decision: Decision) -> String {
+    let result = match decision {
+        Decision::Approve | Decision::ApproveForSession => {
+            let session = decision == Decision::ApproveForSession;
+            let mut allow = serde_json::json!({
+                "behavior": "allow",
+                "updatedInput": request["input"],
+                "toolUseID": request["tool_use_id"],
+                "decisionClassification": if session { "user_permanent" } else { "user_temporary" },
+            });
+            if session {
+                // What the CLI suggested, for this session only; without a suggestion, the tool.
+                let mut updates: Vec<Value> = request["permission_suggestions"].as_array().cloned().unwrap_or_default();
+                for u in &mut updates {
+                    u["destination"] = "session".into();
+                }
+                if updates.is_empty() {
+                    updates.push(serde_json::json!({"type": "addRules", "rules": [{"toolName": request["tool_name"]}], "behavior": "allow", "destination": "session"}));
+                }
+                allow["updatedPermissions"] = updates.into();
+            }
+            allow
+        }
+        Decision::Decline | Decision::Cancel => {
+            let cancel = decision == Decision::Cancel;
+            let mut deny = serde_json::json!({
+                "behavior": "deny",
+                "message": if cancel { "User cancelled tool execution." } else { "User declined tool execution." },
+                "toolUseID": request["tool_use_id"],
+                "decisionClassification": "user_reject",
+            });
+            if cancel {
+                deny["interrupt"] = true.into();
+            }
+            deny
+        }
+    };
+    let mut line = serde_json::json!({"type": "control_response", "response": {"subtype": "success", "request_id": id, "response": result}}).to_string();
+    line.push('\n');
+    line
+}
+
+/// What the agent is told when it wants to put questions to the user through its own tool.
+const NO_QUESTIONS: &str = "This app cannot show questions yet. Ask the user in your reply instead, and end your turn there.";
+
+/// The line that refuses a `can_use_tool` request for a reason of ours.
+pub fn refusal(id: &str, request: &Value, why: &str) -> String {
+    let deny = serde_json::json!({"behavior": "deny", "message": why, "toolUseID": request["tool_use_id"]});
+    let mut line = serde_json::json!({"type": "control_response", "response": {"subtype": "success", "request_id": id, "response": deny}}).to_string();
+    line.push('\n');
+    line
+}
+
+/// The line that says we have no answer to a request, so that the CLI does not wait for one.
+pub fn error_response(id: &str, why: &str) -> String {
+    let mut line = serde_json::json!({"type": "control_response", "response": {"subtype": "error", "request_id": id, "error": why}}).to_string();
+    line.push('\n');
+    line
+}
+
+/// The next answer, or never one when nobody can be asked.
+async fn next_answer(req: &TurnRequest) -> Option<Answer> {
+    match &req.answers {
+        Some(answers) => answers.next().await,
+        None => std::future::pending().await,
+    }
 }
 
 /// The first user message in `--input-format stream-json`: images, then the text.
@@ -80,7 +235,8 @@ pub async fn run(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>) -> Result<
     let mut stdin = child.stdin.take().unwrap();
     // Every attachment is named by path (the agent can open it); images also go inline.
     let prompt = crate::attachment::prompt_with_paths(&req.prompt, &req.attachments);
-    if req.attachments.iter().any(|a| a.inline_image()) {
+    let two_way = req.can_ask();
+    if two_way || req.attachments.iter().any(|a| a.inline_image()) {
         let text = match keyword {
             Some(k) => format!("{k}\n\n{prompt}"),
             None => prompt,
@@ -92,7 +248,9 @@ pub async fn run(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>) -> Result<
         }
         stdin.write_all(prompt.as_bytes()).await?;
     }
-    drop(stdin);
+    // The end of the input is the end of the prompt, unless answers are to follow: then the
+    // input stays open until the turn's result has come.
+    let mut stdin = two_way.then_some(stdin);
 
     let mut stderr = child.stderr.take().unwrap();
     let err_task = tokio::spawn(async move {
@@ -103,12 +261,66 @@ pub async fn run(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>) -> Result<
 
     let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
     let mut saw_result_error = false;
-    while let Some(line) = lines.next_line().await? {
-        for ev in parse_line(&line) {
-            if matches!(ev, AgentEvent::Error(_)) {
-                saw_result_error = true;
+    // What the CLI asked and still waits for, by the request's id.
+    let mut asked: std::collections::HashMap<String, Value> = Default::default();
+    let mut answering = two_way;
+    loop {
+        tokio::select! {
+            line = lines.next_line() => {
+                let Some(line) = line? else { break };
+                let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+                match control(&v) {
+                    Some(Control::Ask { id }) => {
+                        if v["request"]["tool_name"] == "AskUserQuestion" {
+                            // There is no panel for an agent's questions yet: it asks in its reply.
+                            if let Some(stdin) = stdin.as_mut() {
+                                stdin.write_all(refusal(&id, &v["request"], NO_QUESTIONS).as_bytes()).await?;
+                                stdin.flush().await?;
+                            }
+                            continue;
+                        }
+                        let _ = tx.send(AgentEvent::Ask(ask_of(&id, &v["request"])));
+                        asked.insert(id, v["request"].clone());
+                    }
+                    Some(Control::Cancel { id }) => {
+                        if asked.remove(&id).is_some() {
+                            let _ = tx.send(AgentEvent::AskGone(id));
+                        }
+                    }
+                    Some(Control::Other { id, subtype }) => {
+                        if let Some(stdin) = stdin.as_mut() {
+                            stdin.write_all(error_response(&id, &format!("Polaris does not answer {subtype} requests.")).as_bytes()).await?;
+                            stdin.flush().await?;
+                        }
+                    }
+                    None => {
+                        // With the turn's result nothing more is asked: the CLI may go.
+                        if v["type"] == "result" {
+                            stdin = None;
+                            for (id, _) in asked.drain() {
+                                let _ = tx.send(AgentEvent::AskGone(id));
+                            }
+                        }
+                        for ev in parse_value(&v) {
+                            if matches!(ev, AgentEvent::Error(_)) {
+                                saw_result_error = true;
+                            }
+                            let _ = tx.send(ev);
+                        }
+                    }
+                }
             }
-            let _ = tx.send(ev);
+            answer = next_answer(req), if answering && stdin.is_some() => {
+                // Nobody is left to answer: what is asked from now on stays open.
+                let Some(answer) = answer else { answering = false; continue };
+                let (Some(request), Some(stdin)) = (asked.remove(&answer.id), stdin.as_mut()) else { continue };
+                stdin.write_all(permission_response(&answer.id, &request, answer.decision).as_bytes()).await?;
+                stdin.flush().await?;
+                if answer.decision == Decision::ApproveForSession {
+                    let _ = tx.send(AgentEvent::Allowed(allowed_rules(&request)));
+                }
+                let _ = tx.send(AgentEvent::AskGone(answer.id));
+            }
         }
     }
     let status = child.wait().await?;
@@ -122,9 +334,11 @@ pub async fn run(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>) -> Result<
 /// Turns one stream-json line into events. Text and thinking come from the
 /// partial-message deltas; complete `assistant` messages only add tool calls.
 pub fn parse_line(line: &str) -> Vec<AgentEvent> {
-    let Ok(v) = serde_json::from_str::<Value>(line) else {
-        return vec![];
-    };
+    serde_json::from_str::<Value>(line).map(|v| parse_value(&v)).unwrap_or_default()
+}
+
+/// [`parse_line`] for a line that was read already.
+pub fn parse_value(v: &Value) -> Vec<AgentEvent> {
     let mut out = vec![];
     match v["type"].as_str() {
         Some("system") if v["subtype"] == "init" => {
@@ -291,6 +505,119 @@ fn tool_summary(input: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn request(access: Access, somebody_answers: bool) -> TurnRequest {
+        TurnRequest {
+            provider: crate::model::ProviderKind::Claude,
+            project_dir: ".".into(),
+            prompt: "hi".into(),
+            attachments: vec![],
+            session_id: None,
+            model: None,
+            effort: None,
+            service_tier: None,
+            access,
+            sandbox: false,
+            remote: None,
+            acp: None,
+            answers: somebody_answers.then(|| super::super::Answers::channel().1),
+            allowed: vec![],
+        }
+    }
+
+    fn has(args: &[OsString], flag: &str, value: &str) -> bool {
+        args.windows(2).any(|pair| pair[0] == flag && pair[1] == value)
+    }
+
+    #[test]
+    fn a_turn_asks_only_when_the_mode_asks_and_somebody_answers() {
+        for access in [Access::Supervised, Access::AutoEdits] {
+            let a = args(&request(access, true));
+            assert!(has(&a, "--permission-prompt-tool", "stdio") && has(&a, "--input-format", "stream-json"), "{access:?}");
+            assert!(request(access, true).can_ask());
+            // Nobody to ask (a pull request's description is written that way): as before.
+            let a = args(&request(access, false));
+            assert!(!a.iter().any(|x| x == "--permission-prompt-tool" || x == "--input-format"), "{access:?}");
+        }
+        for access in [Access::Auto, Access::Full] {
+            let a = args(&request(access, true));
+            assert!(!a.iter().any(|x| x == "--permission-prompt-tool" || x == "--input-format"), "{access:?}");
+        }
+        // The project is read-only in the sandbox only where Supervised cannot ask.
+        assert!(request(Access::Supervised, false).read_only());
+        assert!(!request(Access::Supervised, true).read_only());
+        assert!(!request(Access::Full, false).read_only());
+    }
+
+    #[test]
+    fn what_was_allowed_for_the_session_is_allowed_in_later_turns() {
+        let mut req = request(Access::Supervised, true);
+        req.allowed = vec!["Bash(npm test:*)".into(), "Edit".into()];
+        assert!(has(&args(&req), "--allowedTools", "Bash(npm test:*),Edit"));
+        // Where nothing is asked there is nothing to allow.
+        req.access = Access::Full;
+        assert!(!args(&req).iter().any(|x| x == "--allowedTools"));
+    }
+
+    const ASK: &str = r#"{"type":"control_request","request_id":"req_1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"npm test","description":"Run the tests"},"permission_suggestions":[{"type":"addRules","rules":[{"toolName":"Bash","ruleContent":"npm test:*"}],"behavior":"allow","destination":"localSettings"}],"tool_use_id":"toolu_1"}}"#;
+
+    #[test]
+    fn a_permission_request_is_put_to_the_user() {
+        let v: Value = serde_json::from_str(ASK).unwrap();
+        assert_eq!(control(&v), Some(Control::Ask { id: "req_1".into() }));
+        let ask = ask_of("req_1", &v["request"]);
+        assert_eq!(ask, Ask { id: "req_1".into(), kind: AskKind::Command, tool: "Bash".into(), detail: "npm test".into() });
+        // What the CLI says of the request comes first; the thing itself follows unless named.
+        let titled = serde_json::json!({"tool_name": "Write", "input": {"file_path": "src/a.rs", "content": "x"}, "title": "Claude wants to write a file"});
+        let ask = ask_of("r", &titled);
+        assert_eq!((ask.kind, ask.detail.as_str()), (AskKind::FileChange, "Claude wants to write a file\nsrc/a.rs"));
+        let named = serde_json::json!({"tool_name": "Read", "input": {"file_path": "/etc/hosts"}, "title": "Claude wants to read /etc/hosts"});
+        let ask = ask_of("r", &named);
+        assert_eq!((ask.kind, ask.detail.as_str()), (AskKind::FileRead, "Claude wants to read /etc/hosts"));
+        // A tool without a command or a file shows its arguments.
+        let other = serde_json::json!({"tool_name": "mcp__db__query", "input": {"sql": "select 1"}});
+        let ask = ask_of("r", &other);
+        assert_eq!((ask.kind, ask.detail.as_str()), (AskKind::Command, r#"mcp__db__query: {"sql":"select 1"}"#));
+        // The turn's own lines are no control lines.
+        assert_eq!(control(&serde_json::json!({"type": "assistant"})), None);
+        assert_eq!(control(&serde_json::json!({"type": "control_cancel_request", "request_id": "req_1"})), Some(Control::Cancel { id: "req_1".into() }));
+        assert_eq!(control(&serde_json::json!({"type": "control_request", "request_id": "req_2", "request": {"subtype": "hook_callback"}})), Some(Control::Other { id: "req_2".into(), subtype: "hook_callback".into() }));
+    }
+
+    #[test]
+    fn answers_are_worded_as_the_cli_expects() {
+        let v: Value = serde_json::from_str(ASK).unwrap();
+        let answer = |decision| -> Value {
+            let line = permission_response("req_1", &v["request"], decision);
+            assert!(line.ends_with('\n') && !line.trim_end().contains('\n'), "one line");
+            let out: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!((out["type"].as_str(), out["response"]["subtype"].as_str(), out["response"]["request_id"].as_str()), (Some("control_response"), Some("success"), Some("req_1")));
+            out["response"]["response"].clone()
+        };
+        let approve = answer(Decision::Approve);
+        assert_eq!(approve, serde_json::json!({"behavior": "allow", "updatedInput": {"command": "npm test", "description": "Run the tests"}, "toolUseID": "toolu_1", "decisionClassification": "user_temporary"}));
+        // For the session: what the CLI suggested, kept for the session only.
+        let always = answer(Decision::ApproveForSession);
+        assert_eq!(always["decisionClassification"], "user_permanent");
+        assert_eq!(always["updatedPermissions"], serde_json::json!([{"type": "addRules", "rules": [{"toolName": "Bash", "ruleContent": "npm test:*"}], "behavior": "allow", "destination": "session"}]));
+        assert_eq!(allowed_rules(&v["request"]), ["Bash(npm test:*)"]);
+        let decline = answer(Decision::Decline);
+        assert_eq!(decline, serde_json::json!({"behavior": "deny", "message": "User declined tool execution.", "toolUseID": "toolu_1", "decisionClassification": "user_reject"}));
+        let cancel = answer(Decision::Cancel);
+        assert_eq!((cancel["behavior"].as_str(), cancel["interrupt"].as_bool(), cancel["message"].as_str()), (Some("deny"), Some(true), Some("User cancelled tool execution.")));
+        // Without a suggestion the whole tool is allowed.
+        let bare = serde_json::json!({"tool_name": "WebFetch", "input": {"url": "https://example.com"}, "tool_use_id": "t"});
+        let line = permission_response("r", &bare, Decision::ApproveForSession);
+        let out: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(out["response"]["response"]["updatedPermissions"], serde_json::json!([{"type": "addRules", "rules": [{"toolName": "WebFetch"}], "behavior": "allow", "destination": "session"}]));
+        assert_eq!(allowed_rules(&bare), ["WebFetch"]);
+        // A refusal of our own carries its reason to the agent.
+        let out: Value = serde_json::from_str(&refusal("req_3", &bare, NO_QUESTIONS)).unwrap();
+        assert_eq!(out["response"]["response"], serde_json::json!({"behavior": "deny", "message": NO_QUESTIONS, "toolUseID": "t"}));
+        // A request we cannot serve is told so.
+        let out: Value = serde_json::from_str(&error_response("req_9", "no")).unwrap();
+        assert_eq!(out, serde_json::json!({"type": "control_response", "response": {"subtype": "error", "request_id": "req_9", "error": "no"}}));
+    }
 
     /// Frames as Claude Code 2.1 writes them for a subagent (shortened from a recorded run).
     #[test]

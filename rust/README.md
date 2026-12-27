@@ -116,7 +116,7 @@ Settings → Providers (`polaris-core/src/setup.rs`) shows each CLI's version an
 
 ## Isolation
 
-Off unless you turn it on: per project (the composer's button, the project menu or Settings) or for new projects (Settings → General). An isolated turn runs in bubblewrap (`polaris-core/src/sandbox.rs`): a read-only system, an empty home, a private `/tmp` and the project folder (read-only too under Supervised access). The network stays on, and the agents' own data (`~/.claude`, `~/.codex`, `~/.gemini` and so on) stays writable so login and history work. Your home folder, or one around it, cannot be isolated: the agent could still change everything in it. Inside the sandbox Codex runs without its own sandbox, which cannot nest.
+Off unless you turn it on: per project (the composer's button, the project menu or Settings) or for new projects (Settings → General). An isolated turn runs in bubblewrap (`polaris-core/src/sandbox.rs`): a read-only system, an empty home, a private `/tmp` and the project folder (read-only too under Supervised access, unless the agent asks first: see _Approvals_). The network stays on, and the agents' own data (`~/.claude`, `~/.codex`, `~/.gemini` and so on) stays writable so login and history work. Your home folder, or one around it, cannot be isolated: the agent could still change everything in it. Inside the sandbox Codex runs without its own sandbox, which cannot nest.
 
 What an isolated agent writes should not make anything run outside the sandbox:
 
@@ -286,6 +286,14 @@ A turn of Claude Code can hand parts of its work to agents of its own (its `Agen
 What a subagent does stays out of the reply. Claude Code marks it (`parent_tool_use_id` on the agent's frames, and the `task_started`, `task_progress` and `task_notification` notes; `provider/claude.rs`); before, the agent's steps showed as steps of the turn itself. It is kept beside the thread's messages, in `subagents` in the state file, written only when there are some (`polaris-core/src/subagent.rs`). The call that started the agent stays among the messages as the plain step it is, so a build from before shows the turn as it always did, and drops the rest when it saves. An agent still at work when its turn ends, or when the app closes, is marked stopped.
 
 Only Claude Code says what its subagents do so far: with the other providers such a call is a step like any other. Not ported: writing to a subagent, and its own thread in the sidebar.
+
+## Approvals
+
+Under **Supervised** and **Auto-accept edits** access a Claude turn asks before it acts, as in the Electron app (`ComposerPendingApprovalPanel`). The request stands on the composer's top edge: what kind of leave it is (command, file change, file read), the thing itself (the command, the file, what Claude Code says of it), and the answers. **Approve** and **Decline** answer this one request. The button beside them has **Always allow this session**, after which Claude no longer asks for the like of it (the rule Claude Code suggests, or the whole tool), and **Cancel**, which declines and ends the turn. Several requests are answered one after the other ("1/2"). Meanwhile the thread's row in the sidebar says "Pending Approval".
+
+In those two modes Claude Code is started with `--permission-prompt-tool stdio`, the way the Claude Agent SDK starts it, and its input stays open: each question is a `control_request` line on its output, each answer a `control_response` line on its input (`provider/claude.rs`). What was allowed for the session goes to the thread's later turns as `--allowedTools` and is forgotten when the app closes. A turn nobody can answer (the description of a pull request) is started as before, and what would need leave is refused.
+
+Only Claude Code asks so far. With the other providers Supervised still means that what needs leave is refused, and in an isolated project the folder is read-only; a Claude turn that asks first may change what it was allowed to. Not ported: the panel for an agent's own questions (`AskUserQuestion`; the agent is told to ask in its reply), and plan mode.
 
 ## Selecting text
 

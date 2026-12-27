@@ -1138,6 +1138,9 @@ impl App {
         if let Some(queue) = self.queue_banner(t, thread, running) {
             all = all.push(queue);
         }
+        if let Some(approval) = self.approval_banner(t, thread) {
+            all = all.push(approval);
+        }
         if !running && self.out_of_usage() {
             all = all.push(self.limit_bar(t, thread));
         } else if let Some(banner) = self.put_away_banner(t, thread).filter(|_| !thread.messages.is_empty()) {
@@ -1250,6 +1253,46 @@ impl App {
         let strip = container(list).padding(Padding { top: 2.0, right: 4.0, bottom: 4.0, left: 4.0 }).width(Length::Fill).style(move |_| container::Style {
             background: Some(Background::Color(bg)),
             border: Border { color: crate::theme::edge(t.background, edge), width: 1.0, radius: iced::border::top(16.0) },
+            ..Default::default()
+        });
+        Some(container(strip).padding([0, 22]).into())
+    }
+
+    /// What the agent waits for leave to do (`ComposerPendingApprovalPanel` and its actions):
+    /// what kind of leave, the thing itself, and the answers. The first of several is shown.
+    fn approval_banner<'a>(&'a self, t: Tokens, thread: &'a Thread) -> Option<El<'a>> {
+        use polaris_core::provider::Decision;
+        let asks = self.asks.get(&thread.id)?;
+        let ask = asks.first()?;
+        // Answered, and the agent has not gone on yet: the buttons rest.
+        let resting = self.answered.contains(&ask.id);
+        let say = |decision: Decision| (!resting).then(|| Msg::Answer(thread.id.clone(), ask.id.clone(), decision));
+        let mut head = row![text(ask.kind.label()).size(t.s(11.0)).font(uifont::medium()).color(t.warning_text)].align_y(Alignment::Center);
+        if asks.len() > 1 {
+            head = head.push(space::horizontal()).push(text(format!("1/{}", asks.len())).size(t.s(11.0)).color(t.muted_foreground));
+        }
+        // The thing itself, whole: it scrolls rather than being cut (`max-h-20`).
+        let detail = text(ask.detail.as_str()).size(t.s(12.0)).font(uifont::code_font()).color(t.foreground).wrapping(Wrapping::WordOrGlyph);
+        let detail = container(iced::widget::scrollable(detail).height(Length::Shrink)).max_height(t.s(80.0));
+        let words = column![head, detail].spacing(4).width(Length::Fill);
+        let open = self.popup.as_ref().is_some_and(|p| p.kind == PopupKind::Approval);
+        // With its menu open the button needs no hint, which would lie over the menu.
+        let more = IconBtn::new("ellipsis").small().active(open).on((!resting).then_some(Msg::OpenPopup(PopupKind::Approval))).el(t, if open { "" } else { "More approval options" }, None, Position::Top);
+        let actions = row![
+            ui::btn(Decision::Decline.label()).small().on_maybe(say(Decision::Decline)).el(t),
+            ui::btn(Decision::Approve.label()).primary().small().on_maybe(say(Decision::Approve)).el(t),
+            crate::anim::probe(more, |r| Msg::PillAt(PopupKind::Approval, r)),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+        let shield = container(icon("shield", t.s(16.0), t.warning_text)).center_x(t.s(28.0)).padding(Padding { top: 2.0, ..Padding::ZERO });
+        let line = row![shield, words, actions].spacing(8).align_y(Alignment::Center);
+        // The composer's surface with a wash and an edge of the warning color.
+        let bg = crate::theme::mix_pub(Color { a: 1.0, ..t.card }, t.warning, 0.08);
+        let bg = Color { a: t.card.a.max(0.9), ..bg };
+        let strip = container(line).padding(12).width(Length::Fill).style(move |_| container::Style {
+            background: Some(Background::Color(bg)),
+            border: Border { color: fade(t.warning, 0.28), width: 1.0, radius: iced::border::top(16.0) },
             ..Default::default()
         });
         Some(container(strip).padding([0, 22]).into())

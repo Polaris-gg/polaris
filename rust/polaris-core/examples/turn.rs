@@ -30,6 +30,9 @@ async fn main() {
         service_tier: a.get(6).cloned(),
         access: Default::default(),
         acp: None,
+        // Nobody answers what the agent asks here.
+        answers: None,
+        allowed: vec![],
     };
     let run = tokio::spawn(run_turn(req, tx));
     while let Some(ev) = rx.recv().await {
