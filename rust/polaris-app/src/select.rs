@@ -50,7 +50,26 @@ struct Selection {
     dragging: bool,
     /// The texts are asked for their parts.
     gathering: bool,
-    pieces: Vec<(Sep, String)>,
+    pieces: Vec<Piece>,
+}
+
+/// One text's part of the selection.
+#[derive(Clone, Debug, PartialEq)]
+struct Piece {
+    sep: Sep,
+    text: String,
+    /// What the text belongs to (a message), if it says.
+    source: Option<u64>,
+}
+
+/// What was selected when a drag ended.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Selected {
+    pub text: String,
+    /// Where the pointer let go, in the window.
+    pub at: Point,
+    /// What all of it belongs to, when every part names the same thing.
+    pub source: Option<u64>,
 }
 
 thread_local! {
@@ -215,19 +234,25 @@ fn cut(text: &str, start: usize, end: usize) -> String {
     text.get(start..end).unwrap_or("").replace('\u{a0}', "")
 }
 
-fn join(pieces: &[(Sep, String)]) -> String {
+fn join(pieces: &[Piece]) -> String {
     let mut out = String::new();
-    for (k, (sep, piece)) in pieces.iter().enumerate() {
+    for (k, piece) in pieces.iter().enumerate() {
         if k > 0 {
-            out.push_str(match sep {
+            out.push_str(match piece.sep {
                 Sep::Block => "\n\n",
                 Sep::Line => "\n",
                 Sep::Cell => "\t",
             });
         }
-        out.push_str(piece);
+        out.push_str(&piece.text);
     }
     out
+}
+
+/// What all the pieces belong to, if that is one thing.
+fn one_source(pieces: &[Piece]) -> Option<u64> {
+    let first = pieces.first()?.source?;
+    pieces.iter().all(|p| p.source == Some(first)).then_some(first)
 }
 
 /// The rectangles that cover bytes `start..end` of a laid out text, one for each of its lines.
@@ -260,6 +285,7 @@ where
     mark: Color,
     sep: Sep,
     beside: bool,
+    source: Option<u64>,
     hovered_link: Option<usize>,
     on_link_click: Option<Box<dyn Fn(Link) -> Message + 'a>>,
 }
@@ -277,6 +303,7 @@ pub fn rich<'a, Link: Clone + 'static, Message>(spans: impl AsRef<[Span<'a, Link
         mark,
         sep: Sep::Block,
         beside: false,
+        source: None,
         hovered_link: None,
         on_link_click: None,
     }
@@ -327,6 +354,12 @@ impl<'a, Link: Clone + 'static, Message> Rich<'a, Link, Message> {
     /// The text is a cell with others at its sides: see [`side`].
     pub fn beside(mut self, beside: bool) -> Self {
         self.beside = beside;
+        self
+    }
+
+    /// What the text belongs to, told to the app with a selection ([`Selected::source`]).
+    pub fn source(mut self, source: Option<u64>) -> Self {
+        self.source = source;
         self
     }
 
@@ -482,8 +515,8 @@ where
         if SEL.with(|s| s.borrow().gathering) {
             let state = tree.state.downcast_ref::<State<Link>>();
             if let Some((start, end)) = self.selected(state, layout.bounds()) {
-                let piece = cut(&state.text, start, end);
-                SEL.with(|s| s.borrow_mut().pieces.push((self.sep, piece)));
+                let piece = Piece { sep: self.sep, text: cut(&state.text, start, end), source: self.source };
+                SEL.with(|s| s.borrow_mut().pieces.push(piece));
             }
         }
 
@@ -550,10 +583,26 @@ pub struct Area<'a, Message> {
     content: Element<'a, Message>,
     /// Another key (another thread) starts without a selection.
     key: u64,
+    on_select: Option<Box<dyn Fn(Option<Selected>) -> Message + 'a>>,
 }
 
-pub fn area<'a, Message: 'a>(key: u64, content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
-    Element::new(Area { content: content.into(), key })
+pub fn area<'a, Message: 'a>(key: u64, content: impl Into<Element<'a, Message>>) -> Area<'a, Message> {
+    Area { content: content.into(), key, on_select: None }
+}
+
+impl<'a, Message> Area<'a, Message> {
+    /// Tells the app what was selected when a drag ends, and `None` once that no longer
+    /// stands: the selection is gone, or the list moved under it.
+    pub fn on_select(mut self, on_select: impl Fn(Option<Selected>) -> Message + 'a) -> Self {
+        self.on_select = Some(Box::new(on_select));
+        self
+    }
+}
+
+impl<'a, Message: 'a> From<Area<'a, Message>> for Element<'a, Message> {
+    fn from(area: Area<'a, Message>) -> Self {
+        Element::new(area)
+    }
 }
 
 #[derive(Default)]
@@ -564,6 +613,8 @@ struct AreaState {
     pointer: Option<Point>,
     scrolled: f32,
     width: f32,
+    /// The app was told of a selection and not yet that it is over.
+    told: bool,
 }
 
 /// Ctrl+C, or ⌘C on a Mac, on any keyboard layout.
@@ -641,24 +692,42 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Area<'_, Message>
             });
         }
         self.content.as_widget_mut().update(&mut tree.children[0], event, layout, cursor, renderer, clipboard, shell, viewport);
+        let state = tree.state.downcast_mut::<AreaState>();
         if copying || dropped {
-            let selected = SEL.with(|s| {
+            let pieces = SEL.with(|s| {
                 let mut s = s.borrow_mut();
                 s.gathering = false;
-                join(&std::mem::take(&mut s.pieces))
+                std::mem::take(&mut s.pieces)
             });
+            let selected = join(&pieces);
             if !selected.is_empty() {
-                clipboard.write(if copying { clipboard::Kind::Standard } else { clipboard::Kind::Primary }, selected);
+                clipboard.write(if copying { clipboard::Kind::Standard } else { clipboard::Kind::Primary }, selected.clone());
                 if copying {
                     shell.capture_event();
+                } else if let Some(on_select) = &self.on_select
+                    && let Some(at) = state.pointer.or(cursor.position())
+                {
+                    state.told = true;
+                    shell.publish(on_select(Some(Selected { text: selected, at, source: one_source(&pieces) })));
                 }
             }
             if copying {
                 return;
             }
         }
+        // What the app was told no longer stands once the list moves or a new press begins.
+        let over = match event {
+            Event::Mouse(mouse::Event::WheelScrolled { .. }) => cursor.is_over(bounds),
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => true,
+            _ => false,
+        };
+        if state.told && over {
+            state.told = false;
+            if let Some(on_select) = &self.on_select {
+                shell.publish(on_select(None));
+            }
+        }
 
-        let state = tree.state.downcast_mut::<AreaState>();
         // A pointer outside the list still drags the selection, as far as what is in sight.
         let reach = |window: Point, scrolled: f32| Point::new(window.x, (window.y + scrolled).clamp(viewport.y, viewport.y + viewport.height));
         match event {
@@ -733,6 +802,13 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Area<'_, Message>
                 }
             }
             _ => {}
+        }
+        // Gone, however that came about (a click, another thread, the app): the app hears it.
+        if state.told && SEL.with(|s| s.borrow().ends.is_none()) {
+            state.told = false;
+            if let Some(on_select) = &self.on_select {
+                shell.publish(on_select(None));
+            }
         }
     }
 
@@ -820,9 +896,15 @@ mod tests {
 
     #[test]
     fn copied_parts_join_as_they_are_laid_out() {
-        let pieces = [(Sep::Block, "Title".to_owned()), (Sep::Block, "First line".to_owned()), (Sep::Line, "second".to_owned()), (Sep::Line, "a".to_owned()), (Sep::Cell, "b".to_owned())];
+        let piece = |sep, text: &str, source| Piece { sep, text: text.to_owned(), source };
+        let pieces = [piece(Sep::Block, "Title", Some(4)), piece(Sep::Block, "First line", Some(4)), piece(Sep::Line, "second", Some(4)), piece(Sep::Line, "a", Some(4)), piece(Sep::Cell, "b", Some(4))];
         assert_eq!(join(&pieces), "Title\n\nFirst line\nsecond\na\tb");
         assert_eq!(join(&[]), "");
+        // All of one message: it can be cited. Of two, or with a text that names none: not.
+        assert_eq!(one_source(&pieces), Some(4));
+        assert_eq!(one_source(&[piece(Sep::Block, "a", Some(4)), piece(Sep::Block, "b", Some(6))]), None);
+        assert_eq!(one_source(&[piece(Sep::Block, "a", Some(4)), piece(Sep::Block, "b", None)]), None);
+        assert_eq!(one_source(&[]), None);
         // The padding of an inline code chip is not part of what is copied.
         assert_eq!(cut("run \u{a0}cargo test\u{a0} now", 0, 22), "run cargo test now");
         assert_eq!(cut("abc", 2, 9), "", "out of range");

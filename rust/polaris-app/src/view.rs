@@ -355,6 +355,9 @@ impl App {
         if let Some(list) = self.mention_layer(t) {
             layers = layers.push(list);
         }
+        if let Some(cite) = self.cite_layer(t) {
+            layers = layers.push(cite);
+        }
         if let Some(menu) = &self.menu {
             layers = layers.push(self.menu_overlay(t, menu));
         }

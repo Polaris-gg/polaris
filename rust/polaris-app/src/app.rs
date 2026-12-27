@@ -254,6 +254,17 @@ pub struct ProjectMenu {
     pub mode: Menu,
 }
 
+/// Selected text of a reply, and where its "Cite" button goes.
+#[derive(Debug, Clone)]
+pub struct CiteAt {
+    pub text: String,
+    /// Where the pointer let go, in the window.
+    pub at: iced::Point,
+    n: u64,
+    /// The button is in sight: it waits a moment, so that a double or triple click can finish.
+    pub shown: bool,
+}
+
 #[derive(Debug, Clone)]
 pub enum Msg {
     Star(crate::companion::Control),
@@ -488,6 +499,12 @@ pub enum Msg {
     /// Quotes a reply in the composer, to answer it.
     Reply(String, usize),
     DropQuote(usize),
+    /// Text of the chat was selected (where the pointer let go), or that is over.
+    Selected(Option<crate::select::Selected>),
+    /// The moment after a selection in which another click may still follow has passed.
+    CiteReady(u64),
+    /// Quotes the selected text of a reply in the composer.
+    Cite,
     /// A file is being dragged over the window.
     DropHover(bool),
     /// Ctrl+V in the composer: files or an image on the clipboard attach, text pastes.
@@ -622,6 +639,9 @@ pub struct App {
     attachments_of: HashMap<String, Vec<polaris_core::attachment::Attachment>>,
     /// Replies quoted in the composer: they go ahead of the next prompt (`context::with_quotes`).
     pub quotes: Vec<String>,
+    /// Selected text of a reply that can be cited, and the button for it.
+    pub cite: Option<CiteAt>,
+    cite_n: u64,
     /// Quotes waiting in other threads (kept until the app closes).
     quotes_of: HashMap<String, Vec<String>>,
     /// A draft or the layout changed since the state was last saved (saved on the next tick).
@@ -803,6 +823,8 @@ impl App {
             attachments: vec![],
             attachments_of: HashMap::new(),
             quotes: vec![],
+            cite: None,
+            cite_n: 0,
             quotes_of: HashMap::new(),
             save_soon: false,
             computer_from: HashMap::new(),
@@ -1326,6 +1348,10 @@ impl App {
         let task = self.update_inner(msg);
         if self.page == Page::Chat && (page_before != Page::Chat || self.active_thread != thread_before) {
             self.mark_read();
+        }
+        // A selection is of the thread it was made in: its button does not follow elsewhere.
+        if self.page != page_before || self.active_thread != thread_before {
+            self.cite = None;
         }
         self.swap_draft(thread_before, text_before);
         self.quota_low.step(self.usage_left(), Instant::now());
@@ -2672,6 +2698,30 @@ impl App {
             Msg::DropQuote(i) => {
                 if i < self.quotes.len() {
                     self.quotes.remove(i);
+                }
+            }
+            Msg::Selected(selected) => {
+                self.cite = None;
+                // Only a reply can be cited, and only when all that is selected is part of one.
+                if let Some(s) = selected.filter(|s| s.source.is_some() && !s.text.trim().is_empty()) {
+                    self.cite_n += 1;
+                    let n = self.cite_n;
+                    self.cite = Some(CiteAt { text: s.text, at: s.at, n, shown: false });
+                    // `SELECTION_MULTI_CLICK_INTERVAL_MS`
+                    return Task::perform(tokio::time::sleep(std::time::Duration::from_millis(500)), move |_| Msg::CiteReady(n));
+                }
+            }
+            Msg::CiteReady(n) => {
+                if let Some(cite) = self.cite.as_mut().filter(|c| c.n == n) {
+                    cite.shown = true;
+                }
+            }
+            Msg::Cite => {
+                if let Some(cite) = self.cite.take()
+                    && crate::chat::cite(&mut self.quotes, &cite.text)
+                {
+                    crate::select::clear();
+                    return iced::widget::operation::focus(COMPOSER_ID);
                 }
             }
             Msg::RemoveAttachment(i) => {

@@ -241,6 +241,22 @@ pub(crate) fn quote_reply(quotes: &mut Vec<String>, reply: &str) -> bool {
     new
 }
 
+/// The longest selection that can be cited (`ASSISTANT_CITATION_MAX_TEXT_LENGTH`).
+pub(crate) const CITE_MAX: usize = 8000;
+
+/// Puts selected text of a reply in the composer as a quote. `false`: it is too long, or
+/// nothing but blanks.
+pub(crate) fn cite(quotes: &mut Vec<String>, selected: &str) -> bool {
+    let quote = selected.trim();
+    if quote.is_empty() || quote.chars().count() > CITE_MAX {
+        return false;
+    }
+    if !quotes.iter().any(|q| q == quote) {
+        quotes.push(quote.to_owned());
+    }
+    true
+}
+
 /// A quoted reply as a chip (`ContextChip` of kind "citation"): in a sent message, or in the
 /// composer with a button that drops it. Pointing at it shows more of the quote.
 fn quote_chip<'a>(t: Tokens, quote: &str, remove: Option<usize>) -> El<'a> {
@@ -327,6 +343,30 @@ fn step_details<'a>(t: Tokens, given: &str, output: Option<&str>, said: &str) ->
 }
 
 impl App {
+    /// The button at the end of a reply's selected text (`AssistantSelectionToolbar.tsx`): a
+    /// glass pill where the pointer let go, which quotes the selection in the composer.
+    pub(crate) fn cite_layer<'a>(&'a self, t: Tokens) -> Option<El<'a>> {
+        let cite = self.cite.as_ref().filter(|c| c.shown && self.page == Page::Chat)?;
+        let too_long = cite.text.trim().chars().count() > CITE_MAX;
+        let label = if too_long { "Shorten selection" } else { "Cite" };
+        let ink = if too_long { t.muted_foreground } else { t.foreground };
+        let face = row![icon("quote", t.s(14.0), t.muted_foreground), text(label).size(t.s(12.0)).font(uifont::medium()).color(ink).wrapping(Wrapping::None)].spacing(4).align_y(Alignment::Center);
+        let glass = Color { a: 0.92, ..t.background };
+        let pill = button(container(face).center_y(t.s(24.0)).padding([0, 7])).padding(0).on_press_maybe((!too_long).then_some(Msg::Cite)).style(move |_, status| {
+            let hot = matches!(status, button::Status::Hovered | button::Status::Pressed);
+            button::Style {
+                background: Some(Background::Color(glass)),
+                border: Border { color: crate::theme::edge(glass, if hot { t.border } else { fade(t.border, 0.6) }), width: 1.0, radius: 99.0.into() },
+                shadow: Shadow { color: Color::from_rgba(0.0, 0.0, 0.0, 0.18), offset: Vector::new(0.0, 1.0), blur_radius: 3.0 },
+                text_color: ink,
+                ..Default::default()
+            }
+        });
+        let size = iced::Size::new(t.s(if too_long { 142.0 } else { 58.0 }), t.s(24.0));
+        let (left, top) = ui::place_in(self.window, cite.at, size);
+        Some(container(pill).padding(Padding { top, left, ..Padding::ZERO }).into())
+    }
+
     // --------------------------------------------------------------- the pane
 
     pub(crate) fn chat_pane<'a>(&'a self, t: Tokens) -> El<'a> {
@@ -351,7 +391,7 @@ impl App {
         } else {
             let rows = self.timeline(t, thread, width);
             // Its text can be selected (`select.rs`): the area is what scrolls.
-            let list = crate::select::area(key_of(&thread.id), place(rows.padding(Padding { top: 16.0, bottom: 8.0, ..Padding::ZERO }).into()));
+            let list = crate::select::area(key_of(&thread.id), place(rows.padding(Padding { top: 16.0, bottom: 8.0, ..Padding::ZERO }).into())).on_select(Msg::Selected);
             let feed = container(smooth(t, list, key_of(&thread.id), true)).height(Length::Fill);
             let mut body = Column::new();
             if let Some(strip) = self.crew_strip(t, thread) {
@@ -838,8 +878,8 @@ impl App {
             Message::Assistant { text: s, at } => {
                 let md = self.md.get(thread_id).and_then(|c| c.get(idx)).and_then(|c| c.as_ref());
                 let body: El<'a> = match md {
-                    Some(r) => markdown::view_with(r.content.items(), md_settings(t), &CopyViewer::new(t, self.copied.as_deref()).reply(&self.blocks, &r.tables, width - 8.0)),
-                    None => prose(t, s.as_str()).size(t.s(BODY)).line_height(BODY_LINE).color(fade(t.foreground, 0.8)).into(),
+                    Some(r) => markdown::view_with(r.content.items(), md_settings(t), &CopyViewer::new(t, self.copied.as_deref()).reply(&self.blocks, &r.tables, width - 8.0, idx)),
+                    None => prose(t, s.as_str()).size(t.s(BODY)).line_height(BODY_LINE).color(fade(t.foreground, 0.8)).source(Some(idx as u64)).into(),
                 };
                 let bot = match self.project(&thread.project_id) {
                     Some(p) => project_bot(t, &p.name, t.s(19.0), Mood::Idle, false),
@@ -1323,18 +1363,21 @@ pub(crate) struct CopyViewer<'b> {
     depth: Cell<(usize, usize)>,
     /// The text being drawn is a table's cell: (semibold, wrapping, the first of its row).
     cell: Cell<Option<(bool, bool, bool)>>,
+    /// The reply the text is part of (its place in the thread), for citing a selection.
+    source: Option<u64>,
 }
 
 impl<'b> CopyViewer<'b> {
     pub(crate) fn new(t: Tokens, copied: Option<&'b str>) -> Self {
-        Self { t, copied, blocks: None, tables: &[], drawn: Cell::new(0), width: LANE - 8.0, indent: Cell::new(0.0), depth: Cell::new((0, 0)), cell: Cell::new(None) }
+        Self { t, copied, blocks: None, tables: &[], drawn: Cell::new(0), width: LANE - 8.0, indent: Cell::new(0.0), depth: Cell::new((0, 0)), cell: Cell::new(None), source: None }
     }
 
     /// For a reply in the chat: its blocks can be switched, its tables are laid out to `width`.
-    pub(crate) fn reply(mut self, blocks: &'b Blocks, tables: &'b [crate::mdtable::Table], width: f32) -> Self {
+    pub(crate) fn reply(mut self, blocks: &'b Blocks, tables: &'b [crate::mdtable::Table], width: f32, at: usize) -> Self {
         self.blocks = Some(blocks);
         self.tables = tables;
         self.width = width;
+        self.source = Some(at as u64);
         self
     }
 
@@ -1425,6 +1468,7 @@ impl<'a, 'b: 'a> markdown::Viewer<'a, Msg> for CopyViewer<'b> {
             .wrapping(if wraps { Wrapping::WordOrGlyph } else { Wrapping::None })
             .sep(sep)
             .beside(cell.is_some())
+            .source(self.source)
             .on_link_click(Self::on_link_click)
             .into()
     }
@@ -1447,7 +1491,7 @@ impl<'a, 'b: 'a> markdown::Viewer<'a, Msg> for CopyViewer<'b> {
             }
             s
         }).collect();
-        container(crate::select::rich(spans, mark(self.t)).size(size).line_height(1.3).color(ink).on_link_click(Self::on_link_click))
+        container(crate::select::rich(spans, mark(self.t)).size(size).line_height(1.3).color(ink).source(self.source).on_link_click(Self::on_link_click))
             .padding(Padding { top: if index > 0 { 9.6 } else { 0.0 }, ..Padding::ZERO })
             .into()
     }
@@ -1493,6 +1537,7 @@ impl<'a, 'b: 'a> markdown::Viewer<'a, Msg> for CopyViewer<'b> {
                 .line_height(17.9 / 13.0)
                 .wrapping(if wraps { Wrapping::WordOrGlyph } else { Wrapping::None })
                 .sep(if k == 0 { Sep::Block } else { Sep::Line })
+                .source(self.source)
                 .into();
             line
         });
@@ -1663,6 +1708,18 @@ mod tests {
         let label = quote_label(&"word ".repeat(40));
         assert_eq!(label.chars().count(), 65, "64 characters and an ellipsis");
         assert!(label.starts_with("word word") && label.ends_with("word…"));
+    }
+
+    #[test]
+    fn a_selection_is_cited_once_and_whole() {
+        let mut quotes = vec![];
+        assert!(cite(&mut quotes, "  the clamp helper\n\nand its test  "));
+        assert!(cite(&mut quotes, "the clamp helper\n\nand its test"), "there already: nothing to add, and it still counts");
+        assert_eq!(quotes, ["the clamp helper\n\nand its test"]);
+        assert!(!cite(&mut quotes, "  \n "));
+        assert!(!cite(&mut quotes, &"x".repeat(CITE_MAX + 1)));
+        assert!(cite(&mut quotes, &"x".repeat(CITE_MAX)));
+        assert_eq!(quotes.len(), 2);
     }
 
     #[test]
