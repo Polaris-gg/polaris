@@ -27,6 +27,7 @@ pub mod platform;
 pub mod portal;
 pub mod provider;
 pub mod pulls;
+pub mod questions;
 pub mod queue;
 pub mod quota;
 pub mod remote;

@@ -2685,7 +2685,7 @@ impl App {
             Msg::Queue(msg) => return self.queue_update(msg),
             Msg::Answer(thread_id, id, decision) => {
                 self.popup = None;
-                let answer = polaris_core::provider::Answer { id: id.clone(), decision };
+                let answer = polaris_core::provider::Answer { id: id.clone(), decision, answers: vec![] };
                 if self.answer_tx.get(&thread_id).is_some_and(|tx| tx.send(answer).is_ok()) {
                     self.answered.insert(id);
                 }
