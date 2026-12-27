@@ -1,0 +1,840 @@
+//! Selecting text in the chat with the mouse, as on a web page: drag to select, double-click a
+//! word, triple-click a block, Shift+click to extend, Ctrl+C (⌘C) to copy.
+//!
+//! iced's texts cannot be selected. Here an [`area`] around a list follows the pointer and keeps
+//! the selection as two points in the list. Every [`Rich`] text inside paints the part of itself
+//! that lies between the two, and hands that part over when it is copied. A text does not have
+//! to know its neighbours for that, and scrolling does not move the selection.
+//!
+//! [`Rich`] is adapted from `iced_widget` 0.14.2, `src/text/rich.rs` (MIT, Copyright 2019 Héctor
+//! Ramón, Iced contributors; the license is in `assets/iced-NOTICE.md`).
+
+use iced::advanced::graphics::text::Paragraph;
+use iced::advanced::layout::{self, Layout};
+use iced::advanced::mouse::click::{self, Click};
+use iced::advanced::text::{self, LineHeight, Paragraph as _, Renderer as _, Shaping, Span, Wrapping};
+use iced::advanced::widget::{Operation, Tree, tree};
+use iced::advanced::{Clipboard, Renderer as _, Shell, Widget, clipboard, overlay, renderer};
+use iced::{Color, Element, Event, Font, Length, Pixels, Point, Rectangle, Size, Vector, keyboard, mouse, window};
+use std::cell::RefCell;
+
+// ------------------------------------------------------------------ the selection
+
+/// What a click selects by: a drag by letters, a double click by words, a triple click by blocks.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Grain {
+    #[default]
+    Letter,
+    Word,
+    Block,
+}
+
+/// How a text's part joins what was gathered before it when the selection is copied.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Sep {
+    /// A block of its own, after an empty line.
+    Block,
+    /// The next line.
+    Line,
+    /// The next cell of a table's row.
+    Cell,
+}
+
+#[derive(Default)]
+struct Selection {
+    /// The list the selection is in.
+    key: u64,
+    /// Where it was started and where it ends now, in the list's own coordinates.
+    ends: Option<(Point, Point)>,
+    grain: Grain,
+    dragging: bool,
+    /// The texts are asked for their parts.
+    gathering: bool,
+    pieces: Vec<(Sep, String)>,
+}
+
+thread_local! {
+    // The interface runs on one thread, and at most one list holds a selection.
+    static SEL: RefCell<Selection> = RefCell::new(Selection::default());
+}
+
+/// Forgets the selection (the list changed under it).
+pub fn clear() {
+    SEL.with(|s| {
+        let mut s = s.borrow_mut();
+        s.ends = None;
+        s.dragging = false;
+    });
+}
+
+// ------------------------------------------------------------------ where a point falls
+
+/// Where a point lies for a text: before all of it, after all of it, or at a place in it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Side {
+    Before,
+    After,
+    At(Point),
+}
+
+/// Lines decide: a point above the text is before it, one below is after it. A text with
+/// neighbours at its sides (`beside`: a table's cell) also has the point before it when the
+/// point is to its left, and after it when to its right, which is the order the cells read in.
+/// Any other text takes a point beside one of its lines as the nearest end of that line, so a
+/// drag may end in the margin.
+fn side(p: Point, bounds: Rectangle, beside: bool) -> Side {
+    if p.y < bounds.y {
+        Side::Before
+    } else if p.y >= bounds.y + bounds.height {
+        Side::After
+    } else if beside && p.x < bounds.x {
+        Side::Before
+    } else if beside && p.x > bounds.x + bounds.width {
+        Side::After
+    } else {
+        Side::At(Point::new(p.x - bounds.x, p.y - bounds.y))
+    }
+}
+
+/// A place between two letters: its byte in the text, and whether the pointer was on the letter
+/// before it (its right half) rather than on the one after.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Caret {
+    at: usize,
+    back: bool,
+}
+
+/// Where each of the buffer's lines starts in `whole`, the text they were split from.
+fn line_starts(buffer: &cosmic_text::Buffer, whole: &str) -> Vec<usize> {
+    let mut starts = Vec::with_capacity(buffer.lines.len());
+    let mut at = 0;
+    for line in &buffer.lines {
+        starts.push(at.min(whole.len()));
+        at += line.text().len();
+        // The line's ending is not part of it: one character, or a carriage return and a feed.
+        let rest = whole.get(at..).unwrap_or("");
+        at += if rest.starts_with("\r\n") { 2 } else { rest.chars().next().map_or(0, char::len_utf8) };
+    }
+    if starts.is_empty() {
+        starts.push(0);
+    }
+    starts
+}
+
+fn caret(buffer: &cosmic_text::Buffer, starts: &[usize], len: usize, side: Side) -> Caret {
+    match side {
+        Side::Before => Caret { at: 0, back: false },
+        Side::After => Caret { at: len, back: true },
+        Side::At(p) => match buffer.hit(p.x, p.y) {
+            Some(c) => Caret { at: (starts.get(c.line).copied().unwrap_or(len) + c.index).min(len), back: c.affinity == cosmic_text::Affinity::Before },
+            None => Caret { at: len, back: true },
+        },
+    }
+}
+
+/// The buffer's own name for byte `at` of the whole text.
+fn cursor(starts: &[usize], at: usize) -> cosmic_text::Cursor {
+    let line = starts.partition_point(|s| *s <= at).saturating_sub(1);
+    cosmic_text::Cursor::new(line, at - starts.get(line).copied().unwrap_or(0))
+}
+
+// ------------------------------------------------------------------ words
+
+#[derive(Clone, Copy, PartialEq)]
+enum Class {
+    Word,
+    Blank,
+    Mark,
+}
+
+fn class(c: char) -> Class {
+    if c.is_alphanumeric() || c == '_' {
+        Class::Word
+    } else if c.is_whitespace() {
+        Class::Blank
+    } else {
+        Class::Mark
+    }
+}
+
+/// `at` moved back to the start of a character.
+fn floor(text: &str, at: usize) -> usize {
+    let mut at = at.min(text.len());
+    while !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    at
+}
+
+/// What a double click on the character at byte `at` takes: the word it is in, the blanks
+/// between two words, or that one mark.
+fn word(text: &str, at: usize) -> (usize, usize) {
+    let at = floor(text, at);
+    let Some(c) = text[at..].chars().next() else { return (at, at) };
+    let kind = class(c);
+    if kind == Class::Mark {
+        return (at, at + c.len_utf8());
+    }
+    let start = text[..at].char_indices().rev().take_while(|(_, c)| class(*c) == kind).last().map_or(at, |(i, _)| i);
+    let end = text[at..].char_indices().find(|(_, c)| class(*c) != kind).map_or(text.len(), |(i, _)| at + i);
+    (start, end)
+}
+
+/// The part of `text` between two carets, by `grain`. `inside`: one of the two points is on
+/// this text itself, not only level with it.
+fn range(text: &str, a: Caret, b: Caret, grain: Grain, inside: bool) -> Option<(usize, usize)> {
+    let (low, high) = if a.at <= b.at { (a, b) } else { (b, a) };
+    let (mut start, mut end) = (floor(text, low.at), floor(text, high.at));
+    match grain {
+        Grain::Letter => {}
+        Grain::Block if inside => (start, end) = (0, text.len()),
+        Grain::Block => {}
+        Grain::Word if start == end => {
+            if !inside {
+                return None;
+            }
+            // The word under the pointer: the letter it was on, which lies before the caret
+            // when its right half was hit.
+            let on = if low.back { text[..start].char_indices().next_back().map_or(start, |(i, _)| i) } else { start };
+            (start, end) = word(text, on);
+        }
+        Grain::Word => {
+            start = word(text, start).0;
+            // An end inside a word takes the rest of the word; one between two words stays.
+            let (from, to) = word(text, end);
+            if from != end {
+                end = to;
+            }
+        }
+    }
+    (start < end).then_some((start, end))
+}
+
+/// The selected part as it is copied: the no-break spaces that pad inline code are ours.
+fn cut(text: &str, start: usize, end: usize) -> String {
+    text.get(start..end).unwrap_or("").replace('\u{a0}', "")
+}
+
+fn join(pieces: &[(Sep, String)]) -> String {
+    let mut out = String::new();
+    for (k, (sep, piece)) in pieces.iter().enumerate() {
+        if k > 0 {
+            out.push_str(match sep {
+                Sep::Block => "\n\n",
+                Sep::Line => "\n",
+                Sep::Cell => "\t",
+            });
+        }
+        out.push_str(piece);
+    }
+    out
+}
+
+/// The rectangles that cover bytes `start..end` of a laid out text, one for each of its lines.
+fn marks(buffer: &cosmic_text::Buffer, starts: &[usize], start: usize, end: usize) -> Vec<Rectangle> {
+    let (from, to) = (cursor(starts, start), cursor(starts, end));
+    buffer
+        .layout_runs()
+        .filter_map(|run| {
+            let (x, width) = run.highlight(from, to)?;
+            (width > 0.5).then(|| Rectangle::new(Point::new(x, run.line_top), Size::new(width, run.line_height)))
+        })
+        .collect()
+}
+
+// ------------------------------------------------------------------ the text
+
+/// Rich text that takes part in the selection of the [`area`] around it.
+pub struct Rich<'a, Link, Message>
+where
+    Link: Clone + 'static,
+{
+    spans: Box<dyn AsRef<[Span<'a, Link, Font>]> + 'a>,
+    size: Option<Pixels>,
+    line_height: LineHeight,
+    width: Length,
+    font: Option<Font>,
+    wrapping: Wrapping,
+    color: Option<Color>,
+    /// The fill behind selected text.
+    mark: Color,
+    sep: Sep,
+    beside: bool,
+    hovered_link: Option<usize>,
+    on_link_click: Option<Box<dyn Fn(Link) -> Message + 'a>>,
+}
+
+/// Selectable rich text; `mark` is the fill behind what is selected.
+pub fn rich<'a, Link: Clone + 'static, Message>(spans: impl AsRef<[Span<'a, Link, Font>]> + 'a, mark: Color) -> Rich<'a, Link, Message> {
+    Rich {
+        spans: Box::new(spans),
+        size: None,
+        line_height: LineHeight::default(),
+        width: Length::Shrink,
+        font: None,
+        wrapping: Wrapping::default(),
+        color: None,
+        mark,
+        sep: Sep::Block,
+        beside: false,
+        hovered_link: None,
+        on_link_click: None,
+    }
+}
+
+/// Selectable text in one style.
+pub fn plain<'a, Message>(content: impl Into<std::borrow::Cow<'a, str>>, mark: Color) -> Rich<'a, std::convert::Infallible, Message> {
+    rich(vec![Span::new(content.into())], mark)
+}
+
+impl<'a, Link: Clone + 'static, Message> Rich<'a, Link, Message> {
+    pub fn size(mut self, size: impl Into<Pixels>) -> Self {
+        self.size = Some(size.into());
+        self
+    }
+
+    pub fn line_height(mut self, line_height: impl Into<LineHeight>) -> Self {
+        self.line_height = line_height.into();
+        self
+    }
+
+    pub fn font(mut self, font: impl Into<Font>) -> Self {
+        self.font = Some(font.into());
+        self
+    }
+
+    pub fn width(mut self, width: impl Into<Length>) -> Self {
+        self.width = width.into();
+        self
+    }
+
+    pub fn wrapping(mut self, wrapping: Wrapping) -> Self {
+        self.wrapping = wrapping;
+        self
+    }
+
+    pub fn color(mut self, color: impl Into<Color>) -> Self {
+        self.color = Some(color.into());
+        self
+    }
+
+    /// How the text joins what is copied before it.
+    pub fn sep(mut self, sep: Sep) -> Self {
+        self.sep = sep;
+        self
+    }
+
+    /// The text is a cell with others at its sides: see [`side`].
+    pub fn beside(mut self, beside: bool) -> Self {
+        self.beside = beside;
+        self
+    }
+
+    pub fn on_link_click(mut self, on_link_click: impl Fn(Link) -> Message + 'a) -> Self {
+        self.on_link_click = Some(Box::new(on_link_click));
+        self
+    }
+
+    /// The bytes of this text that are selected, for the place it is laid out at.
+    fn selected(&self, state: &State<Link>, bounds: Rectangle) -> Option<(usize, usize)> {
+        let (a, b, grain) = SEL.with(|s| {
+            let s = s.borrow();
+            s.ends.map(|(a, b)| (a, b, s.grain))
+        })?;
+        let (a_side, b_side) = (side(a, bounds, self.beside), side(b, bounds, self.beside));
+        if matches!((a_side, b_side), (Side::Before, Side::Before) | (Side::After, Side::After)) {
+            return None;
+        }
+        let buffer = state.paragraph.buffer();
+        let len = state.text.len();
+        let on = |p: Point, side: Side| matches!(side, Side::At(_)) && p.x >= bounds.x && p.x <= bounds.x + bounds.width;
+        range(&state.text, caret(buffer, &state.starts, len, a_side), caret(buffer, &state.starts, len, b_side), grain, on(a, a_side) || on(b, b_side))
+    }
+}
+
+/// `content` as the paragraph is shaped: from the top left, in the width there is.
+fn shaped<C>(content: C, bounds: Size, size: Pixels, line_height: LineHeight, font: Font, wrapping: Wrapping) -> text::Text<C, Font> {
+    text::Text { content, bounds, size, line_height, font, align_x: text::Alignment::Default, align_y: iced::alignment::Vertical::Top, shaping: Shaping::Advanced, wrapping }
+}
+
+struct State<Link> {
+    spans: Vec<Span<'static, Link, Font>>,
+    span_pressed: Option<usize>,
+    paragraph: Paragraph,
+    /// All of the spans' text, and where each of the paragraph's lines starts in it.
+    text: String,
+    starts: Vec<usize>,
+}
+
+impl<Link, Message> Widget<Message, iced::Theme, iced::Renderer> for Rich<'_, Link, Message>
+where
+    Link: Clone + 'static,
+{
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<State<Link>>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(State::<Link> { spans: Vec::new(), span_pressed: None, paragraph: Paragraph::default(), text: String::new(), starts: vec![0] })
+    }
+
+    fn size(&self) -> Size<Length> {
+        Size::new(self.width, Length::Shrink)
+    }
+
+    fn layout(&mut self, tree: &mut Tree, renderer: &iced::Renderer, limits: &layout::Limits) -> layout::Node {
+        let state = tree.state.downcast_mut::<State<Link>>();
+        let spans = self.spans.as_ref().as_ref();
+        let size = self.size.unwrap_or_else(|| renderer.default_size());
+        let font = self.font.unwrap_or_else(|| renderer.default_font());
+        let (line_height, wrapping) = (self.line_height, self.wrapping);
+        layout::sized(limits, self.width, Length::Shrink, |limits| {
+            let bounds = limits.max();
+            let fresh = state.spans != spans;
+            if fresh {
+                state.paragraph = Paragraph::with_spans(shaped(spans, bounds, size, line_height, font, wrapping));
+                state.spans = spans.iter().cloned().map(Span::to_static).collect();
+                state.text = spans.iter().map(|s| s.text.as_ref()).collect();
+            } else {
+                match state.paragraph.compare(shaped((), bounds, size, line_height, font, wrapping)) {
+                    text::Difference::None => {}
+                    text::Difference::Bounds => state.paragraph.resize(bounds),
+                    text::Difference::Shape => state.paragraph = Paragraph::with_spans(shaped(spans, bounds, size, line_height, font, wrapping)),
+                }
+            }
+            if fresh || state.starts.len() != state.paragraph.buffer().lines.len() {
+                state.starts = line_starts(state.paragraph.buffer(), &state.text);
+            }
+            state.paragraph.min_bounds()
+        })
+    }
+
+    fn operate(&mut self, tree: &mut Tree, layout: Layout<'_>, _renderer: &iced::Renderer, operation: &mut dyn Operation) {
+        operation.text(None, layout.bounds(), &tree.state.downcast_ref::<State<Link>>().text);
+    }
+
+    fn draw(&self, tree: &Tree, renderer: &mut iced::Renderer, _theme: &iced::Theme, defaults: &renderer::Style, layout: Layout<'_>, _cursor: mouse::Cursor, viewport: &Rectangle) {
+        let bounds = layout.bounds();
+        if !bounds.intersects(viewport) {
+            return;
+        }
+        let state = tree.state.downcast_ref::<State<Link>>();
+        let translation = bounds.position() - Point::ORIGIN;
+
+        for (index, span) in self.spans.as_ref().as_ref().iter().enumerate() {
+            let is_hovered_link = self.on_link_click.is_some() && Some(index) == self.hovered_link;
+            if span.highlight.is_none() && !span.underline && !span.strikethrough && !is_hovered_link {
+                continue;
+            }
+            let regions = state.paragraph.span_bounds(index);
+            if let Some(highlight) = span.highlight {
+                for region in &regions {
+                    let region = Rectangle::new(region.position() - Vector::new(span.padding.left, span.padding.top), region.size() + Size::new(span.padding.x(), span.padding.y()));
+                    renderer.fill_quad(renderer::Quad { bounds: region + translation, border: highlight.border, ..Default::default() }, highlight.background);
+                }
+            }
+            if span.underline || span.strikethrough || is_hovered_link {
+                let size = span.size.or(self.size).unwrap_or(renderer.default_size());
+                let line_height = span.line_height.unwrap_or(self.line_height).to_absolute(size);
+                let color = span.color.or(self.color).unwrap_or(defaults.text_color);
+                let baseline = translation + Vector::new(0.0, size.0 + (line_height.0 - size.0) / 2.0);
+                if span.underline || is_hovered_link {
+                    for region in &regions {
+                        renderer.fill_quad(
+                            renderer::Quad { bounds: Rectangle::new(region.position() + baseline - Vector::new(0.0, size.0 * 0.08), Size::new(region.width, 1.0)), ..Default::default() },
+                            color,
+                        );
+                    }
+                }
+                if span.strikethrough {
+                    for region in &regions {
+                        renderer.fill_quad(
+                            renderer::Quad { bounds: Rectangle::new(region.position() + baseline - Vector::new(0.0, size.0 / 2.0), Size::new(region.width, 1.0)), ..Default::default() },
+                            color,
+                        );
+                    }
+                }
+            }
+        }
+
+        // The selection: over the chips of inline code, under the letters.
+        if let Some((start, end)) = self.selected(state, bounds) {
+            for mark in marks(state.paragraph.buffer(), &state.starts, start, end) {
+                renderer.fill_quad(renderer::Quad { bounds: mark + translation, ..Default::default() }, self.mark);
+            }
+        }
+
+        iced::advanced::widget::text::draw(renderer, defaults, bounds, &state.paragraph, iced::widget::text::Style { color: self.color }, viewport);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        _renderer: &iced::Renderer,
+        _clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        _viewport: &Rectangle,
+    ) {
+        // Asked for the selected part: hand it over, in the order the texts are drawn in.
+        if SEL.with(|s| s.borrow().gathering) {
+            let state = tree.state.downcast_ref::<State<Link>>();
+            if let Some((start, end)) = self.selected(state, layout.bounds()) {
+                let piece = cut(&state.text, start, end);
+                SEL.with(|s| s.borrow_mut().pieces.push((self.sep, piece)));
+            }
+        }
+
+        let Some(on_link_clicked) = &self.on_link_click else {
+            return;
+        };
+        let was_hovered = self.hovered_link.is_some();
+        if let Some(position) = cursor.position_in(layout.bounds()) {
+            let state = tree.state.downcast_ref::<State<Link>>();
+            self.hovered_link = state.paragraph.hit_span(position).and_then(|span| self.spans.as_ref().as_ref().get(span)?.link.is_some().then_some(span));
+        } else {
+            self.hovered_link = None;
+        }
+        if was_hovered != self.hovered_link.is_some() {
+            shell.request_redraw();
+        }
+        match event {
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+                let state = tree.state.downcast_mut::<State<Link>>();
+                if self.hovered_link.is_some() {
+                    state.span_pressed = self.hovered_link;
+                    shell.capture_event();
+                }
+            }
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+                let state = tree.state.downcast_mut::<State<Link>>();
+                if let Some(span) = state.span_pressed.filter(|span| Some(*span) == self.hovered_link)
+                    && let Some(link) = self.spans.as_ref().as_ref().get(span).and_then(|span| span.link.clone())
+                {
+                    shell.publish(on_link_clicked(link));
+                }
+                state.span_pressed = None;
+            }
+            _ => {}
+        }
+    }
+
+    fn mouse_interaction(&self, _tree: &Tree, layout: Layout<'_>, cursor: mouse::Cursor, _viewport: &Rectangle, _renderer: &iced::Renderer) -> mouse::Interaction {
+        if self.hovered_link.is_some() {
+            mouse::Interaction::Pointer
+        } else if cursor.is_over(layout.bounds()) {
+            mouse::Interaction::Text
+        } else {
+            mouse::Interaction::None
+        }
+    }
+}
+
+impl<'a, Link, Message> From<Rich<'a, Link, Message>> for Element<'a, Message>
+where
+    Message: 'a,
+    Link: Clone + 'static,
+{
+    fn from(text: Rich<'a, Link, Message>) -> Self {
+        Element::new(text)
+    }
+}
+
+// ------------------------------------------------------------------ the area
+
+/// The part of a scrolled list in which text can be selected. It has to be what the list
+/// scrolls, so that the pointer it is given is a place in the list.
+pub struct Area<'a, Message> {
+    content: Element<'a, Message>,
+    /// Another key (another thread) starts without a selection.
+    key: u64,
+}
+
+pub fn area<'a, Message: 'a>(key: u64, content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    Element::new(Area { content: content.into(), key })
+}
+
+#[derive(Default)]
+struct AreaState {
+    click: Option<Click>,
+    modifiers: keyboard::Modifiers,
+    /// Where the pointer is in the window, and how far the list is scrolled under it.
+    pointer: Option<Point>,
+    scrolled: f32,
+    width: f32,
+}
+
+/// Ctrl+C, or ⌘C on a Mac, on any keyboard layout.
+fn is_copy(event: &Event) -> bool {
+    matches!(event, Event::Keyboard(keyboard::Event::KeyPressed { key, physical_key, modifiers, .. })
+        if modifiers.command() && !modifiers.alt() && key.to_latin(*physical_key) == Some('c'))
+}
+
+impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Area<'_, Message> {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<AreaState>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(AreaState::default())
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.content)]
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_ref(&self.content));
+    }
+
+    fn size(&self) -> Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn layout(&mut self, tree: &mut Tree, renderer: &iced::Renderer, limits: &layout::Limits) -> layout::Node {
+        let node = self.content.as_widget_mut().layout(&mut tree.children[0], renderer, limits);
+        let state = tree.state.downcast_mut::<AreaState>();
+        let width = node.size().width;
+        // Another list, or the same one at another width (its lines broke anew): the two points
+        // no longer mean the text they were put on.
+        let moved = (state.width - width).abs() > 0.5;
+        state.width = width;
+        SEL.with(|s| {
+            let mut s = s.borrow_mut();
+            if s.key != self.key || moved {
+                s.key = self.key;
+                s.ends = None;
+                s.dragging = false;
+            }
+        });
+        node
+    }
+
+    fn operate(&mut self, tree: &mut Tree, layout: Layout<'_>, renderer: &iced::Renderer, operation: &mut dyn Operation) {
+        self.content.as_widget_mut().operate(&mut tree.children[0], layout, renderer, operation);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &iced::Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        let bounds = layout.bounds();
+        // The texts hand over their selected parts while they see the event that asks for them:
+        // the copy keys, and the end of a drag (on Linux what is selected is also what the middle
+        // button pastes).
+        let copying = is_copy(event) && SEL.with(|s| s.borrow().ends.is_some());
+        let dropped = matches!(event, Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))) && SEL.with(|s| s.borrow().dragging);
+        if copying || dropped {
+            SEL.with(|s| {
+                let mut s = s.borrow_mut();
+                s.gathering = true;
+                s.pieces.clear();
+            });
+        }
+        self.content.as_widget_mut().update(&mut tree.children[0], event, layout, cursor, renderer, clipboard, shell, viewport);
+        if copying || dropped {
+            let selected = SEL.with(|s| {
+                let mut s = s.borrow_mut();
+                s.gathering = false;
+                join(&std::mem::take(&mut s.pieces))
+            });
+            if !selected.is_empty() {
+                clipboard.write(if copying { clipboard::Kind::Standard } else { clipboard::Kind::Primary }, selected);
+                if copying {
+                    shell.capture_event();
+                }
+            }
+            if copying {
+                return;
+            }
+        }
+
+        let state = tree.state.downcast_mut::<AreaState>();
+        // A pointer outside the list still drags the selection, as far as what is in sight.
+        let reach = |window: Point, scrolled: f32| Point::new(window.x, (window.y + scrolled).clamp(viewport.y, viewport.y + viewport.height));
+        match event {
+            Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => state.modifiers = *modifiers,
+            Event::Mouse(mouse::Event::CursorMoved { position }) => {
+                if let Some(here) = cursor.position() {
+                    state.scrolled = here.y - position.y;
+                }
+                state.pointer = Some(*position);
+                let to = reach(*position, state.scrolled);
+                SEL.with(|s| {
+                    let mut s = s.borrow_mut();
+                    if s.dragging && let Some((_, end)) = &mut s.ends && *end != to {
+                        *end = to;
+                        shell.request_redraw();
+                    }
+                });
+            }
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => match cursor.position_over(bounds) {
+                Some(here) if !shell.is_event_captured() => {
+                    let click = Click::new(state.pointer.unwrap_or(here), mouse::Button::Left, state.click);
+                    state.click = Some(click);
+                    let grain = match click.kind() {
+                        click::Kind::Single => Grain::Letter,
+                        click::Kind::Double => Grain::Word,
+                        click::Kind::Triple => Grain::Block,
+                    };
+                    let extend = state.modifiers.shift() && grain == Grain::Letter;
+                    SEL.with(|s| {
+                        let mut s = s.borrow_mut();
+                        s.ends = match s.ends {
+                            Some((start, _)) if extend => Some((start, here)),
+                            _ => Some((here, here)),
+                        };
+                        s.grain = if extend { s.grain } else { grain };
+                        s.dragging = true;
+                    });
+                    shell.request_redraw();
+                }
+                // A button or a link took the press: what is selected stays.
+                Some(_) => {}
+                None => {
+                    if SEL.with(|s| s.borrow().ends.is_some()) {
+                        clear();
+                        shell.request_redraw();
+                    }
+                }
+            },
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+                SEL.with(|s| {
+                    let mut s = s.borrow_mut();
+                    if s.dragging {
+                        s.dragging = false;
+                        // A click that went nowhere selects nothing.
+                        if s.grain == Grain::Letter && s.ends.is_some_and(|(a, b)| a == b) {
+                            s.ends = None;
+                        }
+                        shell.request_redraw();
+                    }
+                });
+            }
+            // The list may scroll under a pointer that stays where it is.
+            Event::Window(window::Event::RedrawRequested(_)) => {
+                if let (Some(here), Some(window)) = (cursor.position(), state.pointer) {
+                    state.scrolled = here.y - window.y;
+                    SEL.with(|s| {
+                        let mut s = s.borrow_mut();
+                        if s.dragging && let Some((_, end)) = &mut s.ends {
+                            *end = here;
+                        }
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn mouse_interaction(&self, tree: &Tree, layout: Layout<'_>, cursor: mouse::Cursor, viewport: &Rectangle, renderer: &iced::Renderer) -> mouse::Interaction {
+        self.content.as_widget().mouse_interaction(&tree.children[0], layout, cursor, viewport, renderer)
+    }
+
+    fn draw(&self, tree: &Tree, renderer: &mut iced::Renderer, theme: &iced::Theme, style: &renderer::Style, layout: Layout<'_>, cursor: mouse::Cursor, viewport: &Rectangle) {
+        self.content.as_widget().draw(&tree.children[0], renderer, theme, style, layout, cursor, viewport);
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &iced::Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, Message, iced::Theme, iced::Renderer>> {
+        self.content.as_widget_mut().overlay(&mut tree.children[0], layout, renderer, viewport, translation)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BOX: Rectangle = Rectangle { x: 100.0, y: 50.0, width: 200.0, height: 40.0 };
+
+    #[test]
+    fn a_point_is_before_after_or_in_a_text() {
+        assert_eq!(side(Point::new(150.0, 10.0), BOX, false), Side::Before);
+        assert_eq!(side(Point::new(150.0, 90.0), BOX, false), Side::After);
+        assert_eq!(side(Point::new(150.0, 60.0), BOX, false), Side::At(Point::new(50.0, 10.0)));
+        // In the margin beside a line: the nearest end of that line, which the hit test finds.
+        assert_eq!(side(Point::new(20.0, 60.0), BOX, false), Side::At(Point::new(-80.0, 10.0)));
+        // A cell reads after the cells to its left and before those to its right.
+        assert_eq!(side(Point::new(20.0, 60.0), BOX, true), Side::Before);
+        assert_eq!(side(Point::new(320.0, 60.0), BOX, true), Side::After);
+        assert_eq!(side(Point::new(150.0, 60.0), BOX, true), Side::At(Point::new(50.0, 10.0)));
+    }
+
+    #[test]
+    fn a_double_click_takes_a_word_the_blanks_or_one_mark() {
+        let text = "let total_ms = sum(a, b);";
+        assert_eq!(word(text, 5), (4, 12), "an underscore is part of the word");
+        assert_eq!(word(text, 4), (4, 12));
+        assert_eq!(word(text, 3), (3, 4), "the blank between two words");
+        assert_eq!(word(text, 18), (18, 19), "one mark, not the run of them");
+        assert_eq!(word(text, text.len()), (text.len(), text.len()));
+        // "é" is two bytes: a place inside it counts as its start.
+        assert_eq!(word("caf\u{e9} au lait", 4), (0, 5));
+    }
+
+    fn at(at: usize) -> Caret {
+        Caret { at, back: false }
+    }
+
+    #[test]
+    fn a_drag_selects_letters_and_a_double_click_whole_words() {
+        let text = "one two three";
+        assert_eq!(range(text, at(2), at(9), Grain::Letter, true), Some((2, 9)));
+        assert_eq!(range(text, at(9), at(2), Grain::Letter, true), Some((2, 9)), "dragged backwards");
+        assert_eq!(range(text, at(5), at(5), Grain::Letter, true), None);
+        // A double click: the word under the pointer, also when its last letter's right half was hit.
+        assert_eq!(range(text, at(5), at(5), Grain::Word, true), Some((4, 7)));
+        assert_eq!(range(text, Caret { at: 7, back: true }, Caret { at: 7, back: true }, Grain::Word, true), Some((4, 7)));
+        assert_eq!(range(text, at(7), at(7), Grain::Word, true), Some((7, 8)), "on the blank after it");
+        // Dragged on from a double click: whole words at both ends, and no blank after the last.
+        assert_eq!(range(text, at(5), at(9), Grain::Word, true), Some((4, 13)));
+        assert_eq!(range(text, at(5), at(7), Grain::Word, true), Some((4, 7)));
+        // A text the pointer is only level with takes no word of its own.
+        assert_eq!(range(text, at(0), at(0), Grain::Word, false), None);
+        assert_eq!(range(text, at(13), at(13), Grain::Word, false), None);
+    }
+
+    #[test]
+    fn a_triple_click_selects_the_block_it_is_on() {
+        let text = "one two three";
+        assert_eq!(range(text, at(5), at(5), Grain::Block, true), Some((0, 13)));
+        assert_eq!(range(text, at(0), at(0), Grain::Block, false), None, "the block above stays out");
+        // Dragged on over the next block: all of this one, from where it started.
+        assert_eq!(range(text, at(0), at(13), Grain::Block, false), Some((0, 13)));
+    }
+
+    #[test]
+    fn copied_parts_join_as_they_are_laid_out() {
+        let pieces = [(Sep::Block, "Title".to_owned()), (Sep::Block, "First line".to_owned()), (Sep::Line, "second".to_owned()), (Sep::Line, "a".to_owned()), (Sep::Cell, "b".to_owned())];
+        assert_eq!(join(&pieces), "Title\n\nFirst line\nsecond\na\tb");
+        assert_eq!(join(&[]), "");
+        // The padding of an inline code chip is not part of what is copied.
+        assert_eq!(cut("run \u{a0}cargo test\u{a0} now", 0, 22), "run cargo test now");
+        assert_eq!(cut("abc", 2, 9), "", "out of range");
+    }
+
+    #[test]
+    fn bytes_map_to_the_lines_of_the_buffer() {
+        // Three lines of 3, 0 and 2 bytes behind line feeds, the second ending in "\r\n".
+        let starts = [0, 4, 6];
+        assert_eq!(cursor(&starts, 0), cosmic_text::Cursor::new(0, 0));
+        assert_eq!(cursor(&starts, 3), cosmic_text::Cursor::new(0, 3));
+        assert_eq!(cursor(&starts, 4), cosmic_text::Cursor::new(1, 0));
+        assert_eq!(cursor(&starts, 7), cosmic_text::Cursor::new(2, 1));
+    }
+}

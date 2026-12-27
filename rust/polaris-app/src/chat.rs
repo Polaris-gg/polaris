@@ -14,6 +14,7 @@ use crate::icons::icon;
 use crate::keys::{self, Action};
 use crate::mdtable::Align;
 use crate::orb::Orb;
+use crate::select::Sep;
 use crate::theme::Tokens;
 use crate::ui::{self, IconBtn, Position, fade};
 use crate::uifont::{self, Wrapping, text};
@@ -284,6 +285,16 @@ fn log_words<'a>(t: Tokens, words: impl Into<String>, color: Color) -> El<'a> {
     container(log_text(t, words).color(color).width(Length::Fill)).padding(LOG_PAD).width(Length::Fill).into()
 }
 
+/// The fill behind selected text (`::selection`: `--primary-selection`, the primary at 28 %).
+fn mark(t: Tokens) -> Color {
+    fade(t.primary, 0.28)
+}
+
+/// Text in one style that the pointer can select, in the interface font.
+fn prose<'a>(t: Tokens, content: impl Into<std::borrow::Cow<'a, str>>) -> crate::select::Rich<'a, std::convert::Infallible, Msg> {
+    crate::select::plain(content, mark(t)).font(uifont::current())
+}
+
 /// The mark at the end of a row that opens (`WorkEntryLogRow`): 12 px in a 16 px slot.
 fn chevron<'a>(t: Tokens, open: bool) -> El<'a> {
     container(icon(if open { "chevron-down" } else { "chevron-right" }, t.s(12.0), fade(t.muted_foreground, 0.7))).center_x(t.s(16.0)).center_y(t.s(24.0)).into()
@@ -293,7 +304,7 @@ fn chevron<'a>(t: Tokens, open: bool) -> El<'a> {
 /// under its row: the call, unless the row says it already, then the first of the output.
 fn step_details<'a>(t: Tokens, given: &str, output: Option<&str>, said: &str) -> El<'a> {
     const LINES: usize = 40;
-    let mono = |s: String, ink: Color| text(s).size(t.s(12.0)).line_height(LOG_LINE).font(uifont::code_font()).color(ink).wrapping(Wrapping::WordOrGlyph);
+    let mono = |s: String, ink: Color| crate::select::plain::<Msg>(s, mark(t)).size(t.s(12.0)).line_height(LOG_LINE).font(uifont::code_font()).color(ink).wrapping(Wrapping::WordOrGlyph);
     let mut col = Column::new().spacing(8);
     let given = given.trim();
     if !given.is_empty() && given != said.trim() {
@@ -339,7 +350,9 @@ impl App {
             self.draft_screen(t, thread, project, running, width, &place)
         } else {
             let rows = self.timeline(t, thread, width);
-            let feed = container(smooth(t, place(rows.padding(Padding { top: 16.0, bottom: 8.0, ..Padding::ZERO }).into()), key_of(&thread.id), true)).height(Length::Fill);
+            // Its text can be selected (`select.rs`): the area is what scrolls.
+            let list = crate::select::area(key_of(&thread.id), place(rows.padding(Padding { top: 16.0, bottom: 8.0, ..Padding::ZERO }).into()));
+            let feed = container(smooth(t, list, key_of(&thread.id), true)).height(Length::Fill);
             let mut body = Column::new();
             if let Some(strip) = self.crew_strip(t, thread) {
                 body = body.push(strip);
@@ -742,10 +755,10 @@ impl App {
         // `WorkLogDetails`: under the label, 28 px in.
         let mut col = Column::new().spacing(12).padding(Padding { top: 4.0, bottom: 4.0, left: 30.0, right: 2.0 });
         for o in older {
-            col = col.push(text(o.trim()).size(t.s(BODY)).line_height(BODY_LINE).color(fade(t.muted_foreground, 0.75)));
+            col = col.push(prose(t, o.trim()).size(t.s(BODY)).line_height(BODY_LINE).color(fade(t.muted_foreground, 0.75)));
             col = col.push(hairline(t.border));
         }
-        col = col.push(text(s.trim()).size(t.s(BODY)).line_height(BODY_LINE).color(t.muted_foreground));
+        col = col.push(prose(t, s.trim()).size(t.s(BODY)).line_height(BODY_LINE).color(t.muted_foreground));
         column![head, col].into()
     }
 
@@ -794,7 +807,7 @@ impl App {
                     col = col.push(row(quotes.iter().map(|q| quote_chip(t, q, None))).spacing(6).wrap());
                 }
                 if !words.is_empty() {
-                    col = col.push(text(words).size(t.s(BODY)).line_height(BODY_LINE).color(t.foreground));
+                    col = col.push(prose(t, words).size(t.s(BODY)).line_height(BODY_LINE).color(t.foreground));
                 }
                 if !attachments.is_empty() {
                     col = col.push(row(attachments.iter().map(|a| attachment_chip(t, a, None))).spacing(6).wrap());
@@ -826,7 +839,7 @@ impl App {
                 let md = self.md.get(thread_id).and_then(|c| c.get(idx)).and_then(|c| c.as_ref());
                 let body: El<'a> = match md {
                     Some(r) => markdown::view_with(r.content.items(), md_settings(t), &CopyViewer::new(t, self.copied.as_deref()).reply(&self.blocks, &r.tables, width - 8.0)),
-                    None => text(s.as_str()).size(t.s(BODY)).line_height(BODY_LINE).color(fade(t.foreground, 0.8)).into(),
+                    None => prose(t, s.as_str()).size(t.s(BODY)).line_height(BODY_LINE).color(fade(t.foreground, 0.8)).into(),
                 };
                 let bot = match self.project(&thread.project_id) {
                     Some(p) => project_bot(t, &p.name, t.s(19.0), Mood::Idle, false),
@@ -855,7 +868,7 @@ impl App {
             }
             // The web's error alert: tinted surface, the reason in the error's own ink.
             Message::Error { text: s } => container(
-                row![container(icon("circle-alert", t.s(16.0), t.error)).center_y(t.s(BODY * BODY_LINE)), text(s.as_str()).size(t.s(BODY)).line_height(BODY_LINE).color(fade(t.error_text, 0.9)).width(Length::Fill)].spacing(8).align_y(Alignment::Start),
+                row![container(icon("circle-alert", t.s(16.0), t.error)).center_y(t.s(BODY * BODY_LINE)), prose(t, s.as_str()).size(t.s(BODY)).line_height(BODY_LINE).color(fade(t.error_text, 0.9)).width(Length::Fill)].spacing(8).align_y(Alignment::Start),
             )
             .padding([12, 14])
             .width(Length::Fill)
@@ -1308,8 +1321,8 @@ pub(crate) struct CopyViewer<'b> {
     indent: Cell<f32>,
     /// How deep in bulleted and in numbered lists the block being drawn is.
     depth: Cell<(usize, usize)>,
-    /// The text being drawn is a table's cell: (semibold, wrapping).
-    cell: Cell<Option<(bool, bool)>>,
+    /// The text being drawn is a table's cell: (semibold, wrapping, the first of its row).
+    cell: Cell<Option<(bool, bool, bool)>>,
 }
 
 impl<'b> CopyViewer<'b> {
@@ -1391,17 +1404,27 @@ impl<'a, 'b: 'a> markdown::Viewer<'a, Msg> for CopyViewer<'b> {
     fn paragraph(&self, settings: markdown::Settings, text: &markdown::Text) -> El<'a> {
         let size = settings.text_size.0;
         let mut spans = weighted(copyable_spans(&text.spans(settings.style), self.t.foreground, self.t.s(12.0)));
-        let (strong, wraps) = self.cell.get().unwrap_or((false, true));
+        let cell = self.cell.get();
+        let (strong, wraps, _) = cell.unwrap_or((false, true, true));
         if strong {
             for s in spans.iter_mut().filter(|s| s.highlight.is_none()) {
                 s.font = Some(uifont::semibold());
             }
         }
-        iced::widget::rich_text(spans)
+        // Copied, a cell follows the one before it in its row, and a list's item the line above.
+        let sep = match cell {
+            Some((_, _, false)) => Sep::Cell,
+            Some(_) => Sep::Line,
+            None if self.depth.get() != (0, 0) => Sep::Line,
+            None => Sep::Block,
+        };
+        crate::select::rich(spans, mark(self.t))
             .size(size)
             .line_height(BODY_LINE)
             .color(fade(self.t.foreground, 0.8))
             .wrapping(if wraps { Wrapping::WordOrGlyph } else { Wrapping::None })
+            .sep(sep)
+            .beside(cell.is_some())
             .on_link_click(Self::on_link_click)
             .into()
     }
@@ -1424,7 +1447,7 @@ impl<'a, 'b: 'a> markdown::Viewer<'a, Msg> for CopyViewer<'b> {
             }
             s
         }).collect();
-        container(iced::widget::rich_text(spans).size(size).line_height(1.3).color(ink).on_link_click(Self::on_link_click))
+        container(crate::select::rich(spans, mark(self.t)).size(size).line_height(1.3).color(ink).on_link_click(Self::on_link_click))
             .padding(Padding { top: if index > 0 { 9.6 } else { 0.0 }, ..Padding::ZERO })
             .into()
     }
@@ -1458,13 +1481,19 @@ impl<'a, 'b: 'a> markdown::Viewer<'a, Msg> for CopyViewer<'b> {
         tools = tools.push(copy_mini(t, source, self.copied, "Copy code"));
         let head = row![text(language).size(t.s(11.0)).color(fade(t.foreground, 0.72)).font(uifont::code_font()), space::horizontal(), tools].align_y(Alignment::Center).height(t.s(24.0));
         let size = settings.code_size;
-        let lines = crate::code::lines(language, source).into_iter().map(|line| {
+        let lines = crate::code::lines(language, source).into_iter().enumerate().map(|(k, line)| {
             let mut spans: Vec<iced::advanced::text::Span<'a, markdown::Uri>> = line.into_iter().map(|(run, kind)| iced::advanced::text::Span::new(run).color(crate::code::ink(kind, t.dark, t.foreground))).collect();
             if spans.is_empty() {
                 // An empty line keeps its height.
                 spans.push(iced::advanced::text::Span::new(" "));
             }
-            let line: El<'a> = iced::widget::rich_text(spans).font(uifont::code_font()).size(size).line_height(17.9 / 13.0).wrapping(if wraps { Wrapping::WordOrGlyph } else { Wrapping::None }).into();
+            let line: El<'a> = crate::select::rich(spans, mark(t))
+                .font(uifont::code_font())
+                .size(size)
+                .line_height(17.9 / 13.0)
+                .wrapping(if wraps { Wrapping::WordOrGlyph } else { Wrapping::None })
+                .sep(if k == 0 { Sep::Block } else { Sep::Line })
+                .into();
             line
         });
         let pre = container(Column::with_children(lines)).padding(Padding { top: 12.8, right: 14.4, bottom: 12.8, left: 14.4 });
@@ -1546,13 +1575,13 @@ impl<'a, 'b: 'a> markdown::Viewer<'a, Msg> for CopyViewer<'b> {
             _ => Alignment::Start,
         };
         let mut all: Vec<El<'a>> = Vec::with_capacity((table.rows.len() + 1) * table.head.len());
-        self.cell.set(Some((true, false)));
         for (k, c) in table.head.iter().enumerate() {
+            self.cell.set(Some((true, false, k == 0)));
             all.push(container(markdown::view_with(c.items(), cells, self)).padding(Padding { top: 8.8, bottom: 8.8, left: 12.0, right: 12.0 }).align_x(side(k)).clip(true).into());
         }
-        self.cell.set(Some((false, whole)));
         for row in &table.rows {
             for (k, c) in row.iter().enumerate() {
+                self.cell.set(Some((false, whole, k == 0)));
                 all.push(container(markdown::view_with(c.items(), cells, self)).padding(Padding { top: 7.2, bottom: 7.2, left: 12.0, right: 12.0 }).align_x(side(k)).clip(true).into());
             }
         }
