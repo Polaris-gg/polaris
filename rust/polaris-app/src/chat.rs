@@ -725,7 +725,9 @@ impl App {
             iced::widget::span(".").font(uifont::current()),
         ])
         .size(t.s(14.0))
-        .color(t.muted_foreground);
+        .color(t.muted_foreground)
+        .wrapping(Wrapping::WordOrGlyph)
+        .width(Length::Fill);
         let head = container(column![title, note].spacing(8)).padding(Padding { top: 24.0, left: 24.0, right: 24.0, bottom: 12.0 }).width(Length::Fill);
         let label = text("Workspace path").size(t.s(12.0)).font(uifont::medium()).color(t.foreground);
         let field = crate::fields::input(&name, &save.path, |s| Msg::Plan(PlanMsg::SavePath(s)), |i| {

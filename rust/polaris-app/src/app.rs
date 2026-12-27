@@ -1775,11 +1775,15 @@ impl App {
                 if matches!(self.frost, Frost::Capturing) {
                     self.frost = Frost::Open { since: Instant::now(), picture: None };
                     let (w, h, rgba) = (shot.size.width, shot.size.height, shot.rgba.to_vec());
-                    return Task::perform(async move { tokio::task::spawn_blocking(move || frost_picture(w, h, rgba)).await.ok().flatten() }, Msg::Frosted);
+                    let blur = Task::perform(async move { tokio::task::spawn_blocking(move || frost_picture(w, h, rgba)).await.ok().flatten() }, Msg::Frosted);
+                    return Task::batch([blur, self.dialog_focus()]);
                 }
             }
             Msg::Frosted(picture) => match &mut self.frost {
-                Frost::Capturing => self.frost = Frost::Open { since: Instant::now(), picture: None },
+                Frost::Capturing => {
+                    self.frost = Frost::Open { since: Instant::now(), picture: None };
+                    return self.dialog_focus();
+                }
                 Frost::Open { picture: slot @ None, .. } => *slot = picture.map(|p| (p, Instant::now())),
                 _ => {}
             },
@@ -3731,6 +3735,15 @@ impl App {
         self.persist();
     }
 
+    /// A dialog is hidden for the frame the window is captured in, so its field can take the
+    /// keys only now that it is in sight.
+    fn dialog_focus(&self) -> Task<Msg> {
+        if self.plan_save.is_some() {
+            return iced::widget::operation::focus(PLAN_PATH_ID).chain(iced::widget::operation::move_cursor_to_end(PLAN_PATH_ID));
+        }
+        Task::none()
+    }
+
     /// A plan's card: its menu, copying, downloading, and saving into the workspace.
     fn plan_update(&mut self, msg: PlanMsg) -> Task<Msg> {
         use polaris_core::plan;
@@ -3759,8 +3772,8 @@ impl App {
                     self.notice = Some("This thread does not have a workspace path to save into.".into());
                     return Task::none();
                 }
+                // Its field takes the keys once the dialog is in sight (`dialog_focus`).
                 self.plan_save = Some(PlanSave { thread_id, plan_id, path: plan::file_name(&markdown), busy: false, error: None });
-                return iced::widget::operation::focus(PLAN_PATH_ID);
             }
             PlanMsg::SavePath(path) => {
                 if let Some(save) = self.plan_save.as_mut().filter(|s| !s.busy) {

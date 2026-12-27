@@ -274,6 +274,9 @@ impl Widget<Msg, iced::Theme, iced::Renderer> for Puppet<'_> {
                     Act::Wait(_) => vec![],
                     Act::Move(position) => {
                         st.at = Some(position);
+                        // The app hears of the real pointer only: it is told where this one is,
+                        // so that a menu opens where the script clicked.
+                        shell.publish(Msg::CursorMoved(position));
                         vec![mouse::Event::CursorMoved { position }]
                     }
                     Act::Press(button) => vec![mouse::Event::ButtonPressed(button)],
