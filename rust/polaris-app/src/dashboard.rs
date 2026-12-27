@@ -46,12 +46,27 @@ pub fn pick_threads<T: Copy>(threads: &[(T, Option<Status>)], active: usize, rec
     (told.into_iter().map(|(_, th, s)| (th, s)).collect(), rest)
 }
 
-pub fn pulse_sentence(working: usize) -> String {
-    match working {
-        0 => "All quiet. Start something new below.".into(),
-        1 => "1 thread is working.".into(),
-        n => format!("{n} threads are working."),
+/// A state that waits for the user (`NEEDS_YOU` in `DashboardGreeting.tsx`).
+pub fn needs_you(status: Status) -> bool {
+    matches!(status, Status::Approval | Status::Input | Status::PlanReady)
+}
+
+/// How many threads wait for the user and how many are at work (`dashboardPulse`). A thread
+/// that waits does not count as working too.
+pub fn pulse(states: impl IntoIterator<Item = Status>) -> (usize, usize) {
+    states.into_iter().fold((0, 0), |(needs, working), s| (needs + usize::from(needs_you(s)), working + usize::from(s == Status::Working)))
+}
+
+/// The greeting's line about what goes on (`pulseSentence`).
+pub fn pulse_sentence(needs: usize, working: usize) -> String {
+    let mut parts = Vec::new();
+    if needs > 0 {
+        parts.push(format!("{needs} {} you", if needs == 1 { "thread needs" } else { "threads need" }));
     }
+    if working > 0 {
+        parts.push(format!("{working} {} working", if working == 1 { "thread is" } else { "threads are" }));
+    }
+    if parts.is_empty() { "All quiet. Start something new below.".into() } else { format!("{}.", parts.join(", ")) }
 }
 
 /// Spend and model use, summed from the usage log.
@@ -386,28 +401,34 @@ impl App {
     }
 
     pub fn dashboard_page(&self, t: Tokens) -> El<'_> {
-        let working = self.running.len();
-        let greeting = row![
-            crate::view::orbie(t, t.s(44.0), if working > 0 { crate::bot::Mood::Working } else { crate::bot::Mood::Idle }, !self.settings().calm),
-            column![
-                text(greeting_for(self.hour)).size(t.s(18.0)).font(uifont::semibold()),
-                text(pulse_sentence(working)).size(t.s(14.0)).color(t.muted_foreground),
-            ],
-        ]
-        .spacing(14)
-        .align_y(Alignment::Center);
-
-        let now = now_secs();
-        let stats = Stats::compute(self.records(), now);
-        let activity = crate::activity::days(self.records(), now, crate::activity::DAYS);
-        let today = activity.last().copied().unwrap_or_default();
-
         // Threads: what has something to tell, then the most recent.
         let mut all: Vec<&Thread> = self.store.state.threads.iter().filter(|th| th.lead.is_none() && self.project(&th.project_id).is_some_and(|p| !p.hidden)).collect();
         all.sort_by_key(|th| std::cmp::Reverse(th.updated_at));
         let told: Vec<(&Thread, Option<Status>)> = all.iter().map(|th| (*th, crate::sidebar::status_with_plan(th, self.running.contains_key(&th.id), self.waits_for(&th.id), self.plan_waiting(th).is_some()))).collect();
         let (active, recent) = pick_threads(&told, 5, 6);
         let tall = active.len() + recent.len() >= THREADS_TALL_FROM;
+
+        // The Electron app counts the five threads it lists; all of them are counted here.
+        let (needs, working) = pulse(told.iter().filter_map(|(_, s)| *s));
+        let mut greeting = row![
+            crate::view::orbie(t, t.s(44.0), if working > 0 { crate::bot::Mood::Working } else { crate::bot::Mood::Idle }, !self.settings().calm),
+            column![
+                text(greeting_for(self.hour)).size(t.s(18.0)).font(uifont::semibold()),
+                text(pulse_sentence(needs, working)).size(t.s(14.0)).color(t.muted_foreground),
+            ],
+        ]
+        .spacing(14)
+        .align_y(Alignment::Center);
+        // "Review next" opens the thread that wants the user most: the list is ranked, so it is
+        // the first that waits (`nextForReview`). The button is the Electron app's `sm`, 28 px.
+        if let Some((next, _)) = active.iter().find(|(_, s)| needs_you(*s)) {
+            greeting = greeting.push(space::horizontal()).push(ui::btn("Review next").primary().on(Msg::SelectThread(next.id.clone())).el(t));
+        }
+
+        let now = now_secs();
+        let stats = Stats::compute(self.records(), now);
+        let activity = crate::activity::days(self.records(), now, crate::activity::DAYS);
+        let today = activity.last().copied().unwrap_or_default();
 
         // The web's grid has six columns 16 px apart; a tile spans two, three, four or all of them.
         let wide = (self.main_row().min(PAGE) - 2.0 * PAGE_PAD).max(480.0);
@@ -462,6 +483,20 @@ mod tests {
         let (active, recent) = pick_threads(&threads[..1], 5, 6);
         assert!(active.is_empty());
         assert_eq!(recent, vec!["a"]);
+    }
+
+    #[test]
+    fn the_greeting_counts_who_waits_and_who_works() {
+        use Status::*;
+        assert_eq!(pulse_sentence(0, 0), "All quiet. Start something new below.");
+        assert_eq!(pulse_sentence(1, 0), "1 thread needs you.");
+        assert_eq!(pulse_sentence(0, 1), "1 thread is working.");
+        assert_eq!(pulse_sentence(2, 3), "2 threads need you, 3 threads are working.");
+        // A thread that waits for the user is not at work too; what failed, ran into a limit
+        // or is done is neither.
+        assert_eq!(pulse([Approval, Input, PlanReady, Working, Working, Failed, Limited, Done]), (3, 2));
+        assert!(needs_you(Approval) && needs_you(Input) && needs_you(PlanReady));
+        assert!(!needs_you(Working) && !needs_you(Failed) && !needs_you(Limited) && !needs_you(Done));
     }
 
     #[test]
