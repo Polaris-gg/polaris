@@ -603,7 +603,9 @@ impl App {
         let live = self.running.contains_key(&thread.id);
         let toggle = |key: usize| Msg::ToggleWork(thread.id.clone(), key);
         let steps = |range: &std::ops::Range<usize>| self.work_list(t, thread, range.start, &thread.messages[range.clone()]);
-        let lines = crate::timeline::rows(&thread.messages, start, live, &|key| self.expanded.contains(&(thread.id.clone(), key)));
+        // A call that started a subagent is drawn as that agent, not as a step.
+        let sub = |id: &str| thread.subagent(id).map(|s| s.status == SubStatus::Running);
+        let lines = crate::timeline::rows_with(&thread.messages, start, live, &|key| self.expanded.contains(&(thread.id.clone(), key)), &sub);
         // Where the conversation was forked, or came from: a divider ahead of the turn after.
         // One above the messages in sight waits until they are shown.
         let marks = crate::timeline::fork_marks(thread, &self.store.state.threads);
@@ -629,6 +631,7 @@ impl App {
                     let head = self.work_summary(t, &thread.messages[range.clone()], toggle(range.start));
                     if *open { below(column![head, crate::anim::grow(steps(range))].into(), listed) } else { below(head, gap) }
                 }
+                Line::Subagents { range, open } => below(self.subagent_rows(t, thread, range, *open, toggle(crate::timeline::SUB_KEY + range.start)), if *open { listed } else { gap }),
                 Line::Live { range, show, open } => {
                     let head = self.work_live(t, &thread.messages[*show], toggle(range.start));
                     if *open { below(column![head, steps(range)].into(), listed) } else { below(head, gap) }
@@ -646,6 +649,70 @@ impl App {
             msgs = msgs.push(fork_divider(t, mark));
         }
         msgs
+    }
+
+    /// The agents a turn started for parts of its work (`V2SubagentGroup`): their marks, how
+    /// many they are, how they are doing and for how long. A click lists them, each with what
+    /// it is doing or said last (`V2LifecycleRow`), and a click on one opens what it did in
+    /// the panel at the right.
+    fn subagent_rows<'a>(&'a self, t: Tokens, thread: &'a Thread, range: &std::ops::Range<usize>, open: bool, toggle: Msg) -> El<'a> {
+        use polaris_core::subagent::{self, Tone};
+        let group: Vec<&'a Subagent> = thread.messages[range.clone()].iter().filter_map(|m| if let Message::Tool { id, .. } = m { thread.subagent(id) } else { None }).collect();
+        let (label, status, tone) = subagent::summary(&group);
+        let now = now_secs();
+        let ink = if open || tone == Tone::Working { t.foreground } else { fade(t.muted_foreground, 0.8) };
+        let status_ink = match tone {
+            Tone::Working => t.info_text,
+            Tone::Failed => t.error_text,
+            _ => t.muted_foreground,
+        };
+        // The marks overlap, three at most, then how many more there are (`-space-x-1.5`).
+        // A stack is as wide as its first layer: that one is the room all of them take.
+        let step = t.s(18.0);
+        let shown = group.len().min(4).max(1);
+        let mut marks = iced::widget::Stack::new().push(space().width(step * (shown - 1) as f32 + t.s(24.0)).height(t.s(24.0)));
+        for (k, s) in group.iter().take(3).enumerate() {
+            marks = marks.push(container(sub_mark(t, thread.provider, (group.len() == 1).then_some(s.status))).padding(Padding { left: step * k as f32, ..Padding::ZERO }));
+        }
+        if group.len() > 3 {
+            let more = container(text(format!("+{}", group.len() - 3)).size(t.s(10.0)).font(uifont::medium()).color(t.muted_foreground)).center(t.s(24.0)).style(move |_| surface(t.muted, t.background, 99.0));
+            marks = marks.push(container(more).padding(Padding { left: step * 3.0, ..Padding::ZERO }));
+        }
+        let began = group.iter().map(|s| s.started_at).min().unwrap_or(now);
+        let ended = if tone == Tone::Working { now } else { group.iter().filter_map(|s| s.ended_at).max().unwrap_or(began) };
+        let words = column![text(label).size(t.s(12.0)).font(uifont::semibold()).color(ink), text(status).size(t.s(10.0)).color(status_ink)].width(Length::Fill);
+        let time = text(duration(ended.saturating_sub(began))).size(t.s(10.0)).font(uifont::code_font()).color(t.muted_foreground);
+        let fold = icon(if open { "chevron-up" } else { "chevron-down" }, t.s(14.0), t.muted_foreground);
+        let head = quiet(container(row![marks, words, time, fold].spacing(12).align_y(Alignment::Center)).padding([8, 4]).width(Length::Fill), toggle, Color::TRANSPARENT, 6.0);
+        if !open {
+            return head.into();
+        }
+        let mut list = Column::new();
+        for s in &group {
+            let detail = subagent::detail(s);
+            let state = subagent::status_label(s.status);
+            let failed = s.status == SubStatus::Failed;
+            let quiet_ink = if failed { t.error_text } else { t.muted_foreground };
+            let mut title = row![fit(s.title.as_str(), t.s(12.0)).font(uifont::medium()).color(t.foreground)].spacing(8).align_y(Alignment::Center);
+            // With a line of its own to show, the status moves up beside the title.
+            if detail.is_some() && s.status != SubStatus::Completed {
+                title = title.push(text(state).size(t.s(10.0)).color(quiet_ink).wrapping(Wrapping::None));
+            }
+            let under = fit(detail.unwrap_or_else(|| state.to_owned()), t.s(11.0)).color(quiet_ink).width(Length::Fill);
+            let spent = s.ended_at.unwrap_or(now).saturating_sub(s.started_at);
+            let line = row![
+                sub_mark(t, thread.provider, Some(s.status)),
+                column![title, under].width(Length::Fill),
+                text(duration(spent)).size(t.s(10.0)).font(uifont::code_font()).color(fade(t.muted_foreground, 0.8)),
+                icon("chevron-right", t.s(14.0), fade(t.muted_foreground, 0.6)),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center);
+            list = list.push(quiet(container(line).padding([6, 8]).width(Length::Fill), Msg::OpenSubagent(thread.id.clone(), s.id.clone()), fade(t.accent, 0.2), 6.0));
+        }
+        let card_bg = Color { a: t.card.a * 0.3, ..t.card };
+        let card = container(list).padding(4).width(Length::Fill).style(move |_| surface(card_bg, fade(t.border, 0.6), 8.0));
+        column![head, container(card).padding(Padding { top: 4.0, bottom: 4.0, ..Padding::ZERO })].into()
     }
 
     /// "Worked for 42s" with a chevron, over a hairline (`TurnFoldTimelineRow`): a click opens
@@ -1211,6 +1278,23 @@ impl App {
         let go = ui::btn("Continue").icon("play").ghost().small().on(Msg::ContinueAfterLimit).el(t);
         self.banner(t, "gauge", t.warning, "Usage limit reached".into(), note, Some(go))
     }
+}
+
+/// A subagent's mark (`SubagentAvatar`): the provider's logo in a round tile, with a ring of the
+/// page's colour so that marks can overlap, and a dot for how the agent is doing.
+pub(crate) fn sub_mark<'a>(t: Tokens, provider: ProviderKind, status: Option<SubStatus>) -> El<'a> {
+    let logo = crate::icons::provider_logo(crate::pages::logo_id(provider), t.s(14.0), t);
+    let tile = container(logo).center(t.s(20.0)).style(move |_| surface(t.muted, fade(t.border, 0.7), 99.0));
+    let ringed = container(tile).padding(2).style(move |_| surface(t.background, Color::TRANSPARENT, 99.0));
+    let Some(status) = status else { return ringed.into() };
+    let ink = match status {
+        SubStatus::Running => t.info,
+        SubStatus::Completed => t.success,
+        SubStatus::Failed => t.error,
+        SubStatus::Stopped => fade(t.muted_foreground, 0.6),
+    };
+    let dot = container(container(space().width(t.s(6.0)).height(t.s(6.0))).style(move |_| surface(ink, Color::TRANSPARENT, 99.0))).padding(1).style(move |_| surface(t.background, Color::TRANSPARENT, 99.0));
+    stack![ringed, container(dot).width(t.s(24.0)).height(t.s(24.0)).align_x(Alignment::End).align_y(Alignment::End)].into()
 }
 
 /// One of the composer's quiet buttons (`ComposerControl.tsx`): what it sets, its value, a chevron.

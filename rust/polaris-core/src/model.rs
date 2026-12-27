@@ -204,6 +204,56 @@ pub struct Thread {
     /// The queue waits for "Resume": a turn was stopped by hand or failed, or the app was closed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub queue_held: bool,
+    /// The agents this thread's agent started for parts of its work (`subagent.rs`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subagents: Vec<Subagent>,
+}
+
+/// An agent that another agent started for a part of its work.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Subagent {
+    /// The tool call that started it: the step with this id is its place in the timeline.
+    pub id: String,
+    /// The provider's own name for it, by which an agent that is resumed is known again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<String>,
+    /// What it was started for, in a few words.
+    pub title: String,
+    /// Its kind ("general-purpose", "Explore", ...), if the provider says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// What it was asked.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub prompt: String,
+    #[serde(default)]
+    pub status: SubStatus,
+    /// It works on while the agent that started it goes on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub background: bool,
+    /// What it is doing now, in the provider's words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doing: Option<String>,
+    /// Its own steps and what it said.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<Message>,
+    #[serde(default)]
+    pub started_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<u64>,
+    /// Tokens it has used so far.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SubStatus {
+    Running,
+    #[default]
+    Completed,
+    Failed,
+    /// Stopped by hand, or gone with the turn that started it.
+    Stopped,
 }
 
 /// A message that waits behind a thread's running turn.
@@ -288,7 +338,7 @@ pub struct WorktreeRef {
 impl Thread {
     /// An empty thread.
     pub fn new(id: String, project_id: String, provider: ProviderKind, title: String, updated_at: u64) -> Thread {
-        Thread { id, project_id, provider, title, session_id: None, model: None, effort: None, fast: false, access: Default::default(), messages: vec![], updated_at, seed: None, settled: None, snoozed_until: None, snoozed_at: None, draft: String::new(), lead: None, worktree: None, unread: false, fork: None, queued: vec![], queue_held: false }
+        Thread { id, project_id, provider, title, session_id: None, model: None, effort: None, fast: false, access: Default::default(), messages: vec![], updated_at, seed: None, settled: None, snoozed_until: None, snoozed_at: None, draft: String::new(), lead: None, worktree: None, unread: false, fork: None, queued: vec![], queue_held: false, subagents: vec![] }
     }
 
     /// The reasoning level a turn runs with: the picked one, or the closest its model offers.
