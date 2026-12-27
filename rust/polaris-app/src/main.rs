@@ -42,6 +42,7 @@ mod new_pull;
 mod popups;
 mod providers_view;
 mod pulls_view;
+mod select;
 mod send;
 mod settings_view;
 mod shot;
