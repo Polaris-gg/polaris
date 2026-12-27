@@ -441,6 +441,26 @@ fn base_id(id: &str) -> &str {
     }
 }
 
+/// The listed model that a thread's pick, or what an agent reported, stands for: the one whose
+/// name is shown for it, and so the one a nickname is kept under. With nothing picked that is
+/// the model the agent's default stands for, where the list has one.
+pub fn listed_model(p: ProviderKind, id: Option<&str>) -> Option<ModelInfo> {
+    match id {
+        Some("default") if p == ProviderKind::OpenCode => None,
+        Some(id) => find_model(id).or_else(|| find_model(base_id(id))),
+        None => match p {
+            // OpenCode's own choice is not one of its listed models.
+            ProviderKind::OpenCode => None,
+            ProviderKind::Codex => codex_default_id().and_then(find_model),
+            ProviderKind::Claude => {
+                let name = model_name(p, None);
+                models().into_iter().find(|m| m.provider == p && m.name == name)
+            }
+            _ => find_model(default_model(p).id).filter(|m| m.provider == p),
+        },
+    }
+}
+
 pub fn model_name(p: ProviderKind, id: Option<&str>) -> String {
     match id {
         // Threads from before OpenCode's models were listed used "default": OpenCode's own choice.
@@ -692,6 +712,24 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_pick_stands_for_a_listed_model() {
+        let c = ProviderKind::Claude;
+        assert_eq!(listed_model(c, Some("claude-opus-5-5")).unwrap().id, "claude-opus-5-5");
+        assert_eq!(listed_model(c, Some("claude-opus-5-5[1m]")).unwrap().id, "claude-opus-5-5");
+        assert_eq!(listed_model(c, Some("claude-haiku-5-5-20261001")).unwrap().id, "claude-haiku-5-5");
+        assert!(listed_model(c, Some("claude-mystery-9")).is_none());
+        // Nothing picked: the model whose name is shown then.
+        assert_eq!(listed_model(c, None).unwrap().name, model_name(c, None));
+        // An agent that picks for itself is listed as its "default" entry.
+        assert_eq!(listed_model(ProviderKind::Cursor, None).unwrap().id, "cursor");
+        assert_eq!(listed_model(ProviderKind::Antigravity, None).unwrap().id, "default");
+        // OpenCode's own choice is none of its models.
+        assert!(listed_model(ProviderKind::OpenCode, None).is_none());
+        assert!(listed_model(ProviderKind::OpenCode, Some("default")).is_none());
+        assert_eq!(listed_model(ProviderKind::OpenCode, Some("opencode/big-pickle")).unwrap().name, "Big Pickle");
+    }
 
     #[test]
     fn parses_opencode_models() {
