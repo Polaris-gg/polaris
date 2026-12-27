@@ -6,15 +6,18 @@
 //! `grim` on the real window shows what is on screen.
 
 use crate::app::Msg;
-use iced::Task;
-use std::time::Duration;
+use iced::advanced::layout::{self, Layout};
+use iced::advanced::widget::{Operation, Tree, tree};
+use iced::advanced::{Clipboard, Renderer as _, Shell, Widget, overlay, renderer};
+use iced::{Event, Length, Point, Rectangle, Size, Task, Vector, mouse};
+use std::time::{Duration, Instant};
 
 pub fn boot() -> Option<Task<Msg>> {
     std::env::var_os("POLARIS_SHOT")?;
     let ms = std::env::var("POLARIS_SHOT_DELAY").ok().and_then(|v| v.parse().ok()).unwrap_or(2500);
     // POLARIS_SHOT_POPUP=model|effort|access|usage|project|fresh|add|pull|pull-ai opens that pop-up or dialog first.
     let popup = match std::env::var("POLARIS_SHOT_POPUP").as_deref() {
-        Ok("model") => Some(crate::app::PopupKind::Tune),
+        Ok("model") => Some(crate::app::PopupKind::Model),
         Ok("effort") => Some(crate::app::PopupKind::Tune),
         Ok("access") => Some(crate::app::PopupKind::Access),
         Ok("usage") => Some(crate::app::PopupKind::Usage),
@@ -41,8 +44,40 @@ pub fn boot() -> Option<Task<Msg>> {
         Some(k) => Task::perform(tokio::time::sleep(Duration::from_millis(600)), move |_| Msg::OpenPopup(k)),
         None => Task::none(),
     };
+    // POLARIS_SHOT_TYPE=<text> puts that text in the composer (`@s` opens the list of files);
+    // POLARIS_SHOT_NUDGE=<n> then presses the down arrow n times, and POLARIS_SHOT_TAKE takes the lit row.
+    let typed = match std::env::var("POLARIS_SHOT_TYPE") {
+        Ok(words) if !words.is_empty() => Task::perform(tokio::time::sleep(Duration::from_millis(900)), move |_| Msg::PasteText(Some(words.clone()))),
+        _ => Task::none(),
+    };
+    let nudges = std::env::var("POLARIS_SHOT_NUDGE").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+    let nudged = Task::batch((0..nudges).map(|i| Task::perform(tokio::time::sleep(Duration::from_millis(2200 + 40 * i)), |_| Msg::Mention(crate::mention::MentionMsg::Nudge(1)))));
+    let taken = match std::env::var_os("POLARIS_SHOT_TAKE") {
+        Some(_) => Task::perform(tokio::time::sleep(Duration::from_millis(3200)), |_| Msg::Mention(crate::mention::MentionMsg::Take(None))),
+        None => Task::none(),
+    };
+    // POLARIS_SHOT_SEND=<ms> presses Enter that long after the start, which sends what
+    // POLARIS_SHOT_TYPE wrote. POLARIS_SHOT_STEER=<text> is written while that turn runs and sent
+    // at POLARIS_SHOT_STEER_AT=<ms>, which steers it.
+    let at = |name: &str| std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok());
+    let sent = match at("POLARIS_SHOT_SEND") {
+        Some(ms) => Task::perform(tokio::time::sleep(Duration::from_millis(ms)), |_| Msg::Send),
+        None => Task::none(),
+    };
+    let steered = match (std::env::var("POLARIS_SHOT_STEER"), at("POLARIS_SHOT_STEER_AT")) {
+        (Ok(words), Some(ms)) if !words.is_empty() => Task::batch([
+            Task::perform(tokio::time::sleep(Duration::from_millis(ms.saturating_sub(300))), move |_| Msg::PasteText(Some(words.clone()))),
+            Task::perform(tokio::time::sleep(Duration::from_millis(ms)), |_| Msg::Send),
+        ]),
+        _ => Task::none(),
+    };
     Some(Task::batch([
         open,
+        typed,
+        nudged,
+        taken,
+        sent,
+        steered,
         Task::perform(tokio::time::sleep(Duration::from_millis(ms)), |_| ())
             .then(|_| iced::window::latest())
             .and_then(iced::window::screenshot)
@@ -59,14 +94,226 @@ pub fn save(s: iced::window::Screenshot) -> Task<Msg> {
     iced::window::latest().and_then(iced::window::close)
 }
 
-/// `POLARIS_SHOT_GLOW=typing|gold|silver|red` forces the composer glow for screenshots.
+/// `POLARIS_SHOT_GLOW` forces the composer's beam for screenshots: a reasoning level
+/// (`low`, `medium`, `high`, `xhigh`, `max`, `neutral`) as a running turn shows it, `typing-<level>`
+/// for its preview while a message is written, `flash` for the low-usage warning or `idle`.
 pub fn forced_glow() -> Option<crate::fx::Glow> {
-    use crate::fx::Glow;
-    match std::env::var("POLARIS_SHOT_GLOW").ok()?.as_str() {
-        "typing" => Some(Glow::Typing),
-        "gold" => Some(Glow::Gold),
-        "silver" => Some(Glow::Silver),
-        "red" => Some(Glow::LowQuota),
-        _ => None,
+    use crate::fx::{Glow, Tier, tier_for};
+    let named = std::env::var("POLARIS_SHOT_GLOW").ok()?;
+    let level = |name: &str| Some(tier_for(Some(name))).filter(|t| !matches!(t, Tier::None | Tier::Neutral) || name == "neutral");
+    match named.as_str() {
+        "flash" => Some(Glow::LowQuota),
+        "idle" => Some(Glow::Idle),
+        other => match other.strip_prefix("typing-") {
+            Some(name) => level(name).map(Glow::Typing),
+            None => level(other).map(Glow::Working),
+        },
+    }
+}
+
+/// `POLARIS_SHOT_SCALE=<factor>` draws the window as a screen of that scale would (1.25, 1.5, 2):
+/// the picture comes out that much larger, which shows whether icons and pets stay sharp there.
+pub fn scale() -> f32 {
+    static K: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *K.get_or_init(|| std::env::var("POLARIS_SHOT_SCALE").ok().and_then(|v| v.parse::<f32>().ok()).filter(|k| k.is_finite() && (0.5..=4.0).contains(k)).unwrap_or(1.0))
+}
+
+/// `POLARIS_SHOT_RUNNING=1` shows the composer as it is while a turn runs, so a screenshot can
+/// show the Stop button, and the Steer button once something is typed.
+pub fn forced_running() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("POLARIS_SHOT_RUNNING").is_some())
+}
+
+/// `POLARIS_SHOT_BEAM_AT=<seconds>` stops the beams' clock there, so a screenshot shows a chosen
+/// moment of the animation.
+pub fn beam_at() -> Option<f32> {
+    static AT: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+    *AT.get_or_init(|| std::env::var("POLARIS_SHOT_BEAM_AT").ok().and_then(|v| v.parse().ok()))
+}
+
+// ------------------------------------------------------------------------ Puppet
+
+type El<'a> = iced::Element<'a, Msg>;
+
+/// One thing the scripted pointer does.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Act {
+    Wait(u64),
+    Move(Point),
+    Press(mouse::Button),
+    Release(mouse::Button),
+    /// Lines of the wheel; down is negative.
+    Wheel(f32),
+}
+
+/// A pointer script as acts. Its steps are separated by spaces: `wait:<ms>`, `move:<x>,<y>`,
+/// `click:<x>,<y>`, `double:<x>,<y>`, `right:<x>,<y>`, `drag:<x0>,<y0>,<x1>,<y1>` and
+/// `wheel:<x>,<y>,<lines>`. A step that does not read is left out.
+fn acts(script: &str) -> Vec<Act> {
+    use mouse::Button::{Left, Right};
+    let mut out = Vec::new();
+    for step in script.split_whitespace() {
+        let (kind, rest) = step.split_once(':').unwrap_or((step, ""));
+        let n: Vec<f32> = rest.split(',').filter_map(|v| v.parse().ok()).collect();
+        let at = |i: usize| Point::new(n[i], n[i + 1]);
+        match (kind, n.len()) {
+            ("wait", 1) => out.push(Act::Wait(n[0] as u64)),
+            ("move", 2) => out.push(Act::Move(at(0))),
+            ("click", 2) => out.extend([Act::Move(at(0)), Act::Press(Left), Act::Release(Left)]),
+            ("double", 2) => out.extend([Act::Move(at(0)), Act::Press(Left), Act::Release(Left), Act::Press(Left), Act::Release(Left)]),
+            ("right", 2) => out.extend([Act::Move(at(0)), Act::Press(Right), Act::Release(Right)]),
+            ("drag", 4) => {
+                out.extend([Act::Move(at(0)), Act::Press(Left)]);
+                out.extend((1..=8).map(|k| Act::Move(Point::new(n[0] + (n[2] - n[0]) * k as f32 / 8.0, n[1] + (n[3] - n[1]) * k as f32 / 8.0))));
+                out.push(Act::Release(Left));
+            }
+            ("wheel", 3) => out.extend([Act::Move(at(0)), Act::Wheel(n[2])]),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Where the script's pointer is, the act that comes next and when it may run.
+#[derive(Default)]
+struct PuppetState {
+    at: Option<Point>,
+    next: usize,
+    due: Option<Instant>,
+}
+
+impl PuppetState {
+    fn cursor(&self) -> mouse::Cursor {
+        self.at.map_or(mouse::Cursor::Unavailable, mouse::Cursor::Available)
+    }
+}
+
+struct Puppet<'a> {
+    content: El<'a>,
+    acts: &'static [Act],
+}
+
+/// `POLARIS_SHOT_ACTS=<script>` (see [`acts`]) moves a pointer of its own over the window and
+/// clicks with it, one act a frame, in place of the real one: a screenshot can then show what a
+/// click opened, a row under the pointer or what dragging selected. A ring marks where it is.
+/// It reaches the widgets of the view, not the lists that iced lays over the window itself.
+pub fn puppet<'a>(content: impl Into<El<'a>>) -> El<'a> {
+    static ACTS: std::sync::OnceLock<Vec<Act>> = std::sync::OnceLock::new();
+    let acts = ACTS.get_or_init(|| std::env::var("POLARIS_SHOT_ACTS").map(|s| acts(&s)).unwrap_or_default());
+    if acts.is_empty() { content.into() } else { iced::Element::new(Puppet { content: content.into(), acts }) }
+}
+
+impl Widget<Msg, iced::Theme, iced::Renderer> for Puppet<'_> {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<PuppetState>()
+    }
+    fn state(&self) -> tree::State {
+        tree::State::new(PuppetState::default())
+    }
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.content)]
+    }
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_ref(&self.content));
+    }
+    fn size(&self) -> Size<Length> {
+        self.content.as_widget().size()
+    }
+    fn size_hint(&self) -> Size<Length> {
+        self.content.as_widget().size_hint()
+    }
+    fn layout(&mut self, tree: &mut Tree, renderer: &iced::Renderer, limits: &layout::Limits) -> layout::Node {
+        self.content.as_widget_mut().layout(&mut tree.children[0], renderer, limits)
+    }
+    fn operate(&mut self, tree: &mut Tree, layout: Layout<'_>, renderer: &iced::Renderer, op: &mut dyn Operation) {
+        self.content.as_widget_mut().operate(&mut tree.children[0], layout, renderer, op);
+    }
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        _cursor: mouse::Cursor,
+        renderer: &iced::Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Msg>,
+        viewport: &Rectangle,
+    ) {
+        // Only the script's pointer counts: the real one would make every run differ.
+        if matches!(event, Event::Mouse(_) | Event::Touch(_)) {
+            return;
+        }
+        let st = tree.state.downcast_mut::<PuppetState>();
+        let mut acted = None;
+        if let Event::Window(iced::window::Event::RedrawRequested(now)) = event
+            && st.next < self.acts.len()
+        {
+            if st.due.is_none_or(|due| *now >= due) {
+                let act = self.acts[st.next];
+                st.next += 1;
+                st.due = Some(*now + Duration::from_millis(if let Act::Wait(ms) = act { ms } else { 0 }));
+                acted = match act {
+                    Act::Wait(_) => None,
+                    Act::Move(position) => {
+                        st.at = Some(position);
+                        Some(mouse::Event::CursorMoved { position })
+                    }
+                    Act::Press(button) => Some(mouse::Event::ButtonPressed(button)),
+                    Act::Release(button) => Some(mouse::Event::ButtonReleased(button)),
+                    Act::Wheel(y) => Some(mouse::Event::WheelScrolled { delta: mouse::ScrollDelta::Lines { x: 0.0, y } }),
+                };
+            }
+            match st.due.filter(|due| due > now) {
+                Some(due) => shell.request_redraw_at(due),
+                None => shell.request_redraw(),
+            }
+        }
+        let cursor = st.cursor();
+        let child = &mut tree.children[0];
+        self.content.as_widget_mut().update(child, event, layout, cursor, renderer, clipboard, shell, viewport);
+        if let Some(act) = acted {
+            self.content.as_widget_mut().update(child, &Event::Mouse(act), layout, cursor, renderer, clipboard, shell, viewport);
+        }
+    }
+    fn mouse_interaction(&self, tree: &Tree, layout: Layout<'_>, _cursor: mouse::Cursor, viewport: &Rectangle, renderer: &iced::Renderer) -> mouse::Interaction {
+        let cursor = tree.state.downcast_ref::<PuppetState>().cursor();
+        self.content.as_widget().mouse_interaction(&tree.children[0], layout, cursor, viewport, renderer)
+    }
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &iced::Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, Msg, iced::Theme, iced::Renderer>> {
+        self.content.as_widget_mut().overlay(&mut tree.children[0], layout, renderer, viewport, translation)
+    }
+    fn draw(&self, tree: &Tree, renderer: &mut iced::Renderer, theme: &iced::Theme, style: &renderer::Style, layout: Layout<'_>, _cursor: mouse::Cursor, viewport: &Rectangle) {
+        let st = tree.state.downcast_ref::<PuppetState>();
+        self.content.as_widget().draw(&tree.children[0], renderer, theme, style, layout, st.cursor(), viewport);
+        if let Some(p) = st.at {
+            let ring = renderer::Quad {
+                bounds: Rectangle { x: p.x - 7.0, y: p.y - 7.0, width: 14.0, height: 14.0 },
+                border: iced::Border { color: iced::Color::from_rgb(1.0, 0.25, 0.75), width: 1.5, radius: 7.0.into() },
+                ..Default::default()
+            };
+            renderer.with_layer(*viewport, |r| r.fill_quad(ring, iced::Color::TRANSPARENT));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pointer_script_reads_as_acts() {
+        use mouse::Button::Left;
+        assert_eq!(acts("wait:500 click:10,20 nonsense move:1"), [Act::Wait(500), Act::Move(Point::new(10.0, 20.0)), Act::Press(Left), Act::Release(Left)]);
+        let drag = acts("drag:0,0,80,40");
+        assert_eq!((drag.len(), drag[1], drag[10]), (11, Act::Press(Left), Act::Release(Left)));
+        assert_eq!(drag[9], Act::Move(Point::new(80.0, 40.0)), "it ends where it was told to");
     }
 }

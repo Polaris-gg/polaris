@@ -326,7 +326,7 @@ impl App {
 
     fn summary_view<'a>(&'a self, t: Tokens, p: &'a Pull, shown: &'a Shown) -> El<'a> {
         let d = &shown.detail;
-        let viewer = CopyViewer { t, copied: self.copied.as_deref() };
+        let viewer = CopyViewer::new(t, self.copied.as_deref());
         let sheet = |content: &'a markdown::Content| markdown::view_with(content.items(), markdown::Settings::with_text_size(t.s(13.5), md_style(t)), &viewer);
         let boxed = |body: El<'a>| container(body).padding(16).width(Length::Fill).style(move |_| surface(Color::TRANSPARENT, t.border, 12.0));
         let mut col = column![boxed(sheet(&shown.body))].spacing(12);

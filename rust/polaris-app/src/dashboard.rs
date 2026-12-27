@@ -1,16 +1,21 @@
-//! The home dashboard (`/dashboard` in the Electron app): Orbie's greeting, spend
-//! and usage limits, the models used (overall and per project), Start, Threads
-//! and Activity. Every row of tiles has one fixed height so the edges line up.
+//! The dashboard (`polaris/dashboard/DashboardPage.tsx` in the Electron app): the greeting, the
+//! first steps, then its tiles in that app's default arrangement: Start and Today beside
+//! Threads, pull requests and activity, and after them what only this app has: the models used,
+//! overall and per project.
 
 use crate::app::*;
+use crate::chat::quiet;
+use crate::fit::fit;
 use crate::icons::icon;
+use crate::sidebar::Status;
 use crate::theme::Tokens;
+use crate::ui;
+use crate::uifont::{self, Wrapping, text};
 use crate::view::*;
-use iced::widget::{Column, button, column, container, row, space};
-use std::collections::HashMap;
-use crate::uifont::{Wrapping, text};
-use iced::{Alignment, Background, Border, Color, Length, Padding};
+use iced::widget::{Column, column, container, row, space};
+use iced::{Alignment, Color, Length, Padding};
 use polaris_core::model::*;
+use std::collections::HashMap;
 
 pub fn greeting_for(hour: u32) -> &'static str {
     match hour {
@@ -19,6 +24,23 @@ pub fn greeting_for(hour: u32) -> &'static str {
         12..=17 => "Good afternoon",
         _ => "Good evening",
     }
+}
+
+/// The threads the dashboard lists (`dashboardThreads.ts`): up to `active` of those with something
+/// to tell, what went wrong first, then up to `recent` of the others. Give them newest first.
+pub fn pick_threads<T: Copy>(threads: &[(T, Option<Status>)], active: usize, recent: usize) -> (Vec<(T, Status)>, Vec<T>) {
+    let rank = |s: Status| match s {
+        Status::Failed => 0,
+        Status::Limited => 1,
+        Status::Working => 2,
+        Status::Done => 3,
+    };
+    let mut told: Vec<(usize, T, Status)> = threads.iter().enumerate().filter_map(|(i, (th, s))| s.map(|s| (i, *th, s))).collect();
+    told.sort_by_key(|(i, _, s)| (rank(*s), *i));
+    told.truncate(active);
+    let shown: Vec<usize> = told.iter().map(|x| x.0).collect();
+    let rest = threads.iter().enumerate().filter(|(i, _)| !shown.contains(i)).map(|(_, (th, _))| *th).take(recent).collect();
+    (told.into_iter().map(|(_, th, s)| (th, s)).collect(), rest)
 }
 
 pub fn pulse_sentence(working: usize) -> String {
@@ -81,19 +103,53 @@ impl Stats {
     }
 }
 
-const GAP: f32 = 14.0;
+/// Between tiles (`gap-4`), and the rows whose height their content does not set.
+const GAP: f32 = 16.0;
 const ROW_LOW: f32 = 250.0;
-const ROW_ACTIVITY: f32 = 180.0;
+const ROW_ACTIVITY: f32 = 192.0;
+const TILE_RADIUS: f32 = 18.0;
+/// The page's column (`WorkspacePageContainer` "wide") and the space around it.
+const PAGE: f32 = 1024.0;
+const PAGE_PAD: f32 = 24.0;
+/// From this many thread rows on, Threads stands two rows high beside Start and Today.
+const THREADS_TALL_FROM: usize = 5;
 
-/// A titled card. `height` fixes it so every card in a row ends on the same line.
-fn tile<'a>(t: Tokens, title: &str, body: El<'a>, height: f32) -> El<'a> {
-    container(column![text(title.to_owned()).size(t.s(12.0)).color(t.muted_foreground), body].spacing(12))
-        .padding(16)
+/// A titled card (`DashboardTile.tsx`): a 44 px header with its name and where it leads, then
+/// its body. With a set `height` every card of a row ends on the same line.
+fn tile<'a>(t: Tokens, title: &str, action: Option<El<'a>>, body: El<'a>, height: Length) -> El<'a> {
+    let mut head = row![fit(title.to_owned(), t.s(12.0)).font(uifont::medium()).color(t.muted_foreground).width(Length::Fill)].spacing(8).align_y(Alignment::Center);
+    if let Some(action) = action {
+        head = head.push(action);
+    }
+    let inner = if height == Length::Shrink { Length::Shrink } else { Length::Fill };
+    let body = container(body).padding(Padding { top: 0.0, right: 16.0, bottom: 16.0, left: 16.0 }).width(Length::Fill).height(inner);
+    container(column![container(head).center_y(t.s(44.0)).padding([0, 16]).width(Length::Fill), body])
         .width(Length::Fill)
-        .height(Length::Fixed(height))
+        .height(height)
         .clip(true)
-        .style(move |_| surface(t.card, t.border, 16.0))
+        .style(ui::tile_style(t, TILE_RADIUS))
         .into()
+}
+
+/// Where a tile's header leads ("Open Usage").
+fn tile_link<'a>(t: Tokens, label: &'static str, msg: Msg) -> El<'a> {
+    quiet(container(text(label).size(t.s(12.0)).font(uifont::medium()).color(t.muted_foreground)).padding([2, 6]), msg, t.accent, 6.0).into()
+}
+
+/// A quiet row of the Start tile (`ROW_CLASS`).
+fn start_row<'a>(t: Tokens, glyph: &'static str, label: String, msg: Msg) -> El<'a> {
+    let line = row![icon(glyph, t.s(16.0), t.muted_foreground), fit(label, t.s(14.0)).color(t.muted_foreground).width(Length::Fill)].spacing(8).align_y(Alignment::Center);
+    quiet(container(line).center_y(t.s(32.0)).padding([0, 8]).width(Length::Fill), msg, ui::fade(t.accent, 0.6), 10.0).into()
+}
+
+/// The small capital name over a part of a list.
+fn list_label<'a>(t: Tokens, label: &'static str) -> El<'a> {
+    container(text(label).size(t.s(11.0)).font(uifont::medium()).color(ui::fade(t.muted_foreground, 0.8))).padding(Padding { top: 0.0, right: 8.0, bottom: 4.0, left: 8.0 }).into()
+}
+
+/// What a tile says when it has nothing to list.
+fn tile_note<'a>(t: Tokens, words: impl Into<String>) -> El<'a> {
+    container(container(text(words.into()).size(t.s(14.0)).color(t.muted_foreground).align_x(Alignment::Center)).max_width(t.s(240.0))).center(Length::Fill).into()
 }
 
 /// A thin bar `frac` (0..=1) full.
@@ -114,15 +170,15 @@ fn model_label(provider: ProviderKind, id: &str) -> String {
 
 impl App {
     /// "Today": spend and tokens, then each agent's limits (`UsageTile.tsx`).
-    fn usage_tile(&self, t: Tokens, today: (f64, u64), height: f32) -> El<'_> {
+    fn usage_tile(&self, t: Tokens, today: (f64, u64), height: Length) -> El<'_> {
         let head = row![
-            text(polaris_core::discord::fmt_cost(today.0)).size(t.s(28.0)),
-            text(format!("{} tokens today", polaris_core::discord::fmt_tokens(today.1))).size(t.s(12.0)).color(t.muted_foreground),
+            text(polaris_core::discord::fmt_cost(today.0)).size(t.s(30.0)).font(uifont::semibold()),
+            container(text(format!("{} tokens today", polaris_core::discord::fmt_tokens(today.1))).size(t.s(12.0)).color(t.muted_foreground)).padding(Padding { bottom: 5.0, ..Padding::ZERO }),
         ]
         .spacing(12)
         .align_y(Alignment::End);
-        let body = column![head, smooth(t, self.limit_grid(t), 11, false)].spacing(10);
-        tile(t, "Today", body.into(), height)
+        let body = column![head, self.limit_grid(t)].spacing(16);
+        tile(t, "Today", Some(tile_link(t, "Open Usage", Msg::GoUsage)), body.into(), height)
     }
 
     fn models_tile(&self, t: Tokens, stats: &Stats, height: f32) -> El<'_> {
@@ -142,7 +198,7 @@ impl App {
         if stats.models.is_empty() {
             col = col.push(text("Nothing recorded yet. Models show up after your next turn.").size(t.s(12.0)).color(t.muted_foreground));
         }
-        tile(t, "Models used", smooth(t, col, 12, false), height)
+        tile(t, "Models used", None, smooth(t, col, 12, false), Length::Fixed(height))
     }
 
     fn projects_tile(&self, t: Tokens, stats: &Stats) -> El<'_> {
@@ -175,198 +231,205 @@ impl App {
         if stats.projects.is_empty() {
             col = col.push(text("No projects with recorded turns yet.").size(t.s(12.0)).color(t.muted_foreground));
         }
-        tile(t, "Models by project", smooth(t, col, 13, false), ROW_LOW)
+        tile(t, "Models by project", None, smooth(t, col, 13, false), Length::Fixed(ROW_LOW))
     }
 
-    fn pulls_tile(&self, t: Tokens) -> El<'_> {
+    /// The newest open pull requests (`PullRequestsTile.tsx`).
+    fn pulls_tile(&self, t: Tokens, height: Length) -> El<'_> {
         let rows = if self.settings().calm { 3 } else { 6 };
-        let mut col = Column::new().spacing(2);
-        let say = |s: String| text(s).size(t.s(13.0)).color(t.muted_foreground);
-        match &self.prs.open {
-            None => col = col.push(say("Reading pull requests…".into())),
-            Some(l) if l.pulls.is_empty() => col = col.push(say(l.errors.first().cloned().unwrap_or_else(|| "No open pull requests.".into()))),
+        let body: El<'_> = match &self.prs.open {
+            None => tile_note(t, "Reading pull requests…"),
+            Some(l) if l.pulls.is_empty() => tile_note(t, l.errors.first().cloned().unwrap_or_else(|| "No open pull requests.".into())),
             Some(l) => {
+                let mut col = Column::new();
                 for p in l.pulls.iter().take(rows) {
-                    let glyph = icon(if p.draft { "git-pull-request-draft" } else { "git-pull-request" }, t.s(15.0), if p.draft { t.muted_foreground } else { t.primary_text });
+                    let glyph = icon(if p.draft { "git-pull-request-draft" } else { "git-pull-request" }, t.s(16.0), if p.draft { t.muted_foreground } else { t.primary_text });
                     let words = column![
-                        text(p.title.clone()).size(t.s(13.0)).wrapping(Wrapping::None),
-                        text(format!("{} #{}{}", p.repository, p.number, if p.draft { " · Draft" } else { "" })).size(t.s(11.0)).color(t.muted_foreground),
-                    ];
-                    col = col.push(button(row![glyph, words].spacing(12).align_y(Alignment::Center)).on_press(Msg::Pr(crate::pulls_view::PrMsg::Open(p.url.clone()))).width(Length::Fill).padding([6, 8]).clip(true).flat(None, t.accent, t.foreground, 10.0));
+                        fit(&p.title, t.s(14.0)).color(t.foreground),
+                        fit(format!("{} #{}{}", p.repository, p.number, if p.draft { " · Draft" } else { "" }), t.s(12.0)).color(t.muted_foreground),
+                    ]
+                    .width(Length::Fill);
+                    let line = row![glyph, words].spacing(12).align_y(Alignment::Center);
+                    col = col.push(quiet(container(line).padding(8).width(Length::Fill), Msg::Pr(crate::pulls_view::PrMsg::Open(p.url.clone())), ui::fade(t.accent, 0.6), 14.0));
                 }
+                smooth(t, col, 16, false)
             }
-        }
-        tile(t, "Pull requests", smooth(t, col, 16, false), ROW_LOW)
+        };
+        tile(t, "Pull requests", Some(tile_link(t, "View all", Msg::GoPulls)), body, height)
     }
 
     /// Onboarding checked from real state, never ticked by hand. Gone once
     /// everything is done, or hidden.
-    fn first_steps(&self) -> Option<[(&'static str, &'static str, bool, Msg); 5]> {
+    fn first_steps(&self) -> Option<[(&'static str, &'static str, String, bool, Msg); 5]> {
         let st = self.settings();
         let agent = self.providers.is_empty() || self.providers.iter().any(|(_, found)| found.is_some());
+        let palette = crate::keys::hint(crate::keys::Action::Palette).map_or("Open".to_owned(), |k| format!("Open ({k})"));
         let steps = [
-            ("Set up an agent", "Install Claude Code, Codex or OpenCode and sign in.", agent, Msg::GoSection(Section::Providers)),
-            ("Add a project", "Point Polaris at a folder you work in.", !self.store.state.projects.is_empty(), Msg::OpenAdd),
-            ("Start a thread", "Ask an agent for something small first.", self.store.state.threads.iter().any(|th| !th.messages.is_empty()), Msg::GoHome),
-            ("Open the command palette", "Every page and thread, on Ctrl+K.", st.palette_opened, Msg::Palette(crate::palette::PaletteMsg::Toggle)),
-            ("Pick a look", "A theme or a background.", self.look_changed(), Msg::GoSection(Section::Appearance)),
+            ("Set up an agent", "Install Claude Code, Codex or OpenCode and sign in.", "Providers".into(), agent, Msg::GoSection(Section::Providers)),
+            ("Add a project", "Point Polaris at a folder you work in.", "Add project".into(), !self.store.state.projects.is_empty(), Msg::OpenAdd),
+            ("Start a thread", "Ask an agent for something small first.", "New thread".into(), self.store.state.threads.iter().any(|th| !th.messages.is_empty()), self.active_project_id().map_or(Msg::OpenAdd, Msg::NewThread)),
+            ("Open the command palette", "Every action, one shortcut away.", palette, st.palette_opened, Msg::Palette(crate::palette::PaletteMsg::Toggle)),
+            ("Pick a look", "A theme, a background, or fonts.", "Appearance".into(), self.look_changed(), Msg::GoSection(Section::Appearance)),
         ];
-        (!st.first_steps_hidden && steps.iter().any(|s| !s.2)).then_some(steps)
+        (!st.first_steps_hidden && steps.iter().any(|s| !s.3)).then_some(steps)
     }
 
-    fn first_steps_tile<'a>(&self, t: Tokens, steps: [(&'static str, &'static str, bool, Msg); 5]) -> El<'a> {
-        let done = steps.iter().filter(|s| s.2).count();
-        let mut col = Column::new().spacing(2);
-        for (title, words, ok, msg) in steps {
-            let mark = icon(if ok { "circle-check" } else { "circle-dashed" }, t.s(16.0), if ok { t.primary_text } else { t.muted_foreground });
-            let ink = if ok { t.muted_foreground } else { t.foreground };
-            let line = row![mark, text(title).size(t.s(13.0)).color(ink).width(Length::FillPortion(2)), text(words).size(t.s(12.0)).color(t.muted_foreground).width(Length::FillPortion(3))]
-                .spacing(12)
-                .align_y(Alignment::Center);
-            col = col.push(button(line).on_press_maybe((!ok).then_some(msg)).width(Length::Fill).padding([6, 8]).flat(None, t.accent, ink, 10.0));
+    /// The first steps in one card (`FirstSteps.tsx`): how far along, then each step with its
+    /// button; the next one's is the filled one.
+    fn first_steps_tile<'a>(&self, t: Tokens, steps: [(&'static str, &'static str, String, bool, Msg); 5]) -> El<'a> {
+        let done = steps.iter().filter(|s| s.3).count();
+        let next = steps.iter().position(|s| !s.3);
+        let mut grid = iced::widget::Row::new().spacing(16);
+        for (i, (title, hint, action, ok, msg)) in steps.into_iter().enumerate() {
+            let current = next == Some(i);
+            let mark = icon(if ok { "circle-check" } else if current { "circle" } else { "circle-dashed" }, t.s(16.0), if ok { t.primary_text } else if current { t.foreground } else { ui::fade(t.muted_foreground, 0.6) });
+            let mut words = Column::new().spacing(4).width(Length::Fill);
+            if ok {
+                words = words.push(iced::widget::rich_text::<(), Msg, iced::Theme, iced::Renderer>([iced::widget::span(title).strikethrough(true).color(t.muted_foreground).size(t.s(14.0)).font(uifont::current())]));
+            } else {
+                let face = ui::btn(action).small().on(msg);
+                words = words.push(text(title).size(t.s(14.0)).color(t.foreground)).push(text(hint).size(t.s(12.0)).color(t.muted_foreground)).push(container(if current { face.primary().el(t) } else { face.el(t) }).padding(Padding { top: 2.0, ..Padding::ZERO }));
+            }
+            grid = grid.push(row![container(mark).padding(Padding { top: 2.0, ..Padding::ZERO }), words].spacing(8).width(Length::FillPortion(1)));
         }
         let head = row![
-            text(format!("First steps · {done} of 5")).size(t.s(12.0)).color(t.muted_foreground).width(Length::Fill),
-            button(text("Hide").size(t.s(11.0)).color(t.muted_foreground)).on_press(Msg::HideFirstSteps).padding([2, 8]).flat(None, t.accent, t.muted_foreground, 6.0),
+            text("First steps").size(t.s(12.0)).font(uifont::medium()).color(t.muted_foreground),
+            container(bar(t, done as f32 / 5.0, t.primary, 4.0)).width(Length::Fill).max_width(t.s(160.0)),
+            text(format!("{done} of 5")).size(t.s(12.0)).color(t.muted_foreground),
+            space::horizontal(),
+            ui::btn("Hide").ghost().small().on(Msg::HideFirstSteps).el(t),
         ]
+        .spacing(12)
         .align_y(Alignment::Center);
-        container(column![head, col].spacing(10)).padding(16).width(Length::Fill).style(move |_| surface(t.card, t.border, 16.0)).into()
+        container(column![head, grid].spacing(10)).padding([12, 16]).width(Length::Fill).style(ui::tile_style(t, TILE_RADIUS)).into()
+    }
+
+    /// "Start": a new thread in the project used last, the other projects, a thread on the
+    /// computer itself, and the import (`StartTile.tsx`).
+    fn start_tile(&self, t: Tokens, height: Length) -> El<'_> {
+        let mut projects: Vec<&Project> = self.store.state.projects.iter().filter(|p| !p.hidden && !p.computer).collect();
+        // The project worked in last comes first, as the sidebar sorts them.
+        let last = |p: &Project| self.store.state.threads.iter().filter(|th| th.project_id == p.id).map(|th| th.updated_at).max().unwrap_or(0);
+        projects.sort_by_key(|p| std::cmp::Reverse(last(p)));
+        let import = start_row(t, "download", "Import past sessions".into(), Msg::GoImport);
+        let Some((first, rest)) = projects.split_first() else {
+            let words = column![text("Add a project from the sidebar to start a thread.").size(t.s(14.0)).color(t.muted_foreground).align_x(Alignment::Center), import].spacing(8).align_x(Alignment::Center).max_width(t.s(256.0));
+            return tile(t, "Start", None, container(words).center_x(Length::Fill).padding([24, 0]).into(), height);
+        };
+        let mut body = Column::new().spacing(12);
+        body = body.push(ui::btn(format!("New thread in {}", first.name)).primary().large().icon("plus").start().width(Length::Fill).on(Msg::NewThread(first.id.clone())).el(t));
+        if !rest.is_empty() {
+            body = body.push(Column::with_children(rest.iter().take(3).map(|p| start_row(t, "plus", p.name.clone(), Msg::NewThread(p.id.clone())))));
+        }
+        body = body.push(start_row(t, "text-align-start", "Start without a project".into(), Msg::NewComputerThread)).push(import);
+        if !self.settings().calm
+            && let Some(keys) = crate::keys::SHORTCUTS.iter().find(|s| s.action == crate::keys::Action::NewThread && s.shift)
+        {
+            let cap = container(text(keys.combo()).size(t.s(11.0)).color(t.foreground)).padding([1, 4]).style(move |_| surface(ui::fade(t.muted, 0.6), ui::fade(t.border, 0.8), 4.0));
+            body = body.push(row![cap, text("starts a thread from anywhere.").size(t.s(12.0)).color(t.muted_foreground)].spacing(4).align_y(Alignment::Center));
+        }
+        tile(t, "Start", None, body.into(), height)
+    }
+
+    /// One thread of the Threads tile: its title over its project and state, then its age.
+    fn dash_thread<'a>(&'a self, t: Tokens, th: &'a Thread, status: Option<Status>, lead: bool) -> El<'a> {
+        let pname = self.project(&th.project_id).map_or("Project", |p| p.name.as_str());
+        let told = status.map(|s| match s {
+            Status::Working => ("Working", t.info_text),
+            Status::Failed => ("Failed", t.error_text),
+            Status::Limited => ("Limited", t.warning_text),
+            Status::Done => ("Done", t.success_text),
+        });
+        let mut sub = row![text(pname).size(t.s(12.0)).color(t.muted_foreground).wrapping(Wrapping::None)];
+        if let Some((word, ink)) = told {
+            sub = sub.push(text(" · ").size(t.s(12.0)).color(t.muted_foreground)).push(text(word).size(t.s(12.0)).color(ink));
+        }
+        let title = if th.title.is_empty() { "Untitled" } else { th.title.as_str() };
+        let words = column![fit(title, t.s(14.0)).color(t.foreground), sub].width(Length::Fill);
+        let age = ago(th.updated_at);
+        let age = if age == "now" { age } else { format!("{age} ago") };
+        let mut line = iced::widget::Row::new().spacing(12).align_y(Alignment::Center);
+        if lead {
+            // The state as a dot; a thread with nothing to tell keeps the slot so titles line up.
+            let dot: El<'a> = match told {
+                Some((_, ink)) => container(space().width(6).height(6)).style(move |_| surface(ink, Color::TRANSPARENT, 3.0)).into(),
+                None => space().into(),
+            };
+            line = line.push(container(dot).center(t.s(16.0)));
+        }
+        let line = line.push(words).push(text(age).size(t.s(12.0)).color(t.muted_foreground).wrapping(Wrapping::None));
+        quiet(container(line).padding(8).width(Length::Fill), Msg::SelectThread(th.id.clone()), ui::fade(t.accent, 0.6), 14.0).into()
+    }
+
+    /// "Threads": what is in motion, then the most recent (`ThreadsTile.tsx`).
+    fn threads_tile<'a>(&'a self, t: Tokens, active: &[(&'a Thread, Status)], recent: &[&'a Thread], height: Length) -> El<'a> {
+        if active.is_empty() && recent.is_empty() {
+            return tile(t, "Threads", None, tile_note(t, "No threads yet. Start one and it shows up here."), height);
+        }
+        let lead = !active.is_empty();
+        let mut body = Column::new().spacing(12);
+        if !active.is_empty() {
+            let rows = Column::with_children(active.iter().map(|(th, s)| self.dash_thread(t, th, Some(*s), lead)));
+            body = body.push(column![list_label(t, "IN MOTION"), rows]);
+        }
+        if !recent.is_empty() {
+            let rows = Column::with_children(recent.iter().map(|th| self.dash_thread(t, th, None, lead)));
+            body = body.push(column![list_label(t, "RECENT"), rows]);
+        }
+        tile(t, "Threads", None, smooth(t, body, 15, false), height)
     }
 
     pub fn dashboard_page(&self, t: Tokens) -> El<'_> {
         let working = self.running.len();
         let greeting = row![
-            crate::view::orbie(t, t.s(46.0), if working > 0 { crate::bot::Mood::Working } else { crate::bot::Mood::Idle }, !self.settings().calm),
+            crate::view::orbie(t, t.s(44.0), if working > 0 { crate::bot::Mood::Working } else { crate::bot::Mood::Idle }, !self.settings().calm),
             column![
-                text(greeting_for(self.hour)).size(t.s(18.0)),
+                text(greeting_for(self.hour)).size(t.s(18.0)).font(uifont::semibold()),
                 text(pulse_sentence(working)).size(t.s(14.0)).color(t.muted_foreground),
-            ]
-            .spacing(2),
+            ],
         ]
         .spacing(14)
         .align_y(Alignment::Center);
 
         let now = now_secs();
         let stats = Stats::compute(self.records(), now);
-
         let activity = crate::activity::days(self.records(), now, crate::activity::DAYS);
         let today = activity.last().copied().unwrap_or_default();
 
-        // Row 2: limits and models.
-        let mid_height = self.limit_height(t);
-        let mid = row![container(self.usage_tile(t, today, mid_height)).width(Length::FillPortion(1)), container(self.models_tile(t, &stats, mid_height)).width(Length::FillPortion(2))].spacing(GAP);
+        // Threads: what has something to tell, then the most recent.
+        let mut all: Vec<&Thread> = self.store.state.threads.iter().filter(|th| th.lead.is_none() && self.project(&th.project_id).is_some_and(|p| !p.hidden)).collect();
+        all.sort_by_key(|th| std::cmp::Reverse(th.updated_at));
+        let told: Vec<(&Thread, Option<Status>)> = all.iter().map(|th| (*th, crate::sidebar::status_of(th, self.running.contains_key(&th.id)))).collect();
+        let (active, recent) = pick_threads(&told, 5, 6);
+        let tall = active.len() + recent.len() >= THREADS_TALL_FROM;
 
-        // Start: new thread per project.
-        let projects: Vec<&Project> = self.store.state.projects.iter().filter(|p| !p.hidden).collect();
-        let mut start = Column::new().spacing(4);
-        match projects.split_first() {
-            None => {
-                start = start.push(text("Add a project from the sidebar to start a thread.").size(t.s(13.0)).color(t.muted_foreground));
-                start = start.push(
-                    button(text("Add project").size(t.s(12.0)))
-                        .on_press(Msg::OpenAdd)
-                        .padding([6, 10])
-                        .flat(Some(t.accent), t.border, t.foreground, 8.0),
-                );
-                start = start.push(
-                    button(text("Import from Polaris, T3 Code or OpenCode").size(t.s(12.0)))
-                        .on_press(Msg::GoImport)
-                        .padding([6, 10])
-                        .flat(Some(t.accent), t.border, t.foreground, 8.0),
-                );
-            }
-            Some((first, rest)) => {
-                start = start.push(
-                    button(
-                        row![icon("square-pen", t.s(14.0), t.primary_foreground), text(format!("New thread in {}", first.name)).size(t.s(13.0)).color(t.primary_foreground)]
-                            .spacing(8)
-                            .align_y(Alignment::Center),
-                    )
-                    .on_press(Msg::NewThread(first.id.clone()))
-                    .width(Length::Fill)
-                    .padding([8, 12])
-                    .style(move |_, status| iced::widget::button::Style {
-                        background: Some(Background::Color(if matches!(status, iced::widget::button::Status::Hovered) { t.primary_hover } else { t.primary })),
-                        text_color: t.primary_foreground,
-                        border: Border { radius: 10.0.into(), ..Default::default() },
-                        ..Default::default()
-                    }),
-                );
-                for p in rest.iter().take(5) {
-                    start = start.push(
-                        button(
-                            row![icon("square-pen", t.s(13.0), t.muted_foreground), text(&p.name).size(t.s(13.0))]
-                                .spacing(8)
-                                .align_y(Alignment::Center),
-                        )
-                        .on_press(Msg::NewThread(p.id.clone()))
-                        .width(Length::Fill)
-                        .padding([6, 10])
-                        .flat(None, t.accent, t.foreground, 8.0),
-                    );
-                }
-                // Other instances may have projects this one lacks.
-                {
-                    start = start.push(
-                        button(
-                            row![icon("archive", t.s(13.0), t.muted_foreground), text("Import projects and threads").size(t.s(12.0)).color(t.muted_foreground)]
-                                .spacing(8)
-                                .align_y(Alignment::Center),
-                        )
-                        .on_press(Msg::GoImport)
-                        .width(Length::Fill)
-                        .padding([6, 10])
-                        .flat(None, t.accent, t.muted_foreground, 8.0),
-                    );
-                }
-            }
-        }
-        let start_tile = tile(t, "Start", smooth(t, start, 14, false), ROW_LOW);
+        // The web's grid has six columns 16 px apart; a tile spans two, three, four or all of them.
+        let wide = (self.main_row().min(PAGE) - 2.0 * PAGE_PAD).max(480.0);
+        let span = |n: f32| ((wide - 5.0 * GAP) / 6.0 * n + GAP * (n - 1.0)).floor();
+        let chart = |days: Vec<(f64, u64)>| iced::widget::canvas(crate::activity::Activity { days, today: now / 86_400, t }).width(Length::Fill).height(crate::activity::Activity::HEIGHT);
 
-        // Threads: most recent first.
-        let mut recent: Vec<&Thread> = self.store.state.threads.iter().filter(|th| th.lead.is_none() && self.project(&th.project_id).is_some_and(|p| !p.hidden)).collect();
-        recent.sort_by_key(|th| std::cmp::Reverse(th.updated_at));
-        let mut list = Column::new().spacing(2);
-        for th in recent.iter().take(8) {
-            let pname = self.project(&th.project_id).map(|p| p.name.as_str()).unwrap_or("?");
-            let busy = self.running.contains_key(&th.id);
-            list = list.push(
-                button(
-                    row![
-                        project_bot(t, pname, t.s(18.0), if busy { crate::bot::Mood::Working } else { crate::bot::Mood::Idle }, busy && !self.settings().calm),
-                        text(&th.title).size(t.s(13.0)).width(Length::Fill).wrapping(Wrapping::None),
-                        text(pname).size(t.s(12.0)).color(t.muted_foreground),
-                        text(if busy { "Working".to_owned() } else { ago(th.updated_at) }).size(t.s(12.0)).color(if busy { t.primary_text } else { t.muted_foreground }),
-                    ]
-                    .spacing(10)
-                    .align_y(Alignment::Center),
-                )
-                .on_press(Msg::SelectThread(th.id.clone()))
-                .width(Length::Fill)
-                .padding([7, 10])
-                .flat(None, t.accent, t.foreground, 8.0),
-            );
-        }
-        if recent.is_empty() {
-            list = list.push(text("No threads yet.").size(t.s(13.0)).color(t.muted_foreground));
-        }
-        let threads_tile = tile(t, "Threads", smooth(t, list, 15, false), ROW_LOW);
-        let low = row![container(start_tile).width(Length::FillPortion(1)), container(threads_tile).width(Length::FillPortion(2))].spacing(GAP);
-
-        let chart = iced::widget::canvas(crate::activity::Activity { days: activity, today: now / 86_400, t })
-            .width(Length::Fill)
-            .height(crate::activity::Activity::HEIGHT);
-        let activity_tile = tile(t, "Last 30 days", chart.into(), ROW_ACTIVITY);
-
-        // The Electron order: Start and Threads, usage, then activity.
-        let bottom = row![container(self.pulls_tile(t)).width(Length::FillPortion(1)), container(self.projects_tile(t, &stats)).width(Length::FillPortion(1))].spacing(GAP);
         let mut grid = Column::new().spacing(GAP);
-        if let Some(steps) = self.first_steps() {
-            grid = grid.push(self.first_steps_tile(t, steps));
+        if tall {
+            // Threads stands two rows high: as tall as Start and Today together.
+            let left = column![self.start_tile(t, Length::Shrink), self.usage_tile(t, today, Length::Shrink)].spacing(GAP).width(span(2.0));
+            grid = grid.push(row![left, self.threads_tile(t, &active, &recent, Length::Fill)].spacing(GAP).height(Length::Shrink));
+            let weeks = activity[activity.len().saturating_sub(14)..].to_vec();
+            grid = grid.push(row![container(self.pulls_tile(t, Length::Fixed(ROW_ACTIVITY))).width(span(3.0)), tile(t, "Last two weeks", None, chart(weeks).into(), Length::Fixed(ROW_ACTIVITY))].spacing(GAP));
+        } else {
+            grid = grid.push(row![container(self.start_tile(t, Length::Shrink)).width(span(2.0)), self.threads_tile(t, &active, &recent, Length::Fill)].spacing(GAP).height(Length::Shrink));
+            let low = self.limit_height(t);
+            grid = grid.push(row![container(self.usage_tile(t, today, Length::Fixed(low))).width(span(2.0)), self.pulls_tile(t, Length::Fixed(low))].spacing(GAP));
+            grid = grid.push(tile(t, "Last 30 days", None, chart(activity).into(), Length::Fixed(ROW_ACTIVITY)));
         }
-        let grid = grid.push(low).push(mid).push(activity_tile).push(bottom);
-        let page = column![greeting, grid].spacing(22).padding(Padding { top: 32.0, right: 28.0, bottom: 40.0, left: 28.0 });
-        smooth(t, container(container(page).max_width(1040)).center_x(Length::Fill), 3, false)
+        // Only this app has these two.
+        grid = grid.push(row![container(self.models_tile(t, &stats, ROW_LOW)).width(span(3.0)), self.projects_tile(t, &stats)].spacing(GAP));
+
+        let mut page = column![greeting].spacing(24);
+        if let Some(steps) = self.first_steps() {
+            page = page.push(self.first_steps_tile(t, steps));
+        }
+        let page = page.push(grid).padding(Padding { top: PAGE_PAD, right: PAGE_PAD, bottom: 48.0, left: PAGE_PAD });
+        smooth(t, container(container(page).max_width(PAGE)).center_x(Length::Fill), 3, false)
     }
 }
 
@@ -376,6 +439,20 @@ mod tests {
 
     fn rec(at: u64, project: &str, model: &str, cost: f64) -> UsageRecord {
         UsageRecord { at, project_id: project.into(), provider: ProviderKind::Claude, model: model.into(), cost_usd: cost, input_tokens: 10, output_tokens: 5 }
+    }
+
+    #[test]
+    fn the_dashboard_lists_what_needs_you_first() {
+        use Status::*;
+        // Newest first, as the dashboard hands them over.
+        let threads = [("a", None), ("b", Some(Working)), ("c", Some(Done)), ("d", Some(Failed)), ("e", None), ("f", None)];
+        let (active, recent) = pick_threads(&threads, 2, 2);
+        assert_eq!(active, vec![("d", Failed), ("b", Working)], "what failed comes before what works; the third waits");
+        // What did not fit above is listed with the rest, in its place by age.
+        assert_eq!(recent, vec!["a", "c"]);
+        let (active, recent) = pick_threads(&threads[..1], 5, 6);
+        assert!(active.is_empty());
+        assert_eq!(recent, vec!["a"]);
     }
 
     #[test]

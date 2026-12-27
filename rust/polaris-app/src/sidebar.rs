@@ -1,16 +1,20 @@
-//! The sidebar, after the Electron app's: header artwork, the inbox of threads
-//! with a Settle button on hover, snoozed and settled sections, and the footer.
+//! The sidebar: header artwork, the search row, the inbox of threads with what each is doing, and
+//! the Working, Snoozed and Settled shelves over the footer.
 
 use crate::app::*;
+use crate::fit::fit;
 use crate::icons::icon;
 use crate::theme::Tokens;
-use crate::uifont::{Wrapping, text};
+use crate::ui::{self, IconBtn, Position};
+use crate::uifont::{self, text};
 use crate::view::*;
 use iced::widget::{Column, button, column, container, mouse_area, row, space, stack, text_input};
-use iced::{Alignment, Background, Border, Color, Length, Padding, Shadow, Vector};
+use iced::{Alignment, Background, Color, Length, Padding, Point};
 use polaris_core::model::*;
 use polaris_core::settle::{self, Place};
-use polaris_core::model::now_secs;
+
+/// A project's bot in rows and cards (the web draws its 24 px canvas over a 16 px slot).
+const BOT: f32 = 16.0;
 
 /// The blueprint header, captured from the Electron app for every theme.
 fn header_art(theme: &str, dark: bool) -> &'static [u8] {
@@ -25,65 +29,80 @@ fn header_art(theme: &str, dark: bool) -> &'static [u8] {
     all.iter().find(|(n, _)| *n == want).unwrap_or(&all[if dark { 0 } else { 1 }]).1
 }
 
-fn divider<'a>(t: Tokens) -> El<'a> {
-    container(space().height(1)).width(Length::Fill).style(move |_| surface(t.border, Color::TRANSPARENT, 0.0)).into()
+/// What a thread's row says in place of its age.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Status {
+    /// A turn finished while the thread was not on screen.
+    Done,
+    /// The usage limit cut the last turn short.
+    Limited,
+    Failed,
+    Working,
+}
+
+/// The state of one agent's thread. `None`: nothing to tell, the row shows its age.
+pub fn status_of(th: &Thread, running: bool) -> Option<Status> {
+    if running {
+        return Some(Status::Working);
+    }
+    match th.messages.iter().rev().find(|m| !matches!(m, Message::Worked { .. } | Message::Changes { .. })) {
+        Some(Message::Error { text }) if is_limit_error(text) => Some(Status::Limited),
+        Some(Message::Error { .. }) => Some(Status::Failed),
+        _ => th.unread.then_some(Status::Done),
+    }
+}
+
+/// How long a turn has run, once that is worth telling: "4m", "2h 1m".
+pub fn elapsed(secs: u64) -> String {
+    match secs {
+        0..=59 => String::new(),
+        60..=3599 => format!("{}m", secs / 60),
+        _ => format!("{}h {}m", secs / 3600, secs % 3600 / 60),
+    }
+}
+
+/// The folded header of a shelf: its name, a hairline, and which way it opens
+/// (`collapsible-section-header.tsx`). The snoozed shelf is the blue one.
+fn shelf<'a>(t: Tokens, label: &'static str, snoozed: bool, open: bool, msg: Msg) -> El<'a> {
+    let (ink, rule) = if snoozed { (t.info_text, ui::fade(t.info_text, 0.15)) } else { (ui::fade(t.sidebar_muted, 0.6), ui::fade(t.sidebar_line, 0.6)) };
+    let line = row![
+        text(label).size(t.s(12.0)).font(uifont::medium()).color(ink).wrapping(uifont::Wrapping::None),
+        container(space().height(1)).width(Length::Fill).style(move |_| surface(rule, Color::TRANSPARENT, 0.0)),
+        icon(if open { "chevron-up" } else { "chevron-down" }, t.s(12.0), ink),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+    let face = button(container(line).center_y(t.s(32.0)).padding([0, 8]).width(Length::Fill)).padding(0).width(Length::Fill).on_press(msg).style(|_, _| button::Style::default());
+    container(face).padding([0, 2]).into()
 }
 
 impl App {
     pub fn sidebar(&self, t: Tokens) -> El<'_> {
-        let st = self.settings();
-        let art = st.sidebar_artwork && !st.calm;
-        let ink = if art { Color::WHITE } else { t.foreground };
-        let head = mouse_area(
-            container(
-                row![
-                    button(icon("panel-left-close", t.s(16.0), ink)).padding(4).on_press(Msg::GoHome).flat(None, Color { a: 0.12, ..Color::WHITE }, ink, 6.0),
-                    row![crate::icons::sparkle(t.s(14.0), ink), text("Polaris").size(t.s(14.0)).color(ink)].spacing(6).align_y(Alignment::Center),
-                ]
-                .spacing(10)
-                .align_y(Alignment::Center),
-            )
-            .padding(Padding { top: 11.0, right: 14.0, bottom: 11.0, left: 12.0 })
-            .width(Length::Fill),
-        )
-        .on_press(Msg::DragWindow);
+        let head = self.sidebar_head(t);
 
-        let tool = |name: &'static str, msg: Msg| -> El<'_> {
-            button(icon(name, t.s(15.0), t.muted_foreground)).on_press(msg).padding(5).flat(None, t.accent, t.muted_foreground, 6.0).into()
-        };
-        let new_thread = self.active_project_id().map(Msg::NewThread).unwrap_or(Msg::TogglePathInput);
-        let search = row![
-            icon("search", t.s(15.0), t.muted_foreground),
-            crate::fields::input("Search", &self.search, Msg::Search, |i| i
-                .font(crate::uifont::current())
-                .size(t.s(13.0))
-                .padding(0)
-                .style(move |_, _| text_input::Style {
-                    background: Background::Color(Color::TRANSPARENT),
-                    border: Border::default(),
-                    icon: t.muted_foreground,
-                    placeholder: t.muted_foreground,
-                    value: t.foreground,
-                    selection: t.primary_subtle,
-                })
-                .width(Length::Fill)),
-            tool("folder", Msg::OpenAdd),
-            tool("folder-plus", Msg::OpenAdd),
-            tool("square-pen", new_thread),
+        let new_thread = self.active_project_id().map(Msg::NewThread).unwrap_or(Msg::OpenAdd);
+        let shown = self.project_filter.as_deref().and_then(|id| self.project(id)).filter(|p| !p.hidden);
+        let filter_hint = shown.map_or("Filter threads by project".to_owned(), |p| format!("Showing {}", p.name));
+        let side_btn = |name: &'static str, hint: String, on: bool, msg: Msg| IconBtn::new(name).ink(if on { t.sidebar_foreground } else { t.sidebar_icon }).active(on).on(msg).el(t, hint, None, Position::Bottom);
+        let field = row![
+            icon("search", t.s(16.0), t.sidebar_icon),
+            crate::fields::input("Search", &self.search, Msg::Search, |i| i.font(uifont::medium()).size(t.s(14.0)).padding(0).style(move |_, s| text_input::Style { placeholder: t.sidebar_foreground, value: t.sidebar_foreground, ..ui::bare_style(t, s) }).width(Length::Fill)),
         ]
         .spacing(8)
         .align_y(Alignment::Center);
-        // A rounded field, like the composer and the cards.
-        let field_bg = Color { a: (t.sidebar_control.a * 1.6).min(1.0), ..t.sidebar_control };
-        let search = container(container(search).padding(Padding { top: 4.0, right: 4.0, bottom: 4.0, left: 11.0 }).style(move |_| container::Style {
-            background: Some(Background::Color(field_bg)),
-            border: Border { color: crate::theme::edge(field_bg, t.border), width: 1.0, radius: 12.0.into() },
-            ..Default::default()
-        }))
-        .padding([0, 10]);
+        let search = row![
+            container(field).center_y(t.s(32.0)).padding([0, 8]).width(Length::Fill),
+            side_btn("folder", filter_hint, shown.is_some(), Msg::FilterMenu(true)),
+            side_btn("folder-plus", "Add project".to_owned(), false, Msg::OpenAdd),
+            side_btn("square-pen", "New thread".to_owned(), false, new_thread),
+        ]
+        .spacing(4)
+        .align_y(Alignment::Center);
+        let search = container(search).padding(8);
 
         let now = now_secs();
-        let q = self.search.to_lowercase();
+        let q = self.search.trim().to_lowercase();
+        let searching = !q.is_empty();
         let mut threads: Vec<&Thread> = self
             .store
             .state
@@ -91,12 +110,15 @@ impl App {
             .iter()
             // Agents added to a thread show as its tabs, not as threads of their own.
             .filter(|th| th.lead.is_none() && self.project(&th.project_id).is_some_and(|p| !p.hidden))
-            .filter(|th| q.is_empty() || th.title.to_lowercase().contains(&q) || self.project(&th.project_id).is_some_and(|p| p.name.to_lowercase().contains(&q)))
+            .filter(|th| shown.is_none_or(|p| p.id == th.project_id))
+            .filter(|th| !searching || th.title.to_lowercase().contains(&q) || self.project(&th.project_id).is_some_and(|p| p.name.to_lowercase().contains(&q)))
             .collect();
         threads.sort_by_key(|th| std::cmp::Reverse(th.updated_at));
-        let (mut inbox, mut snoozed, mut settled) = (vec![], vec![], vec![]);
+        let (mut inbox, mut working, mut snoozed, mut settled) = (vec![], vec![], vec![], vec![]);
         for th in threads {
             match self.place(th, now) {
+                // What runs waits on its own shelf and comes back up when it has something to say.
+                Place::Active if !searching && self.busy(th) => working.push(th),
                 Place::Active => inbox.push(th),
                 Place::Snoozed => snoozed.push(th),
                 Place::Settled => settled.push(th),
@@ -104,120 +126,166 @@ impl App {
         }
         snoozed.sort_by_key(|th| th.snoozed_until);
 
-        let mut cards = Column::new().spacing(5).padding([0, 10]);
+        // Cards are 2 px apart from each other and 1 px from what follows, as the web's list.
+        let mut list = Column::new().spacing(1).padding(Padding { top: 0.0, right: 8.0, bottom: 8.0, left: 8.0 });
         if self.path_open {
-            cards = cards.push(
-                crate::fields::input("Project folder path, then Enter", &self.path_input, Msg::PathInput, |i| {
-                    i.font(crate::uifont::current()).on_submit(Msg::AddProject).size(t.s(13.0)).padding(8).style(move |_, s| input_style(t, s))
-                }),
-            );
+            list = list.push(crate::fields::input("Project folder path, then Enter", &self.path_input, Msg::PathInput, |i| {
+                i.font(uifont::current()).on_submit(Msg::AddProject).size(t.s(13.0)).padding(8).style(move |_, s| input_style(t, s))
+            }));
         }
         for th in &inbox {
-            cards = cards.push(self.thread_card(t, th));
-        }
-        // Projects with no thread yet still need a row to reach their menu.
-        for p in self.store.state.projects.iter().filter(|p| !p.hidden && q.is_empty()) {
-            if !self.store.state.threads.iter().any(|th| th.project_id == p.id) {
-                cards = cards.push(
-                    mouse_area(
-                        button(
-                            row![avatar(t, &p.name, t.s(16.0)), text(&p.name).size(t.s(12.0)).color(t.muted_foreground), space::horizontal(), text("New thread").size(t.s(11.0)).color(t.primary_text)]
-                                .spacing(8)
-                                .align_y(Alignment::Center),
-                        )
-                        .on_press(Msg::NewThread(p.id.clone()))
-                        .width(Length::Fill)
-                        .padding(10)
-                        .flat(None, t.row_hover, t.foreground, 10.0),
-                    )
-                    .on_right_press(Msg::OpenMenu(p.id.clone())),
-                );
-            }
+            list = list.push(self.thread_row(t, th));
         }
         // A search looks through everything.
-        let searching = !q.is_empty();
-        if self.show_snoozed || searching {
+        if searching {
             for th in &snoozed {
-                cards = cards.push(self.thread_line(t, th, Place::Snoozed, now));
+                list = list.push(self.thread_line(t, th, Place::Snoozed, now));
+            }
+            for th in &settled {
+                list = list.push(self.thread_line(t, th, Place::Settled, now));
+            }
+            if inbox.is_empty() && snoozed.is_empty() && settled.is_empty() {
+                list = list.push(container(text("No thread matches.").size(t.s(13.0)).color(t.sidebar_muted)).padding([10, 10]));
             }
         }
-        if self.show_settled || searching {
-            for th in &settled {
-                cards = cards.push(self.thread_line(t, th, Place::Settled, now));
+        // Projects with no thread yet still need a row to reach their menu.
+        let visible = || self.store.state.projects.iter().filter(|p| !p.hidden);
+        for p in visible().filter(|p| !searching && shown.is_none_or(|s| s.id == p.id)) {
+            if !self.store.state.threads.iter().any(|th| th.project_id == p.id) {
+                let line = row![
+                    project_bot(t, &p.name, t.s(BOT), crate::bot::Mood::Idle, false),
+                    fit(&p.name, t.s(14.0)).color(t.sidebar_muted).width(Length::Fill),
+                    text("New thread").size(t.s(12.0)).font(uifont::medium()).color(t.primary_text),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center);
+                let face = button(container(line).center_y(t.s(36.0)).padding([0, 10]).width(Length::Fill)).padding(0).on_press(Msg::NewThread(p.id.clone())).width(Length::Fill).flat(None, t.row_hover, t.sidebar_foreground, 8.0);
+                list = list.push(mouse_area(face).on_right_press(Msg::OpenMenu(p.id.clone())));
             }
+        }
+        if visible().next().is_none() && !searching {
+            list = list.push(
+                container(
+                    column![
+                        text("No projects yet").size(t.s(13.0)).color(t.sidebar_muted),
+                        ui::btn("Add project").icon("folder-plus").on(Msg::OpenAdd).el(t),
+                    ]
+                    .spacing(10)
+                    .align_x(Alignment::Center),
+                )
+                .center_x(Length::Fill)
+                .padding([28, 0]),
+            );
         }
 
-        let section = |label: String, open: bool, msg: Msg| -> El<'_> {
-            button(
-                row![text(label).size(t.s(12.0)).color(t.muted_foreground), divider(t), icon(if open { "chevron-up" } else { "chevron-down" }, t.s(13.0), t.muted_foreground)]
-                    .spacing(10)
-                    .align_y(Alignment::Center),
-            )
-            .on_press(msg)
-            .width(Length::Fill)
-            .padding([6, 12])
-            .flat(None, t.row_hover, t.muted_foreground, 12.0)
-            .into()
-        };
-        let mut bottom = Column::new().spacing(1);
-        let hidden: Vec<&Project> = self.store.state.projects.iter().filter(|p| p.hidden).collect();
-        if !hidden.is_empty() {
-            bottom = bottom.push(section(format!("Hidden ({})", hidden.len()), self.show_hidden, Msg::ToggleHiddenSection));
-            if self.show_hidden {
-                for p in hidden {
-                    bottom = bottom.push(
-                        mouse_area(container(row![avatar(t, &p.name, t.s(16.0)), text(&p.name).size(t.s(12.0)).color(t.muted_foreground)].spacing(8).align_y(Alignment::Center)).padding([6, 18]).width(Length::Fill))
-                            .on_right_press(Msg::OpenMenu(p.id.clone())),
-                    );
+        let mut shelves = Column::new().spacing(1).padding(Padding { top: 0.0, right: 8.0, bottom: 8.0, left: 8.0 });
+        if !searching {
+            if !working.is_empty() {
+                shelves = shelves.push(shelf(t, "Working", false, !self.hide_working, Msg::ToggleWorking));
+                if !self.hide_working {
+                    for th in &working {
+                        shelves = shelves.push(self.thread_row(t, th));
+                    }
+                }
+            }
+            if !snoozed.is_empty() {
+                shelves = shelves.push(shelf(t, "Snoozed", true, self.show_snoozed, Msg::ToggleSnoozed));
+                if self.show_snoozed {
+                    for th in &snoozed {
+                        shelves = shelves.push(self.thread_line(t, th, Place::Snoozed, now));
+                    }
+                }
+            }
+            if !settled.is_empty() {
+                shelves = shelves.push(shelf(t, "Settled", false, self.show_settled, Msg::ToggleSettled));
+                if self.show_settled {
+                    for th in &settled {
+                        shelves = shelves.push(self.thread_line(t, th, Place::Settled, now));
+                    }
                 }
             }
         }
-        if !snoozed.is_empty() {
-            bottom = bottom.push(section(format!("Snoozed ({})", snoozed.len()), self.show_snoozed, Msg::ToggleSnoozed));
+        let hidden: Vec<&Project> = self.store.state.projects.iter().filter(|p| p.hidden).collect();
+        if !hidden.is_empty() {
+            shelves = shelves.push(shelf(t, "Hidden projects", false, self.show_hidden, Msg::ToggleHiddenSection));
+            if self.show_hidden {
+                for p in hidden {
+                    let line = row![faded_bot(&p.name, t.s(BOT)), fit(&p.name, t.s(14.0)).color(ui::fade(t.muted_foreground, 0.7)).width(Length::Fill)].spacing(10).align_y(Alignment::Center);
+                    shelves = shelves.push(mouse_area(container(line).center_y(t.s(36.0)).padding([0, 10]).width(Length::Fill)).on_right_press(Msg::OpenMenu(p.id.clone())));
+                }
+            }
         }
-        bottom = bottom.push(section(format!("Settled ({})", settled.len()), self.show_settled, Msg::ToggleSettled));
+
+        let mut bottom = Column::new();
         if let Some(n) = &self.notice {
             // Import progress and results are news, not failures.
             let news = n.starts_with("Found") || n.starts_with("Importing");
-            let ink = if news { t.muted_foreground } else { t.error };
-            bottom = bottom.push(container(text(n.clone()).size(t.s(11.0)).color(ink)).padding([4, 16]));
+            bottom = bottom.push(container(text(n.clone()).size(t.s(12.0)).color(if news { t.sidebar_muted } else { t.error_text })).padding(Padding { top: 6.0, right: 18.0, bottom: 0.0, left: 18.0 }));
         }
-
-        let foot = |name: &'static str, msg: Msg, on: bool| -> El<'_> {
-            button(icon(name, t.s(16.0), if on { t.foreground } else { t.muted_foreground })).on_press(msg).padding(8).flat(on.then_some(t.accent), t.accent, t.muted_foreground, 12.0)
+        let foot = |name: &'static str, hint: &'static str, msg: Msg, on: bool| {
+            let ink = if on { t.sidebar_foreground } else { t.sidebar_icon };
+            let face = button(container(icon(name, t.s(16.0), ink)).center(t.s(32.0))).padding(0).on_press(msg).style(|_, _| button::Style::default());
+            ui::tip(t, crate::anim::hover(face, t.row_hover, 8.0).selected(on, t.row_hover, None), hint, None, Position::Top)
         };
-        // Tool pages swap the footer for a way back, as in the web app.
-        let footer: El<'_> = if matches!(self.page, Page::Skills | Page::Usage | Page::Import | Page::PullRequests) {
-            back_button(t, Msg::GoTools)
+        // Round and quiet, as the web's refresh button in this corner.
+        let refresh = {
+            let face = button(container(icon("refresh-cw", t.s(16.0), ui::fade(t.sidebar_icon, 0.6))).center(t.s(32.0))).padding(0).on_press(Msg::RefreshGit).style(|_, _| button::Style::default());
+            ui::tip(t, crate::anim::hover(face, t.row_hover, 16.0), "Read branches and changes again", None, Position::Top)
+        };
+        // On a tool's page the way back stands where the four buttons are (`SidebarChrome.tsx`).
+        let footer = if crate::view::TOOLS.iter().any(|x| x.0 == self.page) {
+            row![container(back_button(t, Msg::CloseSettings)).width(Length::Fill), refresh]
         } else {
             row![
-                foot("settings", Msg::OpenSettings, false),
-                foot("layout-dashboard", Msg::GoHome, self.page == Page::Dashboard),
-                foot("notebook", Msg::GoWorkspace, self.page == Page::Workspace),
-                foot("git-pull-request", Msg::GoPulls, false),
-                foot("wrench", Msg::GoTools, self.page == Page::Tools),
+                foot("settings", "Settings", Msg::OpenSettings, false),
+                foot("home-tiles", "Home", Msg::GoHome, self.page == Page::Dashboard),
+                foot("notebook-tabs", "Workspace: docs and boards", Msg::GoWorkspace, self.page == Page::Workspace),
+                foot("wrench", "Tools: skills, import, usage, pull requests", Msg::GoTools, false),
                 space::horizontal(),
-                foot("refresh-cw", Msg::RefreshGit, false),
+                refresh,
             ]
-            .spacing(2)
-            .align_y(Alignment::Center)
-            .into()
         };
+        bottom = bottom.push(container(footer.spacing(4).align_y(Alignment::Center)).padding([4, 8]));
 
-        // The footer sits in a rounded tray, like the cards above it.
-        let tray_bg = Color { a: (t.sidebar_control.a * 1.3).min(1.0), ..t.sidebar_control };
-        let footer = container(footer).padding(3).style(move |_| container::Style {
-            background: Some(Background::Color(tray_bg)),
-            border: Border { color: crate::theme::edge(tray_bg, t.border), width: 1.0, radius: 16.0.into() },
-            ..Default::default()
-        });
-        let body = column![container(smooth(t, cards, 7, false)).height(Length::Fill), bottom, container(footer).padding(Padding { top: 0.0, right: 10.0, bottom: 10.0, left: 10.0 })].spacing(6);
-        sidebar_frame(self, t, row![container(head).width(Length::Fill)].padding([0, 8]).align_y(Alignment::Center).into(), column![search, body].spacing(10).into())
+        // The shelves keep to the lower half, so the inbox always has room.
+        let room = (self.window.height * 0.5).max(180.0);
+        let body = column![container(smooth(t, list, 7, false)).height(Length::Fill), container(smooth_fit(t, shelves, 8)).max_height(room), bottom];
+        sidebar_frame(self, t, head, column![search, body].into())
+    }
+
+    /// The top of a sidebar: its switch and the wordmark, which leads home. Drags the window.
+    pub(crate) fn sidebar_head<'a>(&self, t: Tokens) -> El<'a> {
+        let st = self.settings();
+        let art = st.sidebar_artwork && !st.calm;
+        // Over the artwork the header is white whatever the theme.
+        let star = if art { Color::WHITE } else { t.sidebar_foreground };
+        let ink = ui::fade(star, 0.9);
+        let wordmark = row![crate::icons::sparkle(t.s(13.7), star), text("Polaris").size(t.s(14.0)).font(uifont::medium()).color(ink)].spacing(4).align_y(Alignment::Center);
+        mouse_area(
+            container(
+                row![
+                    IconBtn::new("panel-left-close").ink(ink).on(Msg::ToggleSidebar).el(t, "Toggle sidebar", crate::keys::hint(crate::keys::Action::Sidebar), Position::Bottom),
+                    button(wordmark).padding([4, 0]).on_press(Msg::GoHome).style(|_, _| button::Style::default()),
+                ]
+                .spacing(11)
+                .align_y(Alignment::Center),
+            )
+            .center_y(t.s(BAR))
+            .padding(Padding { left: 13.0, right: 12.0, ..Padding::ZERO })
+            .width(Length::Fill),
+        )
+        .on_press(Msg::DragWindow)
+        .into()
     }
 
     /// The thread on screen, as the sidebar lists it (an added agent's lead).
     pub fn active_lead(&self) -> Option<&str> {
         self.active_thread.as_deref().map(|id| self.store.state.lead_of(id))
+    }
+
+    /// One of a thread's agents is in a turn.
+    fn busy(&self, th: &Thread) -> bool {
+        self.store.state.crew(&th.id).iter().any(|a| self.running.contains_key(&a.id))
     }
 
     /// The agents of a thread as small marks, one per kind, with a count past one agent.
@@ -228,9 +296,9 @@ impl App {
                 kinds.push(a.provider);
             }
         }
-        let mut r = iced::widget::Row::new().spacing(3).align_y(Alignment::Center);
+        let mut r = iced::widget::Row::new().spacing(4).align_y(Alignment::Center);
         if crew.len() > 1 {
-            r = r.push(text(format!("{}", crew.len())).size(t.s(10.0)).color(t.muted_foreground));
+            r = r.push(text(format!("{}", crew.len())).size(t.s(11.0)).color(t.meta));
         }
         for k in kinds {
             r = r.push(provider_glyph(t, k));
@@ -246,89 +314,130 @@ impl App {
             .or_else(|| self.store.state.projects.iter().find(|p| !p.hidden).map(|p| p.id.clone()))
     }
 
-    /// An inbox card: project and age (a Settle button under the pointer), title, branch and agent.
-    fn thread_card<'a>(&'a self, t: Tokens, th: &'a Thread) -> El<'a> {
+    /// "Working 4m" and its kin, in the state's color.
+    fn status_label<'a>(&self, t: Tokens, status: Status, crew: &[&Thread]) -> El<'a> {
+        let (name, word, ink) = match status {
+            Status::Working => ("circle-dashed", "Working", t.info),
+            Status::Failed => ("circle-alert", "Failed", t.error),
+            Status::Limited => ("circle-alert", "Limited", t.warning),
+            Status::Done => ("circle-check", "Done", t.success),
+        };
+        let since = crew.iter().filter_map(|a| self.started.get(&a.id)).map(|at| at.elapsed().as_secs()).max();
+        let label = match since.map(elapsed).filter(|e| status == Status::Working && !e.is_empty()) {
+            Some(e) => format!("{word} {e}"),
+            None => word.to_owned(),
+        };
+        let turning = status == Status::Working && !self.settings().calm;
+        row![crate::icons::spinner(name, t.s(16.0), ink, turning), text(label).size(t.s(12.0)).font(uifont::medium()).color(ink).wrapping(uifont::Wrapping::None)]
+            .spacing(4)
+            .align_y(Alignment::Center)
+            .into()
+    }
+
+    /// A thread in the inbox or on the Working shelf: project and state, title, branch and agents
+    /// (the web's `sidebar-row-card`, 78 px).
+    fn thread_row<'a>(&'a self, t: Tokens, th: &'a Thread) -> El<'a> {
         let pname = self.project(&th.project_id).map(|p| p.name.as_str()).unwrap_or("?");
         let active = self.page == Page::Chat && self.active_lead() == Some(th.id.as_str());
         let crew = self.store.state.crew(&th.id);
-        let busy = crew.iter().any(|a| self.running.contains_key(&a.id));
+        let status = crew.iter().filter_map(|a| status_of(a, self.running.contains_key(&a.id))).max();
+        let busy = status == Some(Status::Working);
         let hovered = self.hover_thread.as_deref() == Some(th.id.as_str());
-        let branch = th.worktree.as_ref().map(|w| w.branch.clone()).or_else(|| self.git.get(&th.project_id).and_then(|g| g.branch.clone())).unwrap_or_default();
-        let corner: El<'a> = if hovered && !busy {
-            button(row![icon("check", t.s(11.0), t.foreground), text("Settle").size(t.s(11.0))].spacing(4).align_y(Alignment::Center))
-                .on_press(Msg::Settle(th.id.clone(), true))
-                .padding([1, 6])
-                .flat(Some(t.accent), t.primary_subtle, t.foreground, 6.0)
-                .into()
-        } else if busy {
-            let n = crew.iter().filter(|a| self.running.contains_key(&a.id)).count();
-            text(if n > 1 { format!("{n} working") } else { "Working".into() }).size(t.s(11.0)).color(t.primary_text).into()
-        } else {
-            text(ago(th.updated_at)).size(t.s(11.0)).color(t.muted_foreground).into()
+        // A word button of the hover actions: gray, and the text's own color under the pointer.
+        let act = |label: &'static str, name: &'static str, size: f32, hint: &'static str, msg: Msg| -> El<'a> {
+            let mut line = row![icon(name, t.s(size), t.sidebar_muted)].spacing(4).align_y(Alignment::Center);
+            if !label.is_empty() {
+                line = line.push(text(label).size(t.s(12.0)).color(t.sidebar_muted).wrapping(uifont::Wrapping::None));
+            }
+            let face = button(container(line).center_y(t.s(20.0)).padding([0, 6])).padding(0).on_press(msg).style(|_, _| button::Style::default());
+            ui::tip(t, crate::anim::hover(face, t.row_hover, 8.0), hint, None, Position::Top)
         };
-        let card = column![
+        let corner: El<'a> = if hovered && !busy {
+            row![act("", "clock", 12.0, "Snooze thread", Msg::SnoozeMenu(th.id.clone())), act("Settle", "check", 14.0, "Settle thread", Msg::Settle(th.id.clone(), true))].align_y(Alignment::Center).into()
+        } else if let Some(status) = status {
+            self.status_label(t, status, &crew)
+        } else {
+            text(ago(th.updated_at)).size(t.s(12.0)).color(t.meta).wrapping(uifont::Wrapping::None).into()
+        };
+        let branch = th.worktree.as_ref().map(|w| w.branch.clone()).or_else(|| self.git.get(&th.project_id).and_then(|g| g.branch.clone()));
+        let faint = ui::fade(t.muted_foreground, 0.4);
+        let under: El<'a> = match branch {
+            Some(branch) => row![icon(if th.worktree.is_some() { "git-fork" } else { "git-branch" }, t.s(12.0), faint), fit(branch, t.s(12.0)).color(faint).width(Length::Fill)].spacing(6).align_y(Alignment::Center).into(),
+            None => space::horizontal().into(),
+        };
+        // What is open, new or needs a look stands out; what was read steps back.
+        let recedes = !active && status.is_none_or(|s| s == Status::Working);
+        let weight = if recedes { uifont::current() } else { uifont::medium() };
+        let title = fit(&th.title, t.s(14.0)).line(t.s(20.0)).font(weight).color(if recedes { t.meta } else { ui::fade(t.sidebar_foreground, 0.9) });
+        let body = column![
             row![
-                project_bot(t, pname, t.s(18.0), mood_for(busy, th.updated_at), busy && !self.settings().calm),
-                text(pname).size(t.s(12.0)).color(t.muted_foreground).width(Length::Fill).wrapping(Wrapping::None),
-                container(corner).height(t.s(18.0)).center_y(t.s(18.0)),
+                project_bot(t, pname, t.s(BOT), mood_for(busy, th.updated_at), busy && !self.settings().calm),
+                fit(pname, t.s(12.0)).font(weight).color(t.meta).width(Length::Fill),
+                corner,
             ]
-            .spacing(8)
+            .spacing(6)
+            .height(t.s(20.0))
             .align_y(Alignment::Center),
-            text(ellipsize(&th.title, 31)).size(t.s(14.0)).color(t.foreground).wrapping(Wrapping::None),
-            row![icon("git-branch", t.s(12.0), t.muted_foreground), space().width(5), text(branch).size(t.s(11.0)).color(t.muted_foreground).width(Length::Fill).wrapping(Wrapping::None), self.crew_glyphs(t, &crew)].align_y(Alignment::Center),
-        ]
-        .spacing(5);
-        let btn = button(card)
-            .on_press(Msg::SelectThread(th.id.clone()))
-            .width(Length::Fill)
-            .padding(Padding { top: 9.0, right: 11.0, bottom: 9.0, left: 11.0 })
-            .style(move |_, status| button::Style {
-                background: matches!(status, button::Status::Pressed).then_some(Background::Color(Color { a: t.row_hover.a * 0.7, ..t.row_hover })),
-                text_color: t.foreground,
-                border: Border { radius: 9.0.into(), ..Default::default() },
-                snap: false,
-                ..button::Style::default()
-            });
-        let card = container(crate::anim::hover(btn, t.row_hover, 9.0).selected(active, t.accent, None)).style(move |_| container::Style {
-            border: Border { color: if active { crate::theme::edge(t.sidebar, Color { a: 0.14, ..t.foreground }) } else { Color::TRANSPARENT }, width: 1.0, radius: 9.0.into() },
-            ..Default::default()
-        });
-        mouse_area(card)
+            space().height(t.s(4.0)),
+            title,
+            space().height(t.s(2.0)),
+            row![under, self.crew_glyphs(t, &crew)].spacing(6).height(t.s(14.0)).align_y(Alignment::Center),
+        ];
+        let face = button(body).on_press(Msg::SelectThread(th.id.clone())).width(Length::Fill).padding([8, 10]).style(|_, _| button::Style::default());
+        let ring = (t.row_ring.a > 0.0).then_some(t.row_ring);
+        let card = mouse_area(crate::anim::hover(face, t.row_hover, 8.0).selected(active, t.row_active, ring))
+            .on_enter(Msg::Hover(th.id.clone()))
+            .on_exit(Msg::Unhover(th.id.clone()))
+            .on_right_press(Msg::OpenThreadMenu(th.id.clone()));
+        container(card).padding([2, 0]).into()
+    }
+
+    /// A one-line row for a snoozed or settled thread (36 px): a grayed bot, the title, its age.
+    fn thread_line<'a>(&'a self, t: Tokens, th: &'a Thread, place: Place, now: u64) -> El<'a> {
+        let pname = self.project(&th.project_id).map(|p| p.name.as_str()).unwrap_or("?");
+        let hovered = self.hover_thread.as_deref() == Some(th.id.as_str());
+        let snoozed = place == Place::Snoozed;
+        let active = self.page == Page::Chat && self.active_lead() == Some(th.id.as_str());
+        let lit = hovered || active;
+        let quiet = ui::fade(t.muted_foreground, 0.7);
+        let corner: El<'a> = if hovered {
+            let (name, hint, msg) = if snoozed { ("alarm-clock-off", "Wake now", Msg::Wake(th.id.clone())) } else { ("undo-2", "Un-settle thread", Msg::Settle(th.id.clone(), false)) };
+            let face = button(container(icon(name, t.s(14.0), t.sidebar_muted)).center_x(t.s(26.0)).center_y(t.s(24.0))).padding(0).on_press(msg).style(|_, _| button::Style::default());
+            ui::tip(t, crate::anim::hover(face, t.row_hover, 8.0), hint, None, Position::Top)
+        } else {
+            let label = match (snoozed, th.snoozed_until) {
+                (true, Some(until)) => settle::wake_label(until, now),
+                _ => ago(th.updated_at),
+            };
+            text(label).size(t.s(12.0)).color(quiet).wrapping(uifont::Wrapping::None).into()
+        };
+        let bot: El<'a> = if lit { project_bot(t, pname, t.s(BOT), mood_for(false, th.updated_at), false) } else { faded_bot(pname, t.s(BOT)) };
+        let line = row![bot, fit(&th.title, t.s(14.0)).line(t.s(20.0)).color(if lit { ui::fade(t.sidebar_foreground, 0.9) } else { quiet }).width(Length::Fill), corner].spacing(10).align_y(Alignment::Center);
+        let face = button(container(line).center_y(t.s(36.0)).padding(Padding { left: 10.0, right: if hovered { 4.0 } else { 10.0 }, ..Padding::ZERO }).width(Length::Fill)).padding(0).on_press(Msg::SelectThread(th.id.clone())).width(Length::Fill).style(|_, _| button::Style::default());
+        let ring = (t.row_ring.a > 0.0).then_some(t.row_ring);
+        mouse_area(crate::anim::hover(face, t.row_hover, 8.0).selected(active, t.row_active, ring))
             .on_enter(Msg::Hover(th.id.clone()))
             .on_exit(Msg::Unhover(th.id.clone()))
             .on_right_press(Msg::OpenThreadMenu(th.id.clone()))
             .into()
     }
 
-    /// A one-line row for a snoozed or settled thread.
-    fn thread_line<'a>(&'a self, t: Tokens, th: &'a Thread, place: Place, now: u64) -> El<'a> {
-        let pname = self.project(&th.project_id).map(|p| p.name.as_str()).unwrap_or("?");
-        let hovered = self.hover_thread.as_deref() == Some(th.id.as_str());
-        let snoozed = place == Place::Snoozed;
-        let corner: El<'a> = if hovered {
-            let (name, msg) = if snoozed { ("alarm-clock-off", Msg::Wake(th.id.clone())) } else { ("undo-2", Msg::Settle(th.id.clone(), false)) };
-            button(icon(name, t.s(12.0), t.foreground)).on_press(msg).padding(3).flat(Some(t.accent), t.primary_subtle, t.foreground, 6.0).into()
-        } else {
-            let label = match (snoozed, th.snoozed_until) {
-                (true, Some(until)) => settle::wake_label(until, now),
-                _ => ago(th.updated_at),
-            };
-            text(label).size(t.s(11.0)).color(t.muted_foreground).into()
-        };
-        let line = row![
-            container(project_bot(t, pname, t.s(14.0), mood_for(false, th.updated_at), false)),
-            text(ellipsize(&th.title, 28)).size(t.s(12.0)).color(t.muted_foreground).width(Length::Fill).wrapping(Wrapping::None),
-            container(corner).height(t.s(20.0)).center_y(t.s(20.0)),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center);
-        let active = self.page == Page::Chat && self.active_lead() == Some(th.id.as_str());
-        let btn = button(line).on_press(Msg::SelectThread(th.id.clone())).width(Length::Fill).padding([4, 10]).flat(active.then_some(t.accent), t.row_hover, t.foreground, 8.0);
-        mouse_area(btn)
-            .on_enter(Msg::Hover(th.id.clone()))
-            .on_exit(Msg::Unhover(th.id.clone()))
-            .on_right_press(Msg::OpenThreadMenu(th.id.clone()))
-            .into()
+    /// The folder button's list: every project, or one (the web's project filter).
+    pub fn filter_overlay<'a>(&'a self, t: Tokens) -> El<'a> {
+        let mut rows: Vec<El<'a>> = vec![ui::item("All projects").icon("folder").selected(self.project_filter.is_none()).on(Msg::FilterProject(None)).el(t)];
+        let projects: Vec<&Project> = self.store.state.projects.iter().filter(|p| !p.hidden).collect();
+        for p in &projects {
+            rows.push(
+                ui::item(p.name.as_str())
+                    .lead(project_bot(t, &p.name, t.s(BOT), crate::bot::Mood::Idle, false))
+                    .trail(ui::icon_btn_small(t, "settings", "Project settings", Msg::ProjectMenuFromThread(p.id.clone())))
+                    .selected(self.project_filter.as_deref() == Some(p.id.as_str()))
+                    .on(Msg::FilterProject(Some(p.id.clone())))
+                    .el(t),
+            );
+        }
+        let height = 8.0 + (projects.len() + 1) as f32 * 33.0;
+        ui::floating(t, self.window, ui::menu(t, 224.0, rows), Point::new(8.0, t.s(82.0)), iced::Size::new(t.s(224.0), t.s(height)), Msg::FilterMenu(false))
     }
 
     /// Right-click on a thread: settle, snooze, and the rest.
@@ -337,82 +446,72 @@ impl App {
         let id = th.id.clone();
         let now = now_secs();
         let place = self.place(th, now);
-        let item = |name: &'static str, label: &'static str, note: String, msg: Msg, danger: bool| -> El<'a> {
-            let fg = if danger { t.error } else { t.foreground };
-            button(row![icon(name, t.s(14.0), if danger { t.error } else { t.muted_foreground }), text(label).size(t.s(13.0)).color(fg).width(Length::Fill), text(note).size(t.s(11.0)).color(t.muted_foreground)].spacing(9).align_y(Alignment::Center))
-                .on_press(msg)
-                .width(Length::Fill)
-                .padding([6, 9])
-                .flat(None, if danger { t.error_surface } else { t.accent }, fg, 6.0)
-                .into()
-        };
-        let mut list = Column::new().spacing(1);
-        list = list.push(match place {
-            Place::Settled => item("undo-2", "Un-settle", String::new(), Msg::Settle(id.clone(), false), false),
-            _ => item("check", "Settle", String::new(), Msg::Settle(id.clone(), true), false),
-        });
+        let it = |name: &'static str, label: &'static str, msg: Msg| ui::item(label).icon(name).on(msg);
+        let mut rows: Vec<El<'a>> = vec![match place {
+            Place::Settled => it("undo-2", "Un-settle", Msg::Settle(id.clone(), false)).el(t),
+            _ => it("check", "Settle", Msg::Settle(id.clone(), true)).el(t),
+        }];
         if place == Place::Snoozed {
-            list = list.push(item("alarm-clock-off", "Wake now", String::new(), Msg::Wake(id.clone()), false));
+            rows.push(it("alarm-clock-off", "Wake now", Msg::Wake(id.clone())).el(t));
         } else {
-            list = list.push(item("alarm-clock", "Snooze", if menu.snoozing { "▴".into() } else { "▾".into() }, Msg::ThreadSnoozeList, false));
+            rows.push(it("alarm-clock", "Snooze", Msg::ThreadSnoozeList).trail(icon(if menu.snoozing { "chevron-up" } else { "chevron-down" }, t.s(12.0), t.muted_foreground)).el(t));
             if menu.snoozing {
                 for p in settle::presets(now, self.utc_offset) {
-                    list = list.push(item("clock", p.label, settle::when_label(p.until, now, self.utc_offset), Msg::Snooze(id.clone(), p.until), false));
+                    rows.push(ui::item(p.label).icon("clock").hint(t, settle::when_label(p.until, now, self.utc_offset)).on(Msg::Snooze(id.clone(), p.until)).el(t));
                 }
             }
         }
-        list = list.push(divider(t));
+        rows.push(ui::menu_rule(t));
         if !menu.snoozing && self.project(&th.project_id).is_some_and(|p| p.remote.is_none()) {
-            list = list.push(item("terminal", "Open terminal", String::new(), Msg::Terminal(id.clone()), false));
+            rows.push(it("terminal", "Open terminal", Msg::Terminal(id.clone())).el(t));
             if self.store.state.movable_draft(&id) {
-                list = list.push(item("git-branch", "Create worktree", String::new(), Msg::CreateWorktree(id.clone()), false));
+                rows.push(it("git-fork", "Create worktree", Msg::CreateWorktree(id.clone())).el(t));
             }
             if menu.restoring {
-                list = list.push(item("undo-2", "Replace files and index?", String::new(), Msg::RestoreCheckpoint(id.clone()), true));
-                list = list.push(item("check", "Cancel", String::new(), Msg::CloseThreadMenu, false));
+                rows.push(it("undo-2", "Replace files and index?", Msg::RestoreCheckpoint(id.clone())).danger().el(t));
+                rows.push(it("x", "Cancel", Msg::CloseThreadMenu).el(t));
             } else {
-                list = list.push(item("check", "Save checkpoint", String::new(), Msg::SaveCheckpoint(id.clone()), false));
-                list = list.push(item("undo-2", "Restore checkpoint…", String::new(), Msg::ConfirmRestore, false));
+                rows.push(it("check-check", "Save checkpoint", Msg::SaveCheckpoint(id.clone())).el(t));
+                rows.push(it("history", "Restore checkpoint…", Msg::ConfirmRestore).el(t));
             }
+            rows.push(ui::menu_rule(t));
         }
-        list = list.push(item("square-pen", "New thread here", String::new(), Msg::NewThread(th.project_id.clone()), false));
-        list = list.push(item("folder", "Project…", String::new(), Msg::ProjectMenuFromThread(th.project_id.clone()), false));
-        list = list.push(item("trash", "Delete thread", String::new(), Msg::DeleteThread(id), true));
-
-        let bg = popup_bg(t);
-        let popup = container(list.width(Length::Fixed(250.0))).padding(4).style(move |_| container::Style {
-            background: Some(Background::Color(bg)),
-            border: Border { color: crate::theme::edge(bg, t.input), width: 1.0, radius: 12.0.into() },
-            shadow: Shadow { color: Color::from_rgba(0.0, 0.0, 0.0, 0.3), offset: Vector::new(0.0, 8.0), blur_radius: 24.0 },
-            ..Default::default()
-        });
-        let height = if menu.snoozing { 360.0 } else { 340.0 };
-        let placed = container(crate::anim::reveal(crate::view::solid(popup), bg, 12.0)).padding(Padding {
-            top: menu.at.y.min((self.window.height - height).max(0.0)),
-            left: menu.at.x.min((self.window.width - 270.0).max(0.0)),
-            right: 0.0,
-            bottom: 0.0,
-        });
-        stack![mouse_area(space().width(Length::Fill).height(Length::Fill)).on_press(Msg::CloseThreadMenu).on_right_press(Msg::CloseThreadMenu), placed].into()
+        if self.active_lead() == Some(self.store.state.lead_of(&id)) && self.page == Page::Chat {
+            rows.push(it("bot", "Add agent", Msg::ToggleAddAgent).el(t));
+            if !self.running.contains_key(&id) {
+                rows.push(it("refresh-cw", "New chat in this project…", Msg::FreshOpen).el(t));
+            }
+            rows.push(ui::menu_rule(t));
+        }
+        rows.push(it("square-pen", "New thread here", Msg::NewThread(th.project_id.clone())).el(t));
+        rows.push(it("folder", "Project…", Msg::ProjectMenuFromThread(th.project_id.clone())).el(t));
+        rows.push(it("trash", "Delete thread", Msg::DeleteThread(id)).danger().el(t));
+        let height = rows.len() as f32 * 28.0 + 16.0;
+        ui::floating(t, self.window, ui::menu(t, 248.0, rows), menu.at, iced::Size::new(t.s(248.0), t.s(height)), Msg::CloseThreadMenu)
     }
 }
 
+/// "Back" at the foot of the settings sidebar: a row of the sidebar's own menu (32 px, medium).
 pub fn back_button<'a>(t: Tokens, msg: Msg) -> El<'a> {
-    button(row![icon("arrow-left", t.s(15.0), t.muted_foreground), text("Back").size(t.s(13.0)).color(t.muted_foreground)].spacing(9).align_y(Alignment::Center))
-        .on_press(msg)
-        .width(Length::Fill)
-        .padding([8, 10])
-        .flat(None, t.accent, t.muted_foreground, 8.0)
-        .into()
+    side_row(t, "arrow-left", "Back", false, msg)
 }
 
-/// How tall the banner is; the lower part fades into the sidebar.
-const BANNER: f32 = 132.0;
+/// A row of a sidebar's menu (`sidebarMenuButtonVariants`): 32 px high with 8 px corners, quiet
+/// until it is the page in view or under the pointer.
+pub fn side_row<'a>(t: Tokens, glyph: &str, label: &str, active: bool, msg: Msg) -> El<'a> {
+    let ink = if active { t.sidebar_foreground } else { ui::fade(t.sidebar_muted, 0.8) };
+    let line = row![icon(glyph, t.s(16.0), if active { t.sidebar_foreground } else { t.sidebar_icon }), fit(label.to_owned(), t.s(14.0)).font(uifont::medium()).color(ink).width(Length::Fill)].spacing(8).align_y(Alignment::Center);
+    let face = button(container(line).center_y(t.s(32.0)).padding([0, 8]).width(Length::Fill)).padding(0).width(Length::Fill).on_press(msg).style(|_, _| button::Style::default());
+    crate::anim::hover(face, t.row_hover, 8.0).selected(active, t.row_active, None).into()
+}
+
+/// How tall the header artwork is (the web's 80 px stage); its lower part thins out.
+const BANNER: f32 = 80.0;
 
 /// Header over body, with the artwork behind the header and the search row.
 pub fn sidebar_frame<'a>(app: &App, t: Tokens, head: El<'a>, body: El<'a>) -> El<'a> {
     let st = app.settings();
-    let col = column![container(head).height(50), body].spacing(2);
+    let col = column![container(head).height(t.s(BAR)), body];
     if !st.sidebar_artwork || st.calm {
         return col.into();
     }
@@ -427,14 +526,58 @@ pub fn sidebar_frame<'a>(app: &App, t: Tokens, head: El<'a>, body: El<'a>) -> El
         return stack![col].push_under(column![picture.fading()].width(Length::Fill).height(Length::Fill)).into();
     }
     let picture: El<'a> = picture.into();
-    // A long fade from the picture into the sidebar, so it has no hard edge.
-    let bg = app.sidebar_bg(t);
-    let fade = iced::gradient::Linear::new(iced::Radians(std::f32::consts::PI))
-        .add_stop(0.0, Color { a: 0.0, ..bg })
-        .add_stop(0.35, Color { a: 0.15, ..bg })
-        .add_stop(0.75, Color { a: 0.75, ..bg })
-        .add_stop(1.0, bg);
+    // The web darkens the picture toward its lower edge (`sidebar-stage-backdrop`) and thins both
+    // out with a mask; the picture file carries the mask, these stops are the darkening times it.
+    let bg = t.sidebar_stage;
+    let mut fade = iced::gradient::Linear::new(iced::Radians(std::f32::consts::PI));
+    for (at, a) in [(0.0, 0.0), (0.28, 0.0), (0.4, 0.1), (0.52, 0.3), (0.64, 0.44), (0.75, 0.38), (0.85, 0.18), (0.92, 0.0)] {
+        fade = fade.add_stop(at, Color { a, ..bg });
+    }
     let veil = container(space()).width(Length::Fill).height(Length::Fixed(BANNER)).style(move |_| container::Style { background: Some(Background::Gradient(fade.into())), ..Default::default() });
     // The column is the base layer so it sets the size; the art sits under it.
     stack![col].push_under(column![stack![picture, veil]].width(Length::Fill).height(Length::Fill)).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn thread(messages: Vec<Message>) -> Thread {
+        let mut t = Thread::new("t".into(), "p".into(), ProviderKind::Claude, "Title".into(), 0);
+        t.messages = messages;
+        t
+    }
+
+    #[test]
+    fn a_running_thread_is_working_whatever_came_before() {
+        let t = thread(vec![Message::Error { text: "boom".into() }]);
+        assert_eq!(status_of(&t, true), Some(Status::Working));
+        assert_eq!(status_of(&t, false), Some(Status::Failed));
+    }
+
+    #[test]
+    fn a_limit_is_not_a_failure() {
+        let t = thread(vec![Message::Error { text: "You've hit your limit, it resets at 5pm".into() }, Message::Worked { secs: 3 }]);
+        assert_eq!(status_of(&t, false), Some(Status::Limited));
+    }
+
+    #[test]
+    fn done_shows_only_until_the_thread_is_opened() {
+        let mut t = thread(vec![Message::Assistant { text: "Finished.".into(), at: None }, Message::Worked { secs: 40 }]);
+        assert_eq!(status_of(&t, false), None);
+        t.unread = true;
+        assert_eq!(status_of(&t, false), Some(Status::Done));
+    }
+
+    #[test]
+    fn the_most_urgent_state_of_several_agents_wins() {
+        let states = [Some(Status::Done), None, Some(Status::Failed), Some(Status::Limited)];
+        assert_eq!(states.into_iter().flatten().max(), Some(Status::Failed));
+        assert!(Status::Working > Status::Failed);
+    }
+
+    #[test]
+    fn elapsed_time_reads_like_a_clock() {
+        assert_eq!([elapsed(20), elapsed(60), elapsed(21 * 60 + 5), elapsed(2 * 3600 + 70)], ["", "1m", "21m", "2h 1m"]);
+    }
 }

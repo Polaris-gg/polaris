@@ -5,27 +5,45 @@
 //! - `SmoothScroll`: wheel scrolling that glides like Chromium's (a short,
 //!   fixed-length ease per notch, so it never lags behind), touchpads 1:1, a
 //!   draggable fading scrollbar, and stick-to-bottom for the chat.
-//! - `Hover`: hover and "selected" backgrounds that fade in and out.
-//! - `Reveal`: menus, dialogs, pages and new messages rise and fade in.
+//! - `Hover`: hover and "selected" backgrounds that fade in and out; a menu's rows light at once.
+//! - `Keys`: the arrow keys and Enter in a menu.
+//! - `Reveal`: pages and new messages rise and fade in; popovers and dialogs grow from 98 %
+//!   as the Electron app's do.
 //! - `Grow`: a section that unfolds to its height (the "Worked for" groups).
 //! - `Switch`: a toggle whose knob slides.
-//! - `Shimmer`: the sweep over "Working" / "Thinking".
+//! - `Shimmer`: the sweep over the mascot's "Working" / "Thinking".
+//! - `Sweep`: the band of light over a running turn's step or its "Thinking" row.
 
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::renderer::{self, Quad};
 use iced::advanced::widget::{Operation, Tree, tree};
 use iced::advanced::{Clipboard, Shell, Widget, overlay};
-use iced::{Border, Color, Element, Event, Length, Point, Rectangle, Size, Vector, mouse};
+use iced::{Border, Color, Element, Event, Length, Point, Rectangle, Size, Vector, keyboard, mouse};
 use std::time::{Duration, Instant};
 
 pub fn ease_out(t: f32) -> f32 {
     1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3)
 }
 
-/// Ends a touch past 1 and settles back: a soft "pop".
-fn ease_out_back(t: f32) -> f32 {
-    let (c1, t) = (1.3f32, t.clamp(0.0, 1.0) - 1.0);
-    1.0 + (c1 + 1.0) * t * t * t + c1 * t * t
+/// CSS `cubic-bezier(0.4, 0, 0.2, 1)`: the curve the Electron app's popovers and dialogs move on
+/// (Tailwind's default one, and its `ease-in-out`).
+pub fn ease_css(t: f32) -> f32 {
+    let x = t.clamp(0.0, 1.0);
+    // The ends are exact: a pop-up starts at its starting size and ends at its own.
+    if x <= 0.0 || x >= 1.0 {
+        return x;
+    }
+    let along = |a: f32, b: f32, s: f32| {
+        let u = 1.0 - s;
+        3.0 * u * u * s * a + 3.0 * u * s * s * b + s * s * s
+    };
+    // The curve's own parameter where it is `x` far along: it only rises, so halving finds it.
+    let (mut low, mut high) = (0.0f32, 1.0f32);
+    for _ in 0..20 {
+        let mid = (low + high) / 2.0;
+        if along(0.4, 0.2, mid) < x { low = mid } else { high = mid }
+    }
+    along(0.0, 1.0, (low + high) / 2.0)
 }
 
 fn ease_in_out(t: f32) -> f32 {
@@ -80,6 +98,8 @@ pub struct SmoothScroll<'a, M, T, R> {
     /// Start at the bottom and follow new content while already there.
     bottom: bool,
     bar: Color,
+    /// Only as tall as the content, up to the room there is.
+    fit: bool,
 }
 
 struct ScrollState {
@@ -94,6 +114,8 @@ struct ScrollState {
     /// Dragging the scrollbar thumb: cursor y and offset when grabbed.
     drag: Option<(f32, f32)>,
     bar_hover: bool,
+    /// Where the list starts in the window, as laid out last.
+    top: f32,
 }
 
 impl Default for ScrollState {
@@ -108,7 +130,20 @@ impl Default for ScrollState {
             last_scroll: None,
             drag: None,
             bar_hover: false,
+            top: 0.0,
         }
+    }
+}
+
+/// Where a list scrolled to `offset`, `view` tall, has to scroll so that what lies at `at` in it,
+/// `height` tall, is in sight: no further than it takes, and nowhere (`None`) if it is already.
+fn nearest(offset: f32, view: f32, at: f32, height: f32) -> Option<f32> {
+    if at < offset {
+        Some(at)
+    } else if at + height > offset + view {
+        Some(at + height - view)
+    } else {
+        None
     }
 }
 
@@ -130,6 +165,12 @@ impl ScrollState {
         let from = self.offset();
         self.glide = Tween { from, to, start: Instant::now(), dur };
     }
+    /// Brings a row into sight (`y` as the row is laid out in the window), at once.
+    fn show(&mut self, y: f32, height: f32) {
+        if let Some(to) = nearest(self.target, self.view_h, y - self.top, height) {
+            self.jump(to);
+        }
+    }
     fn thumb(&self, bounds: Rectangle) -> Option<Rectangle> {
         let max = self.max();
         if max <= 1.0 {
@@ -147,7 +188,12 @@ pub fn smooth_scroll<'a, M: 'a, T: 'a, R: iced::advanced::Renderer + 'a>(
     bottom: bool,
     bar: Color,
 ) -> Element<'a, M, T, R> {
-    Element::new(SmoothScroll { content: content.into(), key, bottom, bar })
+    Element::new(SmoothScroll { content: content.into(), key, bottom, bar, fit: false })
+}
+
+/// [`smooth_scroll`] that is only as tall as its content and scrolls once it runs out of room.
+pub fn smooth_scroll_fit<'a, M: 'a, T: 'a, R: iced::advanced::Renderer + 'a>(content: impl Into<Element<'a, M, T, R>>, key: u64, bar: Color) -> Element<'a, M, T, R> {
+    Element::new(SmoothScroll { content: content.into(), key, bottom: false, bar, fit: true })
 }
 
 fn shift(cursor: mouse::Cursor, bounds: Rectangle, offset: f32) -> mouse::Cursor {
@@ -171,14 +217,14 @@ impl<M, T, R: iced::advanced::Renderer> Widget<M, T, R> for SmoothScroll<'_, M, 
         tree.diff_children(std::slice::from_ref(&self.content));
     }
     fn size(&self) -> Size<Length> {
-        Size::new(Length::Fill, Length::Fill)
+        Size::new(Length::Fill, if self.fit { Length::Shrink } else { Length::Fill })
     }
 
     fn layout(&mut self, tree: &mut Tree, renderer: &R, limits: &layout::Limits) -> layout::Node {
         let max = limits.max();
         let child_limits = layout::Limits::new(Size::ZERO, Size::new(max.width, f32::INFINITY));
         let child = self.content.as_widget_mut().layout(&mut tree.children[0], renderer, &child_limits);
-        let size = limits.resolve(Length::Fill, Length::Fill, child.size());
+        let size = limits.resolve(Length::Fill, if self.fit { Length::Shrink } else { Length::Fill }, child.size());
         let st = tree.state.downcast_mut::<ScrollState>();
         let old_max = st.max();
         let was_at_bottom = st.target >= old_max - 8.0;
@@ -224,6 +270,7 @@ impl<M, T, R: iced::advanced::Renderer> Widget<M, T, R> for SmoothScroll<'_, M, 
         {
             // The scrollbar comes first: grabbing it must not click what is under it.
             let st = tree.state.downcast_mut::<ScrollState>();
+            st.top = bounds.y;
             let thumb = st.thumb(bounds);
             let grab_zone = thumb.map(|t| Rectangle { x: t.x - 6.0, width: t.width + 9.0, y: bounds.y, height: bounds.height });
             match event {
@@ -384,10 +431,13 @@ impl<M, T, R: iced::advanced::Renderer> Widget<M, T, R> for SmoothScroll<'_, M, 
 /// over it and `selected` (with an optional border) while `active`.
 pub struct Hover<'a, M, T, R> {
     content: Element<'a, M, T, R>,
+    base: Option<(Color, Option<Color>, iced::Shadow)>,
     hover: Color,
     selected: Option<(Color, Option<Color>)>,
     active: bool,
     radius: f32,
+    /// A menu row: what Enter runs while the keyboard has lit it (see [`Keys`]).
+    runs: Option<M>,
 }
 
 struct HoverState {
@@ -395,6 +445,18 @@ struct HoverState {
     hover: Tween,
     active: Tween,
     init: bool,
+    /// A menu row: lit at once instead of faded, and within the keyboard's reach.
+    row: bool,
+    /// Lit from the keyboard.
+    lit: bool,
+    /// The keyboard has the highlight: the row under a resting mouse is not lit.
+    mute: bool,
+    /// The row of the choice in effect, where the keyboard starts from.
+    chosen: bool,
+    /// Where it was laid out last, to scroll it into sight.
+    bounds: Rectangle,
+    /// What it runs, whatever the message type.
+    runs: Option<Box<dyn std::any::Any>>,
 }
 
 pub fn hover<'a, M: 'a, T: 'a, R: iced::advanced::Renderer + 'a>(
@@ -402,19 +464,39 @@ pub fn hover<'a, M: 'a, T: 'a, R: iced::advanced::Renderer + 'a>(
     hover: Color,
     radius: f32,
 ) -> Hover<'a, M, T, R> {
-    Hover { content: content.into(), hover, selected: None, active: false, radius }
+    Hover { content: content.into(), base: None, hover, selected: None, active: false, radius, runs: None }
 }
 
 impl<'a, M, T, R> Hover<'a, M, T, R> {
+    /// What the content always sits on. The hover fades in over it (a background of the content's
+    /// own would hide the hover).
+    pub fn base(mut self, bg: Color, border: Option<Color>, shadow: iced::Shadow) -> Self {
+        self.base = Some((bg, border, shadow));
+        self
+    }
+
     /// Background (and border) shown while `active`; fades when it changes.
     pub fn selected(mut self, active: bool, bg: Color, border: Option<Color>) -> Self {
         self.active = active;
         self.selected = Some((bg, border));
         self
     }
+
+    /// Makes this a row of a menu: lit at once like the Electron app's, and run by Enter while
+    /// the keyboard has lit it (inside [`keys`]). `None` leaves it as it was.
+    pub fn runs(mut self, msg: impl Into<Option<M>>) -> Self {
+        self.runs = msg.into();
+        self
+    }
 }
 
-impl<'a, M: 'a, T: 'a, R: iced::advanced::Renderer + 'a> From<Hover<'a, M, T, R>> for Element<'a, M, T, R> {
+impl<M: Clone + 'static, T, R> Hover<'_, M, T, R> {
+    fn boxed(&self) -> Option<Box<dyn std::any::Any>> {
+        self.runs.clone().map(|m| Box::new(m) as Box<dyn std::any::Any>)
+    }
+}
+
+impl<'a, M: Clone + 'static, T: 'a, R: iced::advanced::Renderer + 'a> From<Hover<'a, M, T, R>> for Element<'a, M, T, R> {
     fn from(h: Hover<'a, M, T, R>) -> Self {
         Element::new(h)
     }
@@ -423,12 +505,23 @@ impl<'a, M: 'a, T: 'a, R: iced::advanced::Renderer + 'a> From<Hover<'a, M, T, R>
 const HOVER_IN: f32 = 0.1;
 const HOVER_OUT: f32 = 0.22;
 
-impl<M, T, R: iced::advanced::Renderer> Widget<M, T, R> for Hover<'_, M, T, R> {
+impl<M: Clone + 'static, T, R: iced::advanced::Renderer> Widget<M, T, R> for Hover<'_, M, T, R> {
     fn tag(&self) -> tree::Tag {
         tree::Tag::of::<HoverState>()
     }
     fn state(&self) -> tree::State {
-        tree::State::new(HoverState { over: false, hover: Tween::at_rest(0.0), active: Tween::at_rest(if self.active { 1.0 } else { 0.0 }), init: true })
+        tree::State::new(HoverState {
+            over: false,
+            hover: Tween::at_rest(0.0),
+            active: Tween::at_rest(if self.active { 1.0 } else { 0.0 }),
+            init: true,
+            row: self.runs.is_some(),
+            lit: false,
+            mute: false,
+            chosen: self.active,
+            bounds: Rectangle::default(),
+            runs: self.boxed(),
+        })
     }
     fn children(&self) -> Vec<Tree> {
         vec![Tree::new(&self.content)]
@@ -441,6 +534,7 @@ impl<M, T, R: iced::advanced::Renderer> Widget<M, T, R> for Hover<'_, M, T, R> {
         } else {
             st.active.set(if self.active { 1.0 } else { 0.0 }, 0.18);
         }
+        (st.row, st.chosen, st.runs) = (self.runs.is_some(), self.active, self.boxed());
         tree.diff_children(std::slice::from_ref(&self.content));
     }
     fn size(&self) -> Size<Length> {
@@ -469,6 +563,7 @@ impl<M, T, R: iced::advanced::Renderer> Widget<M, T, R> for Hover<'_, M, T, R> {
         self.content.as_widget_mut().update(&mut tree.children[0], event, layout, cursor, renderer, clipboard, shell, viewport);
         let st = tree.state.downcast_mut::<HoverState>();
         let bounds = layout.bounds();
+        st.bounds = bounds;
         match event {
             Event::Mouse(mouse::Event::CursorMoved { .. } | mouse::Event::CursorLeft | mouse::Event::WheelScrolled { .. })
             | Event::Window(iced::window::Event::Unfocused) => {
@@ -504,6 +599,13 @@ impl<M, T, R: iced::advanced::Renderer> Widget<M, T, R> for Hover<'_, M, T, R> {
         let st = tree.state.downcast_ref::<HoverState>();
         let bounds = layout.bounds();
         let radius = self.radius.min(bounds.height / 2.0).min(bounds.width / 2.0);
+        if let Some((bg, border, shadow)) = self.base {
+            let border = match border {
+                Some(b) => Border { color: crate::theme::edge(bg, b), width: 1.0, radius: radius.into() },
+                None => Border { radius: radius.into(), ..Default::default() },
+            };
+            renderer.fill_quad(Quad { bounds, border, shadow, snap: false }, bg);
+        }
         let a = st.active.value();
         if let Some((bg, border)) = self.selected {
             if a > 0.001 {
@@ -514,7 +616,9 @@ impl<M, T, R: iced::advanced::Renderer> Widget<M, T, R> for Hover<'_, M, T, R> {
                 );
             }
         }
-        let h = st.hover.value();
+        // A menu's row is lit or not, as the Electron app's: one row at a time, the keyboard's
+        // while the keyboard has the highlight.
+        let h = if st.row { f32::from(u8::from(st.lit || (st.over && !st.mute))) } else { st.hover.value() };
         if h > 0.001 {
             renderer.fill_quad(
                 Quad { bounds, border: Border { radius: radius.into(), ..Default::default() }, snap: false, ..Default::default() },
@@ -525,9 +629,164 @@ impl<M, T, R: iced::advanced::Renderer> Widget<M, T, R> for Hover<'_, M, T, R> {
     }
 }
 
+// -------------------------------------------------------------------------- Keys
+
+/// A menu the keyboard can walk: the down and up arrows light its rows one after the other
+/// (round and round, as the Electron app's menus do) and Enter runs the lit one. A row is a
+/// [`Hover`] that was told what it runs; a list that scrolls follows the lit row. Moving the mouse
+/// hands the highlight back to it. While it is on screen it takes those keys before anything
+/// under it, so it belongs around pop-ups only.
+pub struct Keys<'a, M, T, R> {
+    content: Element<'a, M, T, R>,
+}
+
+pub fn keys<'a, M: Clone + 'static, T: 'a, R: iced::advanced::Renderer + 'a>(content: impl Into<Element<'a, M, T, R>>) -> Element<'a, M, T, R> {
+    Element::new(Keys { content: content.into() })
+}
+
+/// The menu rows under `tree` in the order they are laid out, each with the scrolling list it is
+/// in (its place in `scrolls`).
+fn gather<'t>(tree: &'t mut Tree, mut within: Option<usize>, rows: &mut Vec<(&'t mut HoverState, Option<usize>)>, scrolls: &mut Vec<&'t mut ScrollState>) {
+    if tree.tag == tree::Tag::of::<HoverState>() {
+        let st = tree.state.downcast_mut::<HoverState>();
+        if st.row {
+            rows.push((st, within));
+            return;
+        }
+    } else if tree.tag == tree::Tag::of::<ScrollState>() {
+        scrolls.push(tree.state.downcast_mut::<ScrollState>());
+        within = Some(scrolls.len() - 1);
+    }
+    for child in &mut tree.children {
+        gather(child, within, rows, scrolls);
+    }
+}
+
+/// The row an arrow key lights among `n`: one on from `at` (the row lit, under the mouse or
+/// chosen), round the ends; with none to start from, the first going down and the last going up.
+fn next_row(at: Option<usize>, n: usize, by: i32) -> Option<usize> {
+    if n == 0 {
+        return None;
+    }
+    Some(match at {
+        Some(i) => (i as i32 + by).rem_euclid(n as i32) as usize,
+        None if by > 0 => 0,
+        None => n - 1,
+    })
+}
+
+/// Lights the next row under `tree` and brings it into sight. `false`: there are no rows.
+fn light(tree: &mut Tree, by: i32) -> bool {
+    let (mut rows, mut scrolls) = (Vec::new(), Vec::new());
+    gather(tree, None, &mut rows, &mut scrolls);
+    let at = rows.iter().position(|(r, _)| r.lit).or_else(|| rows.iter().position(|(r, _)| r.over && !r.mute)).or_else(|| rows.iter().position(|(r, _)| r.chosen));
+    let Some(next) = next_row(at, rows.len(), by) else { return false };
+    for (row, _) in &mut rows {
+        (row.lit, row.mute) = (false, true);
+    }
+    let (row, scroll) = &mut rows[next];
+    row.lit = true;
+    if let Some(scroll) = *scroll {
+        scrolls[scroll].show(row.bounds.y, row.bounds.height);
+    }
+    true
+}
+
+/// Gives the highlight back to the mouse. `true`: the keyboard had it.
+fn unlight(tree: &mut Tree) -> bool {
+    let (mut rows, mut scrolls) = (Vec::new(), Vec::new());
+    gather(tree, None, &mut rows, &mut scrolls);
+    let had = rows.iter().any(|(r, _)| r.lit || r.mute);
+    for (row, _) in &mut rows {
+        (row.lit, row.mute) = (false, false);
+    }
+    had
+}
+
+impl<M: Clone + 'static, T, R: iced::advanced::Renderer> Widget<M, T, R> for Keys<'_, M, T, R> {
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.content)]
+    }
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_ref(&self.content));
+    }
+    fn size(&self) -> Size<Length> {
+        self.content.as_widget().size()
+    }
+    fn size_hint(&self) -> Size<Length> {
+        self.content.as_widget().size_hint()
+    }
+    fn layout(&mut self, tree: &mut Tree, renderer: &R, limits: &layout::Limits) -> layout::Node {
+        self.content.as_widget_mut().layout(&mut tree.children[0], renderer, limits)
+    }
+    fn operate(&mut self, tree: &mut Tree, layout: Layout<'_>, renderer: &R, op: &mut dyn Operation) {
+        self.content.as_widget_mut().operate(&mut tree.children[0], layout, renderer, op);
+    }
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &R,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, M>,
+        viewport: &Rectangle,
+    ) {
+        use keyboard::key::Named;
+        if let Event::Keyboard(keyboard::Event::KeyPressed { key: keyboard::Key::Named(key), modifiers, .. }) = event
+            && !shell.is_event_captured()
+            && !modifiers.command()
+            && !modifiers.alt()
+        {
+            match key {
+                Named::ArrowDown | Named::ArrowUp => {
+                    if light(&mut tree.children[0], if *key == Named::ArrowDown { 1 } else { -1 }) {
+                        shell.request_redraw();
+                        shell.capture_event();
+                        return;
+                    }
+                }
+                Named::Enter => {
+                    let (mut rows, mut scrolls) = (Vec::new(), Vec::new());
+                    gather(&mut tree.children[0], None, &mut rows, &mut scrolls);
+                    let runs = rows.iter().find(|(r, _)| r.lit).and_then(|(r, _)| r.runs.as_ref()).and_then(|m| m.downcast_ref::<M>()).cloned();
+                    if let Some(msg) = runs {
+                        shell.publish(msg);
+                        shell.capture_event();
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.content.as_widget_mut().update(&mut tree.children[0], event, layout, cursor, renderer, clipboard, shell, viewport);
+        if matches!(event, Event::Mouse(mouse::Event::CursorMoved { .. })) && unlight(&mut tree.children[0]) {
+            shell.request_redraw();
+        }
+    }
+    fn mouse_interaction(&self, tree: &Tree, layout: Layout<'_>, cursor: mouse::Cursor, viewport: &Rectangle, renderer: &R) -> mouse::Interaction {
+        self.content.as_widget().mouse_interaction(&tree.children[0], layout, cursor, viewport, renderer)
+    }
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &R,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, M, T, R>> {
+        self.content.as_widget_mut().overlay(&mut tree.children[0], layout, renderer, viewport, translation)
+    }
+    fn draw(&self, tree: &Tree, renderer: &mut R, theme: &T, style: &renderer::Style, layout: Layout<'_>, cursor: mouse::Cursor, viewport: &Rectangle) {
+        self.content.as_widget().draw(&tree.children[0], renderer, theme, style, layout, cursor, viewport);
+    }
+}
+
 // ------------------------------------------------------------------------ Reveal
 
-/// Fades and rises its content in when it first appears, or when `key` changes.
+/// Fades and rises its content in when it first appears, or when `key` changes. Popovers and
+/// dialogs grow instead, as the Electron app's do.
 pub struct Reveal<'a, M, T, R> {
     content: Element<'a, M, T, R>,
     /// The surface color the content sits on; a veil of it fades away to fake opacity.
@@ -536,8 +795,9 @@ pub struct Reveal<'a, M, T, R> {
     rise: f32,
     duration: f32,
     key: u64,
-    /// Grows from a little smaller, with a soft overshoot (dialogs).
-    pop: bool,
+    /// Grows from this share of its size about a point of its box (0..1 each way), on the
+    /// Electron app's curve.
+    grows: Option<(f32, f32, f32)>,
 }
 
 struct RevealState {
@@ -559,7 +819,7 @@ pub fn reveal<'a, M: 'a, T: 'a, R: iced::advanced::Renderer + 'a>(
     radius: f32,
 ) -> Reveal<'a, M, T, R> {
     let veil = if VEILS.load(std::sync::atomic::Ordering::Relaxed) { veil } else { Color::TRANSPARENT };
-    Reveal { content: content.into(), veil, radius, rise: 8.0, duration: 0.2, key: 0, pop: false }
+    Reveal { content: content.into(), veil, radius, rise: 8.0, duration: 0.2, key: 0, grows: None }
 }
 
 impl<'a, M, T, R> Reveal<'a, M, T, R> {
@@ -571,11 +831,17 @@ impl<'a, M, T, R> Reveal<'a, M, T, R> {
         self.duration = secs;
         self
     }
-    /// Dialogs: scale up from 94 % with a slight overshoot while fading in, a little slower.
+    /// The Electron app's popover (`ui/popover.tsx`): from 98 % and clear to whole in 150 ms,
+    /// growing away from `origin`, the point of its box nearest the button that opened it.
+    pub fn popover(mut self, origin: (f32, f32)) -> Self {
+        self.grows = Some((0.98, origin.0, origin.1));
+        self.duration = 0.15;
+        self
+    }
+    /// Its dialogs (`ui/dialog-styles.ts`): from 98 % and clear to whole in 200 ms, about the middle.
     pub fn pop(mut self) -> Self {
-        self.pop = true;
-        self.duration = 0.32;
-        self.rise = 6.0;
+        self.grows = Some((0.98, 0.5, 0.5));
+        self.duration = 0.2;
         self
     }
     /// Play again whenever this changes (a page or thread switch).
@@ -659,13 +925,11 @@ impl<M, T, R: iced::advanced::Renderer> Widget<M, T, R> for Reveal<'_, M, T, R> 
             return;
         }
         let bounds = layout.bounds();
-        if self.pop {
-            let raw = (st.start.elapsed().as_secs_f32() / self.duration).clamp(0.0, 1.0);
-            let s = 0.94 + 0.06 * ease_out_back(raw);
-            let c = bounds.center();
-            let grow = iced::Transformation::translate(c.x * (1.0 - s), c.y * (1.0 - s) + (1.0 - f) * self.rise) * iced::Transformation::scale(s);
-            let room = Rectangle { x: bounds.x - 40.0, y: bounds.y - 40.0, width: bounds.width + 80.0, height: bounds.height + 80.0 + self.rise };
-            renderer.with_layer(room, |renderer| {
+        if let Some((from, x, y)) = self.grows {
+            let f = ease_css(st.start.elapsed().as_secs_f32() / self.duration);
+            let grow = grown(bounds, (x, y), from + (1.0 - from) * f);
+            // Room for its shadow.
+            renderer.with_layer(bounds.expand(64.0), |renderer| {
                 renderer.with_transformation(grow, |renderer| {
                     self.content.as_widget().draw(&tree.children[0], renderer, theme, style, layout, cursor, viewport);
                     renderer.fill_quad(
@@ -795,8 +1059,8 @@ pub fn switch<M>(on: bool, on_toggle: impl Fn(bool) -> M + 'static, track_on: Co
     Switch { on, on_toggle: Some(Box::new(on_toggle)), track_on, track_off, knob }
 }
 
-const SW: f32 = 34.0;
-const SH: f32 = 20.0;
+const SW: f32 = 30.0;
+const SH: f32 = 18.0;
 
 impl<'a, M: 'a, T: 'a, R: iced::advanced::Renderer + 'a> From<Switch<M>> for Element<'a, M, T, R> {
     fn from(s: Switch<M>) -> Self {
@@ -890,6 +1154,63 @@ impl<M, T, R: iced::advanced::Renderer> Widget<M, T, R> for Switch<M> {
     }
 }
 
+// -------------------------------------------------------------------------- Spin
+
+/// An icon that turns while something runs (one turn in 2.4 s, like the web's dashed circle).
+pub struct Spin {
+    handle: iced::widget::svg::Handle,
+    size: f32,
+    color: Color,
+    turning: bool,
+}
+
+pub fn spin<'a, M: 'a, T: 'a>(handle: iced::widget::svg::Handle, size: f32, color: Color, turning: bool) -> Element<'a, M, T, iced::Renderer> {
+    Element::new(Spin { handle, size, color, turning })
+}
+
+impl<M, T> Widget<M, T, iced::Renderer> for Spin {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<Instant>()
+    }
+    fn state(&self) -> tree::State {
+        tree::State::new(Instant::now())
+    }
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fixed(self.size), Length::Fixed(self.size))
+    }
+    fn layout(&mut self, _tree: &mut Tree, _renderer: &iced::Renderer, _limits: &layout::Limits) -> layout::Node {
+        layout::Node::new(Size::new(self.size, self.size))
+    }
+    fn update(
+        &mut self,
+        _tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        _cursor: mouse::Cursor,
+        _renderer: &iced::Renderer,
+        _clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, M>,
+        viewport: &Rectangle,
+    ) {
+        // Off screen (scrolled away) it rests.
+        if self.turning && is_redraw(event) && layout.bounds().intersects(viewport) {
+            shell.request_redraw();
+        }
+    }
+    fn draw(&self, tree: &Tree, renderer: &mut iced::Renderer, _theme: &T, _style: &renderer::Style, layout: Layout<'_>, _cursor: mouse::Cursor, viewport: &Rectangle) {
+        use iced::advanced::svg::Renderer as _;
+        let bounds = layout.bounds();
+        if !bounds.intersects(viewport) {
+            return;
+        }
+        let turn = if self.turning { tree.state.downcast_ref::<Instant>().elapsed().as_secs_f32() / 2.4 } else { 0.0 };
+        let picture = iced::advanced::svg::Svg::new(self.handle.clone()).color(self.color).rotation(iced::Radians(turn.fract() * std::f32::consts::TAU));
+        // On whole device pixels, like every icon (`icons::Vector`).
+        let Some(room) = crate::icons::fitted(bounds, Size::new(1.0, 1.0), crate::bot::scale()) else { return };
+        renderer.draw_svg(picture, room, room.expand(1.0));
+    }
+}
+
 // ----------------------------------------------------------------------- Shimmer
 
 /// A bright band that sweeps across a label (the "Working" word). Only the letters are drawn,
@@ -969,6 +1290,163 @@ impl<M, T, R: iced::advanced::Renderer> Widget<M, T, R> for Shimmer<'_, M, T, R>
         for (slice, strength) in shimmer_slices(layout.bounds(), t) {
             let Some(part) = slice.intersection(viewport) else { continue };
             let style = renderer::Style { text_color: Color { a: self.color.a * strength, ..self.color } };
+            self.content.as_widget().draw(&tree.children[0], renderer, theme, &style, layout, cursor, &part);
+        }
+    }
+}
+
+// ------------------------------------------------------------------------- Sweep
+
+/// The band of light that crosses a row of a running turn, as the Electron app draws it
+/// (`apps/web/src/index.css`): 72 px wide, one pass in 2.2 s.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Band {
+    /// `live-tool-shine`, over a step's own words: nothing at the band's edges, the full light
+    /// in its middle. It goes from just left of the words to just right of them.
+    Shine,
+    /// `live-activity-focus`, over the "Thinking" row: softer towards its edges, and it travels
+    /// its own width past the row's end before it comes round again.
+    Focus,
+}
+
+pub const BAND: f32 = 72.0;
+const SWEEP_SECS: f32 = 2.2;
+/// The band is drawn in strips this wide, each in one colour.
+const STRIP: f32 = 3.0;
+
+impl Band {
+    /// How much of the light a point `x` px into the band gets, 0 to 1.
+    pub fn light(self, x: f32) -> f32 {
+        if !(0.0..=BAND).contains(&x) {
+            return 0.0;
+        }
+        match self {
+            Band::Shine => 1.0 - (x - BAND / 2.0).abs() / (BAND / 2.0),
+            Band::Focus => {
+                // The mask's stops: 12 % at 0.675 rem, 55 % at 1.575 rem, all of it at 2.25 rem.
+                const STOPS: [(f32, f32); 7] = [(0.0, 0.0), (10.8, 0.12), (25.2, 0.55), (36.0, 1.0), (46.8, 0.55), (61.2, 0.12), (72.0, 0.0)];
+                let k = STOPS.iter().rposition(|(at, _)| *at <= x).unwrap_or(0).min(STOPS.len() - 2);
+                let ((a, la), (b, lb)) = (STOPS[k], STOPS[k + 1]);
+                la + (lb - la) * (x - a) / (b - a)
+            }
+        }
+    }
+
+    /// The band's left edge at `phase` (0 to 1 of a pass) over a row from `left` to `right`.
+    pub fn edge(self, left: f32, right: f32, phase: f32) -> f32 {
+        let end = if self == Band::Focus { right + BAND } else { right };
+        left - BAND + (end - left + BAND) * phase
+    }
+}
+
+/// The strips `b` is drawn in while a band whose left edge is at `edge` crosses it, each with
+/// the light it gets. They meet on whole pixels, so no letter is cut by a seam or drawn twice.
+fn sweep_strips(band: Band, b: Rectangle, edge: f32) -> Vec<(Rectangle, f32)> {
+    let (left, right, edge) = (b.x.floor(), (b.x + b.width).ceil(), edge.floor());
+    let part = |from: f32, to: f32, light: f32| {
+        let (from, to) = (from.max(left), to.min(right));
+        (to > from).then_some((Rectangle { x: from, y: b.y, width: to - from, height: b.height }, light))
+    };
+    let mut out = Vec::new();
+    out.extend(part(left, edge, 0.0));
+    let mut x = 0.0;
+    while x < BAND {
+        let to = (x + STRIP).min(BAND);
+        out.extend(part(edge + x, edge + to, band.light((x + to) / 2.0)));
+        x = to;
+    }
+    out.extend(part(edge + BAND, right, 0.0));
+    out
+}
+
+/// A label a band of light crosses: its letters are drawn in `base`, and in `peak` where the
+/// band is. Its content is a text without a colour of its own.
+pub struct Sweep<'a, M, T, R> {
+    content: Element<'a, M, T, R>,
+    band: Band,
+    base: Color,
+    peak: Color,
+    lead: f32,
+    tail: f32,
+    still: bool,
+}
+
+pub fn sweep<'a, M: 'a, T: 'a, R: iced::advanced::Renderer + 'a>(content: impl Into<Element<'a, M, T, R>>, band: Band, base: Color, peak: Color) -> Sweep<'a, M, T, R> {
+    Sweep { content: content.into(), band, base, peak, lead: 0.0, tail: 0.0, still: false }
+}
+
+impl<'a, M, T, R> Sweep<'a, M, T, R> {
+    /// The row the band crosses reaches this far beyond the label, left and right: the icon
+    /// beside "Thinking" is part of its row.
+    pub fn within(mut self, lead: f32, tail: f32) -> Self {
+        (self.lead, self.tail) = (lead, tail);
+        self
+    }
+
+    /// No band: the label in its own colour (calm mode).
+    pub fn still(mut self, still: bool) -> Self {
+        self.still = still;
+        self
+    }
+}
+
+impl<'a, M: 'a, T: 'a, R: iced::advanced::Renderer + 'a> From<Sweep<'a, M, T, R>> for Element<'a, M, T, R> {
+    fn from(s: Sweep<'a, M, T, R>) -> Self {
+        Element::new(s)
+    }
+}
+
+fn blend(a: Color, b: Color, t: f32) -> Color {
+    Color { r: a.r + (b.r - a.r) * t, g: a.g + (b.g - a.g) * t, b: a.b + (b.b - a.b) * t, a: a.a + (b.a - a.a) * t }
+}
+
+impl<M, T, R: iced::advanced::Renderer> Widget<M, T, R> for Sweep<'_, M, T, R> {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<ShimmerState>()
+    }
+    fn state(&self) -> tree::State {
+        tree::State::new(ShimmerState { start: Instant::now() })
+    }
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.content)]
+    }
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_ref(&self.content));
+    }
+    fn size(&self) -> Size<Length> {
+        self.content.as_widget().size()
+    }
+    fn layout(&mut self, tree: &mut Tree, renderer: &R, limits: &layout::Limits) -> layout::Node {
+        self.content.as_widget_mut().layout(&mut tree.children[0], renderer, limits)
+    }
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &R,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, M>,
+        viewport: &Rectangle,
+    ) {
+        self.content.as_widget_mut().update(&mut tree.children[0], event, layout, cursor, renderer, clipboard, shell, viewport);
+        if !self.still && is_redraw(event) && layout.bounds().intersects(viewport) {
+            shell.request_redraw();
+        }
+    }
+    fn draw(&self, tree: &Tree, renderer: &mut R, theme: &T, _: &renderer::Style, layout: Layout<'_>, cursor: mouse::Cursor, viewport: &Rectangle) {
+        let b = layout.bounds();
+        let strips = if self.still {
+            vec![(b, 0.0)]
+        } else {
+            let phase = (tree.state.downcast_ref::<ShimmerState>().start.elapsed().as_secs_f32() / SWEEP_SECS).fract();
+            sweep_strips(self.band, b, self.band.edge(b.x - self.lead, b.x + b.width + self.tail, phase))
+        };
+        // Text clips itself to the viewport it is given.
+        for (strip, light) in strips {
+            let Some(part) = strip.intersection(viewport) else { continue };
+            let style = renderer::Style { text_color: blend(self.base, self.peak, light) };
             self.content.as_widget().draw(&tree.children[0], renderer, theme, &style, layout, cursor, &part);
         }
     }
@@ -1066,7 +1544,8 @@ pub fn scrim<'a, M: 'a>(dim: Color, frost: Option<(iced::widget::image::Handle, 
     Element::new(Scrim { dim, frost, since })
 }
 
-const SCRIM_IN: f32 = 0.24;
+/// The Electron app's dialog backdrop: `transition-all duration-200`.
+const SCRIM_IN: f32 = 0.2;
 
 impl<M> Widget<M, iced::Theme, iced::Renderer> for Scrim {
     fn size(&self) -> Size<Length> {
@@ -1097,6 +1576,101 @@ impl<M> Widget<M, iced::Theme, iced::Renderer> for Scrim {
     }
 }
 
+/// What draws a box `scale` times its size with the point `origin` of it (0..1 each way) staying
+/// where it is.
+fn grown(bounds: Rectangle, origin: (f32, f32), scale: f32) -> iced::Transformation {
+    let (x, y) = (bounds.x + bounds.width * origin.0, bounds.y + bounds.height * origin.1);
+    iced::Transformation::translate(x * (1.0 - scale), y * (1.0 - scale)) * iced::Transformation::scale(scale)
+}
+
+#[cfg(test)]
+mod menu_tests {
+    use super::*;
+
+    fn row(chosen: bool) -> Tree {
+        let state = HoverState { over: false, hover: Tween::at_rest(0.0), active: Tween::at_rest(0.0), init: false, row: true, lit: false, mute: false, chosen, bounds: Rectangle::default(), runs: None };
+        Tree { tag: tree::Tag::of::<HoverState>(), state: tree::State::new(state), children: Vec::new() }
+    }
+
+    fn plain(children: Vec<Tree>) -> Tree {
+        Tree { tag: tree::Tag::stateless(), state: tree::State::None, children }
+    }
+
+    fn lit(tree: &mut Tree) -> Vec<bool> {
+        let (mut rows, mut scrolls) = (Vec::new(), Vec::new());
+        gather(tree, None, &mut rows, &mut scrolls);
+        rows.iter().map(|(r, _)| r.lit).collect()
+    }
+
+    #[test]
+    fn the_arrows_go_round_the_rows() {
+        assert_eq!([next_row(None, 3, 1), next_row(None, 3, -1)], [Some(0), Some(2)], "from nowhere: the first going down, the last going up");
+        assert_eq!([next_row(Some(0), 3, 1), next_row(Some(2), 3, 1), next_row(Some(0), 3, -1)], [Some(1), Some(0), Some(2)]);
+        assert_eq!(next_row(None, 0, 1), None, "an empty menu lights nothing");
+    }
+
+    #[test]
+    fn the_keyboard_lights_one_row_at_a_time_and_the_mouse_takes_it_back() {
+        // Three rows, the second inside something else (a button, a tooltip): order is as laid out.
+        let mut menu = plain(vec![row(false), plain(vec![plain(vec![row(false)])]), row(false)]);
+        assert!(light(&mut menu, 1));
+        assert_eq!(lit(&mut menu), [true, false, false]);
+        assert!(light(&mut menu, 1));
+        assert_eq!(lit(&mut menu), [false, true, false]);
+        assert!(light(&mut menu, -1) && light(&mut menu, -1));
+        assert_eq!(lit(&mut menu), [false, false, true], "up from the first is the last");
+        assert!(unlight(&mut menu), "the keyboard had it");
+        assert_eq!(lit(&mut menu), [false, false, false]);
+        assert!(!unlight(&mut menu), "nothing to give back twice");
+        assert!(!light(&mut plain(Vec::new()), 1), "no rows: the key is not the menu's");
+    }
+
+    #[test]
+    fn the_keyboard_starts_from_the_choice_in_effect() {
+        let mut menu = plain(vec![row(false), row(true), row(false)]);
+        assert!(light(&mut menu, 1));
+        assert_eq!(lit(&mut menu), [false, false, true], "down from the chosen row");
+        // A row under the mouse comes before the chosen one.
+        let mut menu = plain(vec![row(false), row(true), row(false)]);
+        menu.children[0].state.downcast_mut::<HoverState>().over = true;
+        assert!(light(&mut menu, 1));
+        assert_eq!(lit(&mut menu), [false, true, false]);
+    }
+
+    #[test]
+    fn a_lit_row_out_of_sight_scrolls_into_it() {
+        // A list 100 tall showing 0..100 of its rows, 28 each.
+        assert_eq!(nearest(0.0, 100.0, 28.0, 28.0), None, "in sight already");
+        assert_eq!(nearest(0.0, 100.0, 84.0, 28.0), Some(12.0), "cut off below: just far enough");
+        assert_eq!(nearest(50.0, 100.0, 28.0, 28.0), Some(28.0), "above: to its top");
+        let mut scroll = ScrollState { content_h: 280.0, view_h: 100.0, top: 40.0, ..Default::default() };
+        scroll.show(40.0 + 196.0, 28.0);
+        assert_eq!(scroll.offset(), 124.0, "a row laid out at 236 in a list that starts at 40");
+        // Rows in a scrolling list know which list it is.
+        let mut rows = row(false);
+        rows.state.downcast_mut::<HoverState>().bounds = Rectangle { x: 0.0, y: 40.0 + 252.0, width: 10.0, height: 28.0 };
+        let mut tree = plain(vec![row(false), Tree { tag: tree::Tag::of::<ScrollState>(), state: tree::State::new(scroll), children: vec![plain(vec![rows])] }]);
+        assert!(light(&mut tree, -1), "up from nowhere is the last row");
+        assert_eq!(tree.children[1].state.downcast_ref::<ScrollState>().offset(), 180.0, "scrolled to the end to show it");
+    }
+
+    #[test]
+    fn pop_ups_grow_on_the_stylesheets_curve() {
+        assert_eq!([ease_css(0.0), ease_css(1.0), ease_css(-1.0), ease_css(2.0)], [0.0, 1.0, 0.0, 1.0]);
+        // cubic-bezier(0.4, 0, 0.2, 1) at a quarter, a half and three quarters of the time.
+        for (x, y) in [(0.25, 0.2366), (0.5, 0.7756), (0.75, 0.9594)] {
+            assert!((ease_css(x) - y).abs() < 2e-4, "{x}: {}", ease_css(x));
+        }
+        // A box grown from 98 % about its bottom left corner keeps that corner in place.
+        let b = Rectangle { x: 300.0, y: 400.0, width: 200.0, height: 100.0 };
+        let grow = grown(b, (0.0, 1.0), 0.98);
+        let corner = Point::new(b.x, b.y + b.height) * grow;
+        assert!((corner.x - 300.0).abs() < 1e-3 && (corner.y - 500.0).abs() < 1e-3, "{corner:?}");
+        let far = Point::new(b.x + b.width, b.y) * grow;
+        assert!((far.x - 496.0).abs() < 1e-3 && (far.y - 402.0).abs() < 1e-3, "2 % in from the far corner: {far:?}");
+    }
+}
+
 #[cfg(test)]
 mod shimmer_tests {
     use super::*;
@@ -1114,5 +1688,45 @@ mod shimmer_tests {
         }
         let mid = shimmer_slices(b, 0.5);
         assert!(mid[mid.len() / 2].1 > mid[0].1, "the band is brightest where it is");
+    }
+
+    #[test]
+    fn the_band_is_shaped_as_the_stylesheet_says() {
+        // The step's shine is a tent; the "Thinking" focus follows the mask's stops.
+        assert_eq!([Band::Shine.light(0.0), Band::Shine.light(18.0), Band::Shine.light(36.0), Band::Shine.light(72.0)], [0.0, 0.5, 1.0, 0.0]);
+        for (x, light) in [(0.0, 0.0), (10.8, 0.12), (25.2, 0.55), (36.0, 1.0), (46.8, 0.55), (61.2, 0.12), (72.0, 0.0)] {
+            assert!((Band::Focus.light(x) - light).abs() < 1e-5, "{x}");
+        }
+        assert!((Band::Focus.light(18.0) - 0.335).abs() < 1e-5, "halfway between two stops");
+        assert_eq!([Band::Focus.light(-1.0), Band::Shine.light(73.0)], [0.0, 0.0]);
+    }
+
+    #[test]
+    fn a_pass_starts_left_of_the_row_and_ends_right_of_it() {
+        // A step's words from 100 to 300: the band comes in from 28 and has just left at 300.
+        assert_eq!([Band::Shine.edge(100.0, 300.0, 0.0), Band::Shine.edge(100.0, 300.0, 1.0)], [28.0, 300.0]);
+        // "Thinking" goes its own width further, so there is a breath before the next pass.
+        assert_eq!([Band::Focus.edge(100.0, 300.0, 0.0), Band::Focus.edge(100.0, 300.0, 1.0)], [28.0, 372.0]);
+    }
+
+    #[test]
+    fn strips_cover_the_label_once_whatever_the_band_does() {
+        let b = Rectangle { x: 10.4, y: 3.0, width: 161.3, height: 17.0 };
+        for band in [Band::Shine, Band::Focus] {
+            for phase in [0.0, 0.1, 0.37, 0.5, 0.8, 0.999] {
+                let parts = sweep_strips(band, b, band.edge(b.x - 32.0, b.x + b.width + 2.0, phase));
+                assert_eq!(parts[0].0.x, 10.0);
+                assert_eq!(parts.last().map(|(r, _)| r.x + r.width), Some(172.0));
+                for w in parts.windows(2) {
+                    assert_eq!(w[0].0.x + w[0].0.width, w[1].0.x, "no gap, no overlap");
+                }
+                assert!(parts.iter().all(|(r, light)| r.x.fract() == 0.0 && r.width > 0.0 && (0.0..=1.0).contains(light)));
+            }
+        }
+        // Mid-pass the middle of the band is the brightest strip, and the ends are unlit.
+        let parts = sweep_strips(Band::Shine, b, 60.0);
+        let brightest = parts.iter().max_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
+        assert!(brightest.1 > 0.9 && (brightest.0.x - 96.0).abs() <= 3.0);
+        assert_eq!((parts[0].1, parts.last().unwrap().1), (0.0, 0.0));
     }
 }

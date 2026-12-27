@@ -336,9 +336,9 @@ mod tests {
     fn the_frog_follows_what_the_thread_is_doing() {
         assert_eq!(state_of(None, false, false), State::Idle);
         assert_eq!(state_of(Some(&Message::Thinking { text: "hm".into() }), true, false), State::Thinking);
-        assert_eq!(state_of(Some(&Message::Assistant { text: "ok".into() }), true, false), State::Working);
+        assert_eq!(state_of(Some(&Message::Assistant { text: "ok".into(), at: None }), true, false), State::Working);
         assert_eq!(state_of(Some(&Message::Worked { secs: 3 }), false, false), State::Done);
         assert_eq!(state_of(Some(&Message::Worked { secs: 3 }), false, true), State::Limit, "a limit beats done");
-        assert_eq!(state_of(Some(&Message::Assistant { text: "ok".into() }), true, true), State::Working, "still running: not startled yet");
+        assert_eq!(state_of(Some(&Message::Assistant { text: "ok".into(), at: None }), true, true), State::Working, "still running: not startled yet");
     }
 }

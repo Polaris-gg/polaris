@@ -131,7 +131,7 @@ impl Default for Companion {
                 gallery.push(Handle::from_rgba(
                     96,
                     96,
-                    model.render(96, p, 0.7, 0., 1., 1., state),
+                    model.render_smooth(96, 3, p, 0.7, 0., 1., 1., state),
                 ))
             }
         }
@@ -224,7 +224,56 @@ struct Frame {
     mode: Name,
     changed: Instant,
     ready: Instant,
+    smoothing: Smoothing,
 }
+
+/// How many times larger the star is drawn before it is averaged down to `n` pixels, which
+/// smooths its outline: three times where that stays within 480 pixels a side, less above.
+fn oversampling(n: usize) -> usize {
+    (480 / n.max(1)).clamp(1, 3)
+}
+
+/// The longest a frame of the star may take to draw before its smoothing is cut back.
+const SMOOTH_BUDGET: Duration = Duration::from_millis(16);
+
+/// How many times larger each frame is drawn before it is averaged down, kept within what the
+/// machine can afford: a slow one (or a debug build) gets less, so the rest of the window keeps
+/// its time, and gets it back when frames turn quick again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Smoothing {
+    over: usize,
+    /// Frames in a row over the budget, and frames in a row well within it.
+    slow: u8,
+    quick: u8,
+}
+
+impl Default for Smoothing {
+    fn default() -> Self {
+        Self { over: 3, slow: 0, quick: 0 }
+    }
+}
+
+impl Smoothing {
+    /// A frame drawn `over` times as large took `cost`. One slow frame is a hiccup; three in a
+    /// row are the machine.
+    fn note(&mut self, over: usize, cost: Duration) {
+        if cost > SMOOTH_BUDGET {
+            (self.slow, self.quick) = (self.slow + 1, 0);
+            if self.slow >= 3 {
+                (self.over, self.slow) = (over.saturating_sub(1).max(1), 0);
+            }
+        } else if cost * 4 < SMOOTH_BUDGET {
+            // Quick enough that a step more would still fit.
+            (self.slow, self.quick) = (0, self.quick + 1);
+            if self.quick >= 120 {
+                (self.over, self.quick) = ((self.over + 1).min(3), 0);
+            }
+        } else {
+            (self.slow, self.quick) = (0, 0);
+        }
+    }
+}
+
 impl Widget<Msg, iced::Theme, iced::Renderer> for Star<'_> {
     fn tag(&self) -> tree::Tag {
         tree::Tag::of::<RefCell<Frame>>()
@@ -244,6 +293,7 @@ impl Widget<Msg, iced::Theme, iced::Renderer> for Star<'_> {
             mode: self.mode,
             changed: Instant::now(),
             ready: Instant::now(),
+            smoothing: Smoothing::default(),
         }))
     }
     fn size(&self) -> Size<Length> {
@@ -351,11 +401,13 @@ impl Widget<Msg, iced::Theme, iced::Renderer> for Star<'_> {
             } else {
                 mode
             };
-            let data = f.model.render(n, pose, t, angle, zoom, light, effect);
+            let over = f.smoothing.over.min(oversampling(n));
+            let data = f.model.render_smooth(n, over, pose, t, angle, zoom, light, effect);
             f.handle = Some(Handle::from_rgba(n as u32, n as u32, data));
             f.last = now;
             // Always leave time for input, even when a debug build misses its frame budget.
             let cost = now.elapsed();
+            f.smoothing.note(over, cost);
             f.ready = Instant::now() + cost / 2;
             self.metrics.set(cost.as_micros())
         }
@@ -600,6 +652,50 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_star_is_smoothed_most_where_it_is_small() {
+        // The pet on the composer, at 100 %, 150 % and 200 %: three times each.
+        assert_eq!([54, 81, 108].map(oversampling), [3, 3, 3]);
+        // The new thread's star at 100 % and 200 %, and the largest there is: never over 480 a side.
+        assert_eq!([120, 240, 360].map(oversampling), [3, 2, 1]);
+        assert!((24..=360).all(|n| n * oversampling(n) <= 480 || oversampling(n) == 1));
+    }
+
+    #[test]
+    fn smoothing_follows_what_the_machine_can_afford() {
+        let (slow, fine, quick) = (Duration::from_millis(30), Duration::from_millis(8), Duration::from_millis(2));
+        let mut s = Smoothing::default();
+        assert_eq!(s.over, 3);
+        // One slow frame, or two, are a hiccup.
+        s.note(3, slow);
+        s.note(3, slow);
+        s.note(3, fine);
+        s.note(3, slow);
+        s.note(3, slow);
+        assert_eq!(s.over, 3);
+        // Three in a row cut it back a step, and three more another; never under one.
+        s.note(3, slow);
+        assert_eq!(s.over, 2);
+        for _ in 0..9 {
+            s.note(s.over, slow);
+        }
+        assert_eq!(s.over, 1);
+        // Frames that fit but leave no room keep it where it is.
+        for _ in 0..500 {
+            s.note(1, fine);
+        }
+        assert_eq!(s.over, 1);
+        // A long run of quick frames gives a step back, up to three.
+        for _ in 0..120 {
+            s.note(1, quick);
+        }
+        assert_eq!(s.over, 2);
+        for _ in 0..500 {
+            s.note(s.over, quick);
+        }
+        assert_eq!(s.over, 3);
+    }
     #[test]
     fn concurrent_calls_and_completion() {
         let mut a = Companion::default();

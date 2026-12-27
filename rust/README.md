@@ -179,11 +179,15 @@ Add the [Matugen template](packaging/matugen/polaris.json) to your Matugen confi
 
 ## Motion
 
-`anim.rs` holds the animation widgets; each keeps its clock in the widget tree and only redraws while it moves. `SmoothScroll`: a wheel notch glides 110 px in 200 ms (fixed length, so it never trails behind), touchpads scroll 1:1, the scrollbar fades and can be dragged. `Hover` fades hover and selected backgrounds (every flat button goes through `.flat(...)` in `view.rs`). `Reveal` raises pages, dialogs, menus and new messages in; `Grow` unfolds "Worked for" groups; `Switch` is the settings toggle; `Shimmer` sweeps "Working". Bots (`bot.rs`) are the real `bot-avatars` library the Electron app uses, rendered ahead of time: `python3 -I rust/tools/bake-bots/bake.py` (needs Firefox, curl and Pillow) draws them in a headless browser and writes `polaris-app/assets/bots/`. Each shape is stored in one reference colour and recoloured by a luminance table; Orbie's brand green is stored as rendered. Only live bots animate, and below 22 px they are smooth stills. The timeline's orbs (`orbs.rs`) are a port of `thinking-orbs`, and the dashboard's _Last 30 days_ (`activity.rs`) of `ActivityTile.tsx`.
+`anim.rs` holds the animation widgets; each keeps its clock in the widget tree and only redraws while it moves. `SmoothScroll`: a wheel notch glides 110 px in 200 ms (fixed length, so it never trails behind), touchpads scroll 1:1, the scrollbar fades and can be dragged. `Hover` fades hover and selected backgrounds (every flat button goes through `.flat(...)` in `view.rs`). `Reveal` raises pages and new messages in; `Grow` unfolds "Worked for" groups; `Switch` is the settings toggle; `Sweep` carries a band of light across the running step and across "Thinking" in the timeline (the web's `live-tool-shine` and `live-activity-focus`, one pass in 2.2 s); `Shimmer` sweeps the word beside the pet. Bots (`bot.rs`) are the real `bot-avatars` library the Electron app uses, rendered ahead of time: `python3 -I rust/tools/bake-bots/bake.py` (needs Firefox, curl and Pillow) draws them in a headless browser and writes `polaris-app/assets/bots/`. Each shape is stored in one reference colour and recoloured by a luminance table; Orbie's brand green is stored as rendered. Only live bots animate, and below 22 px they are smooth stills. The activity orb (`orb.rs`, `orb_view.rs`; its source is named in `assets/thinking-orbs-NOTICE.md`) stands beside "Working" and "Thinking" in the timeline, and the dashboard's _Last 30 days_ (`activity.rs`) is a port of `ActivityTile.tsx`.
+
+Pop-ups move as the Electron app's do, by what they are there (`apps/web/src/components/ui`): its menus, selects and comboboxes have no transition, so the reasoning, access, branch, checkout and tool menus, the thread details and every right-click menu are there at once and their rows light without a fade; its popovers grow from 98 % and clear to whole in 150 ms, so the model picker and the usage card do (`Reveal::popover`, away from the corner nearest their button); its dialogs do the same in 200 ms about their middle (`Reveal::pop`) over a dim that takes as long. The curve is the stylesheet's `cubic-bezier(0.4, 0, 0.2, 1)` (`anim::ease_css`). Closing is at once; the Electron app fades tooltips and dialogs out, which is not ported, and tooltips appear without the 150 ms fade.
+
+Menus take the keyboard (`anim::Keys`, around every menu made with `ui::menu` and every composer pop-up): the down and up arrows light the rows one after the other and go round the ends, starting from the row under the mouse or the choice in effect; Enter runs the lit row; a list that scrolls follows it; moving the mouse takes the highlight back. A row is whatever `ui::item` or `popups::menu_row` builds. Escape closes the topmost thing open over the window, in the order `view.rs` stacks them (`App::escape`): the command palette, a dialog, a pop-up, a menu. A dialog that is at work stays.
 
 Iced's quad shader replaces the fill with the border color instead of blending, so translucent borders punched dark rings into rounded corners; `theme::edge` composites them first. Use it for every border.
 
-For screenshots without a screen grabber: `POLARIS_HOME=/tmp/copy POLARIS_SHOT=/tmp/x.rgba [POLARIS_SHOT_PAGE=chat] cargo run --release` captures the window after 2.5 s to `"<w> <h>\n"` + RGBA and quits (`shot.rs`).
+For screenshots without a screen grabber: `POLARIS_HOME=/tmp/copy POLARIS_SHOT=/tmp/x.rgba [POLARIS_SHOT_PAGE=chat] cargo run --release` captures the window after 2.5 s to `"<w> <h>\n"` + RGBA and quits (`shot.rs`). `POLARIS_SHOT_SCALE=1.5` draws it as a 150 % screen would, to check that pictures stay sharp there.
 
 ## Composer pop-ups and usage
 
@@ -195,7 +199,7 @@ One click on the composer's model button opens the model list with the **Reasoni
 
 **Undo**: Ctrl+Z undoes and Ctrl+Shift+Z (or Ctrl+Y) redoes in every text field and the composer while it has focus (`polaris-app/src/fields.rs`). Typing is grouped into steps by word, by a pause of a second, and by switching between typing and deleting; a paste is a step of its own. Each field keeps 200 steps; the composer keeps one history per thread.
 
-**Drafts and layout**: what you type and do not send stays with its thread (attachments too, until the app closes); switching threads swaps it, and drafts are saved in the state file (`Thread.draft`), so they are back after a restart. The window size, folded panel sections, open folders in the file tree, the Snoozed and Settled sections and the Usage and Import tabs are saved as `layout` in the state file and restored at start.
+**Drafts and layout**: what you type and do not send stays with its thread (attachments and quoted replies too, until the app closes); switching threads swaps it, and drafts are saved in the state file (`Thread.draft`), so they are back after a restart. The window size, folded panel sections, open folders in the file tree, the Snoozed and Settled sections and the Usage and Import tabs are saved as `layout` in the state file and restored at start.
 
 **Computer threads**: a new thread's "or start a computer thread" moves it, before the first message, to the built-in _Computer_ project (your home folder, `Project.computer`); Ctrl+K → _New computer thread_ makes one directly.
 
@@ -208,7 +212,7 @@ One click on the composer's model button opens the model list with the **Reasoni
 - **Command palette** (`palette.rs`): Ctrl+K reaches every page and thread.
 - **Dashboard** (home): Orbie's greeting, Start and Threads, today's spend with each agent's limits, models used, _Last 30 days_, and models by project. Spend and models come from the agent CLIs' own history on this computer (`history.rs`: Claude Code and Codex transcripts and OpenCode's database, read only), priced with LiteLLM's public list (fetched with `curl`, cached a day); models not on it are named and left unpriced. Until that has loaded, only turns run in this app are shown. Also First steps and pull request tiles.
 - **Workspace**: plain-text documents, autosaved in the state file. **Tools** hub and **Skills** list (`~/.claude/skills`, `~/.codex/skills`, project skills).
-- **Effects**: effort beam (`fx.rs` ports `composerFx.css`/`beamLooks.ts`; `beam.rs` draws it), idle beam, Orbie and per-project bots (shape from the same FNV-1a hash as `botLook.ts`, 8 silhouettes for 18 shapes), activity orb. Calm mode turns them off.
+- **Effects**: effort beam (`fx.rs` ports `composerFx.css`/`beamLooks.ts`; `beam.rs` and `beam.wgsl` draw it), idle beam, Orbie and per-project bots (shape from the same FNV-1a hash as `botLook.ts`, 8 silhouettes for 18 shapes), activity orb. Calm mode turns them off.
 
 ## Also in
 
@@ -221,7 +225,9 @@ One click on the composer's model button opens the model list with the **Reasoni
 - A turn's thoughts do not stack: the step list shows only its latest one ("+N earlier"); a click opens it with the turn's older thoughts above it.
 - A prompt whose turn ended in an error before any answer gets a **Copy** button under it. If a send is refused before it starts (no worktree, an unreachable host), the text and attachments stay in the composer.
 - Clone in Add project lists the last 8 clone URLs that worked (`State::recent_clones`); a click puts one in the box.
-- Turns fold (`view::folded_away`): a finished one shows "Worked for …", a hairline and only its last answer; a click on "Worked for" opens every in-between message and step group (one bordered summary row each, "Ran 5 commands and read 1 file", which a click lists). While a turn runs only its latest part shows: the reply being written, or one small, dim line with the current step; "N earlier steps" above it opens the rest. File changes and errors always show.
+- Turns fold (`timeline.rs`, the rules of the Electron app's `deriveMessagesTimelineRows`): a finished one shows "Worked for …", a hairline and only its last answer; a click on "Worked for" opens every in-between message and step group (one line each, "Ran 5 commands and read 1 file", which a click lists; a single step is its own line). File changes and errors always show.
+- Nothing folds while a turn runs. Under its prompt stands "Working for 12s" with the activity orb; each finished group of steps is one line; the last line says what is happening now, with a band of light crossing it: the step that runs ("Running npm"), the latest thought, or "Thinking" while there is nothing else to tell (also while the answer is written). Calm mode shows the words alone, at rest.
+- A step opens to what it was given and what came back (the first 40 lines); a failed one has a faint red icon.
 - Printable keys that no focused widget takes, in an open chat with no dialog or pop-up, focus the composer and are typed at the end of the draft (`Msg::TypeAhead`).
 
 ## Sidebar and dialogs
@@ -238,7 +244,7 @@ One click on the composer's model button opens the model list with the **Reasoni
 
 ## Not ported yet
 
-Excalidraw boards and rich-text docs, skills studio (editing), voice, video backgrounds, keyword flames shader, liquid-gooey, Calm mode's palette and shorter wording (Calm mode here only stops the decorative motion), pairing and T3 Connect, SnapShot accessibility text, forges other than GitHub, customizing the dashboard, other providers (Cursor, Grok, ...), embedded terminal.
+Excalidraw boards and rich-text docs, skills studio (editing), voice, video backgrounds, keyword flames shader, queueing a message behind a running turn, liquid-gooey, Calm mode's palette and shorter wording (Calm mode here only stops the decorative motion), pairing and T3 Connect, SnapShot accessibility text, forges other than GitHub, customizing the dashboard, other providers (Cursor, Grok, ...), embedded terminal.
 
 ## Composer lists and copying
 
@@ -246,7 +252,39 @@ Shift+Enter on a list line (`- `, `* `, `+ `, `- [ ] `, `1. `) starts the next i
 
 ## Composer glow
 
-The border around the composer (`fx::pick_glow`, drawn by `beam.rs`) shows one thing at a time: **rainbow** while there is a draft (typing), **gold** while the agent works hard (reasoning level High or above, or 12+ tool calls in the turn), **silver** while it works lightly, and a slow **red flash** when nothing runs and under 20 % of any usage limit is left. Priority is that order. The light and its colours turn together as one rigid ring at one slow speed (`fx::GLOW_SECS`, 6 s per lap, placed by distance along the border), from one shared clock so switching looks never restarts the lap; the halo is thin concentric rings that may spill 10 px outside the card. A glow that starts fades in over 0.9 s while its comet tail grows out of the head; one that stops fades out over 0.7 s; a change of look cross-fades (the beam canvas stays mounted and keeps these fades in its state). Calm mode and the _Composer beam_ switch turn all of it off. `POLARIS_SHOT_GLOW=typing|gold|silver|red` forces one for screenshots.
+The border of the composer (`fx::pick`, drawn by `beam.rs` and `beam.wgsl`) is the Electron app's composer beam: a port of its changed copy of the `border-beam` library as its composer wears it (a border line, a soft glow inside the edge and a bloom on the line). It shows one thing at a time, the most pressing first:
+
+1. a **red ring** that pulses for 4 s when the open thread's usage falls to 20 % left (once per fall; after it the percent beside the usage button is the warning);
+2. while a turn runs, the **beam of its reasoning level**: Low breathes in blue and does not turn; Medium turns in gold (1.96 s a lap), High in a sunset (violet, magenta, pink, coral and orange, each next to its neighbours on the colour wheel going round the card, drifting a few degrees of hue; 1.5 s), Extra High in teal (1.3 s) and Max in ice white (1.1 s); a level the app does not know turns in grey, and a level with reasoning off has no beam;
+3. while a message is written, a **preview** of the beam it will run with, 2.4 times slower and at 60 % of its strength (Polaris's own: the Electron app has none);
+4. with _Idle beam_ on, a slow green line along the bottom edge.
+
+Every beam keeps time by one clock, so a change of look never restarts the lap. A beam fades in over 0.6 s and out over 0.5 s, and one look fades into the next. Light and dark themes have their own colours and strengths, as in the library. The corners are drawn the way the Electron app's browser engine draws them at 100 % scale (each of its clips with its own soft edge, a quarter turn as eight straight pieces), so the two apps match there too. Without a GPU a canvas draws the border line alone. On a dark theme the composer card has no shadow and a faint line of light inside its top edge; on a light one it keeps its shadow. Calm mode turns the beams off, and _Composer beam_ (Settings → Appearance) turns off all but the idle beam. For screenshots, `POLARIS_SHOT_GLOW=low|medium|high|xhigh|max|neutral|typing-<level>|flash|idle` forces a look and `POLARIS_SHOT_BEAM_AT=<seconds>` stops the clock at that moment.
+
+## Sending, steering and stopping
+
+The composer's round button (`send.rs`, after the Electron app's `ComposerPrimaryActions.tsx`) does one of three things. With nothing running it **sends**, as Enter does. While a turn runs and something is typed it **steers**, as Enter does then: the agent is stopped where it is and goes on in the same session with what was said. While a turn runs and nothing is typed it **stops** the turn. Its size, place, colours, arrow, its growth under the pointer and the light under its lower edge are the Electron app's. Over that it wears a small night sky of its own: a lit body, a few stars, and two sparkles on its rim (the shape of `assets/sparkle.svg`, in the theme's warning colour) that twinkle while there is something to send. Send has the theme's action colour, Steer its attention colour deepened until white reads on it, Stop its error colour. Calm mode keeps the stars still.
+
+A steered message is part of the turn it steered (`steer` on a user message in the state file, written only when set: a build from before reads it as a plain prompt). The turn keeps its clock, its one "Worked for" line and its list of changed files, and the message says "Steer" above its bubble, as in the Electron app. Every turn has a number (`turns.rs`) that its events carry, so what a stopped or steered turn still says is dropped. Steered before the agent has said anything, what was asked goes along again, because the agent may not have taken it in. Steering needs the agent's session: a provider that cannot go on with a session starts over with only the new message.
+
+For screenshots, `POLARIS_SHOT_ACTS="wait:5000 click:380,422 drag:310,395,600,395"` moves a pointer of its own over the window in place of the real one (`shot::puppet`): steps are `wait:<ms>`, `move:<x>,<y>`, `click`, `double` and `right` at a point, `drag:<x0>,<y0>,<x1>,<y1>` and `wheel:<x>,<y>,<lines>`, one act a frame, and a ring marks the pointer. It reaches the view's widgets, so a picture can show what a click opened, a row under the pointer or dragged-over text; it does not reach iced's own overlays (the lists of `pick_list`). `POLARIS_SHOT_RUNNING=1` shows the composer as it is while a turn runs, `POLARIS_SHOT_SEND=<ms>` presses Enter that long after the start, and `POLARIS_SHOT_STEER=<text>` with `POLARIS_SHOT_STEER_AT=<ms>` then steers that turn.
+
+## Forking and replying
+
+Under a finished reply sit **Fork**, **Copy** and **Reply**, then the time it came (the Electron app's `AssistantMessageMeta`).
+
+**Fork from this response** starts a thread named "<title> fork" in the same project, with the same agent, model, reasoning, access and checkout, and opens it. It holds a copy of the conversation up to the end of the turn the reply is in; the source stays as it was (`Store::fork_thread`). The agent in the fork starts a session of its own, and with the first message it is sent what was said before as text (`context::carry`: the prompts, the names of the steps, the answers and the changed files, the latest 24 000 characters of them), so forking works with every provider. A thread notes where it was forked from (`fork: { from, at }` in the state file, written only for forks; a build from before ignores it), and both timelines say so on a line with a button, as the Electron app's `TimelineSystemDivider` does: "Forked from conversation" in the fork, "Conversation fork" in the source. A click opens the other one.
+
+**Reply** quotes the reply in the composer as a chip: its first 400 characters, enough for the agent to tell which reply is meant (it has the whole of it already). The ✕ on a chip drops it. Quotes go ahead of what is typed and can be sent alone. The message carries them as text, the way the Electron app writes citations for plain-text clients, so the state format is as it was:
+
+```
+> Assistant quote:
+> the quoted lines
+
+what was typed
+```
+
+A sent message shows its quotes as chips over its words (`context::split_quotes`), styled after the Electron app's citation chip; pointing at one shows more of the quote.
 
 ## Discord Rich Presence
 
@@ -256,7 +294,9 @@ Discord's profile shows one card, so while Polaris shows its own it snoozes a ru
 
 ### Mascot
 
-Settings → Appearance → Mascot picks one of three (`Settings.mascot`): the **Polaris star** (default), **Orbie** (the Electron app's bots, with the activity orb while a turn runs) or **Frogurt** (the 3D frog, `polaris-frog`). The chosen one is the pet sitting on the composer's top edge with the running step beside it (`pet.rs`), the new-thread hero, and the face on every project and on replies (`mascot.rs`: star and frog stills are recoloured to the project's colour with the orbies' luminance ramps). Every bot, star and frog picture is resampled on the CPU to the exact device pixels it covers and drawn on whole pixels, so none of them go soft.
+Settings → Appearance → Mascot picks one of three (`Settings.mascot`): the **Polaris star** (default), **Orbie** (the Electron app's bots) or **Frogurt** (the 3D frog, `polaris-frog`). The chosen one is the pet sitting on the composer's top edge with the running step beside it (`pet.rs`), the new-thread hero, and the face on every project and on replies (`mascot.rs`: star and frog stills are recoloured to the project's colour with the orbies' luminance ramps). The activity orb (Settings → Appearance → Activity orb) stands beside "Working" and "Thinking" in the timeline whichever mascot is chosen; Calm mode turns it off.
+
+**Sharp pictures**: every bot, star and frog picture is resampled on the CPU to the exact device pixels it covers and drawn on whole pixels, so none of them go soft. The star is drawn by its own model, which sets whole pixels only: each frame is drawn up to three times as large and averaged down (`star::Model::render_smooth`), less on a machine that cannot afford it (`companion::Smoothing`). Icons and logos are vectors (`icons::Vector`): each is rasterized at exactly the device pixels it covers, at any screen scale, where iced's own `svg` widget picks pixels out of a larger picture. A logo with colours of its own (Claude, OpenCode, the Polaris star, the flat model logos) is drawn colour by colour as tinted pictures (`icons::layers`), because iced blends an untinted SVG's soft edges as if they were not already multiplied by their opacity, which darkens them until the logo looks cut out. Logos with gradients (Gemini, Gemma, Meta, MiniMax) cannot be split that way and keep iced's edges. Antigravity's logo is a stored picture, shrunk like the bots.
 
 ### Font smoothing
 

@@ -1,4 +1,4 @@
-The composer beam (`beam.rs`, `fx.rs`) is ported from Polaris's changed copy of `border-beam` 1.4.1 by Jakub Antalik (https://github.com/Jakubantalik/Libraries.dev).
+The composer beam (`beam.rs`, `beam.wgsl`, `fx.rs`) is ported from Polaris's changed copy of `border-beam` 1.4.1 by Jakub Antalik (https://github.com/Jakubantalik/Libraries.dev).
 
 ```
 MIT License

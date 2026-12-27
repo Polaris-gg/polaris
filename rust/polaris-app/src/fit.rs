@@ -1,0 +1,173 @@
+//! One line of text that ends in "…" when it does not fit (CSS `text-overflow: ellipsis`).
+//!
+//! iced only clips, which cuts a letter in half. This widget measures the line in its own font,
+//! so titles, paths and branch names use all the room they have.
+
+use iced::advanced::layout::{self, Layout};
+use iced::advanced::text::{self, Hit, LineHeight, Paragraph as _, Shaping, Wrapping, paragraph::Plain};
+use iced::advanced::widget::{Operation, Tree, tree};
+use iced::advanced::{Renderer as _, Widget, renderer};
+use iced::{Color, Element, Font, Length, Pixels, Point, Rectangle, Size, mouse};
+use std::borrow::Cow;
+
+type Line = Plain<<iced::Renderer as text::Renderer>::Paragraph>;
+
+pub struct Fit<'a> {
+    content: Cow<'a, str>,
+    size: f32,
+    font: Font,
+    color: Option<Color>,
+    width: Length,
+    line_height: LineHeight,
+}
+
+/// One line of `content` in the interface font.
+pub fn fit<'a>(content: impl Into<Cow<'a, str>>, size: f32) -> Fit<'a> {
+    let content = content.into();
+    // A title can hold a line break; only its first line shows.
+    let content = match content.find(['\n', '\r']) {
+        Some(end) => Cow::Owned(content[..end].to_owned()),
+        None => content,
+    };
+    Fit { content, size, font: crate::uifont::current(), color: None, width: Length::Shrink, line_height: LineHeight::Relative(1.3) }
+}
+
+impl Fit<'_> {
+    pub fn font(mut self, font: Font) -> Self {
+        self.font = font;
+        self
+    }
+
+    pub fn color(mut self, color: Color) -> Self {
+        self.color = Some(color);
+        self
+    }
+
+    pub fn width(mut self, width: impl Into<Length>) -> Self {
+        self.width = width.into();
+        self
+    }
+
+    /// The line's height in pixels.
+    pub fn line(mut self, px: f32) -> Self {
+        self.line_height = LineHeight::Absolute(Pixels(px));
+        self
+    }
+
+    fn text<'b>(&self, content: &'b str) -> text::Text<&'b str, Font> {
+        text::Text {
+            content,
+            bounds: Size::INFINITE,
+            size: Pixels(self.size),
+            line_height: self.line_height,
+            font: self.font,
+            align_x: text::Alignment::Default,
+            align_y: iced::alignment::Vertical::Top,
+            shaping: Shaping::default(),
+            wrapping: Wrapping::None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct State {
+    full: Line,
+    dots: Line,
+    cut: Line,
+    /// The width the line was cut for, when it did not fit.
+    cut_for: Option<f32>,
+}
+
+/// `s` up to byte `at`, moved back to a whole character, without the spaces before the dots.
+fn head(s: &str, at: usize) -> &str {
+    let mut end = at.min(s.len());
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].trim_end()
+}
+
+impl<M> Widget<M, iced::Theme, iced::Renderer> for Fit<'_> {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<State>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(State::default())
+    }
+
+    fn size(&self) -> Size<Length> {
+        Size::new(self.width, Length::Shrink)
+    }
+
+    fn layout(&mut self, tree: &mut Tree, _renderer: &iced::Renderer, limits: &layout::Limits) -> layout::Node {
+        let state = tree.state.downcast_mut::<State>();
+        layout::sized(limits, self.width, Length::Shrink, |limits| {
+            let room = limits.max().width;
+            let changed = state.full.update(self.text(&self.content));
+            let whole = state.full.min_bounds();
+            if whole.width <= room + 0.5 {
+                state.cut_for = None;
+                return whole;
+            }
+            if changed || state.cut_for != Some(room) {
+                state.dots.update(self.text("…"));
+                let at = Point::new((room - state.dots.min_width()).max(0.0), whole.height / 2.0);
+                let mut end = match state.full.raw().hit_test(at) {
+                    Some(Hit::CharOffset(i)) => i,
+                    None => 0,
+                };
+                // The nearest letter boundary may lie just past the edge.
+                loop {
+                    let shown = head(&self.content, end);
+                    state.cut.update(self.text(&format!("{shown}…")));
+                    if state.cut.min_width() <= room || shown.is_empty() {
+                        break;
+                    }
+                    end = shown.char_indices().next_back().map_or(0, |(i, _)| i);
+                }
+                state.cut_for = Some(room);
+            }
+            Size::new(state.cut.min_width().min(room), whole.height)
+        })
+    }
+
+    fn operate(&mut self, _tree: &mut Tree, layout: Layout<'_>, _renderer: &iced::Renderer, operation: &mut dyn Operation) {
+        operation.text(None, layout.bounds(), &self.content);
+    }
+
+    fn draw(&self, tree: &Tree, renderer: &mut iced::Renderer, _theme: &iced::Theme, style: &renderer::Style, layout: Layout<'_>, _cursor: mouse::Cursor, viewport: &Rectangle) {
+        let state = tree.state.downcast_ref::<State>();
+        let line = if state.cut_for.is_some() { &state.cut } else { &state.full };
+        let bounds = layout.bounds();
+        let Some(visible) = bounds.intersection(viewport) else { return };
+        renderer.with_layer(visible.expand(1.0), |renderer| {
+            iced::advanced::widget::text::draw(renderer, style, bounds, line.raw(), iced::widget::text::Style { color: self.color }, viewport);
+        });
+    }
+}
+
+impl<'a, M: 'a> From<Fit<'a>> for Element<'a, M> {
+    fn from(fit: Fit<'a>) -> Self {
+        Element::new(fit)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cuts_on_whole_characters_without_a_trailing_space() {
+        assert_eq!(head("Fix the build", 4), "Fix");
+        // "é" is two bytes: a cut inside it keeps what is before.
+        assert_eq!(head("caf\u{e9} au lait", 4), "caf");
+        assert_eq!(head("abc", 99), "abc");
+    }
+
+    #[test]
+    fn only_the_first_line_shows() {
+        assert_eq!(fit("One\nTwo", 14.0).content, "One");
+        assert_eq!(fit("One", 14.0).content, "One");
+    }
+}

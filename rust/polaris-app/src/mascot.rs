@@ -28,14 +28,15 @@ pub fn current() -> Mascot {
     Mascot::ALL.get(CURRENT.load(Ordering::Relaxed) as usize).copied().unwrap_or_default()
 }
 
-/// The star's still, as its model draws it at rest: 160 px, transparent around it.
+/// The star's still, as its model draws it at rest: 160 px with a smooth outline, transparent
+/// around it.
 fn star_base() -> &'static ::image::RgbaImage {
     static S: OnceLock<::image::RgbaImage> = OnceLock::new();
     S.get_or_init(|| {
         let n = 160;
         let model = crate::star::Model::new(47);
         let pose = crate::star::Motion::default().step("Idle", "", 0.0, 0.7, 1.0, [0.0; 2], 1.0, false);
-        let data = model.render(n, pose, 0.7, 0.0, 1.0, 1.0, "Idle");
+        let data = model.render_smooth(n, 3, pose, 0.7, 0.0, 1.0, 1.0, "Idle");
         ::image::RgbaImage::from_raw(n as u32, n as u32, data).unwrap_or_else(|| ::image::RgbaImage::new(1, 1))
     })
 }
@@ -72,9 +73,11 @@ fn still(kind: Kind, tone: Tone, px: u32) -> Handle {
         Kind::Star => star_base().clone(),
         Kind::Frog => frog_base().clone(),
     };
-    if let Tone::Ramp(t) = tone {
+    match tone {
         // The full-size ramp: the small one is tuned for the orbies' flat small frames and dims these.
-        bot::recolour(&mut img, t, false);
+        Tone::Ramp(t) => bot::recolour(&mut img, t, false),
+        Tone::Faded => bot::fade(&mut img),
+        Tone::Brand => {}
     }
     let img = if px < img.width() { bot::shrink(img, px) } else { img };
     let handle = Handle::from_rgba(img.width(), img.height(), img.into_raw());

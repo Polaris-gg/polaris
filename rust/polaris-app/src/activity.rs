@@ -27,8 +27,11 @@ pub fn days(log: &[UsageRecord], now: u64, n: usize) -> Vec<(f64, u64)> {
     out
 }
 
-/// "Dec 5" for a day counted from the unix epoch (Howard Hinnant's civil-from-days).
-pub fn day_label(day: u64) -> String {
+pub const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+/// The year, the month (1 to 12) and the day of the month of a day counted from the unix epoch
+/// (Howard Hinnant's civil-from-days).
+pub fn civil(day: u64) -> (i64, u32, u32) {
     let z = day as i64 + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z - era * 146_097;
@@ -37,8 +40,13 @@ pub fn day_label(day: u64) -> String {
     let mp = (5 * doy + 2) / 153;
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-    format!("{} {d}", MONTHS[(m - 1) as usize])
+    (yoe + era * 400 + i64::from(m <= 2), m as u32, d as u32)
+}
+
+/// "Dec 5" for a day counted from the unix epoch.
+pub fn day_label(day: u64) -> String {
+    let (_, month, d) = civil(day);
+    format!("{} {d}", MONTHS[(month - 1) as usize])
 }
 
 pub struct Activity {
@@ -137,5 +145,6 @@ mod tests {
         assert_eq!((d.len(), d[29], d[28], d[0]), (30, (1.0, 5), (1.0, 5), (0.0, 0)));
         assert_eq!(day_label(0), "Jan 1");
         assert_eq!(day_label(20_792), "Dec 5");
+        assert_eq!((civil(0), civil(20_792), civil(11_016)), ((1970, 1, 1), (2026, 12, 5), (2000, 2, 29)));
     }
 }

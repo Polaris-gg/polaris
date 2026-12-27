@@ -1,15 +1,20 @@
-//! The project panel on the right of a chat. On top, the project at a glance: where it is,
-//! its branch and state, quick actions and three tiles (agents, changes, context). Below,
-//! folding sections: the agents (of this thread and of the project), the files (a tree and
-//! a search), git (switch branch, each uncommitted file, recent commits), the thread's
-//! context and, live, every command the agent runs.
+//! The right panel of a chat, laid out as in the Electron app (`RightPanelTabs.tsx`): a pane
+//! docked at the window's right, as tall as the window, with a row of tabs on top, one per open
+//! surface. With none open it lists the surfaces to open, each with its letter key.
+//!
+//! The surfaces are this app's own: the project's files (a tree and a search), git (switch
+//! branch, each uncommitted file, recent commits), the agents of the thread and of the project,
+//! the thread's context and, live, every command the agent runs.
 
 use crate::app::*;
+use crate::chat::{EDGE, quiet};
+use crate::fit::fit;
 use crate::icons::icon;
 use crate::theme::Tokens;
-use crate::uifont::{Wrapping, text};
+use crate::ui::{self, IconBtn, Position, fade};
+use crate::uifont::{self, Wrapping, text};
 use crate::view::*;
-use iced::widget::{Column, button, column, container, row, space};
+use iced::widget::{Column, Row, column, container, mouse_area, row, scrollable, space, stack};
 use iced::{Alignment, Background, Border, Color, Length, Padding, Task};
 use polaris_core::files::Entry;
 use polaris_core::git::Commit;
@@ -17,8 +22,12 @@ use polaris_core::model::{FileChange, Message, Project, Thread};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
-/// The panel's width.
-pub const WIDTH: f32 = 300.0;
+/// The panel's width until it is dragged, the least it takes, the least it leaves the chat, and
+/// the most of the window it takes (`usePreviewPanelInlineSize.ts`).
+pub const WIDTH: f32 = 540.0;
+pub const MIN_WIDTH: f32 = 360.0;
+const CHAT_MIN: f32 = 360.0;
+const MAX_SHARE: f32 = 0.7;
 /// Commits read under the branch, and shown before "Show all".
 const COMMITS: usize = 25;
 const COMMITS_SHOWN: usize = 8;
@@ -34,49 +43,98 @@ const SEARCH_BUDGET: usize = 60_000;
 const STEPS: usize = 60;
 /// Keeps Activity's "show output" toggles apart from other keys in `App::expanded`.
 pub const STEP_KEY: usize = 2_000_000;
+/// The file tree (`@pierre/trees` at its compact density): a row's height, the room on each
+/// side of the rows, and how far a level steps in.
+const TREE_ROW: f32 = 24.0;
+const TREE_SIDE: f32 = 18.0;
+const TREE_STEP: f32 = 19.0;
 
+/// What a tab of the panel shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Section {
-    Agents,
+pub enum Surface {
     Files,
     Git,
+    Agents,
     Context,
     Activity,
 }
 
-impl Section {
-    pub const ALL: [Section; 5] = [Section::Agents, Section::Files, Section::Git, Section::Context, Section::Activity];
+impl Surface {
+    /// In the order the launcher lists them.
+    pub const ALL: [Surface; 5] = [Surface::Files, Surface::Git, Surface::Agents, Surface::Context, Surface::Activity];
 
     /// The name kept in the saved layout.
     pub fn key(self) -> &'static str {
         match self {
-            Section::Agents => "agents",
-            Section::Files => "files",
-            Section::Git => "git",
-            Section::Context => "context",
-            Section::Activity => "activity",
+            Surface::Files => "files",
+            Surface::Git => "git",
+            Surface::Agents => "agents",
+            Surface::Context => "context",
+            Surface::Activity => "activity",
         }
     }
 
-    fn title(self) -> &'static str {
+    pub fn from_key(key: &str) -> Option<Surface> {
+        Self::ALL.into_iter().find(|s| s.key() == key)
+    }
+
+    pub fn title(self) -> &'static str {
         match self {
-            Section::Agents => "Agents",
-            Section::Files => "Files",
-            Section::Git => "Git",
-            Section::Context => "Context",
-            Section::Activity => "Activity",
+            Surface::Files => "Files",
+            Surface::Git => "Git",
+            Surface::Agents => "Agents",
+            Surface::Context => "Context",
+            Surface::Activity => "Activity",
         }
     }
 
     fn icon(self) -> &'static str {
         match self {
-            Section::Agents => "bot",
-            Section::Files => "folder",
-            Section::Git => "git-branch",
-            Section::Context => "gauge",
-            Section::Activity => "activity",
+            Surface::Files => "files",
+            Surface::Git => "git-branch",
+            Surface::Agents => "bot",
+            Surface::Context => "gauge",
+            Surface::Activity => "activity",
         }
     }
+
+    /// The key that opens it while the launcher is in sight.
+    pub fn letter(self) -> char {
+        match self {
+            Surface::Files => 'F',
+            Surface::Git => 'G',
+            Surface::Agents => 'A',
+            Surface::Context => 'C',
+            Surface::Activity => 'V',
+        }
+    }
+
+    /// The surface a typed key stands for.
+    pub fn for_letter(typed: &str) -> Option<Surface> {
+        let mut chars = typed.chars();
+        let (Some(c), None) = (chars.next(), chars.next()) else { return None };
+        Self::ALL.into_iter().find(|s| s.letter().eq_ignore_ascii_case(&c))
+    }
+}
+
+/// The widest the panel gets in a window `window` wide whose main area is `row` wide: 70 % of
+/// the window, and what leaves the chat its least width, but never under its own least.
+pub fn max_width(window: f32, row: f32) -> f32 {
+    MIN_WIDTH.max((window * MAX_SHARE).floor().min(row.floor() - CHAT_MIN))
+}
+
+/// The width the panel takes when `wanted` was asked for (0: never dragged).
+pub fn fitted_width(wanted: f32, window: f32, row: f32) -> f32 {
+    let wanted = if wanted > 0.0 { wanted } else { WIDTH };
+    wanted.clamp(MIN_WIDTH, max_width(window, row))
+}
+
+/// Takes `closed` out of the tabs, and says which tab is in view after that: the one that took
+/// its place, else the one before it.
+fn close_tab(tabs: &mut Vec<Surface>, active: Option<Surface>, closed: Surface) -> Option<Surface> {
+    let Some(i) = tabs.iter().position(|s| *s == closed) else { return active };
+    tabs.remove(i);
+    if active == Some(closed) { tabs.get(i).or(tabs.last()).copied() } else { active }
 }
 
 /// What git says about a project, read in the background.
@@ -92,11 +150,19 @@ pub struct GitFacts {
 
 #[derive(Debug, Clone)]
 pub enum PanelMsg {
-    Toggle(Section),
-    /// Open a section (an overview tile was clicked).
-    Show(Section),
-    /// Fold every section, or open them all when all are folded.
-    FoldAll,
+    /// Show a surface, in a new tab when it has none.
+    Open(Surface),
+    Close(Surface),
+    /// The panel takes the whole main area, or goes back beside the chat.
+    Maximize,
+    /// The panel's left edge was grabbed, or let go.
+    Drag(bool),
+    /// The pointer is at this x of the window while the edge is held.
+    DragTo(f32),
+    /// The pointer came over a tab, or left it.
+    TabHover(Surface, bool),
+    /// The pointer came over the file tree, or left it.
+    TreeHover(bool),
     /// Open or close a folder in the tree.
     Dir(PathBuf),
     /// Close every open folder of the tree.
@@ -131,7 +197,19 @@ pub enum PanelMsg {
 
 #[derive(Default)]
 pub struct Panel {
-    pub closed: HashSet<Section>,
+    /// The open surfaces in the order of their tabs, and the one in view.
+    pub tabs: Vec<Surface>,
+    pub active: Option<Surface>,
+    /// The width it was dragged to (0: never, it takes its usual width).
+    pub width: f32,
+    /// It fills the main area; the chat is out of sight.
+    pub maximized: bool,
+    /// Its left edge is held.
+    pub dragging: bool,
+    /// The tab under the pointer shows its close mark.
+    pub tab_hover: Option<Surface>,
+    /// The pointer is over the file tree: its guides show.
+    pub tree_hover: bool,
     pub open_dirs: HashSet<PathBuf>,
     pub listings: HashMap<PathBuf, Vec<Entry>>,
     pub git: HashMap<String, GitFacts>,
@@ -167,15 +245,6 @@ pub fn tokens_short(n: u64) -> String {
     }
 }
 
-/// A path with the home folder written as `~`.
-fn tilde(path: &str) -> String {
-    let home = polaris_core::platform::home().to_string_lossy().into_owned();
-    match path.strip_prefix(&home) {
-        Some(rest) if !home.is_empty() && (rest.is_empty() || rest.starts_with(std::path::MAIN_SEPARATOR)) => format!("~{rest}"),
-        _ => path.to_owned(),
-    }
-}
-
 /// A file's name and the folder it is in, for two-tone rows.
 fn split_path(p: &str) -> (&str, &str) {
     match p.rfind(['/', '\\']) {
@@ -189,6 +258,18 @@ fn chain(root: &std::path::Path, dir: &std::path::Path) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = dir.ancestors().take_while(|a| a.starts_with(root) && *a != root).map(|a| a.to_path_buf()).collect();
     out.reverse();
     out
+}
+
+/// The icon in front of a file's name, by what kind of file it is.
+fn file_icon(name: &str) -> &'static str {
+    let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
+    match ext.as_str() {
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "ico" | "bmp" | "avif" => "image",
+        "md" | "mdx" | "txt" | "rst" | "adoc" | "log" => "file-text",
+        "rs" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "py" | "go" | "java" | "kt" | "swift" | "c" | "h" | "cc" | "cpp" | "hpp" | "cs" | "rb" | "php" | "sh" | "ps1" | "lua" | "zig" | "html" | "css"
+        | "scss" | "vue" | "svelte" | "sql" | "json" | "jsonc" | "toml" | "yaml" | "yml" | "xml" => "file-code",
+        _ => "file",
+    }
 }
 
 impl App {
@@ -242,23 +323,74 @@ impl App {
         )
     }
 
+    /// The main area's width as the Electron app counts it: beside the sidebar, up to the strip
+    /// along the window's right edge.
+    pub(crate) fn main_row(&self) -> f32 {
+        let side = if self.sidebar_hidden() { 0.0 } else { SIDEBAR_WIDTH + 1.0 };
+        (self.window.width - 2.0 - side - EDGE).max(0.0)
+    }
+
+    /// How wide the panel is in this window, its left line included.
+    pub(crate) fn panel_width(&self) -> f32 {
+        fitted_width(self.panel.width, self.window.width, self.main_row())
+    }
+
+    /// The panel is in sight, its launcher is what it shows, and nothing lies over the window:
+    /// a surface's letter opens it.
+    fn launcher_listens(&self) -> bool {
+        let project = self.active_thread.as_deref().and_then(|id| self.thread(id)).and_then(|th| self.project(&th.project_id));
+        let menu = self.popup.as_ref().is_some_and(|p| p.kind == PopupKind::Surfaces);
+        let covered = self.modal_open() || self.menu.is_some() || self.thread_menu.is_some() || self.filter_open || (self.popup.is_some() && !menu);
+        self.page == Page::Chat && project.is_some() && self.settings().show_right_panel && (self.panel.active.is_none() || menu) && !covered
+    }
+
+    /// The surface a key typed outside every field opens: its letter, while the list of surfaces
+    /// (or the plus button's menu) is in sight.
+    pub(crate) fn launcher_surface(&self, typed: &str) -> Option<Surface> {
+        let project = self.active_thread.as_deref().and_then(|id| self.thread(id)).and_then(|th| self.project(&th.project_id))?;
+        Surface::for_letter(typed).filter(|s| self.launcher_listens() && Self::blocked(*s, project).is_none())
+    }
+
+    /// Why a surface cannot be opened for this project, if it cannot.
+    fn blocked(s: Surface, p: &Project) -> Option<&'static str> {
+        match s {
+            Surface::Files if p.remote.is_some() => Some("The folder is on another machine."),
+            Surface::Git if p.remote.is_some() => Some("Git is not read on other machines."),
+            _ => None,
+        }
+    }
+
     pub fn panel_update(&mut self, msg: PanelMsg) -> Task<Msg> {
         match msg {
-            PanelMsg::Toggle(s) => {
-                if !self.panel.closed.remove(&s) {
-                    self.panel.closed.insert(s);
+            PanelMsg::Open(s) => {
+                if !self.panel.tabs.contains(&s) {
+                    self.panel.tabs.push(s);
+                }
+                self.panel.active = Some(s);
+                if self.popup.as_ref().is_some_and(|p| p.kind == PopupKind::Surfaces) {
+                    self.popup = None;
                 }
             }
-            PanelMsg::Show(s) => {
-                self.panel.closed.remove(&s);
-            }
-            PanelMsg::FoldAll => {
-                if self.panel.closed.len() == Section::ALL.len() {
-                    self.panel.closed.clear();
-                } else {
-                    self.panel.closed = Section::ALL.into_iter().collect();
+            PanelMsg::Close(s) => {
+                self.panel.active = close_tab(&mut self.panel.tabs, self.panel.active, s);
+                if self.panel.tab_hover == Some(s) {
+                    self.panel.tab_hover = None;
                 }
             }
+            PanelMsg::Maximize => self.panel.maximized = !self.panel.maximized,
+            PanelMsg::Drag(held) => self.panel.dragging = held,
+            PanelMsg::DragTo(x) => {
+                if self.panel.dragging {
+                    self.panel.width = fitted_width(self.window.width - 2.0 - EDGE - x, self.window.width, self.main_row());
+                }
+            }
+            PanelMsg::TabHover(s, true) => self.panel.tab_hover = Some(s),
+            PanelMsg::TabHover(s, false) => {
+                if self.panel.tab_hover == Some(s) {
+                    self.panel.tab_hover = None;
+                }
+            }
+            PanelMsg::TreeHover(over) => self.panel.tree_hover = over,
             PanelMsg::Dir(dir) => {
                 if !self.panel.open_dirs.remove(&dir) {
                     self.panel.open_dirs.insert(dir.clone());
@@ -311,6 +443,7 @@ impl App {
             PanelMsg::PickBranch => self.panel.picking = !self.panel.picking,
             PanelMsg::Switch(id, branch) => {
                 self.panel.picking = false;
+                self.popup = None;
                 if self.project_busy(&id) {
                     self.panel.note = Some(("Wait for the agent to finish before switching branches.".into(), true));
                     return Task::none();
@@ -384,203 +517,135 @@ impl App {
         self.running.keys().filter(|id| self.thread(id).is_some_and(|t| t.project_id == project_id)).count()
     }
 
-    /// The panel itself: a tall card beside the chat.
-    pub fn project_panel<'a>(&'a self, t: Tokens, p: &'a Project, thread: &'a Thread) -> El<'a> {
-        let quiet = |ic: &'static str, msg: Msg| -> El<'a> { button(icon(ic, t.s(14.0), t.muted_foreground)).on_press(msg).padding(6).flat(None, t.accent, t.muted_foreground, 8.0) };
-        let copied = self.panel.note.as_ref().is_some_and(|(n, err)| !err && n.starts_with("Copied"));
-        let busy = self.working_in(&p.id) > 0;
-        let all_folded = self.panel.closed.len() == Section::ALL.len();
-        let head = row![
-            project_bot(t, &p.name, t.s(30.0), mood_for(busy, thread.updated_at), false),
-            column![
-                text(p.name.as_str()).size(t.s(15.0)).wrapping(Wrapping::WordOrGlyph),
-                text(if p.remote.is_some() { self.location(p) } else { tilde(&self.checkout_path(p).to_string_lossy()) })
-                    .size(t.s(11.0))
-                    .font(crate::uifont::code_font())
-                    .color(t.muted_foreground)
-                    .wrapping(Wrapping::WordOrGlyph),
-            ]
-            .spacing(2)
-            .width(Length::Fill),
-            quiet(if all_folded { "chevrons-up-down" } else { "minus" }, Msg::Panel(PanelMsg::FoldAll)),
-            quiet("refresh-cw", Msg::Panel(PanelMsg::Refresh(p.id.clone()))),
-        ]
-        .spacing(10)
-        .align_y(Alignment::Center);
+    // ------------------------------------------------------------- the frame
 
-        // What kind of project this is, in small chips.
-        let chip = |ic: &'static str, label: String, ink: Color| -> El<'a> {
-            container(row![icon(ic, t.s(11.0), ink), text(label).size(t.s(11.0)).color(ink).wrapping(Wrapping::None)].spacing(4).align_y(Alignment::Center))
-                .padding([2, 7])
-                .style(move |_| surface(t.muted, t.border, 99.0))
-                .into()
+    /// The panel: a line along its left, the tabs in the title bar's place (with `controls` and
+    /// the window's buttons at their end), and under them the surface in view.
+    pub(crate) fn right_panel<'a>(&'a self, t: Tokens, p: &'a Project, thread: &'a Thread, controls: El<'a>) -> El<'a> {
+        let content: El<'a> = match self.panel.active {
+            Some(s) => self.surface_view(t, s, p, thread),
+            None => self.launcher(t, p),
         };
-        let mut chips: Vec<El<'a>> = vec![];
-        if let Some(g) = self.git.get(&p.id) {
-            let mut b = g.branch.clone().unwrap_or_else(|| "detached".into());
-            if let Some((ahead, behind)) = self.panel.git.get(&p.id).and_then(|f| f.ahead_behind) {
-                if ahead > 0 {
-                    b.push_str(&format!(" ↑{ahead}"));
-                }
-                if behind > 0 {
-                    b.push_str(&format!(" ↓{behind}"));
-                }
-            }
-            chips.push(chip("git-branch", ellipsize(&b, 26), t.foreground));
-        }
-        if p.computer {
-            chips.push(chip("monitor", "Computer".into(), t.muted_foreground));
-        }
-        if p.remote.is_some() {
-            chips.push(chip("server", "Remote".into(), t.muted_foreground));
-        }
-        if p.isolated {
-            chips.push(chip("shield", "Isolated".into(), t.success));
-        }
-        if p.hidden {
-            chips.push(chip("eye-off", "Hidden".into(), t.muted_foreground));
-        }
-
-        let action = |ic: &'static str, label: &'static str, msg: Msg| -> El<'a> {
-            button(row![icon(ic, t.s(13.0), t.muted_foreground), text(label).size(t.s(12.0))].spacing(6).align_y(Alignment::Center))
-                .on_press(msg)
-                .padding([5, 10])
-                .flat(Some(t.accent), t.border, t.foreground, 8.0)
-        };
-        let mut actions = row![
-            action("folder-open", "Open folder", Msg::OpenFolder(p.id.clone())),
-            action("terminal", "Terminal", Msg::OpenTerminal(p.id.clone())),
-            action(if copied { "check" } else { "copy" }, if copied { "Copied" } else { "Copy path" }, Msg::CopyPath(p.id.clone())),
-        ]
-        .spacing(6);
-        // Pull requests come from a folder on this computer.
-        if p.remote.is_none() && !p.computer {
-            actions = actions.push(action("git-pull-request", "Pull request", Msg::NewPull(crate::new_pull::NewPullMsg::Open(Some(p.id.clone())))));
-        }
-        let actions = actions.wrap().vertical_spacing(6);
-
-        let mut top = column![head].spacing(10);
-        if !chips.is_empty() {
-            top = top.push(iced::widget::Row::with_children(chips).spacing(5).wrap());
-        }
-        top = top.push(actions).push(self.overview(t, p, thread));
+        let mut body = Column::new().push(self.tab_bar(t, p, thread, controls));
         if let Some((note, true)) = &self.panel.note {
-            top = top.push(
-                container(row![icon("info", t.s(12.0), t.error), text(note.as_str()).size(t.s(11.0)).color(t.error).wrapping(Wrapping::WordOrGlyph).width(Length::Fill)].spacing(6))
-                    .padding([6, 8])
-                    .width(Length::Fill)
-                    .style(move |_| surface(t.error_surface, Color::TRANSPARENT, 8.0)),
-            );
+            let alert = row![icon("circle-alert", t.s(14.0), t.error_text), text(note.as_str()).size(t.s(12.0)).color(t.error_text).wrapping(Wrapping::WordOrGlyph).width(Length::Fill)].spacing(8);
+            body = body.push(container(container(alert).padding([8, 10]).width(Length::Fill).style(move |_| surface(t.error_surface, Color::TRANSPARENT, 8.0))).padding(Padding { top: 0.0, right: 8.0 + EDGE + 1.0, bottom: 8.0, left: 8.0 }));
         }
+        // The Electron window keeps a strip along its right edge clear; the surfaces end there too.
+        let body = body.push(container(content).width(Length::Fill).height(Length::Fill).padding(Padding { right: EDGE + 1.0, ..Padding::ZERO }));
+        let edge = container(space().width(1)).height(Length::Fill).style(move |_| surface(t.border, Color::TRANSPARENT, 0.0));
+        row![edge, body].into()
+    }
 
-        let mut sections = Column::new().spacing(4);
-        let live = self.working_in(&p.id);
-        let badge = if live > 0 { Some((format!("{live} working"), true)) } else { None };
-        sections = sections.push(self.section(t, Section::Agents, badge, || self.agents_view(t, thread)));
-        sections = sections.push(self.section(t, Section::Files, None, || self.files_view(t, p)));
-        let changed = self.panel.git.get(&p.id).map_or(0, |f| f.changes.len());
-        sections = sections.push(self.section(t, Section::Git, (changed > 0).then(|| (changed.to_string(), false)), || self.git_view(t, p)));
-        sections = sections.push(self.section(t, Section::Context, self.context_badge(thread).map(|b| (b, false)), || self.context_view(t, thread)));
-        let running = self.running.contains_key(&thread.id);
-        let steps = thread.messages.iter().filter(|m| matches!(m, Message::Tool { .. })).count();
-        let badge = if running { Some(("live".to_owned(), true)) } else if steps > 0 { Some((steps.to_string(), false)) } else { None };
-        sections = sections.push(self.section(t, Section::Activity, badge, || self.activity_view(t, thread)));
+    /// The handle over the panel's left line: 8 px to grab, a line that lights up under the
+    /// pointer and takes the primary color while it is held (`RightPanelResizeHandle.tsx`).
+    pub(crate) fn panel_handle<'a>(&'a self, t: Tokens) -> El<'a> {
+        let line = |ink: Color| container(container(space().width(1)).height(Length::Fill).style(move |_| surface(ink, Color::TRANSPARENT, 0.0))).center_x(8).height(Length::Fill);
+        let grip: El<'a> = if self.panel.dragging { line(fade(t.primary, 0.6)).into() } else { iced::widget::hover(line(Color::TRANSPARENT), line(t.border)) };
+        mouse_area(grip).on_press(Msg::Panel(PanelMsg::Drag(true))).interaction(iced::mouse::Interaction::ResizingHorizontally).into()
+    }
 
-        let body = column![
-            container(top).padding(Padding { top: 6.0, right: 6.0, bottom: 12.0, left: 6.0 }),
-            hairline(t),
-            container(smooth(t, container(sections).padding(Padding { top: 6.0, right: 10.0, bottom: 6.0, left: 0.0 }), key_of(&("panel", &p.id)), false)).height(Length::Fill),
-        ];
-        container(body)
-            .width(WIDTH)
-            .height(Length::Fill)
-            .padding(8)
-            .style(move |_| iced::widget::container::Style {
-                background: Some(iced::Background::Color(t.card)),
-                border: iced::Border { color: crate::theme::edge(t.card, t.input), width: 1.0, radius: 16.0.into() },
-                shadow: iced::Shadow { color: Color::from_rgba(0.0, 0.0, 0.0, 0.28), offset: iced::Vector::new(0.0, 8.0), blur_radius: 24.0 },
-                ..Default::default()
-            })
+    /// The row of tabs, where the title bar is: one chip per open surface and a plus for more.
+    /// It drags the window like the rest of the title bar.
+    fn tab_bar<'a>(&'a self, t: Tokens, p: &'a Project, thread: &'a Thread, controls: El<'a>) -> El<'a> {
+        let mut tabs = Row::new().spacing(4).align_y(Alignment::Center);
+        for s in &self.panel.tabs {
+            let live = match s {
+                Surface::Agents => self.working_in(&p.id) > 0,
+                Surface::Activity => self.running.contains_key(&thread.id),
+                _ => false,
+            };
+            tabs = tabs.push(self.tab(t, *s, live));
+        }
+        if !self.panel.tabs.is_empty() {
+            let open = self.popup.as_ref().is_some_and(|p| p.kind == PopupKind::Surfaces);
+            let plus = IconBtn::new("plus").small().active(open).on(Msg::OpenPopup(PopupKind::Surfaces)).el(t, "Add panel surface", None, Position::Bottom);
+            tabs = tabs.push(crate::anim::probe(plus, |r| Msg::PillAt(PopupKind::Surfaces, r)));
+        }
+        let hidden = scrollable::Scrollbar::new().width(0).scroller_width(0);
+        let strip = scrollable(container(tabs).center_y(t.s(BAR))).direction(scrollable::Direction::Horizontal(hidden)).width(Length::Fill);
+        let mut line = Row::new().align_y(Alignment::Center);
+        line = if self.panel.maximized && self.sidebar_hidden() {
+            // Alone in the window, the panel's bar also holds the sidebar's switch.
+            line.push(container(IconBtn::new("panel-left").on(Msg::ToggleSidebar).el(t, "Toggle sidebar", crate::keys::hint(crate::keys::Action::Sidebar), Position::Bottom)).padding(Padding { left: 13.0, right: 11.0, ..Padding::ZERO }))
+        } else {
+            line.push(space().width(8))
+        };
+        let line = line.push(strip).push(space().width(8)).push(controls).push(space().width(12)).push(caption_buttons(t));
+        mouse_area(container(line).center_y(t.s(BAR)).width(Length::Fill)).on_press(Msg::DragWindow).on_double_click(Msg::ToggleMaximize).into()
+    }
+
+    /// One tab: the surface's icon (its close mark under the pointer) and its name. A dot on the
+    /// icon says something is going on in it.
+    fn tab<'a>(&'a self, t: Tokens, s: Surface, live: bool) -> El<'a> {
+        let active = self.panel.active == Some(s);
+        let hovered = self.panel.tab_hover == Some(s);
+        let ink = if active || hovered { t.foreground } else { t.muted_foreground };
+        let glyph: El<'a> = if hovered {
+            container(icon("x", t.s(12.0), ink)).center(t.s(16.0)).into()
+        } else if live {
+            let dot = container(space().width(6).height(6)).style(move |_| surface(ink, Color::TRANSPARENT, 99.0));
+            stack![container(icon(s.icon(), t.s(12.0), ink)).center(t.s(16.0)), container(dot).width(t.s(16.0)).height(t.s(16.0)).align_x(Alignment::End).align_y(Alignment::End)].into()
+        } else {
+            container(icon(s.icon(), t.s(12.0), ink)).center(t.s(16.0)).into()
+        };
+        let close = quiet(glyph, Msg::Panel(PanelMsg::Close(s)), t.muted, 6.0);
+        let face = row![close, text(s.title()).size(t.s(12.0)).color(ink).wrapping(Wrapping::None)].spacing(2).align_y(Alignment::Center);
+        let chip = quiet(container(face).center_y(t.s(24.0)).padding(Padding { left: 6.0, right: 8.0, ..Padding::ZERO }), Msg::Panel(PanelMsg::Open(s)), fade(t.accent, 0.6), 8.0).selected(active, t.accent, None);
+        mouse_area(chip)
+            .on_enter(Msg::Panel(PanelMsg::TabHover(s, true)))
+            .on_exit(Msg::Panel(PanelMsg::TabHover(s, false)))
+            .on_middle_press(Msg::Panel(PanelMsg::Close(s)))
             .into()
     }
 
-    /// Three tiles under the project's name: agents, uncommitted changes and context. Each
-    /// opens its section.
-    fn overview<'a>(&'a self, t: Tokens, p: &'a Project, thread: &'a Thread) -> El<'a> {
-        let tile = |label: &'static str, value: String, sub: El<'a>, s: Section| -> El<'a> {
-            let body = column![
-                text(label).size(t.s(10.0)).color(t.muted_foreground).wrapping(Wrapping::None),
-                text(value).size(t.s(15.0)).wrapping(Wrapping::None),
-                sub,
-            ]
-            .spacing(2);
-            button(body)
-                .on_press(Msg::Panel(PanelMsg::Show(s)))
-                .padding([7, 9])
-                .width(Length::FillPortion(1))
-                .style(move |_, status| button::Style {
-                    background: Some(Background::Color(if matches!(status, button::Status::Hovered | button::Status::Pressed) { t.accent } else { t.muted })),
-                    text_color: t.foreground,
-                    border: Border { color: crate::theme::edge(t.muted, t.border), width: 1.0, radius: 10.0.into() },
-                    ..button::Style::default()
-                })
-                .into()
-        };
-        let small = |s: String, ink: Color| -> El<'a> { text(s).size(t.s(10.0)).color(ink).wrapping(Wrapping::None).into() };
-
-        let crew = self.store.state.crew(&thread.id).len();
-        let working = self.working_in(&p.id);
-        let agents = tile(
-            "Agents",
-            if crew > 1 { format!("{crew} here") } else { format!("{}", 1 + self.teammates(thread).len()) },
-            if working > 0 { small(format!("{working} working"), t.success) } else { small("idle".into(), t.muted_foreground) },
-            Section::Agents,
-        );
-        let changes = match (p.remote.is_some(), self.git.get(&p.id)) {
-            (true, _) => tile("Changes", "—".into(), small("remote".into(), t.muted_foreground), Section::Git),
-            (false, None) => tile("Changes", "—".into(), small("no git".into(), t.muted_foreground), Section::Git),
-            (false, Some(g)) => tile(
-                "Changes",
-                format!("{} file{}", g.files, if g.files == 1 { "" } else { "s" }),
-                row![small(format!("+{}", g.added), t.success), small(format!("−{}", g.removed), t.error)].spacing(4).into(),
-                Section::Git,
-            ),
-        };
-        let (used, window) = self.panel.context.get(&thread.id).copied().unwrap_or_default();
-        let context = match (used, window) {
-            (Some(u), Some(w)) if w > 0 => {
-                let pct = (100.0 * u as f64 / w as f64).min(100.0);
-                let ink = if pct > 85.0 { t.error } else if pct > 60.0 { t.warning } else { t.muted_foreground };
-                tile("Context", format!("{pct:.1}%"), small(format!("{} tokens", tokens_short(u)), ink), Section::Context)
-            }
-            (Some(u), _) => tile("Context", tokens_short(u), small("tokens".into(), t.muted_foreground), Section::Context),
-            _ => tile("Context", "—".into(), small(if thread.session_id.is_some() { "continues".into() } else { "new".into() }, t.muted_foreground), Section::Context),
-        };
-        row![agents, changes, context].spacing(6).into()
+    /// The plus button's menu: every surface, with its letter.
+    pub(crate) fn surfaces_popup<'a>(&'a self, t: Tokens, p: &'a Project) -> El<'a> {
+        let mut list = Column::new().spacing(1);
+        for s in Surface::ALL {
+            let item = ui::item(s.title()).icon(s.icon()).hint(t, s.letter().to_string()).selected(self.panel.active == Some(s));
+            list = list.push(match Self::blocked(s, p) {
+                Some(why) => ui::tip(t, item.el(t), why, None, Position::Left),
+                None => item.on(Msg::Panel(PanelMsg::Open(s))).el(t),
+            });
+        }
+        list.into()
     }
 
-    /// A folding section: an icon, the title and a badge, and, when open, its body.
-    fn section<'a>(&'a self, t: Tokens, s: Section, badge: Option<(String, bool)>, body: impl FnOnce() -> El<'a>) -> El<'a> {
-        let open = !self.panel.closed.contains(&s);
-        let mut head = row![
-            icon(if open { "chevron-down" } else { "chevron-right" }, t.s(12.0), t.muted_foreground),
-            icon(s.icon(), t.s(13.0), if open { t.foreground } else { t.muted_foreground }),
-            text(s.title()).size(t.s(12.0)).color(if open { t.foreground } else { t.muted_foreground }).width(Length::Fill),
-        ]
-        .spacing(7)
-        .align_y(Alignment::Center);
-        if let Some((b, hot)) = badge {
-            // A lively badge (working, live) takes the primary colour.
-            let (bg, ink) = if hot { (t.primary_subtle, t.primary_text) } else { (t.muted, t.muted_foreground) };
-            head = head.push(container(text(b).size(t.s(10.0)).color(ink).wrapping(Wrapping::None)).padding([1, 7]).style(move |_| surface(bg, Color::TRANSPARENT, 99.0)));
+    /// With no surface open: the list of them, in the middle of the panel.
+    fn launcher<'a>(&'a self, t: Tokens, p: &'a Project) -> El<'a> {
+        let mut list = Column::new().spacing(2);
+        for s in Surface::ALL {
+            let blocked = Self::blocked(s, p);
+            let k = if blocked.is_some() { 0.5 } else { 1.0 };
+            let key = container(text(s.letter().to_string()).size(t.s(12.0)).font(uifont::medium()).color(fade(t.muted_foreground, k)))
+                .center(t.s(20.0))
+                .style(move |_| surface(fade(t.muted, k), Color::TRANSPARENT, 4.0));
+            let line = row![icon(s.icon(), t.s(16.0), fade(t.foreground, k)), text(s.title()).size(t.s(14.0)).color(fade(t.foreground, k)).width(Length::Fill).wrapping(Wrapping::None), key].spacing(10).align_y(Alignment::Center);
+            let body = container(line).center_y(t.s(32.0)).padding([0, 10]).width(Length::Fill);
+            list = list.push(match blocked {
+                Some(why) => ui::tip(t, body, why, None, Position::Top),
+                None => quiet(body, Msg::Panel(PanelMsg::Open(s)), fade(t.accent, 0.6), 8.0).into(),
+            });
         }
-        let head = button(head).on_press(Msg::Panel(PanelMsg::Toggle(s))).padding([6, 8]).width(Length::Fill).flat(None, t.accent, t.muted_foreground, 8.0);
-        let mut col = column![head].spacing(2);
-        if open {
-            col = col.push(container(body()).padding(Padding { top: 0.0, right: 0.0, bottom: 8.0, left: 4.0 }));
-        }
-        col.into()
+        let title = container(text("Open a surface").size(t.s(14.0)).font(uifont::medium()).color(t.foreground)).center_x(Length::Fill).center_y(t.s(20.0));
+        let block = container(column![title, list].spacing(12)).max_width(t.s(320.0)).padding([24, 0]);
+        // Under it as much room as the tabs take over it, so it sits in the middle of the pane.
+        container(block).center(Length::Fill).padding(Padding { left: 24.0, right: 24.0, bottom: t.s(BAR), top: 0.0 }).into()
     }
+
+    fn surface_view<'a>(&'a self, t: Tokens, s: Surface, p: &'a Project, thread: &'a Thread) -> El<'a> {
+        let listed = |body: El<'a>| -> El<'a> { container(smooth(t, container(body).padding(8).width(Length::Fill), key_of(&("panel", s.key(), &p.id)), false)).height(Length::Fill).into() };
+        match s {
+            Surface::Files => self.files_view(t, p),
+            Surface::Git => self.git_view(t, p),
+            Surface::Agents => listed(self.agents_view(t, thread)),
+            Surface::Context => listed(self.context_view(t, thread)),
+            Surface::Activity => listed(self.activity_view(t, thread)),
+        }
+    }
+
+    // ----------------------------------------------------------- the surfaces
 
     /// The agents of this thread (each in its tab colour), the others in the project
     /// (working or recently active), adding one, and the briefing switch.
@@ -594,23 +659,23 @@ impl App {
                 (false, _) => format!("idle · {}", ago(th.updated_at)),
             };
             let mark: El<'a> = if running {
-                icon("loader-circle", t.s(10.0), dot).into()
+                icon("loader-circle", t.s(12.0), dot).into()
             } else {
                 container(space().width(7).height(7)).style(move |_| surface(dot, Color::TRANSPARENT, 99.0)).into()
             };
             let item = row![
-                container(mark).width(t.s(10.0)).center_x(t.s(10.0)),
+                container(mark).center(t.s(16.0)),
                 crate::popups::model_mark(t, th.provider, th.model.as_deref()),
                 column![
-                    text(title).size(t.s(12.0)).color(if me { t.foreground } else { t.muted_foreground }).wrapping(Wrapping::WordOrGlyph),
-                    text(state).size(t.s(11.0)).color(if running { t.primary_text } else { t.muted_foreground }).wrapping(Wrapping::WordOrGlyph),
+                    fit(title, t.s(13.0)).font(uifont::medium()).color(fade(t.foreground, if me { 1.0 } else { 0.8 })).width(Length::Fill),
+                    text(state).size(t.s(12.0)).color(if running { t.primary_text } else { fade(t.muted_foreground, 0.7) }).wrapping(Wrapping::WordOrGlyph),
                 ]
-                .spacing(1)
+                .spacing(2)
                 .width(Length::Fill),
             ]
-            .spacing(7)
+            .spacing(8)
             .align_y(Alignment::Center);
-            button(item).on_press_maybe((!me).then_some(msg)).padding([5, 8]).width(Length::Fill).flat(me.then_some(t.accent), t.accent, t.foreground, 8.0)
+            quiet(container(item).padding([6, 10]).width(Length::Fill), (!me).then_some(msg), fade(t.accent, 0.6), 8.0).selected(me, t.accent, None).into()
         };
         let doing = |id: &str| self.live.get(id).map(|l| if l.thinking { "thinking".to_owned() } else { l.tool.clone().unwrap_or_else(|| "working".into()) });
 
@@ -622,7 +687,8 @@ impl App {
             let title = if crew.len() > 1 { crate::crew::agent_label(&crew, i) } else { a.provider.label().to_owned() };
             col = col.push(line(a, title, crate::theme::lane(t, i), running, doing(&a.id).filter(|_| running), a.id == thread.id, Msg::PickAgent(a.id.clone())));
         }
-        col = col.push(container(column![text("Add to this thread").size(t.s(11.0)).color(t.muted_foreground), self.add_agent_row(t, thread)].spacing(5)).padding(Padding { top: 6.0, right: 8.0, bottom: 4.0, left: 8.0 }));
+        col = col.push(sub(t, "Add to this thread"));
+        col = col.push(container(self.add_agent_row(t, thread)).padding(Padding { top: 2.0, right: 8.0, bottom: 6.0, left: 8.0 }));
 
         // Other threads in the project.
         let others: Vec<_> = self.teammates(thread).into_iter().filter(|m| !crew.iter().any(|a| a.id == m.thread.id)).collect();
@@ -639,66 +705,67 @@ impl App {
         }
 
         let st = self.settings();
-        col = col.push(
-            button(
-                row![
-                    icon(if st.team_briefing { "square-check" } else { "square" }, t.s(13.0), if st.team_briefing { t.primary_text } else { t.muted_foreground }),
-                    text("Tell each agent what the others are doing").size(t.s(11.0)).color(t.muted_foreground).width(Length::Fill).wrapping(Wrapping::WordOrGlyph),
-                ]
-                .spacing(6)
-                .align_y(Alignment::Center),
-            )
-            .on_press(Msg::Toggle(Flag::TeamBriefing))
-            .padding([5, 8])
-            .width(Length::Fill)
-            .flat(None, t.accent, t.foreground, 8.0),
-        );
+        let briefing = row![
+            container(icon(if st.team_briefing { "square-check" } else { "square" }, t.s(16.0), if st.team_briefing { t.primary_text } else { t.muted_foreground })).center(t.s(16.0)),
+            text("Tell each agent what the others are doing").size(t.s(13.0)).color(fade(t.foreground, 0.8)).width(Length::Fill).wrapping(Wrapping::WordOrGlyph),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center);
+        col = col.push(container(ui::rule_of(fade(t.border, 0.6))).padding([6, 0]));
+        col = col.push(quiet(container(briefing).padding([6, 10]).width(Length::Fill), Msg::Toggle(Flag::TeamBriefing), fade(t.accent, 0.6), 8.0));
         col.into()
     }
 
+    /// A surface's own bar under the tabs (the Electron app's `data-surface-subheader`): 36 px
+    /// over a hairline.
+    fn subheader<'a>(t: Tokens, tools: Row<'a, Msg>) -> El<'a> {
+        column![container(tools.spacing(4).align_y(Alignment::Center)).center_y(t.s(36.0)).padding([0, 8]).width(Length::Fill), ui::rule_of(fade(t.border, 0.6)), space().height(4)].into()
+    }
+
+    /// The project's files (`FileBrowserPanel.tsx`): refresh, a search and folding in the bar,
+    /// then the tree, or what the search found.
     fn files_view<'a>(&'a self, t: Tokens, p: &'a Project) -> El<'a> {
         if p.remote.is_some() {
             return note(t, "The folder is on another machine.");
         }
         let id = p.id.clone();
-        let search = row![
-            icon("search", t.s(13.0), t.muted_foreground),
-            crate::fields::input("Find a file…", &self.panel.filter, move |q| Msg::Panel(PanelMsg::Filter(id.clone(), q)), |i| i
-                .font(crate::uifont::current())
-                .size(t.s(12.0))
-                .padding(0)
-                .style(move |_, _| iced::widget::text_input::Style {
-                    background: Background::Color(Color::TRANSPARENT),
-                    border: Border::default(),
-                    icon: t.muted_foreground,
-                    placeholder: t.muted_foreground,
-                    value: t.foreground,
-                    selection: t.primary_subtle,
-                })),
-        ]
-        .spacing(7)
-        .align_y(Alignment::Center);
-        let mut tools = row![container(search).padding([5, 8]).width(Length::Fill).style(move |_| surface(t.muted, t.border, 8.0))].spacing(4).align_y(Alignment::Center);
+        let search = crate::fields::input("Search files", &self.panel.filter, move |q| Msg::Panel(PanelMsg::Filter(id.clone(), q)), |i| {
+            i.font(uifont::current()).size(t.s(14.0)).padding([5, 9]).style(move |_, status| iced::widget::text_input::Style {
+                background: Background::Color(match status {
+                    iced::widget::text_input::Status::Hovered => fade(t.muted, 0.4),
+                    _ => Color::TRANSPARENT,
+                }),
+                border: Border { color: if matches!(status, iced::widget::text_input::Status::Focused { .. }) { t.input } else { Color::TRANSPARENT }, width: 1.0, radius: 8.0.into() },
+                icon: t.muted_foreground,
+                placeholder: fade(t.muted_foreground, 0.72),
+                value: t.foreground,
+                selection: t.primary_subtle,
+            })
+        });
+        let mut tools = row![IconBtn::new("refresh-cw").small().on(Msg::Panel(PanelMsg::Refresh(p.id.clone()))).el(t, "Refresh files", None, Position::Bottom), container(search).width(Length::Fill)];
         if !self.panel.open_dirs.is_empty() && self.panel.filter.is_empty() {
-            tools = tools.push(button(icon("chevrons-up-down", t.s(13.0), t.muted_foreground)).on_press(Msg::Panel(PanelMsg::CollapseDirs)).padding(6).flat(None, t.accent, t.muted_foreground, 8.0));
+            tools = tools.push(IconBtn::new("chevrons-down-up").small().on(Msg::Panel(PanelMsg::CollapseDirs)).el(t, "Collapse all folders", None, Position::Bottom));
         }
-        let col = Column::new().spacing(4).push(container(tools).padding(Padding { top: 0.0, right: 0.0, bottom: 4.0, left: 4.0 }));
-
-        if !self.panel.filter.trim().is_empty() {
-            return col.push(self.found_view(t, p)).into();
-        }
-        let Some(_) = self.panel.listings.get(self.checkout_path(p)) else { return col.push(note(t, "Reading the folder…")).into() };
-        let mut rows: Vec<El<'a>> = vec![];
-        self.tree_rows(t, self.checkout_path(p), 0, &mut rows);
-        if rows.is_empty() {
-            return col.push(note(t, "The folder is empty.")).into();
-        }
-        col.push(Column::with_children(rows)).into()
+        let body: El<'a> = if !self.panel.filter.trim().is_empty() {
+            self.found_view(t, p)
+        } else if !self.panel.listings.contains_key(self.checkout_path(p)) {
+            note(t, "Loading files…")
+        } else {
+            let mut rows: Vec<El<'a>> = vec![];
+            self.tree_rows(t, self.checkout_path(p), 0, &mut rows);
+            if rows.is_empty() {
+                note(t, "The folder is empty.")
+            } else {
+                let tree = container(Column::with_children(rows)).padding(Padding { left: TREE_SIDE, right: TREE_SIDE, bottom: 8.0, top: 0.0 }).width(Length::Fill);
+                mouse_area(tree).on_enter(Msg::Panel(PanelMsg::TreeHover(true))).on_exit(Msg::Panel(PanelMsg::TreeHover(false))).into()
+            }
+        };
+        column![Self::subheader(t, tools), container(smooth(t, body, key_of(&("panel", "files", &p.id)), false)).height(Length::Fill)].into()
     }
 
     /// Search results: name, then the folder it is in. A file opens; a folder opens in the tree.
     fn found_view<'a>(&'a self, t: Tokens, p: &'a Project) -> El<'a> {
-        let Some(found) = &self.panel.found else { return note(t, "Searching…") };
+        let Some(found) = &self.panel.found else { return note(t, "Loading files…") };
         if found.is_empty() {
             return note(t, "No file or folder by that name.");
         }
@@ -709,63 +776,70 @@ impl App {
             let (name, dir) = split_path(rel);
             let msg = if is_dir { PanelMsg::Reveal(path.clone()) } else { PanelMsg::OpenFile(path.clone()) };
             let item = row![
-                icon(if is_dir { "folder" } else { "file" }, t.s(13.0), t.muted_foreground),
+                container(icon(if is_dir { "folder" } else { file_icon(name) }, t.s(14.0), t.muted_foreground)).center(t.s(16.0)),
                 column![
-                    text(name.to_owned()).size(t.s(12.0)).wrapping(Wrapping::WordOrGlyph),
-                    text(if dir.is_empty() { "top folder".to_owned() } else { dir.to_owned() }).size(t.s(10.0)).color(t.muted_foreground).wrapping(Wrapping::WordOrGlyph),
+                    fit(name.to_owned(), t.s(12.0)).color(t.foreground).width(Length::Fill),
+                    fit(if dir.is_empty() { "top folder".to_owned() } else { dir.to_owned() }, t.s(11.0)).color(fade(t.muted_foreground, 0.7)).width(Length::Fill),
                 ]
                 .spacing(1)
                 .width(Length::Fill),
             ]
-            .spacing(7)
+            .spacing(5)
             .align_y(Alignment::Center);
-            col = col.push(button(item).on_press(Msg::Panel(msg)).padding([4, 8]).width(Length::Fill).flat(None, t.accent, t.foreground, 6.0));
+            col = col.push(quiet(container(item).padding([3, 6]).width(Length::Fill), Msg::Panel(msg), fade(t.foreground, 0.07), 5.0));
         }
+        let mut all = column![container(col).padding(Padding { left: TREE_SIDE, right: TREE_SIDE, bottom: 4.0, top: 0.0 })];
         if found.len() >= FOUND {
-            col = col.push(note(t, "More match; type more to narrow it down."));
+            all = all.push(note(t, "More matches available. Refine your search."));
         }
-        col.into()
+        all.into()
     }
 
+    /// The tree's rows: a folder is a chevron and its name, a file an icon and its name. Under
+    /// the pointer the tree shows a guide down each open folder.
     fn tree_rows<'a>(&'a self, t: Tokens, dir: &PathBuf, depth: usize, col: &mut Vec<El<'a>>) {
         let Some(entries) = self.panel.listings.get(dir) else { return };
+        let guide = if self.panel.tree_hover { fade(t.muted_foreground, 0.19) } else { Color::TRANSPARENT };
+        let stepped = |depth: usize| -> Row<'a, Msg> {
+            let mut line = Row::new().align_y(Alignment::Center).height(t.s(TREE_ROW));
+            for _ in 0..depth {
+                // A level's guide runs under the middle of its folder's chevron.
+                let rule = container(space().width(1)).height(Length::Fill).style(move |_| surface(guide, Color::TRANSPARENT, 0.0));
+                line = line.push(container(rule).width(TREE_STEP).height(Length::Fill).padding(Padding { left: 7.0, ..Padding::ZERO }));
+            }
+            line
+        };
+        let aside = |depth: usize, words: String| -> El<'a> { stepped(depth).push(space().width(27)).push(text(words).size(t.s(12.0)).color(t.muted_foreground)).into() };
         for e in entries.iter().take(PER_DIR) {
             if col.len() >= TREE_ROWS {
                 return;
             }
             let open = e.is_dir && self.panel.open_dirs.contains(&e.path);
-            let (ic, msg) = if e.is_dir {
-                (if open { "folder-open" } else { "folder" }, PanelMsg::Dir(e.path.clone()))
+            let (mark, msg) = if e.is_dir {
+                (if open { "chevron-down" } else { "chevron-right" }, PanelMsg::Dir(e.path.clone()))
             } else {
-                ("file", PanelMsg::OpenFile(e.path.clone()))
+                (file_icon(&e.name), PanelMsg::OpenFile(e.path.clone()))
             };
-            // Guides down the left show how deep a row is.
-            let mut indent = row![].spacing(0);
-            for _ in 0..depth {
-                indent = indent.push(container(container(space().width(1).height(t.s(18.0))).style(move |_| surface(Color { a: 0.5, ..t.border }, Color::TRANSPARENT, 0.0))).padding(Padding { left: 5.0, right: 6.0, ..Padding::ZERO }));
-            }
-            let line = row![
-                indent,
-                icon(if !e.is_dir { "chevron-right" } else if open { "chevron-down" } else { "chevron-right" }, t.s(10.0), if e.is_dir { t.muted_foreground } else { Color::TRANSPARENT }),
-                icon(ic, t.s(13.0), if e.is_dir { t.primary_text } else { t.muted_foreground }),
-                text(e.name.as_str()).size(t.s(12.0)).color(if e.is_dir { t.foreground } else { t.muted_foreground }).width(Length::Fill).wrapping(Wrapping::WordOrGlyph),
-            ]
-            .spacing(5)
-            .align_y(Alignment::Center);
-            col.push(button(line).on_press(Msg::Panel(msg)).padding([2, 6]).width(Length::Fill).flat(None, t.accent, t.foreground, 6.0));
+            let line = stepped(depth)
+                .push(container(icon(mark, t.s(14.0), t.muted_foreground)).center(t.s(16.0)))
+                .push(space().width(5))
+                .push(fit(e.name.as_str(), t.s(12.0)).color(t.foreground).width(Length::Fill));
+            col.push(quiet(container(line).padding([0, 6]).width(Length::Fill), Msg::Panel(msg), fade(t.foreground, 0.07), 5.0).into());
             if open {
                 if self.panel.listings.contains_key(&e.path) {
                     self.tree_rows(t, &e.path, depth + 1, col);
                 } else {
-                    col.push(container(text("…").size(t.s(11.0)).color(t.muted_foreground)).padding(Padding { left: 30.0 + depth as f32 * 12.0, ..Padding::ZERO }).into());
+                    col.push(aside(depth + 1, "…".to_owned()));
                 }
             }
         }
         if entries.len() > PER_DIR {
-            col.push(container(text(format!("{} more not shown", entries.len() - PER_DIR)).size(t.s(11.0)).color(t.muted_foreground)).padding(Padding { left: 30.0 + depth as f32 * 12.0, ..Padding::ZERO }).into());
+            col.push(aside(depth, format!("{} more not shown", entries.len() - PER_DIR)));
         }
     }
 
+    /// Git: the branch (a click lists the others) and refresh in the bar, then each uncommitted
+    /// file and the recent commits. A click on any of them shows its diff.
     fn git_view<'a>(&'a self, t: Tokens, p: &'a Project) -> El<'a> {
         if p.remote.is_some() {
             return note(t, "Git is not read on other machines.");
@@ -773,81 +847,56 @@ impl App {
         let Some(g) = self.git.get(&p.id) else { return note(t, "Not a git repository.") };
         let facts = self.panel.git.get(&p.id);
         let branch = g.branch.clone().unwrap_or_else(|| "detached".into());
-        let mut col = Column::new().spacing(2);
         let label = if self.panel.switching { "Switching…".to_owned() } else { branch.clone() };
-        let mut branch_row = row![icon("git-branch", t.s(14.0), t.muted_foreground), text(label).size(t.s(13.0)).width(Length::Fill).wrapping(Wrapping::WordOrGlyph)].spacing(8).align_y(Alignment::Center);
+        let mut branch_row = row![icon("git-branch", t.s(14.0), t.muted_foreground), fit(label, t.s(13.0)).font(uifont::medium()).color(fade(t.foreground, 0.8)).width(Length::Fill)].spacing(8).align_y(Alignment::Center);
         if let Some((ahead, behind)) = facts.and_then(|f| f.ahead_behind) {
-            let sync = match (ahead, behind) {
-                (0, 0) => "in sync".to_owned(),
-                (a, 0) => format!("↑{a}"),
-                (0, b) => format!("↓{b}"),
-                (a, b) => format!("↑{a} ↓{b}"),
-            };
-            branch_row = branch_row.push(text(sync).size(t.s(11.0)).color(t.muted_foreground));
+            let sync = crate::details::sync_words(ahead, behind);
+            branch_row = branch_row.push(text(if sync.is_empty() { "in sync".to_owned() } else { sync }).size(t.s(12.0)).color(fade(t.muted_foreground, 0.7)).wrapping(Wrapping::None));
         }
-        branch_row = branch_row.push(icon(if self.panel.picking { "chevron-up" } else { "chevron-down" }, t.s(12.0), t.muted_foreground));
-        col = col.push(
-            button(branch_row)
-                .on_press_maybe((!self.panel.switching).then_some(Msg::Panel(PanelMsg::PickBranch)))
-                .padding([6, 8])
-                .width(Length::Fill)
-                .flat(Some(t.muted), t.accent, t.foreground, 8.0),
-        );
+        branch_row = branch_row.push(icon(if self.panel.picking { "chevron-up" } else { "chevron-down" }, t.s(14.0), t.muted_foreground));
+        let branch_btn = quiet(container(branch_row).center_y(t.s(28.0)).padding([0, 9]).width(Length::Fill), (!self.panel.switching).then_some(Msg::Panel(PanelMsg::PickBranch)), t.accent, 8.0).selected(self.panel.picking, t.accent, None);
+        let tools = row![IconBtn::new("refresh-cw").small().on(Msg::Panel(PanelMsg::Refresh(p.id.clone()))).el(t, "Refresh", None, Position::Bottom), container(branch_btn).width(Length::Fill)];
+
+        let mut col = Column::new().spacing(2);
         if self.panel.picking {
-            let mut list = Column::new().spacing(0);
+            let mut list = Column::new().spacing(1);
             let branches = facts.map(|f| f.branches.as_slice()).unwrap_or_default();
             if branches.is_empty() {
                 list = list.push(note(t, "No local branches."));
             }
             for b in branches {
                 let current = *b == branch;
-                list = list.push(
-                    button(
-                        row![
-                            icon("check", t.s(12.0), if current { t.primary_text } else { Color::TRANSPARENT }),
-                            text(b.as_str()).size(t.s(12.0)).font(crate::uifont::code_font()).width(Length::Fill).wrapping(Wrapping::WordOrGlyph),
-                        ]
-                        .spacing(6)
-                        .align_y(Alignment::Center),
-                    )
-                    .on_press_maybe((!current).then(|| Msg::Panel(PanelMsg::Switch(p.id.clone(), b.clone()))))
-                    .padding([4, 8])
-                    .width(Length::Fill)
-                    .flat(None, t.accent, t.foreground, 6.0),
-                );
+                let face = row![
+                    container(icon("check", t.s(14.0), if current { t.primary_text } else { Color::TRANSPARENT })).center(t.s(16.0)),
+                    fit(b.as_str(), t.s(13.0)).color(t.foreground).width(Length::Fill),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center);
+                list = list.push(quiet(container(face).center_y(t.s(28.0)).padding([0, 8]).width(Length::Fill), (!current).then(|| Msg::Panel(PanelMsg::Switch(p.id.clone(), b.clone()))), t.accent, 6.0).selected(current, fade(t.foreground, 0.08), None));
             }
-            col = col.push(container(list).padding(4).style(move |_| surface(t.muted, t.border, 10.0)));
+            col = col.push(container(list).padding(4).width(Length::Fill).style(ui::popover(t, 10.0)));
+            col = col.push(space().height(4));
         }
 
         // Uncommitted changes: the total (a click shows the whole diff), then each file.
-        let changes = row![
-            icon("file-plus-minus", t.s(14.0), t.muted_foreground),
-            text(if g.files == 0 { "No uncommitted changes".to_owned() } else { format!("{} changed file{}", g.files, if g.files == 1 { "" } else { "s" }) })
-                .size(t.s(12.0))
-                .color(t.muted_foreground)
-                .width(Length::Fill),
-            text(format!("+{}", g.added)).size(t.s(11.0)).font(crate::uifont::code_font()).color(t.success),
-            text(format!("-{}", g.removed)).size(t.s(11.0)).font(crate::uifont::code_font()).color(t.error),
+        let stat = |sign: char, n: usize, ink: Color| text(format!("{sign}{n}")).size(t.s(11.0)).font(uifont::code_font()).color(ink).wrapping(Wrapping::None);
+        let total = row![
+            text(if g.files == 0 { "No uncommitted changes".to_owned() } else { format!("{} changed file{}", g.files, if g.files == 1 { "" } else { "s" }) }).size(t.s(12.0)).font(uifont::medium()).color(t.muted_foreground).width(Length::Fill),
+            stat('+', g.added, t.success),
+            stat('-', g.removed, t.error),
         ]
         .spacing(6)
         .align_y(Alignment::Center);
-        col = col.push(button(changes).on_press_maybe((g.files > 0).then(|| Msg::Panel(PanelMsg::ShowChanges(p.id.clone())))).padding([6, 8]).width(Length::Fill).flat(None, t.accent, t.foreground, 8.0));
+        col = col.push(quiet(container(total).center_y(t.s(28.0)).padding([0, 8]).width(Length::Fill), (g.files > 0).then(|| Msg::Panel(PanelMsg::ShowChanges(p.id.clone()))), fade(t.accent, 0.6), 8.0));
         let files = facts.map(|f| f.changes.as_slice()).unwrap_or_default();
         for f in files.iter().take(CHANGED_SHOWN) {
             let (name, dir) = split_path(&f.path);
-            let mut names = column![text(name.to_owned()).size(t.s(12.0)).wrapping(Wrapping::WordOrGlyph)].width(Length::Fill);
+            let mut names = row![fit(name.to_owned(), t.s(12.0)).color(t.foreground)].spacing(6).align_y(Alignment::Center).width(Length::Fill);
             if !dir.is_empty() {
-                names = names.push(text(dir.to_owned()).size(t.s(10.0)).color(t.muted_foreground).wrapping(Wrapping::WordOrGlyph));
+                names = names.push(fit(dir.to_owned(), t.s(11.0)).color(fade(t.muted_foreground, 0.7)).width(Length::Fill));
             }
-            let item = row![
-                space().width(14),
-                names,
-                text(format!("+{}", f.added)).size(t.s(10.0)).font(crate::uifont::code_font()).color(t.success),
-                text(format!("-{}", f.removed)).size(t.s(10.0)).font(crate::uifont::code_font()).color(t.error),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center);
-            col = col.push(button(item).on_press(Msg::Panel(PanelMsg::ShowFile(p.id.clone(), f.path.clone()))).padding([3, 8]).width(Length::Fill).flat(None, t.accent, t.foreground, 6.0));
+            let item = row![container(icon(file_icon(name), t.s(14.0), t.muted_foreground)).center(t.s(16.0)), names, stat('+', f.added, t.success), stat('-', f.removed, t.error)].spacing(6).align_y(Alignment::Center);
+            col = col.push(quiet(container(item).center_y(t.s(TREE_ROW)).padding([0, 8]).width(Length::Fill), Msg::Panel(PanelMsg::ShowFile(p.id.clone(), f.path.clone())), fade(t.foreground, 0.07), 5.0));
         }
         if files.len() > CHANGED_SHOWN {
             col = col.push(note(t, &format!("{} more in the full diff.", files.len() - CHANGED_SHOWN)));
@@ -861,40 +910,32 @@ impl App {
         let shown = if self.panel.all_commits { commits.len() } else { COMMITS_SHOWN };
         for c in commits.iter().take(shown) {
             let item = row![
-                // A dot per commit, as in a history graph.
-                container(container(space().width(7).height(7)).style(move |_| surface(Color::TRANSPARENT, t.primary_text, 99.0))).padding(Padding { top: 5.0, ..Padding::ZERO }),
+                container(icon("git-commit-horizontal", t.s(14.0), t.muted_foreground)).center(t.s(16.0)),
                 column![
-                    text(c.subject.as_str()).size(t.s(12.0)).wrapping(Wrapping::WordOrGlyph),
+                    text(c.subject.as_str()).size(t.s(13.0)).color(fade(t.foreground, 0.8)).wrapping(Wrapping::WordOrGlyph),
                     row![
-                        text(c.hash.as_str()).size(t.s(11.0)).font(crate::uifont::code_font()).color(t.primary_text),
-                        text(format!("{} · {}", c.author, c.when)).size(t.s(11.0)).color(t.muted_foreground).wrapping(Wrapping::WordOrGlyph),
+                        text(c.hash.as_str()).size(t.s(11.0)).font(uifont::code_font()).color(t.primary_text),
+                        text(format!("{} · {}", c.author, c.when)).size(t.s(12.0)).color(fade(t.muted_foreground, 0.7)).wrapping(Wrapping::WordOrGlyph),
                     ]
-                    .spacing(6),
+                    .spacing(6)
+                    .align_y(Alignment::Center),
                 ]
                 .spacing(2)
                 .width(Length::Fill),
             ]
             .spacing(8);
-            col = col.push(button(item).on_press(Msg::Panel(PanelMsg::ShowCommit(p.id.clone(), c.hash.clone()))).padding([5, 8]).width(Length::Fill).flat(None, t.accent, t.foreground, 8.0));
+            col = col.push(quiet(container(item).padding([6, 8]).width(Length::Fill), Msg::Panel(PanelMsg::ShowCommit(p.id.clone(), c.hash.clone())), fade(t.accent, 0.6), 8.0));
         }
         if commits.len() > COMMITS_SHOWN {
             let label = if self.panel.all_commits { "Show fewer".to_owned() } else { format!("Show all {}", commits.len()) };
-            col = col.push(button(text(label).size(t.s(11.0)).color(t.primary_text)).on_press(Msg::Panel(PanelMsg::MoreCommits)).padding([4, 8]).flat(None, t.accent, t.primary_text, 6.0));
+            col = col.push(container(ui::btn(label).ghost().small().on(Msg::Panel(PanelMsg::MoreCommits)).el(t)).padding([4, 0]));
         }
-        col.into()
-    }
-
-    fn context_badge(&self, thread: &Thread) -> Option<String> {
-        let (used, window) = self.panel.context.get(&thread.id).copied().unwrap_or_default();
-        match (used, window) {
-            (Some(u), Some(w)) if w > 0 => Some(format!("{:.1}%", (100.0 * u as f64 / w as f64).min(100.0))),
-            (Some(u), None) => Some(tokens_short(u)),
-            _ => None,
-        }
+        let body = container(col).padding(Padding { top: 4.0, right: 8.0, bottom: 8.0, left: 8.0 }).width(Length::Fill);
+        column![Self::subheader(t, tools), container(smooth(t, body, key_of(&("panel", "git", &p.id)), false)).height(Length::Fill)].into()
     }
 
     fn context_view<'a>(&'a self, t: Tokens, thread: &'a Thread) -> El<'a> {
-        let mut col = Column::new().spacing(8).padding([2, 8]);
+        let mut col = Column::new().spacing(10).padding([4, 8]);
         let (used, window) = self.panel.context.get(&thread.id).copied().unwrap_or_default();
         match used {
             Some(u) => {
@@ -902,7 +943,7 @@ impl App {
                     Some(w) if w > 0 => (format!("{:.1}%", (100.0 * u as f64 / w as f64).min(100.0)), format!("{u} / {w} tokens")),
                     _ => (tokens_short(u), "tokens in context".to_owned()),
                 };
-                col = col.push(row![text(big).size(t.s(20.0)), text(line).size(t.s(11.0)).color(t.muted_foreground)].spacing(8).align_y(Alignment::Center));
+                col = col.push(row![text(big).size(t.s(20.0)).font(uifont::semibold()), text(line).size(t.s(12.0)).color(t.muted_foreground)].spacing(8).align_y(Alignment::Center));
                 if let Some(w) = window.filter(|w| *w > 0) {
                     let share = (u as f64 / w as f64).clamp(0.0, 1.0);
                     let ink = if share > 0.85 { t.error } else if share > 0.6 { t.warning } else { t.primary };
@@ -921,14 +962,14 @@ impl App {
                 } else {
                     "This agent does not report how full its context is."
                 };
-                col = col.push(text(why).size(t.s(11.0)).color(t.muted_foreground).wrapping(Wrapping::WordOrGlyph));
+                col = col.push(text(why).size(t.s(12.0)).color(t.muted_foreground).wrapping(Wrapping::WordOrGlyph));
             }
         }
+        let fact = |k: &'static str, v: String| -> El<'a> {
+            row![text(k).size(t.s(13.0)).color(t.muted_foreground).width(Length::Fill), text(v).size(t.s(13.0)).font(uifont::medium()).color(fade(t.foreground, 0.8)).wrapping(Wrapping::WordOrGlyph)].spacing(8).into()
+        };
         if let Some(Some(rate)) = self.panel.cache_hit.get(&thread.id) {
-            col = col.push(row![
-                text("Prompt cache hit rate").size(t.s(11.0)).color(t.muted_foreground).width(Length::Fill),
-                text(format!("{rate:.1}%")).size(t.s(12.0)),
-            ].align_y(Alignment::Center));
+            col = col.push(fact("Prompt cache hit rate", format!("{rate:.1}%")));
         }
         let users = thread.messages.iter().filter(|m| matches!(m, Message::User { .. })).count();
         let tools = thread.messages.iter().filter(|m| matches!(m, Message::Tool { .. })).count();
@@ -936,34 +977,27 @@ impl App {
         let mut changed: Vec<&str> = thread.messages.iter().flat_map(|m| if let Message::Changes { files } = m { files.iter().map(|f| f.path.as_str()).collect() } else { vec![] }).collect();
         changed.sort_unstable();
         changed.dedup();
-        let fact = |k: &'static str, v: String| -> El<'a> {
-            row![text(k).size(t.s(12.0)).color(t.muted_foreground).width(Length::Fill), text(v).size(t.s(12.0)).wrapping(Wrapping::WordOrGlyph)].spacing(8).into()
-        };
         // Counts as small tiles, two per row.
         let tile = |k: &'static str, v: String| -> El<'a> {
-            container(column![text(v).size(t.s(14.0)), text(k).size(t.s(10.0)).color(t.muted_foreground).wrapping(Wrapping::None)].spacing(1))
-                .padding([5, 8])
+            container(column![text(v).size(t.s(14.0)).font(uifont::medium()), text(k).size(t.s(12.0)).color(t.muted_foreground).wrapping(Wrapping::None)].spacing(2))
+                .padding([8, 10])
                 .width(Length::FillPortion(1))
-                .style(move |_| surface(t.muted, t.border, 8.0))
+                .style(move |_| surface(t.muted, t.border, 10.0))
                 .into()
         };
+        col = col.push(ui::rule_of(fade(t.border, 0.6)));
         col = col.push(fact("Model", polaris_core::catalog::model_name(thread.provider, thread.model.as_deref())));
         col = col.push(fact("Reasoning", thread.reasoning_label()));
         col = col.push(fact("Session", if thread.session_id.is_some() { "continues".into() } else { "new".into() }));
         if thread.seed.is_some() {
             col = col.push(fact("Summary carried", "yes".into()));
         }
-        col = col.push(row![tile("Your messages", users.to_string()), tile("Tool calls", tools.to_string())].spacing(6));
-        let mut last = row![tile("Files changed", changed.len().to_string())].spacing(6);
+        col = col.push(row![tile("Your messages", users.to_string()), tile("Tool calls", tools.to_string())].spacing(8));
+        let mut last = row![tile("Files changed", changed.len().to_string())].spacing(8);
         last = last.push(if attachments > 0 { tile("Attachments", attachments.to_string()) } else { space().width(Length::FillPortion(1)).into() });
         col = col.push(last);
         let running = self.running.contains_key(&thread.id);
-        col = col.push(
-            button(row![icon("refresh-cw", t.s(12.0), t.muted_foreground), text("New chat with fresh context").size(t.s(12.0))].spacing(6).align_y(Alignment::Center))
-                .on_press_maybe((!running).then_some(Msg::FreshOpen))
-                .padding([5, 10])
-                .flat(Some(t.accent), t.border, t.foreground, 8.0),
-        );
+        col = col.push(ui::btn("New chat with fresh context").icon("refresh-cw").small().on_maybe((!running).then_some(Msg::FreshOpen)).el(t));
         col.into()
     }
 
@@ -979,25 +1013,22 @@ impl App {
         let done = steps.iter().filter(|(_, m)| matches!(m, Message::Tool { is_error: false, output: Some(_), .. })).count();
         let mut col = Column::new().spacing(2);
         // A summary line, with a switch to only the failures when there are any.
-        let mut summary = row![text(format!("{done} done")).size(t.s(11.0)).color(t.muted_foreground)].spacing(8).align_y(Alignment::Center);
+        let count = |words: String, ink: Color| text(words).size(t.s(12.0)).font(uifont::medium()).color(ink).wrapping(Wrapping::None);
+        let mut summary = row![count(format!("{done} done"), t.muted_foreground)].spacing(8).align_y(Alignment::Center);
         if failed > 0 {
-            summary = summary.push(text(format!("{failed} failed")).size(t.s(11.0)).color(t.error));
+            summary = summary.push(count(format!("{failed} failed"), t.error_text));
         }
         let pending = steps.len() - done - failed;
         if pending > 0 && running {
-            summary = summary.push(text(format!("{pending} running")).size(t.s(11.0)).color(t.primary_text));
+            summary = summary.push(count(format!("{pending} running"), t.primary_text));
         }
         summary = summary.push(space::horizontal());
         if failed > 0 {
             let on = self.panel.failed_only;
-            summary = summary.push(
-                button(row![icon("filter", t.s(11.0), if on { t.error } else { t.muted_foreground }), text("Failed only").size(t.s(11.0))].spacing(4).align_y(Alignment::Center))
-                    .on_press(Msg::Panel(PanelMsg::FailedOnly))
-                    .padding([2, 7])
-                    .flat(on.then_some(t.error_surface), t.accent, t.foreground, 6.0),
-            );
+            let face = row![icon("filter", t.s(12.0), if on { t.error_text } else { t.muted_foreground }), text("Failed only").size(t.s(12.0)).color(if on { t.foreground } else { t.muted_foreground })].spacing(4).align_y(Alignment::Center);
+            summary = summary.push(quiet(container(face).center_y(t.s(24.0)).padding([0, 8]), Msg::Panel(PanelMsg::FailedOnly), fade(t.accent, 0.6), 8.0).selected(on, t.accent, None));
         }
-        col = col.push(container(summary).padding([2, 8]));
+        col = col.push(container(summary).center_y(t.s(28.0)).padding([0, 8]));
         let failed_only = self.panel.failed_only && failed > 0;
         for (i, m) in steps.iter().rev().filter(|(_, m)| !failed_only || is_failed(m)).take(STEPS) {
             let Message::Tool { name, summary, output, is_error, .. } = m else { continue };
@@ -1009,23 +1040,25 @@ impl App {
             };
             let key = (thread.id.clone(), STEP_KEY + i);
             let open = self.expanded.contains(&key);
-            let mut item = column![
-                row![icon(crate::view::tool_icon(name), t.s(12.0), t.muted_foreground), text(name.as_str()).size(t.s(12.0)).width(Length::Fill), icon(ic, t.s(12.0), ink)].spacing(6).align_y(Alignment::Center),
-                text(summary.as_str()).size(t.s(11.0)).font(crate::uifont::code_font()).color(t.muted_foreground).wrapping(Wrapping::WordOrGlyph),
+            let mut words = column![
+                row![fit(name.as_str(), t.s(13.0)).font(uifont::medium()).color(fade(t.foreground, 0.8)).width(Length::Fill), icon(ic, t.s(14.0), ink)].spacing(6).align_y(Alignment::Center),
+                text(summary.as_str()).size(t.s(12.0)).font(uifont::code_font()).color(fade(t.muted_foreground, 0.8)).wrapping(Wrapping::WordOrGlyph),
             ]
-            .spacing(3);
+            .spacing(2)
+            .width(Length::Fill);
             if open {
                 let out = output.as_deref().unwrap_or("Still running.");
                 let shown: String = out.chars().take(1500).collect();
                 let more = if out.chars().count() > 1500 { "\n…" } else { "" };
-                item = item.push(
-                    container(text(format!("{}{more}", shown.trim_end())).size(t.s(11.0)).font(crate::uifont::code_font()).color(t.muted_foreground).wrapping(Wrapping::WordOrGlyph))
-                        .padding(6)
+                words = words.push(
+                    container(text(format!("{}{more}", shown.trim_end())).size(t.s(12.0)).font(uifont::code_font()).color(t.muted_foreground).wrapping(Wrapping::WordOrGlyph))
+                        .padding(8)
                         .width(Length::Fill)
-                        .style(move |_| surface(t.muted, t.border, 6.0)),
+                        .style(move |_| surface(t.muted, t.border, 8.0)),
                 );
             }
-            col = col.push(button(item).on_press(Msg::ToggleWork(thread.id.clone(), STEP_KEY + i)).padding([5, 8]).width(Length::Fill).flat(None, t.accent, t.foreground, 8.0));
+            let item = row![container(icon(crate::view::tool_icon(name), t.s(14.0), t.muted_foreground)).center_x(t.s(16.0)).padding(Padding { top: 2.0, ..Padding::ZERO }), words].spacing(8);
+            col = col.push(quiet(container(item).padding([6, 8]).width(Length::Fill), Msg::ToggleWork(thread.id.clone(), STEP_KEY + i), fade(t.accent, 0.6), 8.0));
         }
         if steps.len() > STEPS && !failed_only {
             col = col.push(note(t, &format!("{} earlier steps are in the chat.", steps.len() - STEPS)));
@@ -1034,17 +1067,14 @@ impl App {
     }
 }
 
+/// A quiet line that says how things stand ("Loading files…").
 fn note<'a>(t: Tokens, s: &str) -> El<'a> {
-    container(text(s.to_owned()).size(t.s(11.0)).color(t.muted_foreground).wrapping(Wrapping::WordOrGlyph)).padding([4, 8]).into()
+    container(text(s.to_owned()).size(t.s(12.0)).color(t.muted_foreground).wrapping(Wrapping::WordOrGlyph)).padding([4, 12]).into()
 }
 
-/// A small heading inside a section.
+/// The quiet name of a part of a surface, as over a part of a menu.
 fn sub<'a>(t: Tokens, s: &'static str) -> El<'a> {
-    container(text(s).size(t.s(10.0)).color(t.muted_foreground)).padding(Padding { top: 8.0, right: 8.0, bottom: 3.0, left: 8.0 }).into()
-}
-
-fn hairline<'a>(t: Tokens) -> El<'a> {
-    container(space().height(1)).width(Length::Fill).style(move |_| surface(t.border, Color::TRANSPARENT, 0.0)).into()
+    container(text(s).size(t.s(12.0)).font(uifont::medium()).color(t.muted_foreground)).padding(Padding { top: 6.0, right: 8.0, bottom: 4.0, left: 8.0 }).into()
 }
 
 #[cfg(test)]
@@ -1069,9 +1099,51 @@ mod tests {
     }
 
     #[test]
-    fn home_reads_as_tilde() {
-        let home = polaris_core::platform::home();
-        assert_eq!(tilde(&home.join("code").to_string_lossy()), format!("~{}code", std::path::MAIN_SEPARATOR));
-        assert_eq!(tilde("/elsewhere"), "/elsewhere");
+    fn the_panel_keeps_to_its_widths() {
+        // The Electron app's own numbers: 540 until dragged, never under 360.
+        assert_eq!(fitted_width(0.0, 1920.0, 1658.0), 540.0);
+        assert_eq!(fitted_width(200.0, 1920.0, 1658.0), 360.0);
+        // 70 % of the window at the most.
+        assert_eq!(fitted_width(5000.0, 1920.0, 1658.0), 1298.0);
+        // The chat beside it keeps 360: in a 1100 px window the row is 838 and the panel 478.
+        assert_eq!(fitted_width(0.0, 1100.0, 838.0), 478.0);
+        // A window too small for both leaves the panel its least width.
+        assert_eq!(fitted_width(0.0, 900.0, 638.0), 360.0);
+    }
+
+    #[test]
+    fn closing_a_tab_shows_its_neighbor() {
+        use Surface::*;
+        let mut tabs = vec![Files, Git, Agents];
+        assert_eq!(close_tab(&mut tabs, Some(Git), Git), Some(Agents), "the tab that took its place");
+        assert_eq!(tabs, [Files, Agents]);
+        assert_eq!(close_tab(&mut tabs, Some(Agents), Agents), Some(Files), "the one before the last");
+        assert_eq!(close_tab(&mut tabs, Some(Files), Context), Some(Files), "a tab that is not open changes nothing");
+        assert_eq!(close_tab(&mut tabs, Some(Files), Files), None);
+        assert!(tabs.is_empty());
+        let mut tabs = vec![Files, Git];
+        assert_eq!(close_tab(&mut tabs, Some(Files), Git), Some(Files), "closing another tab keeps the one in view");
+    }
+
+    #[test]
+    fn every_surface_has_its_own_key_and_letter() {
+        for s in Surface::ALL {
+            assert_eq!(Surface::from_key(s.key()), Some(s));
+            assert_eq!(Surface::for_letter(&s.letter().to_string()), Some(s));
+            assert_eq!(Surface::for_letter(&s.letter().to_ascii_lowercase().to_string()), Some(s));
+        }
+        let letters: HashSet<char> = Surface::ALL.iter().map(|s| s.letter()).collect();
+        assert_eq!(letters.len(), Surface::ALL.len());
+        assert_eq!(Surface::for_letter("x"), None);
+        assert_eq!(Surface::for_letter("fg"), None, "one key at a time");
+        assert_eq!(Surface::from_key("overview"), None);
+    }
+
+    #[test]
+    fn files_get_an_icon_for_their_kind() {
+        assert_eq!(file_icon("README.md"), "file-text");
+        assert_eq!(file_icon("main.RS"), "file-code");
+        assert_eq!(file_icon("logo.png"), "image");
+        assert_eq!(file_icon("Makefile"), "file");
     }
 }

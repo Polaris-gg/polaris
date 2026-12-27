@@ -156,7 +156,7 @@ impl App {
                 let body: El<'_> = if self.skill_source {
                     text(r.source.clone()).size(t.s(12.5)).font(crate::uifont::code_font()).into()
                 } else {
-                    markdown::view_with(r.preview.items(), markdown::Settings::with_text_size(t.s(14.0), md_style(t)), &CopyViewer { t, copied: self.copied.as_deref() })
+                    markdown::view_with(r.preview.items(), markdown::Settings::with_text_size(t.s(14.0), md_style(t)), &CopyViewer::new(t, self.copied.as_deref()))
                 };
                 let sheet = container(body).padding(24).width(Length::Fill).style(move |_| container::Style {
                     background: Some(Background::Color(Color::TRANSPARENT)),

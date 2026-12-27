@@ -1,4 +1,4 @@
-//! Workspace (documents), the Tools hub and the Skills list.
+//! Workspace: the documents.
 
 use crate::app::*;
 use crate::icons::icon;
@@ -9,45 +9,7 @@ use iced::widget::{Column, button, column, container, row, text_editor};
 use crate::uifont::{Wrapping, text};
 use iced::{Alignment, Background, Border, Color, Length, Padding};
 
-pub fn page<'a>(t: Tokens, title: &str, subtitle: &str, body: El<'a>) -> El<'a> {
-    let head = column![text(title.to_owned()).size(t.s(20.0)), text(subtitle.to_owned()).size(t.s(13.0)).color(t.muted_foreground)].spacing(4);
-    let col = column![head, body].spacing(22).padding(Padding { top: 32.0, right: 28.0, bottom: 40.0, left: 28.0 });
-    smooth(t, container(container(col).max_width(900)).center_x(Length::Fill), key_of(&title), false)
-}
-
-fn tool_card<'a>(t: Tokens, ic: &'static str, title: &str, desc: &str, msg: Option<Msg>) -> El<'a> {
-    let inner = row![
-        container(icon(ic, t.s(18.0), t.primary_text)).padding(10).style(move |_| surface(t.primary_subtle, Color::TRANSPARENT, 10.0)),
-        column![text(title.to_owned()).size(t.s(14.0)), text(desc.to_owned()).size(t.s(12.0)).color(t.muted_foreground)].spacing(3).width(Length::Fill),
-        if msg.is_some() { icon("chevron-right", t.s(14.0), t.muted_foreground) } else { icon("x", 0.0, Color::TRANSPARENT) },
-    ]
-    .spacing(14)
-    .align_y(Alignment::Center);
-    button(inner)
-        .on_press_maybe(msg)
-        .width(Length::Fill)
-        .padding(16)
-        .style(move |_, status| iced::widget::button::Style {
-            background: Some(Background::Color(if matches!(status, iced::widget::button::Status::Hovered) { t.accent } else { t.card })),
-            text_color: t.foreground,
-            border: Border { color: crate::theme::edge(t.card, t.border), width: 1.0, radius: 14.0.into() },
-            ..Default::default()
-        })
-        .into()
-}
-
 impl App {
-    pub fn tools_page(&self, t: Tokens) -> El<'_> {
-        let body = column![
-            tool_card(t, "book-open", "Skills", "Browse the SKILL.md files Claude Code, Codex and OpenCode can use.", Some(Msg::GoSkills)),
-            tool_card(t, "archive", "Import", "Projects and threads from other Polaris instances, T3 Code and OpenCode.", Some(Msg::GoImport)),
-            tool_card(t, "gauge", "Usage", "Claude, Codex, Antigravity and OpenCode limits and use.", Some(Msg::GoUsage)),
-            tool_card(t, "git-pull-request", "Pull requests", "Read, review and merge your projects' GitHub pull requests.", Some(Msg::GoPulls)),
-        ]
-        .spacing(10);
-        page(t, "Tools", "Things that help around your threads.", body.into())
-    }
-
     pub fn workspace_page(&self, t: Tokens) -> El<'_> {
         let mut docs = Column::new().spacing(4);
         let mut sorted: Vec<&Doc> = self.store.state.docs.iter().collect();

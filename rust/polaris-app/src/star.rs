@@ -323,9 +323,21 @@ impl Model {
             density: density as f32,
         }
     }
-    pub fn render(
+    /// The star drawn `over` times as large and averaged down. The model sets whole pixels only,
+    /// so drawn at its own size (`over` 1) its outline is a staircase; averaged, it is smooth.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_smooth(&self, size: usize, over: usize, p: Pose, t: f32, angle: f32, zoom: f32, light: f32, effect: &str) -> Vec<u8> {
+        let over = over.max(1);
+        let big = self.render_at(size * over, over as f32, p, t, angle, zoom, light, effect);
+        if over == 1 { big } else { averaged(&big, size, over) }
+    }
+    /// `unit`: how many pixels of this picture make one on screen. The thinnest stroke is kept
+    /// that many times wider, so eyes, mouth and fur are as bold averaged down as drawn straight.
+    #[allow(clippy::too_many_arguments)]
+    fn render_at(
         &self,
         size: usize,
+        unit: f32,
         p: Pose,
         t: f32,
         angle: f32,
@@ -349,7 +361,7 @@ impl Model {
             ]
         };
         let mut dot = |[x, y, z]: [f32; 3], radius: f32, col: [u8; 3]| {
-            let radius = radius.max(0.8);
+            let radius = radius.max(0.8 * unit);
             for j in ((y - radius).ceil() as usize)..=((y + radius) as usize).min(size - 1) {
                 for i in ((x - radius).ceil() as usize)..=((x + radius) as usize).min(size - 1) {
                     let idx = j * size + i;
@@ -432,7 +444,7 @@ impl Model {
             }
             let x = size as f32 * 0.5 + x * scale;
             let y = size as f32 * 0.52 - y * scale;
-            let r = (scale * r).max(0.7);
+            let r = (scale * r).max(0.7 * unit);
             for j in ((y - r - 1.) as usize)..=((y + r + 1.) as usize).min(size - 1) {
                 for i in ((x - r - 1.) as usize)..=((x + r + 1.) as usize).min(size - 1) {
                     let coverage = (r + 0.5
@@ -532,9 +544,80 @@ impl Model {
         img
     }
 }
+/// A square picture `size * over` pixels wide averaged down to `size` wide: every pixel is the mean
+/// of the `over` × `over` it covers, its colour weighted by how opaque each of them is.
+fn averaged(big: &[u8], size: usize, over: usize) -> Vec<u8> {
+    let wide = size * over;
+    let cells = (over * over) as u32;
+    let mut out = vec![0u8; size * size * 4];
+    for y in 0..size {
+        for x in 0..size {
+            let (mut sum, mut alpha) = ([0u32; 3], 0u32);
+            for j in 0..over {
+                let from = ((y * over + j) * wide + x * over) * 4;
+                for px in big[from..from + over * 4].as_chunks::<4>().0 {
+                    let a = px[3] as u32;
+                    for c in 0..3 {
+                        sum[c] += px[c] as u32 * a;
+                    }
+                    alpha += a;
+                }
+            }
+            // Nothing opaque under this pixel: it stays clear, and there is no colour to mean.
+            let o = (y * size + x) * 4;
+            for c in 0..3 {
+                out[o + c] = (sum[c] + alpha / 2).checked_div(alpha).unwrap_or(0) as u8;
+            }
+            out[o + 3] = ((alpha + cells / 2) / cells) as u8;
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn averaging_smooths_the_outline_and_keeps_the_colours() {
+        // 2 × 2 pixels, each from 3 × 3: all green; half green, half clear; one red among green; clear.
+        let (green, red, clear) = ([0u8, 200, 0, 255], [255u8, 0, 0, 255], [9u8, 9, 9, 0]);
+        let mut big = vec![0u8; 6 * 6 * 4];
+        for y in 0..6 {
+            for x in 0..6 {
+                let px = match (x / 3, y / 3) {
+                    (0, 0) => green,
+                    (1, 0) if x == 3 => green,
+                    (1, 0) => clear,
+                    (0, 1) if (x, y) == (1, 4) => red,
+                    (0, 1) => green,
+                    _ => clear,
+                };
+                big[(y * 6 + x) * 4..][..4].copy_from_slice(&px);
+            }
+        }
+        let out = averaged(&big, 2, 3);
+        assert_eq!(&out[0..4], &green, "opaque stays opaque");
+        assert_eq!(&out[4..8], &[0, 200, 0, 85], "a third covered: a third opaque, and what is clear lends no colour");
+        assert_eq!(&out[8..12], &[28, 178, 0, 255], "one in nine red");
+        assert_eq!(out[15], 0, "clear stays clear");
+    }
+
+    #[test]
+    fn the_smooth_star_has_a_soft_outline() {
+        let model = Model::new(40);
+        let pose = Motion::default().step("Idle", "", 0.0, 0.7, 1.0, [0.0; 2], 1.0, false);
+        let partly = |data: &[u8]| data.as_chunks::<4>().0.iter().filter(|p| p[3] > 0 && p[3] < 255).count();
+        let hard = model.render_smooth(54, 1, pose, 0.7, 0.0, 1.0, 1.0, "Idle");
+        let soft = model.render_smooth(54, 3, pose, 0.7, 0.0, 1.0, 1.0, "Idle");
+        assert_eq!(soft.len(), hard.len());
+        assert_eq!(partly(&hard), 0, "the model alone sets whole pixels");
+        assert!(partly(&soft) > 60, "averaged, the outline is partly covered pixels: {}", partly(&soft));
+        // As much of the picture is covered either way, give or take the outline.
+        let cover = |data: &[u8]| data.as_chunks::<4>().0.iter().map(|p| p[3] as f32 / 255.0).sum::<f32>();
+        assert!((cover(&hard) - cover(&soft)).abs() < cover(&hard) * 0.06, "{} against {}", cover(&hard), cover(&soft));
+    }
+
     #[test]
     fn facial_strokes_keep_clearance_during_reactions() {
         for state in STATES {
@@ -584,7 +667,7 @@ mod tests {
         for state in STATES {
             let mut motion = Motion::default();
             let p = motion.step(state, "", 0., 0.8, 1., [0.; 2], 1., true);
-            let img = m.render(80, p, 0.8, 0., 1., 1., state);
+            let img = m.render_smooth(80, 1, p, 0.8, 0., 1., 1., state);
             assert!(img.chunks_exact(4).filter(|p| p[3] > 0).count() > 1300);
             assert!(fingerprints.insert(img));
         }

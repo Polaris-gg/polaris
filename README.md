@@ -30,7 +30,7 @@ Captured from the native Rust app with synthetic demo data. Above is the **home 
 | [![Polaris scheduled tasks](docs/screenshots/tasks.webp)](docs/screenshots/tasks.webp) | [![Polaris appearance settings](docs/screenshots/appearance.webp)](docs/screenshots/appearance.webp) |
 | **Scheduled tasks.** Prompts that run in a project at fixed times or intervals while Polaris is open. | **Appearance.** Calm mode, mascots, color scheme, themes, and your own font and background. |
 
-More in the app: a composer glow that follows how hard the agent is thinking, a rainbow border while you type, Discord Rich Presence, several agents in one thread as tabs, a project panel with branch, changed files, file search and context, imports from the Electron Polaris, T3 Code or OpenCode, isolated projects, pull requests, SnapShots, Calm mode, your own themes and backgrounds, and your own font.
+More in the app: a composer beam in the colours of the reasoning level while the agent works (and a faint preview of it while you type), steering a running turn by sending a message while it works, Discord Rich Presence, several agents in one thread as tabs, a project panel with branch, changed files, file search and context, imports from the Electron Polaris, T3 Code or OpenCode, isolated projects, pull requests, SnapShots, Calm mode, your own themes and backgrounds, and your own font.
 
 ## Downloads
 

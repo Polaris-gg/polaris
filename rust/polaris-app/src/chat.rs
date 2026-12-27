@@ -1,0 +1,1728 @@
+//! The chat: its header, the timeline of messages and work steps, the composer, and the
+//! new-thread screen.
+//!
+//! Sizes, colors and wording are the Electron app's (`apps/web/src/components/chat/`), measured in
+//! its window. What only this app has (several agents in a thread, isolation, snapshots, the usage
+//! button, the pet) keeps its place, drawn in the same style.
+
+use crate::anim::Band;
+use crate::app::*;
+use crate::bot::Mood;
+use crate::fit::fit;
+use crate::fx;
+use crate::icons::icon;
+use crate::keys::{self, Action};
+use crate::mdtable::Align;
+use crate::orb::Orb;
+use crate::theme::Tokens;
+use crate::ui::{self, IconBtn, Position, fade};
+use crate::uifont::{self, Wrapping, text};
+use crate::view::*;
+use iced::widget::{Column, Row, button, canvas, column, container, markdown, row, space, stack, text_editor};
+use iced::{Alignment, Background, Border, Color, Length, Padding, Shadow, Vector};
+use polaris_core::model::*;
+use std::cell::Cell;
+
+/// The chat's column, which the messages and the composer share (the web's 46rem).
+pub const LANE: f32 = 736.0;
+/// The room the column keeps from the main area's edges, and the narrowest column the details
+/// card stands beside (`ChatCanvas.tsx`).
+const PAD: f32 = 20.0;
+const LANE_MIN: f32 = 640.0;
+/// The thread details card: its width, its distance from the window's edge, and the room the
+/// chat keeps from it.
+pub const DETAILS: f32 = 280.0;
+pub const DETAILS_GAP: f32 = 12.0;
+const DETAILS_CLEARANCE: f32 = 32.0;
+/// The Electron window keeps a 6 px strip at its right edge free for resizing: the main area ends
+/// there. Ours ends 2 px before the edge (the window's border), so 4 px are left to leave out.
+pub const EDGE: f32 = 4.0;
+const COMPOSER_RADIUS: f32 = 22.0;
+/// The body text of messages: 14 px on a 22.8 px line.
+const BODY: f32 = 14.0;
+const BODY_LINE: f32 = 22.8 / 14.0;
+
+/// A work-log line's words: 14 px on a 22.75 px line (`text-sm leading-relaxed`).
+const LOG_LINE: f32 = 1.625;
+
+/// Offset that keeps thinking-line toggles apart from the step groups' in `expanded`.
+const THINK_KEY: usize = 1_000_000;
+/// Offset for an opened tool call in `expanded` (2_000_000 is the panel's steps, 3_000_000 a
+/// turn's fold: `timeline::TURN_KEY`).
+const TOOL_KEY: usize = 4_000_000;
+
+/// Where the chat's column goes in a main area `room` wide: (left, width). It stays centered
+/// while the details card fits beside it, then moves left as far as it must, then narrows
+/// (`chatCanvasLayout.ts`).
+fn lane_frame(room: f32, details: bool) -> (f32, f32) {
+    let right = if details { room - DETAILS - DETAILS_GAP - DETAILS_CLEARANCE } else { room - PAD };
+    let width = LANE.min(right - PAD).max(0.0);
+    let left = ((room - width) / 2.0).min(right - width).max(PAD);
+    (left, width)
+}
+
+/// The details card stands beside the chat only while a readable column fits next to it
+/// (`threadDetailsCardLayout.ts`); with less room it opens from its button, over the chat.
+fn details_fit(room: f32) -> bool {
+    room - DETAILS - DETAILS_GAP - DETAILS_CLEARANCE - PAD >= LANE_MIN
+}
+
+/// "42s", "3m 12s", "1h 4m": how long a turn took or has been running.
+fn duration(secs: u64) -> String {
+    match secs {
+        0..=59 => format!("{secs}s"),
+        60..=3599 => format!("{}m {}s", secs / 60, secs % 60),
+        _ => format!("{}h {}m", secs / 3600, secs % 3600 / 60),
+    }
+}
+
+/// Electron marks the inline project menu with a dotted underline.
+struct ProjectUnderline(Color, bool);
+
+impl canvas::Program<Msg> for ProjectUnderline {
+    type State = ();
+
+    fn draw(&self, _: &(), renderer: &iced::Renderer, _: &iced::Theme, bounds: iced::Rectangle, cursor: iced::mouse::Cursor) -> Vec<canvas::Geometry> {
+        let mut frame = canvas::Frame::new(renderer, bounds.size());
+        let y = bounds.height - 2.0;
+        if self.1 || cursor.is_over(bounds) {
+            frame.fill_rectangle(iced::Point::new(0.0, y), iced::Size::new(bounds.width, 1.0), self.0);
+        } else {
+            let ink = Color { a: 0.4, ..self.0 };
+            for x in (1..bounds.width as usize).step_by(4) {
+                frame.fill(&canvas::Path::circle(iced::Point::new(x as f32, y), 1.0), ink);
+            }
+        }
+        vec![frame.into_geometry()]
+    }
+}
+
+/// The composer's top highlight on a dark theme (`dark:after:inset-shadow-2xs` on the outline in
+/// `ComposerSurface.tsx`): one px of light just inside the top of the outline, following the
+/// corners down. `1`: the card's corner radius.
+struct Sheen(Color, f32);
+
+impl canvas::Program<Msg> for Sheen {
+    type State = ();
+
+    fn draw(&self, _: &(), renderer: &iced::Renderer, _: &iced::Theme, bounds: iced::Rectangle, _: iced::mouse::Cursor) -> Vec<canvas::Geometry> {
+        let mut frame = canvas::Frame::new(renderer, bounds.size());
+        // The outline's inner edge, and the same edge one px lower: the light lies between them.
+        let (w, r) = (bounds.width, (self.1 - 1.0).max(0.0));
+        let k = r * 0.5523;
+        let at = iced::Point::new;
+        let light = canvas::Path::new(|b| {
+            b.move_to(at(1.0, 1.0 + r));
+            b.bezier_curve_to(at(1.0, 1.0 + r - k), at(1.0 + r - k, 1.0), at(1.0 + r, 1.0));
+            b.line_to(at(w - 1.0 - r, 1.0));
+            b.bezier_curve_to(at(w - 1.0 - r + k, 1.0), at(w - 1.0, 1.0 + r - k), at(w - 1.0, 1.0 + r));
+            b.line_to(at(w - 1.0, 2.0 + r));
+            b.bezier_curve_to(at(w - 1.0, 2.0 + r - k), at(w - 1.0 - r + k, 2.0), at(w - 1.0 - r, 2.0));
+            b.line_to(at(1.0 + r, 2.0));
+            b.bezier_curve_to(at(1.0 + r - k, 2.0), at(1.0, 2.0 + r - k), at(1.0, 2.0 + r));
+            b.close();
+        });
+        frame.fill(&light, self.0);
+        vec![frame.into_geometry()]
+    }
+}
+
+/// A hairline as wide as its place.
+fn hairline<'a>(color: Color) -> El<'a> {
+    ui::rule_of(color)
+}
+
+/// A button without a face of its own: it lights up under the pointer.
+pub(crate) fn quiet<'a>(content: impl Into<El<'a>>, msg: impl Into<Option<Msg>>, hover: Color, radius: f32) -> crate::anim::Hover<'a, Msg, iced::Theme, iced::Renderer> {
+    let msg = msg.into();
+    let lit = if msg.is_some() { hover } else { Color::TRANSPARENT };
+    let face = button(content).padding(0).on_press_maybe(msg).style(move |theme: &iced::Theme, _| button::Style { text_color: theme.palette().text, border: Border { radius: radius.into(), ..Default::default() }, snap: false, ..button::Style::default() });
+    crate::anim::hover(face, lit, radius)
+}
+
+/// One of the three layout switches in the title bar (`PanelLayoutControls.tsx`): 28 px, 10 px
+/// corners, shown pressed while what it opens is open.
+fn bar_toggle<'a>(t: Tokens, name: &str, hint: &'a str, keys: Option<&'static str>, on: bool, msg: Msg) -> El<'a> {
+    let face = quiet(container(icon(name, t.s(16.0), fade(t.foreground, 0.8))).center(t.s(28.0)), msg, t.accent, 10.0).selected(on, t.accent, None);
+    ui::tip(t, face, hint, keys, Position::Bottom)
+}
+
+/// A 24 px icon button of a message: copy, open the diff.
+fn mini<'a>(t: Tokens, name: &str, hint: &'a str, ink: Color, msg: Msg) -> El<'a> {
+    let face = quiet(container(icon(name, t.s(12.0), ink)).center(t.s(24.0)), msg, t.accent, 8.0);
+    ui::tip(t, face, hint, None, Position::Top)
+}
+
+/// Copies `words`; a check while they are the last thing copied.
+fn copy_mini<'a>(t: Tokens, words: &str, copied: Option<&str>, hint: &'a str) -> El<'a> {
+    if copied == Some(words) {
+        mini(t, "check", "Copied", t.primary_text, Msg::CopyText(words.to_owned()))
+    } else {
+        mini(t, "copy", hint, t.muted_foreground, Msg::CopyText(words.to_owned()))
+    }
+}
+
+/// A 24 px switch on a block of a reply: lit while it is on (the web's pressed `icon-xs` button).
+fn press_mini<'a>(t: Tokens, name: &str, hint: &'a str, on: bool, msg: Msg) -> El<'a> {
+    let ink = if on { t.foreground } else { t.muted_foreground };
+    let face = quiet(container(icon(name, t.s(12.0), ink)).center(t.s(24.0)), msg, t.accent, 8.0).selected(on, t.muted, None);
+    ui::tip(t, face, hint, None, Position::Top)
+}
+
+/// A time of day as the timeline shows it: "5:50 PM".
+fn clock(at: u64, offset: i64) -> String {
+    let local = at.saturating_add_signed(offset);
+    let (h, m) = (local % 86_400 / 3600, local % 3600 / 60);
+    format!("{}:{m:02} {}", if h % 12 == 0 { 12 } else { h % 12 }, if h < 12 { "AM" } else { "PM" })
+}
+
+/// When a message was sent, as its footer shows it.
+fn time_of<'a>(t: Tokens, at: u64, offset: i64) -> El<'a> {
+    text(clock(at, offset)).size(t.s(12.0)).line_height(16.0 / 12.0).color(t.muted_foreground).into()
+}
+
+/// `content` with `actions` in a 24 px row under it that only shows while the pointer is over
+/// either (the web's hover-revealed message actions). The row keeps its place when hidden.
+fn with_actions<'a>(content: impl Into<El<'a>>, actions: El<'a>, gap: f32, right: bool) -> El<'a> {
+    let base = column![content.into(), space().height(gap + 24.0)];
+    let mut shown = container(actions).width(Length::Fill).height(Length::Fill).align_y(Alignment::End);
+    if right {
+        shown = shown.align_x(Alignment::End);
+    }
+    iced::widget::hover(base, shown)
+}
+
+/// A line across the timeline with a word in its middle (`TimelineSystemDivider.tsx`): what
+/// happened to the conversation at this point. With `open`, the word is a button.
+fn divider<'a>(t: Tokens, name: &str, label: &'a str, hint: &'a str, open: Option<Msg>) -> El<'a> {
+    let line = fade(t.border, 0.7);
+    let words = row![icon(name, t.s(12.0), t.muted_foreground), text(label).size(t.s(11.0)).line_height(1.5).font(uifont::medium()).color(t.muted_foreground)].spacing(6).align_y(Alignment::Center);
+    let middle: El<'a> = match open {
+        Some(msg) => {
+            let pill = container(words).padding([4, 10]).style(move |_| surface(Color::TRANSPARENT, crate::theme::edge(t.background, line), 99.0));
+            ui::tip(t, quiet(pill, msg, t.muted, 99.0), hint, None, Position::Top)
+        }
+        None => container(words).padding([4, 8]).into(),
+    };
+    container(row![ui::rule_of(line), middle, ui::rule_of(line)].spacing(8).align_y(Alignment::Center)).padding([8, 0]).width(Length::Fill).into()
+}
+
+/// The divider for a fork: in the copy, where it left its source; in the source, where a copy
+/// was taken (`V2LifecycleRow.tsx`). A click opens the other conversation.
+fn fork_divider<'a>(t: Tokens, mark: &crate::timeline::ForkMark) -> El<'a> {
+    use crate::timeline::ForkMark;
+    let (label, hint, other) = match mark {
+        ForkMark::From(source) => ("Forked from conversation", "Open source conversation", source.clone()),
+        ForkMark::To(fork) => ("Conversation fork", "Open fork", Some(fork.clone())),
+    };
+    divider(t, "git-fork", label, hint, other.map(Msg::SelectThread))
+}
+
+/// The first words of a quote on one line and without the marks of its markdown, as its chip
+/// shows them (`AssistantCitationChip.tsx`).
+fn quote_label(quote: &str) -> String {
+    let plain: Vec<&str> = quote.lines().map(|l| l.trim_start().trim_start_matches(['#', '>']).trim_start()).collect();
+    let flat = plain.join(" ").replace(['`', '*'], "").split_whitespace().collect::<Vec<_>>().join(" ");
+    match flat.char_indices().nth(64) {
+        Some((end, _)) => format!("{}…", &flat[..end]),
+        None => flat,
+    }
+}
+
+/// Puts a reply's opening words among the composer's quotes, once. `false`: there was nothing
+/// new to quote.
+pub(crate) fn quote_reply(quotes: &mut Vec<String>, reply: &str) -> bool {
+    let quote = polaris_core::context::excerpt(reply);
+    let new = !quote.is_empty() && !quotes.contains(&quote);
+    if new {
+        quotes.push(quote);
+    }
+    new
+}
+
+/// A quoted reply as a chip (`ContextChip` of kind "citation"): in a sent message, or in the
+/// composer with a button that drops it. Pointing at it shows more of the quote.
+fn quote_chip<'a>(t: Tokens, quote: &str, remove: Option<usize>) -> El<'a> {
+    let accent = crate::theme::oklch(0.62, 0.16, 259.0);
+    let ink = crate::theme::mix_pub(t.foreground, accent, 0.22);
+    let bg = fade(accent, 0.11);
+    let line = crate::theme::edge(bg, Color { a: 0.34 + 0.66 * t.border.a, ..crate::theme::mix_pub(t.border, accent, 0.34) });
+    let label = container(fit(quote_label(quote), t.s(12.0)).font(uifont::medium()).color(ink).line(t.s(15.0))).max_width(t.s(192.0));
+    let mut r = row![icon("quote", t.s(14.0), ink), label].spacing(4).align_y(Alignment::Center);
+    if let Some(i) = remove {
+        r = r.push(button(icon("x", t.s(11.0), ink)).on_press(Msg::DropQuote(i)).padding(2).flat(None, fade(accent, 0.17), ink, 99.0));
+    }
+    let chip = container(r).padding([1, 6]).style(move |_| surface(bg, line, 6.0));
+    ui::tip(t, chip, clip_chars(quote, 300), None, Position::Top)
+}
+
+/// "Steer" over a message sent to steer the running turn (`UserMessageIntentMarker` in
+/// `MessagesTimeline.tsx`): at the right, an arrow and the word.
+fn steer_mark<'a>(t: Tokens) -> El<'a> {
+    let words = row![icon("redo-2", t.s(12.0), t.muted_foreground), text("Steer").size(t.s(12.0)).line_height(1.0).color(t.muted_foreground)].spacing(4).align_y(Alignment::Center);
+    let mark = ui::tip(t, words, "Steered the active turn", None, Position::Top);
+    container(mark).width(Length::Fill).align_x(Alignment::End).padding(Padding { right: 4.0, ..Padding::ZERO }).into()
+}
+
+/// One line of the work log (`WorkLogLine` in `WorkLog.tsx`): an icon in a 24 px slot, 6 px, then
+/// what happened. The icon keeps to the first line of words that wrap.
+fn log_line<'a>(t: Tokens, lead: impl Into<El<'a>>, label: impl Into<El<'a>>) -> Row<'a, Msg> {
+    row![container(lead).center_x(t.s(24.0)).center_y(t.s(24.0)), label.into()].spacing(6).align_y(Alignment::Start)
+}
+
+/// The words of a work-log line, in whatever colour their place gives them. Long ones go on to
+/// the next lines instead of being cut.
+fn log_text<'a>(t: Tokens, words: impl Into<String>) -> iced::widget::Text<'a> {
+    text(words.into()).size(t.s(BODY)).line_height(LOG_LINE).wrapping(Wrapping::WordOrGlyph)
+}
+
+/// What keeps a 22.75 px line of words in the middle of its 24 px row.
+const LOG_PAD: Padding = Padding { top: 0.6, bottom: 0.6, left: 0.0, right: 0.0 };
+
+/// The label of a work-log line in the quiet colour, as wide as its place.
+fn log_words<'a>(t: Tokens, words: impl Into<String>, color: Color) -> El<'a> {
+    container(log_text(t, words).color(color).width(Length::Fill)).padding(LOG_PAD).width(Length::Fill).into()
+}
+
+/// The mark at the end of a row that opens (`WorkEntryLogRow`): 12 px in a 16 px slot.
+fn chevron<'a>(t: Tokens, open: bool) -> El<'a> {
+    container(icon(if open { "chevron-down" } else { "chevron-right" }, t.s(12.0), fade(t.muted_foreground, 0.7))).center_x(t.s(16.0)).center_y(t.s(24.0)).into()
+}
+
+/// What a tool call was given and what came back (`buildToolCallExpandedBody`), in the code font
+/// under its row: the call, unless the row says it already, then the first of the output.
+fn step_details<'a>(t: Tokens, given: &str, output: Option<&str>, said: &str) -> El<'a> {
+    const LINES: usize = 40;
+    let mono = |s: String, ink: Color| text(s).size(t.s(12.0)).line_height(LOG_LINE).font(uifont::code_font()).color(ink).wrapping(Wrapping::WordOrGlyph);
+    let mut col = Column::new().spacing(8);
+    let given = given.trim();
+    if !given.is_empty() && given != said.trim() {
+        col = col.push(mono(given.to_owned(), fade(t.foreground, 0.85)));
+    }
+    col = col.push(match output.map(str::trim_end) {
+        None => mono("No output yet.".to_owned(), t.muted_foreground),
+        Some("") => mono("No output.".to_owned(), t.muted_foreground),
+        Some(out) => {
+            let more = out.lines().count().saturating_sub(LINES);
+            let mut shown = clip_chars(&out.lines().take(LINES).collect::<Vec<_>>().join("\n"), 6000);
+            if more > 0 {
+                shown.push_str(&format!("\n… {more} more line{}", if more == 1 { "" } else { "s" }));
+            }
+            mono(shown, t.muted_foreground)
+        }
+    });
+    // `WorkLogDetails`: under the label, 28 px in.
+    container(col).padding(Padding { top: 2.0, bottom: 6.0, left: 30.0, right: 2.0 }).width(Length::Fill).into()
+}
+
+impl App {
+    // --------------------------------------------------------------- the pane
+
+    pub(crate) fn chat_pane<'a>(&'a self, t: Tokens) -> El<'a> {
+        let Some(thread) = self.active_thread.as_deref().and_then(|id| self.thread(id)) else {
+            // `NoActiveThreadState.tsx`
+            let words = column![
+                text("Pick a thread to continue").size(t.s(20.0)).font(uifont::semibold()),
+                text("Select an existing thread or create a new one to get started.").size(t.s(14.0)).color(t.muted_foreground),
+            ]
+            .spacing(8)
+            .align_x(Alignment::Center);
+            let head: El<'a> = text("No active thread").size(t.s(12.0)).color(fade(t.muted_foreground, 0.5)).into();
+            return column![self.bar(t, head, space().into()), ui::line(t), container(words).center(Length::Fill)].into();
+        };
+        let project = self.project(&thread.project_id);
+        let running = self.running.contains_key(&thread.id);
+        let (left, width, right) = self.lane(project.is_some());
+        let place = move |el: El<'a>| -> El<'a> { container(container(el).width(width)).padding(Padding { left, right, ..Padding::ZERO }).width(Length::Fill).into() };
+
+        let main: El<'a> = if thread.messages.is_empty() {
+            self.draft_screen(t, thread, project, running, width, &place)
+        } else {
+            let rows = self.timeline(t, thread, width);
+            let feed = container(smooth(t, place(rows.padding(Padding { top: 16.0, bottom: 8.0, ..Padding::ZERO }).into()), key_of(&thread.id), true)).height(Length::Fill);
+            let mut body = Column::new();
+            if let Some(strip) = self.crew_strip(t, thread) {
+                body = body.push(strip);
+            }
+            let composer = container(place(self.perched(t, thread, running, self.composer(t, thread, project, running, width)))).padding(Padding { top: 8.0, bottom: 19.0, ..Padding::ZERO });
+            body.push(feed).push(composer).into()
+        };
+        let crumbs = self.crumbs(t, thread, project, running);
+        let Some(p) = project.filter(|_| self.settings().show_right_panel) else {
+            let top = self.bar(t, crumbs, self.bar_toggles(t, thread, project, false));
+            return column![top, self.under_details(t, project, main)].into();
+        };
+        // The right panel is as tall as the window: the end of the title bar is its own, with its
+        // tabs, the layout switches and the window's buttons. The chat keeps the details switch.
+        let pane = self.right_panel(t, p, thread, self.bar_toggles(t, thread, project, true));
+        if self.panel.maximized {
+            return pane;
+        }
+        let top = self.bar_line(t, crumbs, self.details_toggle(t), false);
+        let chat = column![top, self.under_details(t, project, main)].width(Length::Fill);
+        let width = self.panel_width() + EDGE + 1.0;
+        let split = row![chat, container(pane).width(width).height(Length::Fill)];
+        // The handle lies over the panel's left line, 4 px to each side of it.
+        let handle = container(self.panel_handle(t)).width(Length::Fill).height(Length::Fill).align_x(Alignment::End).padding(Padding { right: width - 4.0, ..Padding::ZERO });
+        stack![split, handle].into()
+    }
+
+    /// The right panel is docked beside this thread's chat.
+    fn panel_beside(&self, with_project: bool) -> bool {
+        with_project && self.settings().show_right_panel
+    }
+
+    /// The chat's room as the Electron app counts it: the main area without the right panel.
+    fn chat_room(&self) -> f32 {
+        let with_project = self.active_thread.as_deref().and_then(|id| self.thread(id)).is_some_and(|th| self.project(&th.project_id).is_some());
+        let panel = if self.panel_beside(with_project) { self.panel_width() } else { 0.0 };
+        (self.main_row() - panel).max(0.0)
+    }
+
+    /// The details card has room beside the chat; otherwise its switch opens it over the chat.
+    pub(crate) fn details_fit(&self) -> bool {
+        details_fit(self.chat_room())
+    }
+
+    /// The details card is in sight beside the chat: it is switched on, it fits, and there is a
+    /// project to tell about.
+    pub(crate) fn details_shown(&self, with_project: bool) -> bool {
+        with_project && self.settings().show_details && self.details_fit()
+    }
+
+    /// The chat's column in the main area: (left padding, width, right padding).
+    fn lane(&self, with_project: bool) -> (f32, f32, f32) {
+        let room = self.chat_room();
+        let (left, width) = lane_frame(room, self.details_shown(with_project));
+        // Our main area starts 1 px further right than the Electron one. It ends 4 px later too,
+        // except beside the panel, which starts where the Electron one does.
+        let left = (left - 1.0).max(0.0);
+        let ours = room + if self.panel_beside(with_project) { -1.0 } else { EDGE };
+        (left, width, (ours - left - width).max(0.0))
+    }
+
+    /// The chat with the thread details card floating at its top right, when that is on.
+    fn under_details<'a>(&'a self, t: Tokens, project: Option<&'a Project>, main: El<'a>) -> El<'a> {
+        let main = container(main).width(Length::Fill).height(Length::Fill);
+        match project.filter(|_| self.details_shown(true)) {
+            Some(p) => {
+                let edge = if self.panel_beside(true) { 0.0 } else { EDGE + 1.0 };
+                let card = container(crate::anim::reveal(self.details_card(t, p), t.background, 22.0).rise(4.0).duration(0.18))
+                    .width(Length::Fill)
+                    .align_x(Alignment::End)
+                    .padding(Padding { top: DETAILS_GAP, right: DETAILS_GAP + edge, ..Padding::ZERO });
+                stack![main, card].into()
+            }
+            None => main.into(),
+        }
+    }
+
+    // ------------------------------------------------------------- the header
+
+    /// The title bar's left side (`ChatHeader.tsx`): the thread's live bot, then project / thread,
+    /// each a button.
+    fn crumbs<'a>(&'a self, t: Tokens, thread: &'a Thread, project: Option<&'a Project>, running: bool) -> El<'a> {
+        let calm = self.settings().calm;
+        let pname = project.map_or("?", |p| p.name.as_str());
+        let mood = mood_for(running, thread.updated_at);
+        let live = tinted_bot(t, pname, t.s(30.0), mood, !calm, effort_tone(t, Some(thread.level())));
+        // An added agent shows the title of the thread it joined.
+        let title = self.thread(self.store.state.lead_of(&thread.id)).map_or(thread.title.as_str(), |l| l.title.as_str());
+        let draft = thread.messages.is_empty() && self.store.state.movable_draft(&thread.id);
+        let size = t.s(14.0);
+        let crumb = |face: El<'a>, msg: Msg, hint: String| -> El<'a> { ui::tip(t, quiet(container(face).center_y(t.s(24.0)).padding([0, 4]), msg, t.accent, 6.0), hint, None, Position::Bottom) };
+        let project_crumb: El<'a> = match project {
+            Some(p) => crumb(
+                row![project_bot(t, &p.name, t.s(15.0), Mood::Idle, false), fit(p.name.as_str(), size).font(uifont::medium()).color(t.muted_foreground)].spacing(6).align_y(Alignment::Center).into(),
+                Msg::NewThread(p.id.clone()),
+                format!("New thread in {}", p.name),
+            ),
+            None => container(text(pname).size(size).font(uifont::medium()).color(t.muted_foreground)).padding([0, 4]).into(),
+        };
+        let slash = text("/").size(size).color(t.muted_foreground);
+        let thread_crumb: El<'a> = if draft {
+            container(fit("New thread", size).font(uifont::medium()).color(t.foreground)).padding([0, 4]).into()
+        } else {
+            // The chevron only shows under the pointer; its place is kept.
+            let words = row![fit(title, size).font(uifont::medium()).color(t.foreground), space().width(t.s(18.0))].align_y(Alignment::Center);
+            let chevron = container(icon("chevron-down", t.s(14.0), t.muted_foreground)).width(Length::Fill).height(Length::Fill).align_x(Alignment::End).align_y(Alignment::Center);
+            crumb(iced::widget::hover(words, chevron), Msg::OpenThreadMenu(thread.id.clone()), "Thread actions".to_owned())
+        };
+        // 12 px between the crumbs; the buttons' own 4 px sides are part of it.
+        row![live, space().width(4), project_crumb, space().width(4), slash, space().width(4), thread_crumb].align_y(Alignment::Center).into()
+    }
+
+    /// The switch for the thread details, pressed while they show. Where the card has no room
+    /// beside the chat it opens over it, under this button.
+    fn details_toggle<'a>(&'a self, t: Tokens) -> El<'a> {
+        let on = if self.details_fit() { self.settings().show_details } else { self.popup.as_ref().is_some_and(|p| p.kind == PopupKind::Details) };
+        crate::anim::probe(bar_toggle(t, "square-menu", "Toggle thread details", None, on, Msg::Toggle(Flag::Details)), |r| Msg::PillAt(PopupKind::Details, r))
+    }
+
+    /// The title bar's right side: thread details, a terminal, and the right panel. In the
+    /// panel's own bar the first is the switch that lets the panel fill the main area.
+    fn bar_toggles<'a>(&'a self, t: Tokens, thread: &'a Thread, project: Option<&'a Project>, in_panel: bool) -> El<'a> {
+        let st = self.settings();
+        let mut line = Row::new().spacing(4).align_y(Alignment::Center);
+        if in_panel {
+            let (name, hint) = if self.panel.maximized { ("minimize-2", "Restore panel size") } else { ("maximize-2", "Maximize panel") };
+            line = line.push(bar_toggle(t, name, hint, None, self.panel.maximized, Msg::Panel(crate::panel::PanelMsg::Maximize)));
+        } else if project.is_some() {
+            line = line.push(self.details_toggle(t));
+        }
+        // The Electron app opens its terminal drawer here; this app opens a terminal window.
+        if project.is_some_and(|p| p.remote.is_none()) {
+            line = line.push(bar_toggle(t, "panel-bottom", "Open a terminal here", keys::hint(Action::Terminal), false, Msg::Terminal(thread.id.clone())));
+        }
+        if project.is_some() {
+            line = line.push(bar_toggle(t, "panel-right", "Toggle right panel", keys::hint(Action::RightPanel), st.show_right_panel, Msg::Toggle(Flag::RightPanel)));
+        }
+        line.into()
+    }
+
+    // --------------------------------------------------------- the new thread
+
+    /// A new thread (`DraftHeroHeadline.tsx`): the question and the composer together, a little
+    /// above the middle.
+    fn draft_screen<'a>(&'a self, t: Tokens, thread: &'a Thread, project: Option<&'a Project>, running: bool, width: f32, place: &dyn Fn(El<'a>) -> El<'a>) -> El<'a> {
+        let calm = self.settings().calm;
+        let pname = project.map_or("?", |p| p.name.as_str());
+        let computer = project.is_some_and(|p| p.computer);
+        let movable = self.store.state.movable_draft(&thread.id) && !running;
+        let size = t.s(if width < 620.0 { 24.0 } else { 30.0 });
+        let picker = |label: String, font_size: f32, font: iced::Font| -> El<'a> {
+            let open = self.popup.as_ref().is_some_and(|p| p.kind == PopupKind::DraftProject);
+            let underline = canvas(ProjectUnderline(t.foreground, open)).width(Length::Fill).height(Length::Fill);
+            let title = text(label).size(font_size).font(font).wrapping(Wrapping::None);
+            let trigger = button(stack![title, underline]).padding(0).on_press(Msg::OpenPopup(PopupKind::DraftProject)).flat(None, Color::TRANSPARENT, t.foreground, 4.0);
+            crate::anim::probe(trigger, |r| Msg::PillAt(PopupKind::DraftProject, r))
+        };
+        let question: El<'a> = if computer {
+            text("What should we work on?").size(size).into()
+        } else {
+            let prefix = if calm { "What’s next in" } else { "What should we build in" };
+            let name = ellipsize(pname, 16);
+            let project_name: El<'a> = if movable { picker(name, size, uifont::medium()) } else { text(name).size(size).font(uifont::medium()).into() };
+            let end = row![project_name, text("?").size(size)].spacing(0).align_y(Alignment::Center);
+            let required = (prefix.chars().count() + pname.chars().count().min(16)) as f32 * size * 0.56 + 60.0;
+            if width < required {
+                column![text(prefix).size(size), end].spacing(4).align_x(Alignment::Center).into()
+            } else {
+                row![text(prefix).size(size), end].spacing(8).align_y(Alignment::Center).into()
+            }
+        };
+        let below: El<'a> = if thread.seed.is_some() {
+            container(text("A summary of the earlier chat goes with your first message").size(t.s(14.0)).color(t.muted_foreground)).center_y(t.s(20.0)).into()
+        } else if !movable {
+            space().height(0).into()
+        } else if computer {
+            picker("Choose a project".into(), t.s(14.0), uifont::medium())
+        } else {
+            quiet(container(text("or start without a project").size(t.s(14.0)).font(uifont::medium()).color(t.muted_foreground)).center_y(t.s(20.0)).padding([0, 6]), Msg::ComputerThread(true), t.accent, 6.0).into()
+        };
+        let heading = column![container(question).center_y(size * 1.2), below].spacing(10).align_x(Alignment::Center);
+        let heading = crate::anim::reveal(heading, t.background, 0.0).rise(10.0).duration(0.3);
+        let block = column![container(heading).center_x(Length::Fill), self.composer(t, thread, project, running, width)].spacing(18);
+        // The Electron app puts the block 52 px above the middle: equal room over and under it,
+        // and 104 px more under. The pet stands in the room over it, on the heading.
+        let pet = container(self.hero_pet(t, thread)).center_x(Length::Fill).height(Length::Fill).align_y(Alignment::End).padding(Padding { bottom: 22.0, ..Padding::ZERO }).clip(true);
+        let main: El<'a> = column![place(pet.into()), place(block.into()), space().height(Length::Fill), space().height(104)].into();
+        match self.crew_strip(t, thread) {
+            Some(strip) => column![strip, main].into(),
+            None => main,
+        }
+    }
+
+    // ----------------------------------------------------------- the timeline
+
+    /// The message list. `timeline::rows` says which rows it has; this draws them.
+    fn timeline<'a>(&'a self, t: Tokens, thread: &'a Thread, width: f32) -> Column<'a, Msg> {
+        use crate::timeline::{Row as Line, TURN_KEY};
+        let mut msgs = Column::new().width(Length::Fill);
+        let n = thread.messages.len();
+        let limit = self.limits.get(&thread.id).copied().unwrap_or(60);
+        let start = n.saturating_sub(limit);
+        let below = |el: El<'a>, px: f32| -> El<'a> { container(el).width(Length::Fill).padding(Padding { bottom: px, ..Padding::ZERO }).into() };
+        if start > 0 {
+            let more = ui::btn(format!("Show {} earlier messages", start.min(60))).ghost().small().on(Msg::ShowEarlier(thread.id.clone())).el(t);
+            msgs = msgs.push(below(container(more).center_x(Length::Fill).into(), 16.0));
+        }
+        let live = self.running.contains_key(&thread.id);
+        let toggle = |key: usize| Msg::ToggleWork(thread.id.clone(), key);
+        let steps = |range: &std::ops::Range<usize>| self.work_list(t, thread, range.start, &thread.messages[range.clone()]);
+        let lines = crate::timeline::rows(&thread.messages, start, live, &|key| self.expanded.contains(&(thread.id.clone(), key)));
+        // Where the conversation was forked, or came from: a divider ahead of the turn after.
+        // One above the messages in sight waits until they are shown.
+        let marks = crate::timeline::fork_marks(thread, &self.store.state.threads);
+        let mut marks = marks.iter().filter(|(at, _)| *at >= start).map(|(at, mark)| (crate::timeline::slot(&lines, *at), mark)).peekable();
+        for (k, line) in lines.iter().enumerate() {
+            while let Some((_, mark)) = marks.next_if(|(slot, _)| *slot <= k) {
+                msgs = msgs.push(fork_divider(t, mark));
+            }
+            // Work rows that follow one another are one list (`WorkLogBlock`): no gap between
+            // them, 8 px under the last, 4 px under an opened list.
+            let (gap, listed) = if lines.get(k + 1).is_some_and(Line::is_work) { (0.0, 0.0) } else { (8.0, 4.0) };
+            msgs = msgs.push(match line {
+                Line::Fold { at, secs, open } => below(self.turn_fold(t, format!("Worked for {}", duration(*secs)), *open, toggle(TURN_KEY + at)), 6.0),
+                Line::Working => below(self.working_head(t, thread), 6.0),
+                Line::Message { at, settled } => {
+                    let el = self.message(t, thread, *at, width, !settled);
+                    // An answer the turn goes on from sits closer to the work that follows it.
+                    below(crate::anim::reveal(el, t.background, 14.0).rise(10.0).duration(0.26).into(), if *settled { 16.0 } else { 8.0 })
+                }
+                Line::Thought { at } => below(self.thought(t, thread, *at, true), gap),
+                Line::Step { at } => below(self.step_row(t, thread, *at, true), gap),
+                Line::Group { range, open } => {
+                    let head = self.work_summary(t, &thread.messages[range.clone()], toggle(range.start));
+                    if *open { below(column![head, crate::anim::grow(steps(range))].into(), listed) } else { below(head, gap) }
+                }
+                Line::Live { range, show, open } => {
+                    let head = self.work_live(t, &thread.messages[*show], toggle(range.start));
+                    if *open { below(column![head, steps(range)].into(), listed) } else { below(head, gap) }
+                }
+                Line::Thinking { range, open } => {
+                    let head = self.thinking_row(t, thread, range.as_ref().map(|r| toggle(r.start)));
+                    match range.as_ref().filter(|_| *open) {
+                        Some(r) => below(column![head, steps(r)].into(), listed),
+                        None => below(head, gap),
+                    }
+                }
+            });
+        }
+        for (_, mark) in marks {
+            msgs = msgs.push(fork_divider(t, mark));
+        }
+        msgs
+    }
+
+    /// "Worked for 42s" with a chevron, over a hairline (`TurnFoldTimelineRow`): a click opens
+    /// the turn. The words light up under the pointer.
+    fn turn_fold<'a>(&self, t: Tokens, label: String, open: bool, toggle: Msg) -> El<'a> {
+        let words = |ink: Color| -> El<'a> {
+            let mark = icon(if open { "chevron-down" } else { "chevron-right" }, t.s(14.0), ink);
+            container(row![text(label.clone()).size(t.s(BODY)).line_height(LOG_LINE).color(ink), mark].spacing(4).align_y(Alignment::Center)).padding([0, 4]).into()
+        };
+        let face = quiet(iced::widget::hover(words(t.muted_foreground), words(t.foreground)), toggle, Color::TRANSPARENT, 6.0);
+        column![container(face).padding(Padding { top: 4.0, bottom: 8.0, ..Padding::ZERO }), hairline(fade(t.border, 0.6))].into()
+    }
+
+    /// The activity orb for what `thread` is doing (`ActivityOrb.tsx`), 20 px, in the first
+    /// colour of its reasoning level's beam, or the theme's own where the level has none.
+    fn activity_orb<'a>(&self, t: Tokens, thread: &Thread, thinking: bool) -> El<'a> {
+        let (look, _) = self.thread_orb(thread, thinking);
+        let ink = match fx::tier_for(Some(thread.level())) {
+            fx::Tier::None | fx::Tier::Neutral => None,
+            tier => fx::ink(tier, t.dark),
+        };
+        canvas(Orb { look, color: ink.unwrap_or(t.primary), speed: 1.0 }).width(t.s(20.0)).height(t.s(20.0)).into()
+    }
+
+    /// The running turn's head (`WorkingTimelineRow`), under its prompt: the orb for what the
+    /// agent is doing, then how long it has been at it, over a hairline. In calm mode the words
+    /// stand alone.
+    fn working_head<'a>(&self, t: Tokens, thread: &Thread) -> El<'a> {
+        let words = match self.started.get(&thread.id) {
+            Some(at) => format!("Working for {}", duration(at.elapsed().as_secs())),
+            None => "Working...".to_owned(),
+        };
+        let label = text(words).size(t.s(BODY)).line_height(LOG_LINE).color(t.muted_foreground);
+        let line: El<'a> = if self.settings().calm {
+            container(label).center_y(t.s(24.0)).padding([0, 4]).into()
+        } else {
+            // The orb has the icon slot of the rows under it, so "Working" and "Thinking" start in one column.
+            row![container(self.activity_orb(t, thread, false)).center(t.s(24.0)), label].spacing(6).align_y(Alignment::Center).height(t.s(24.0)).padding([0, 2]).into()
+        };
+        column![container(line).padding(Padding { top: 4.0, bottom: 8.0, ..Padding::ZERO }), hairline(fade(t.border, 0.6))].into()
+    }
+
+    /// "Ran 5 commands and read 1 file": a group of steps on one line that a click lists
+    /// (`WorkGroupHeader`).
+    fn work_summary<'a>(&'a self, t: Tokens, items: &'a [Message], toggle: Msg) -> El<'a> {
+        let (name, label) = crate::timeline::summary(items);
+        let line = log_line(t, icon(name, t.s(16.0), t.muted_foreground), log_words(t, label, t.muted_foreground));
+        quiet(container(line).padding([2, 2]).width(Length::Fill), toggle, Color::TRANSPARENT, 6.0).into()
+    }
+
+    /// The running turn's line for its latest steps (`LiveWorkEntryTimelineRow`): what the one it
+    /// shows does, with a band of light crossing the words. A click lists the steps.
+    fn work_live<'a>(&'a self, t: Tokens, m: &'a Message, toggle: Msg) -> El<'a> {
+        let name = match m {
+            Message::Tool { name, .. } => crate::timeline::Action::of(name).icon(),
+            _ => "brain",
+        };
+        let words = clip_chars(&crate::timeline::live_label(m), 600);
+        let label = crate::anim::sweep(log_text(t, words), Band::Shine, t.muted_foreground, t.foreground).still(self.settings().calm);
+        let line = log_line(t, icon(name, t.s(16.0), t.muted_foreground), container(label).padding(LOG_PAD));
+        quiet(container(line).padding([2, 2]).width(Length::Fill), toggle, Color::TRANSPARENT, 6.0).into()
+    }
+
+    /// "Thinking", the last row of a running turn with no step to show (`ThinkingTimelineRow`):
+    /// the orb (a brain in calm mode) and the word, with a band of light crossing the row. With
+    /// `toggle` it stands for steps, which a click lists.
+    fn thinking_row<'a>(&'a self, t: Tokens, thread: &'a Thread, toggle: Option<Msg>) -> El<'a> {
+        let calm = self.settings().calm;
+        let lead: El<'a> = if calm { icon("brain", t.s(16.0), t.muted_foreground).into() } else { self.activity_orb(t, thread, true) };
+        // The band crosses the whole row: its 2 px at either side, the icon's slot and the gap.
+        let word = crate::anim::sweep(log_text(t, "Thinking"), Band::Focus, t.muted_foreground, t.foreground).within(t.s(24.0) + 8.0, 2.0).still(calm);
+        let face = container(log_line(t, lead, container(word).padding(LOG_PAD))).padding([2, 2]);
+        match toggle {
+            Some(msg) => quiet(face.width(Length::Fill), msg, Color::TRANSPARENT, 6.0).into(),
+            None => face.into(),
+        }
+    }
+
+    /// One tool call (`WorkEntryLogRow`): its icon and its words. A click opens what it was given
+    /// and what came back. `alone`: it is a row of the timeline, not of an opened list.
+    fn step_row<'a>(&'a self, t: Tokens, thread: &'a Thread, idx: usize, alone: bool) -> El<'a> {
+        let m = &thread.messages[idx];
+        let Message::Tool { name, summary, output, is_error, .. } = m else { return space().into() };
+        let open = self.expanded.contains(&(thread.id.clone(), TOOL_KEY + idx));
+        // A failed call keeps its place and its words; its icon says so, faintly.
+        let ink = if *is_error { fade(t.error, 0.4) } else { t.muted_foreground };
+        let said = if alone { crate::timeline::lone_label(m) } else { crate::timeline::label(name, summary) };
+        let words = clip_chars(&said, 600);
+        // Still out, in the turn that runs: the light crosses its words.
+        let out = output.is_none() && self.running.contains_key(&thread.id) && !thread.messages[idx..].iter().any(Message::starts_turn);
+        let label: El<'a> = if out && !self.settings().calm {
+            container(container(crate::anim::sweep(log_text(t, words), Band::Shine, t.muted_foreground, t.foreground)).padding(LOG_PAD)).width(Length::Fill).into()
+        } else {
+            log_words(t, words, t.muted_foreground)
+        };
+        let line = log_line(t, icon(crate::timeline::Action::of(name).icon(), t.s(16.0), ink), label).push(chevron(t, open));
+        let head: El<'a> = quiet(container(line).padding([if alone { 2 } else { 0 }, 2]).width(Length::Fill), Msg::ToggleWork(thread.id.clone(), TOOL_KEY + idx), Color::TRANSPARENT, 6.0).into();
+        if !open {
+            return head;
+        }
+        column![head, step_details(t, summary, output.as_deref(), &said)].into()
+    }
+
+    /// Every step of a group, on the header's own lines (`WorkLogList`).
+    fn work_list<'a>(&'a self, t: Tokens, thread: &'a Thread, start: usize, items: &'a [Message]) -> El<'a> {
+        let mut list = Column::new();
+        for (k, m) in items.iter().enumerate() {
+            let el: El<'a> = match m {
+                // Only the turn's latest thought shows; the older ones open under it.
+                Message::Thinking { .. } => {
+                    if turn_thoughts(&thread.messages, start + k).last() != Some(&(start + k)) {
+                        continue;
+                    }
+                    self.thought(t, thread, start + k, false)
+                }
+                Message::Tool { .. } => self.step_row(t, thread, start + k, false),
+                _ => self.message(t, thread, start + k, LANE, false),
+            };
+            list = list.push(crate::anim::reveal(el, t.background, 6.0).rise(4.0));
+        }
+        list.into()
+    }
+
+    /// The thinking line for the message at `idx`, with the turn's earlier thoughts under it.
+    /// `alone`: it is a row of the timeline, not of an opened list.
+    fn thought<'a>(&'a self, t: Tokens, thread: &'a Thread, idx: usize, alone: bool) -> El<'a> {
+        let words = |k: usize| if let Message::Thinking { text } = &thread.messages[k] { text.as_str() } else { "" };
+        let older = turn_thoughts(&thread.messages, idx).into_iter().filter(|k| *k < idx).map(words).collect();
+        self.thinking_line(t, &thread.id, idx, words(idx), older, alone)
+    }
+
+    /// The model's latest thinking, folded to one line; a click opens its full text and the turn's
+    /// older thoughts (the web's reasoning entry).
+    fn thinking_line<'a>(&'a self, t: Tokens, thread_id: &str, idx: usize, s: &'a str, older: Vec<&'a str>, alone: bool) -> El<'a> {
+        let key = (thread_id.to_owned(), THINK_KEY + idx);
+        let open = self.expanded.contains(&key);
+        let label = if open { "Thought".to_owned() } else { clip_chars(&crate::timeline::thought_label(s, "Thought"), 240) };
+        let mut line = log_line(t, icon("brain", t.s(16.0), t.muted_foreground), log_words(t, label, t.muted_foreground));
+        if !older.is_empty() && !open {
+            line = line.push(container(text(format!("+{}", older.len())).size(t.s(12.0)).color(fade(t.muted_foreground, 0.7))).center_y(t.s(24.0)));
+        }
+        line = line.push(chevron(t, open));
+        let head: El<'a> = quiet(container(line).padding([if alone { 2 } else { 0 }, 2]).width(Length::Fill), Msg::ToggleWork(thread_id.to_owned(), THINK_KEY + idx), Color::TRANSPARENT, 6.0).into();
+        if !open {
+            return head;
+        }
+        // `WorkLogDetails`: under the label, 28 px in.
+        let mut col = Column::new().spacing(12).padding(Padding { top: 4.0, bottom: 4.0, left: 30.0, right: 2.0 });
+        for o in older {
+            col = col.push(text(o.trim()).size(t.s(BODY)).line_height(BODY_LINE).color(fade(t.muted_foreground, 0.75)));
+            col = col.push(hairline(t.border));
+        }
+        col = col.push(text(s.trim()).size(t.s(BODY)).line_height(BODY_LINE).color(t.muted_foreground));
+        column![head, col].into()
+    }
+
+    // ------------------------------------------------------------ one message
+
+    /// `streaming`: the message is still arriving, so it has no footer yet.
+    fn message<'a>(&'a self, t: Tokens, thread: &'a Thread, idx: usize, width: f32, streaming: bool) -> El<'a> {
+        let thread_id = thread.id.as_str();
+        match &thread.messages[idx] {
+            // `ChangedFilesCard`
+            Message::Changes { files } => {
+                let (a, r) = files.iter().fold((0, 0), |(a, r), f| (a + f.added, r + f.removed));
+                let stat = |n: usize, sign: char, color: Color, size: f32| text(format!("{sign}{n}")).size(t.s(size)).font(uifont::code_font()).color(color);
+                let open_diff = ui::btn("Open diff").icon("file-diff").ghost().small().ink(t.muted_foreground).on(Msg::ShowDiff(thread_id.to_owned(), files.clone())).el(t);
+                let head = row![
+                    text(format!("{} changed file{}", files.len(), if files.len() == 1 { "" } else { "s" })).size(t.s(12.0)).font(uifont::medium()),
+                    row![stat(a, '+', t.success, 12.0), stat(r, '-', t.error, 12.0)].spacing(4),
+                    space::horizontal(),
+                    open_diff,
+                ]
+                .spacing(12)
+                .align_y(Alignment::Center);
+                let mut list = Column::new();
+                for f in files.iter().take(10) {
+                    let line = row![
+                        icon("file-diff", t.s(14.0), fade(t.muted_foreground, 0.7)),
+                        fit(f.path.as_str(), t.s(12.0)).font(uifont::code_font()).color(fade(t.foreground, 0.85)).width(Length::Fill),
+                        row![stat(f.added, '+', t.success, 11.0), stat(f.removed, '-', t.error, 11.0)].spacing(8),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center);
+                    list = list.push(quiet(container(line).padding([6, 8]).width(Length::Fill), Msg::ShowDiff(thread_id.to_owned(), files.clone()), fade(t.accent, 0.6), 6.0));
+                }
+                if files.len() > 10 {
+                    list = list.push(container(text(format!("+{} more", files.len() - 10)).size(t.s(11.0)).color(t.muted_foreground)).padding([4, 8]));
+                }
+                let bg = if t.dark { fade(t.input, 0.2) } else { t.muted };
+                container(column![container(head).padding(Padding { top: 6.0, bottom: 6.0, left: 12.0, right: 6.0 }), container(list).padding(8)]).width(Length::Fill).style(move |_| surface(bg, Color::TRANSPARENT, 8.0)).into()
+            }
+            Message::User { text: s, attachments, at, steer } => {
+                let failed = !s.is_empty() && send_failed(&thread.messages, idx);
+                // The replies it quotes are chips over its words (`AssistantCitationChip.tsx`).
+                let (quotes, words) = polaris_core::context::split_quotes(s);
+                let mut col = column![].spacing(8).align_x(if quotes.is_empty() { Alignment::End } else { Alignment::Start });
+                if !quotes.is_empty() {
+                    col = col.push(row(quotes.iter().map(|q| quote_chip(t, q, None))).spacing(6).wrap());
+                }
+                if !words.is_empty() {
+                    col = col.push(text(words).size(t.s(BODY)).line_height(BODY_LINE).color(t.foreground));
+                }
+                if !attachments.is_empty() {
+                    col = col.push(row(attachments.iter().map(|a| attachment_chip(t, a, None))).spacing(6).wrap());
+                }
+                let bubble = container(col).padding(12).max_width((width * 0.8).max(200.0)).style(move |_| surface(t.bubble, Color::TRANSPARENT, 18.0));
+                let bubble: El<'a> = row![space::horizontal(), bubble].into();
+                // One that steered the running turn says so above it (`UserMessageIntentMarker`).
+                let bubble: El<'a> = if *steer { column![steer_mark(t), bubble].spacing(4).into() } else { bubble };
+                if s.is_empty() {
+                    return bubble;
+                }
+                // Under the bubble, at its right: when it was sent, then Copy (`MessagesTimeline`).
+                // A prompt that got no answer says so there, to send it again.
+                let mut actions = Row::new().spacing(8).align_y(Alignment::Center).padding(Padding { right: 4.0, ..Padding::ZERO });
+                if failed {
+                    actions = actions.push(text("Not sent").size(t.s(12.0)).color(t.error_text));
+                }
+                if let Some(at) = at {
+                    actions = actions.push(time_of(t, *at, self.utc_offset));
+                }
+                actions = actions.push(copy_mini(t, s, self.copied.as_deref(), "Copy message"));
+                if failed {
+                    // Kept in sight: there is nothing else to say what went wrong.
+                    return column![bubble, container(actions).width(Length::Fill).align_x(Alignment::End)].spacing(4).into();
+                }
+                with_actions(bubble, actions.into(), 4.0, true)
+            }
+            Message::Assistant { text: s, at } => {
+                let md = self.md.get(thread_id).and_then(|c| c.get(idx)).and_then(|c| c.as_ref());
+                let body: El<'a> = match md {
+                    Some(r) => markdown::view_with(r.content.items(), md_settings(t), &CopyViewer::new(t, self.copied.as_deref()).reply(&self.blocks, &r.tables, width - 8.0)),
+                    None => text(s.as_str()).size(t.s(BODY)).line_height(BODY_LINE).color(fade(t.foreground, 0.8)).into(),
+                };
+                let bot = match self.project(&thread.project_id) {
+                    Some(p) => project_bot(t, &p.name, t.s(19.0), Mood::Idle, false),
+                    None => orbie(t, t.s(19.0), Mood::Idle, false),
+                };
+                let label = row![bot, text("Orbie").size(t.s(12.0)).font(uifont::medium()).color(t.muted_foreground)].spacing(6).align_y(Alignment::Center).height(t.s(18.0));
+                let mut col = column![label, body].spacing(4);
+                if !streaming {
+                    // Always in sight, 6 px under the text (`AssistantMessageMeta`): fork from
+                    // here, copy, quote it in the composer, then when the reply came.
+                    let mut foot = Row::new().spacing(8).align_y(Alignment::Center).height(t.s(24.0));
+                    foot = foot.push(mini(t, "git-fork", "Fork from this response", t.muted_foreground, Msg::ForkFrom(thread.id.clone(), idx)));
+                    foot = foot.push(copy_mini(t, s, self.copied.as_deref(), "Copy message"));
+                    foot = foot.push(mini(t, "reply", "Reply", t.muted_foreground, Msg::Reply(thread.id.clone(), idx)));
+                    if let Some(at) = at {
+                        foot = foot.push(time_of(t, *at, self.utc_offset));
+                    }
+                    col = col.push(container(foot).padding(Padding { top: 2.0, ..Padding::ZERO }));
+                }
+                container(col).padding([2, 4]).width(Length::Fill).into()
+            }
+            Message::Thinking { .. } => log_line(t, icon("brain", t.s(16.0), t.muted_foreground), log_words(t, "Thought", t.muted_foreground)).into(),
+            Message::Tool { name, summary, is_error, .. } => {
+                let ink = if *is_error { fade(t.error, 0.4) } else { t.muted_foreground };
+                log_line(t, icon(tool_icon(name), t.s(16.0), ink), log_words(t, crate::timeline::label(name, summary), t.muted_foreground)).into()
+            }
+            // The web's error alert: tinted surface, the reason in the error's own ink.
+            Message::Error { text: s } => container(
+                row![container(icon("circle-alert", t.s(16.0), t.error)).center_y(t.s(BODY * BODY_LINE)), text(s.as_str()).size(t.s(BODY)).line_height(BODY_LINE).color(fade(t.error_text, 0.9)).width(Length::Fill)].spacing(8).align_y(Alignment::Start),
+            )
+            .padding([12, 14])
+            .width(Length::Fill)
+            .style(move |_| surface(t.error_surface, fade(t.error, 0.32), 12.0))
+            .into(),
+            Message::Worked { secs } => self.turn_fold(t, format!("Worked for {}", duration(*secs)), false, Msg::Nothing),
+        }
+    }
+
+    // ----------------------------------------------------------- the composer
+
+    /// The composer (`ChatComposer.tsx`): the text, then model, reasoning and access at the left,
+    /// attaching and sending at the right. `width` is the chat column's.
+    pub(crate) fn composer<'a>(&'a self, t: Tokens, thread: &'a Thread, project: Option<&'a Project>, running: bool, width: f32) -> El<'a> {
+        let running = running || crate::shot::forced_running();
+        let hint = fade(t.muted_foreground, 0.75);
+        // While a list is open over the composer (`mention.rs`), these keys are the list's.
+        let (listing, rows) = (self.mention.is_some(), self.mention.as_ref().is_some_and(|m| !m.items.is_empty()));
+        let editor = text_editor(&self.editor)
+            .id(crate::app::COMPOSER_ID)
+            .font(uifont::current())
+            .placeholder(self.composer_hint(thread))
+            .on_action(Msg::Editor)
+            .height(Length::Shrink)
+            .min_height(t.s(70.0))
+            .max_height(t.s(228.0))
+            .size(t.s(BODY))
+            .line_height(BODY_LINE)
+            .padding(4)
+            .key_binding(move |kp| {
+                use crate::mention::MentionMsg;
+                use iced::keyboard::{Key, key::Named};
+                if listing && matches!(kp.status, text_editor::Status::Focused { .. }) {
+                    let list = |m: MentionMsg| Some(text_editor::Binding::Custom(Msg::Mention(m)));
+                    match &kp.key {
+                        Key::Named(Named::Escape) => return list(MentionMsg::Dismiss),
+                        Key::Named(Named::ArrowDown) if rows => return list(MentionMsg::Nudge(1)),
+                        Key::Named(Named::ArrowUp) if rows => return list(MentionMsg::Nudge(-1)),
+                        Key::Named(Named::Enter) if rows => return list(MentionMsg::Take(None)),
+                        Key::Named(Named::Tab) if rows && !kp.modifiers.shift() => return list(MentionMsg::Take(None)),
+                        _ => {}
+                    }
+                }
+                if let Key::Character(c) = &kp.key {
+                    if c.as_str().eq_ignore_ascii_case("v") && kp.modifiers.command() && !kp.modifiers.shift() && matches!(kp.status, text_editor::Status::Focused { .. }) {
+                        return Some(text_editor::Binding::Custom(Msg::Paste));
+                    }
+                }
+                if matches!(kp.key, Key::Named(Named::Enter)) && !kp.modifiers.shift() && matches!(kp.status, text_editor::Status::Focused { .. }) {
+                    return Some(text_editor::Binding::Custom(Msg::Send));
+                }
+                if matches!(kp.key, Key::Named(Named::Enter)) && kp.modifiers.shift() && matches!(kp.status, text_editor::Status::Focused { .. }) {
+                    return Some(text_editor::Binding::Custom(Msg::NewLine));
+                }
+                text_editor::Binding::from_key_press(kp)
+            })
+            .style(move |_, _| text_editor::Style { background: Background::Color(Color::TRANSPARENT), border: Border::default(), placeholder: hint, value: t.foreground, selection: t.primary_subtle });
+        let editor = crate::fields::editor(editor, &format!("composer:{}", thread.id), &self.editor, Msg::Editor);
+
+        let open = |kind: PopupKind| self.popup.as_ref().is_some_and(|p| p.kind == kind);
+        // A narrow column keeps the icons and drops labels from the right, so Send stays in view.
+        let model = control(t, crate::popups::model_mark_at(t, thread.provider, thread.model.as_deref(), 16.0), Some(polaris_core::catalog::model_name(thread.provider, thread.model.as_deref())), open(PopupKind::Model), PopupKind::Model, "Model", keys::hint(Action::ModelPicker));
+        let effort_ink = if open(PopupKind::Tune) { t.foreground } else { t.muted_foreground };
+        let effort = control(t, icon("brain", t.s(16.0), effort_ink).into(), (width >= 560.0).then(|| thread.reasoning_label()), open(PopupKind::Tune), PopupKind::Tune, "Reasoning", keys::hint(Action::Effort));
+        let access_ink = if open(PopupKind::Access) { t.foreground } else { t.muted_foreground };
+        let access = control(t, icon(crate::popups::access_icon_name(thread.access), t.s(16.0), access_ink).into(), (width >= 660.0).then(|| thread.access.label().to_owned()), open(PopupKind::Access), PopupKind::Access, "Access", keys::hint(Action::Access));
+        let sep = || -> El<'a> { container(container(space().width(1).height(16)).style(move |_| surface(t.border, Color::TRANSPARENT, 0.0))).padding([0, 6]).into() };
+        let mut left = row![model, sep(), effort, sep(), access].align_y(Alignment::Center);
+        // Where the project runs: isolated or not, or on another machine.
+        if let Some(p) = project {
+            left = left.push(sep());
+            left = left.push(match p.remote.as_ref().map(|_| self.location(p)) {
+                Some(at) => ui::tip(t, container(icon("link", t.s(16.0), t.primary_text)).center(t.s(28.0)), format!("Runs on {at}"), None, Position::Top),
+                None => IconBtn::new("shield")
+                    .ink(if p.isolated { t.primary_text } else { t.muted_foreground })
+                    .active(p.isolated)
+                    .on(Msg::Isolate(p.id.clone(), !p.isolated))
+                    .el(t, if p.isolated { "Isolated: the agent only reaches this project. Click to turn off." } else { "Not isolated. Click to isolate this project." }, None, Position::Top),
+            });
+        }
+
+        let ready = !self.editor.text().trim().is_empty() || !self.attachments.is_empty() || !self.quotes.is_empty();
+        // `ComposerPrimaryActions.tsx`: send, steer the running turn with what is typed, or stop it.
+        let what = crate::send::primary(running, ready);
+        let on = ready || what == crate::send::Primary::Stop;
+        let send = ui::tip(t, crate::send::button(t, what, ready, self.settings().calm), if on { what.label() } else { "" }, (what != crate::send::Primary::Stop).then_some("Enter"), Position::Top);
+        // The usage button. Under 20 % left (or always, if the setting says so) it shows the
+        // percent left in place of the bare gauge; amber under 20 %, red under 5 %.
+        let left_pct = self.usage_left();
+        let show_left = left_pct.filter(|l| *l < 20.0 || self.settings().usage_always_show);
+        let usage_ink = show_left.map(|l| crate::popups::usage_color(t, 100.0 - l)).unwrap_or(t.muted_foreground);
+        let usage_face: El<'a> = match show_left {
+            Some(l) => container(row![icon("gauge", t.s(16.0), usage_ink), text(format!("{l:.0}% left")).size(t.s(12.0)).font(uifont::medium()).color(usage_ink)].spacing(6).align_y(Alignment::Center)).center_y(t.s(28.0)).padding([0, 8]).into(),
+            None => container(icon("gauge", t.s(16.0), usage_ink)).center(t.s(28.0)).into(),
+        };
+        let usage = crate::anim::probe(ui::tip(t, quiet(usage_face, Msg::OpenPopup(PopupKind::Usage), t.accent, 8.0).selected(open(PopupKind::Usage), t.accent, None), "Usage", None, Position::Top), |r| Msg::PillAt(PopupKind::Usage, r));
+        let mut right = Row::new().spacing(8).align_y(Alignment::Center);
+        if self.settings().snapshots {
+            right = right.push(IconBtn::new("camera").on(Msg::Snap(crate::snapshots::SnapMsg::Take(polaris_core::snapshot::Mode::Region))).el(t, "Take a snapshot", None, Position::Top));
+        }
+        right = right.push(usage).push(IconBtn::new("paperclip").on(Msg::PickAttachments).el(t, "Attach files", None, Position::Top)).push(send);
+        let controls = row![left, space::horizontal(), right].align_y(Alignment::Center).height(t.s(32.0));
+
+        let mut body = Column::new();
+        if !self.attachments.is_empty() || !self.quotes.is_empty() {
+            let quotes = self.quotes.iter().enumerate().map(|(i, q)| quote_chip(t, q, Some(i)));
+            let chips = row(quotes.chain(self.attachments.iter().enumerate().map(|(i, a)| attachment_chip(t, a, Some(i))))).spacing(6).align_y(Alignment::Center).wrap();
+            body = body.push(container(chips).padding(Padding { top: 16.0, left: 16.0, right: 16.0, bottom: 0.0 }));
+        }
+        body = body.push(container(editor).padding(Padding { top: 12.0, right: 12.0, bottom: 4.0, left: 12.0 }));
+        body = body.push(container(controls).padding(Padding { top: 0.0, right: 16.0, bottom: 16.0, left: 6.0 }));
+        let card_bg = Color { a: t.card.a * 0.8, ..t.card };
+        let line = if t.dark { Color { a: 0.05, ..Color::WHITE } } else { t.border };
+        let mut card: El<'a> = container(body)
+            .padding(1)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(card_bg)),
+                border: Border { color: crate::theme::edge(card_bg, line), width: 1.0, radius: COMPOSER_RADIUS.into() },
+                // `shadow-composer dark:shadow-none`: 0 12px 28px -18px at 40 %, which shows as a
+                // soft shade under the lower edge and next to nothing at the sides.
+                shadow: if t.dark { Shadow::default() } else { Shadow { color: Color::from_rgba(0.0, 0.0, 0.0, 0.16), offset: Vector::new(0.0, 8.0), blur_radius: 16.0 } },
+                ..Default::default()
+            })
+            .into();
+        if t.dark {
+            card = stack![card, canvas(Sheen(Color { a: 0.031, ..Color::WHITE }, COMPOSER_RADIUS)).width(Length::Fill).height(Length::Fill)].into();
+        }
+        // The border's beam (`ComposerFx.tsx`): the running turn's reasoning level, a quieter
+        // preview of it while a message is written, the low-usage flash, or the idle beam.
+        let st = self.settings();
+        let now = std::time::Instant::now();
+        let flash = self.quota_low.flashing(now);
+        let glow = crate::shot::forced_glow().or_else(|| {
+            fx::pick(fx::Scene { calm: st.calm, beam: st.composer_beam, idle_beam: st.idle_beam, flashing: flash.is_some(), running, typing: ready, tier: fx::tier_for(Some(thread.level())) })
+        });
+        // A flash forced for a screenshot is shown at the moment the beams' clock is stopped at.
+        let since = flash.unwrap_or_else(|| now.checked_sub(std::time::Duration::from_secs_f32(crate::shot::beam_at().unwrap_or(0.0))).unwrap_or(now));
+        let look = glow.and_then(|g| fx::glow_look(g, t.dark, t.error, since));
+        // Always mounted, so a beam fades in and out instead of popping.
+        card = stack![card, crate::beam::beam(look, COMPOSER_RADIUS)].into();
+        // The list a typed `@`, `/` or `$` opens stands on this card's top edge.
+        card = crate::anim::probe(card, Msg::ComposerAt);
+
+        let mut all = Column::new();
+        // What sits on the composer's top edge: the usage limit, or that the thread is put away.
+        if !running && self.out_of_usage() {
+            all = all.push(self.limit_bar(t, thread));
+        } else if let Some(banner) = self.put_away_banner(t, thread).filter(|_| !thread.messages.is_empty()) {
+            all = all.push(banner);
+        }
+        all = all.push(card);
+        // Under a new thread's composer: where it will work (`composer-context-strip`).
+        if thread.messages.is_empty() && project.is_some_and(|p| !p.computer) {
+            all = all.push(self.context_strip(t, thread, project));
+        }
+        all.into()
+    }
+
+    /// The strip tucked under a new thread's composer (`composer-context-strip`): where it will
+    /// work, and on which branch. Both open a menu.
+    fn context_strip<'a>(&'a self, t: Tokens, thread: &'a Thread, project: Option<&'a Project>) -> El<'a> {
+        let branch = project.and_then(|p| self.git.get(&p.id)).and_then(|g| g.branch.clone());
+        let ink = fade(t.muted_foreground, 0.7);
+        let chip = |ic: &'static str, label: String, kind: PopupKind| -> El<'a> {
+            let open = self.popup.as_ref().is_some_and(|p| p.kind == kind);
+            let line = row![icon(ic, t.s(12.0), ink), fit(label, t.s(12.0)).color(ink), icon("chevron-down", t.s(12.0), fade(t.muted_foreground, 0.5))].spacing(4).align_y(Alignment::Center);
+            let face = quiet(container(line).center_y(t.s(24.0)).padding([0, 7]), Msg::OpenPopup(kind), t.accent, 8.0).selected(open, t.accent, None);
+            crate::anim::probe(face, move |r| Msg::PillAt(kind, r))
+        };
+        let mut line = row![chip("folder", if thread.worktree.is_some() { "Worktree" } else { "Current checkout" }.into(), PopupKind::Checkout), space::horizontal()].align_y(Alignment::Center);
+        if let Some(b) = branch {
+            line = line.push(chip("git-branch", ellipsize(&b, 35), PopupKind::Branch));
+        }
+        let bg = if t.dark { Color { a: 0.018, ..Color::WHITE } } else { t.muted };
+        let edge = if t.dark { Color { a: 0.07, ..Color::WHITE } } else { t.border };
+        let strip = container(line).padding(Padding { top: 4.0, right: 8.0, bottom: 4.0, left: 4.0 }).width(Length::Fill).style(move |_| container::Style {
+            background: Some(Background::Color(bg)),
+            border: Border { color: crate::theme::edge(t.background, edge), width: 1.0, radius: iced::border::bottom(16.0) },
+            ..Default::default()
+        });
+        container(strip).padding([0, 22]).into()
+    }
+
+    /// A notice on the composer's top edge (`ComposerBanner.tsx`): icon, what is the matter, a
+    /// quieter half sentence, and what to do about it.
+    fn banner<'a>(&self, t: Tokens, name: &str, ink: Color, title: String, note: String, action: Option<El<'a>>) -> El<'a> {
+        let mut words = row![container(icon(name, t.s(12.0), ink)).center_x(t.s(28.0)), text(title).size(t.s(12.0)).font(uifont::medium()).color(t.foreground)].spacing(4).align_y(Alignment::Center);
+        if !note.is_empty() {
+            words = words.push(text("·").size(t.s(12.0)).color(fade(t.muted_foreground, 0.4))).push(fit(note, t.s(12.0)).color(t.muted_foreground).width(Length::Fill));
+        } else {
+            words = words.push(space().width(Length::Fill));
+        }
+        if let Some(action) = action {
+            words = words.push(action);
+        }
+        let bg = Color { a: t.card.a * 0.8, ..t.card };
+        let edge = if t.dark { Color { a: 0.07, ..Color::WHITE } } else { t.border };
+        let strip = container(words).center_y(t.s(32.0)).padding([0, 4]).width(Length::Fill).style(move |_| container::Style {
+            background: Some(Background::Color(bg)),
+            border: Border { color: crate::theme::edge(t.background, edge), width: 1.0, radius: iced::border::top(16.0) },
+            ..Default::default()
+        });
+        container(strip).padding([0, 22]).into()
+    }
+
+    /// Over the composer of a settled or snoozed thread: that it is put away, and how to get it back.
+    fn put_away_banner<'a>(&'a self, t: Tokens, thread: &'a Thread) -> Option<El<'a>> {
+        let lead = self.store.state.lead_of(&thread.id).to_owned();
+        let th = self.thread(&lead)?;
+        let action = |label: &'static str, msg: Msg| ui::btn(label).ghost().small().on(msg).el(t);
+        use polaris_core::settle::Place;
+        match self.place(th, now_secs()) {
+            Place::Settled => Some(self.banner(t, "check", t.muted_foreground, "This thread is settled".into(), "Send a message to unsettle".into(), Some(action("Un-settle", Msg::Settle(lead, false))))),
+            Place::Snoozed => Some(self.banner(t, "clock", t.muted_foreground, "This thread is snoozed".into(), "Send a message to wake".into(), Some(action("Wake", Msg::Wake(lead))))),
+            Place::Active => None,
+        }
+    }
+
+    /// Over the composer once the thread's usage ran out: when it resets, and Continue.
+    fn limit_bar<'a>(&'a self, t: Tokens, thread: &'a Thread) -> El<'a> {
+        let reset = self.limits_for(thread.provider, thread.model.as_deref()).into_iter().filter(|w| w.used >= 100.0).filter_map(|w| w.resets_at).max().filter(|at| *at > now_secs());
+        let note = match reset {
+            Some(at) => format!("Resets in {}", crate::popups::ago_long(at - now_secs())),
+            None => "Continue once it has reset".to_owned(),
+        };
+        let go = ui::btn("Continue").icon("play").ghost().small().on(Msg::ContinueAfterLimit).el(t);
+        self.banner(t, "gauge", t.warning, "Usage limit reached".into(), note, Some(go))
+    }
+}
+
+/// One of the composer's quiet buttons (`ComposerControl.tsx`): what it sets, its value, a chevron.
+/// Opens `kind` above itself.
+fn control<'a>(t: Tokens, lead: El<'a>, label: Option<String>, open: bool, kind: PopupKind, hint: &'a str, keys: Option<&'static str>) -> El<'a> {
+    let ink = if open { t.foreground } else { t.muted_foreground };
+    let mut line = row![lead].spacing(6).align_y(Alignment::Center);
+    if let Some(label) = label {
+        line = line.push(fit(label, t.s(14.0)).font(uifont::medium()).color(ink));
+    }
+    line = line.push(icon("chevron-down", t.s(14.0), t.muted_foreground));
+    let face = quiet(container(line).center_y(t.s(28.0)).padding([0, 10]), Msg::OpenPopup(kind), t.accent, 8.0).selected(open, t.accent, None);
+    // The pop-up opens above this very button.
+    crate::anim::probe(ui::tip(t, face, if open { "" } else { hint }, keys, Position::Top), move |r| Msg::PillAt(kind, r))
+}
+
+/// A small pill for an attached file. With an index it has a remove button (the composer).
+fn attachment_chip<'a>(t: Tokens, a: &'a polaris_core::attachment::Attachment, remove: Option<usize>) -> El<'a> {
+    if a.is_image() && a.path.is_file() {
+        // The picture itself: large in the conversation, small while composing.
+        let side = if remove.is_some() { 64.0 } else { 220.0 };
+        let mut picture = iced::widget::image(iced::widget::image::Handle::from_path(&a.path)).border_radius(10.0);
+        picture = if remove.is_some() { picture.width(side).height(side).content_fit(iced::ContentFit::Cover) } else { picture.width(iced::Length::Shrink).height(iced::Length::Fixed(side)).content_fit(iced::ContentFit::Contain) };
+        let Some(i) = remove else { return picture.into() };
+        let close = button(icon("x", t.s(11.0), Color::WHITE)).on_press(Msg::RemoveAttachment(i)).padding(3).flat(Some(Color::from_rgba(0.0, 0.0, 0.0, 0.6)), Color::BLACK, Color::WHITE, 99.0);
+        return stack![picture, container(close).padding(3).align_right(side)].width(side).height(side).into();
+    }
+    let mut r = row![icon(if a.is_image() { "image" } else { "file-text" }, t.s(13.0), t.muted_foreground), text(a.name.as_str()).size(t.s(12.0)).wrapping(Wrapping::None)].spacing(6).align_y(Alignment::Center);
+    if let Some(i) = remove {
+        r = r.push(button(icon("x", t.s(11.0), t.muted_foreground)).on_press(Msg::RemoveAttachment(i)).padding(2).flat(None, t.accent, t.muted_foreground, 99.0));
+    }
+    container(r).padding([4, 10]).max_width(240).style(move |_| surface(t.muted, t.border, 8.0)).into()
+}
+
+/// The icon for a tool call (terminal for commands, pencil for edits, ...).
+pub fn tool_icon(name: &str) -> &'static str {
+    crate::timeline::Action::of(name).icon()
+}
+
+/// At most `max` characters, with "…" when cut.
+pub fn clip_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_owned();
+    }
+    let cut: String = s.chars().take(max).collect();
+    format!("{}…", cut.trim_end())
+}
+
+/// Indexes of the thinking messages in the turn that holds `idx` (a turn runs from one prompt to
+/// the next; a steer is part of its turn).
+fn turn_thoughts(msgs: &[Message], idx: usize) -> Vec<usize> {
+    let is_user = Message::starts_turn;
+    let lo = msgs[..idx].iter().rposition(is_user).map_or(0, |p| p + 1);
+    let hi = msgs[idx..].iter().position(is_user).map_or(msgs.len(), |p| idx + p);
+    (lo..hi).filter(|&k| matches!(msgs[k], Message::Thinking { .. })).collect()
+}
+
+/// Whether the user message at `idx` failed: its turn ended in an error before any answer.
+fn send_failed(msgs: &[Message], idx: usize) -> bool {
+    let mut error = false;
+    for m in msgs[idx + 1..].iter().take_while(|m| !matches!(m, Message::User { .. })) {
+        match m {
+            Message::Assistant { .. } => return false,
+            Message::Error { .. } => error = true,
+            _ => {}
+        }
+    }
+    error
+}
+
+// ------------------------------------------------------------------- markdown
+
+/// Markdown in the theme's colors, with the web's inline code chips (`.chat-markdown`).
+pub fn md_style(t: Tokens) -> markdown::Style {
+    let mut style = markdown::Style::from(&t.iced_theme());
+    style.font = uifont::current();
+    style.inline_code_font = uifont::code_font();
+    style.code_block_font = uifont::code_font();
+    style.inline_code_highlight.background = Background::Color(t.muted);
+    style.inline_code_highlight.border = Border { color: t.border, width: 1.0, radius: 6.0.into() };
+    style.inline_code_padding = Padding { top: 1.0, bottom: 1.0, left: 0.0, right: 0.0 };
+    style.inline_code_color = t.foreground;
+    style.link_color = t.primary_text;
+    style
+}
+
+/// The sizes of a reply: 14 px text, headings from 20 px down, 10.4 px between blocks.
+pub fn md_settings(t: Tokens) -> markdown::Settings {
+    let px = |n: f32| iced::Pixels(t.s(n));
+    markdown::Settings { text_size: px(BODY), h1_size: px(20.0), h2_size: px(18.0), h3_size: px(16.0), h4_size: px(14.0), h5_size: px(14.0), h6_size: px(14.0), code_size: px(13.0), spacing: iced::Pixels(10.4), style: md_style(t) }
+}
+
+/// Gives every inline code span (it has a highlight) a link that copies its text, at the web's
+/// smaller size, in its own colour, with a no-break space at each side for the chip's padding (a
+/// span's own padding only widens what is painted, over its neighbours).
+fn copyable_spans(spans: &[iced::advanced::text::Span<'static, markdown::Uri>], code_ink: Color, code_size: f32) -> Vec<iced::advanced::text::Span<'static, markdown::Uri>> {
+    spans
+        .iter()
+        .cloned()
+        .map(|mut s| {
+            if s.highlight.is_some() && s.link.is_none() {
+                s.link = Some(format!("{COPY_LINK}{}", s.text));
+                s.text = format!("\u{a0}{}\u{a0}", s.text).into();
+                s.color = Some(code_ink);
+                s.size = Some(iced::Pixels(code_size));
+            }
+            s
+        })
+        .collect()
+}
+
+/// Bold runs in the app's own bold face (the default names a weight the font may not have).
+fn weighted(spans: Vec<iced::advanced::text::Span<'static, markdown::Uri>>) -> Vec<iced::advanced::text::Span<'static, markdown::Uri>> {
+    spans
+        .into_iter()
+        .map(|mut s| {
+            if let Some(f) = s.font.filter(|f| f.weight == iced::font::Weight::Bold && s.highlight.is_none()) {
+                s.font = Some(iced::Font { style: f.style, ..uifont::bold() });
+            }
+            s
+        })
+        .collect()
+}
+
+/// What the reader switched on single blocks of replies. A block is known by its text.
+#[derive(Default)]
+pub struct Blocks {
+    /// Code whose lines do not wrap.
+    pub unwrapped: std::collections::HashSet<u64>,
+    /// Tables whose cells are cut to one line.
+    pub collapsed: std::collections::HashSet<u64>,
+}
+
+/// What tells one block of a reply from the others: its text.
+pub(crate) fn block_key(text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// A reply's Markdown, parsed once: iced's items, and its tables read again for our own layout.
+pub struct Reply {
+    pub content: markdown::Content,
+    pub tables: Vec<crate::mdtable::Table>,
+}
+
+impl Reply {
+    pub fn parse(text: &str) -> Self {
+        Self { content: markdown::Content::parse(text), tables: crate::mdtable::tables(text, Vec::new()) }
+    }
+
+    /// More of the reply arrived: `chunk`, which made it `whole`.
+    pub fn push_str(&mut self, chunk: &str, whole: &str) {
+        self.content.push_str(chunk);
+        self.tables = crate::mdtable::tables(whole, std::mem::take(&mut self.tables));
+    }
+}
+
+/// `a`, `b` … `z`, `aa`: the marks of a numbered list inside another.
+fn alpha(mut n: u64) -> String {
+    let mut out = Vec::new();
+    while n > 0 {
+        n -= 1;
+        out.push(b'a' + (n % 26) as u8);
+        n /= 26;
+    }
+    out.reverse();
+    String::from_utf8(out).unwrap_or_default()
+}
+
+/// `i`, `ii`, `iii`, `iv`: the marks of a numbered list two deep.
+fn roman(mut n: u64) -> String {
+    const PARTS: [(u64, &str); 13] = [(1000, "m"), (900, "cm"), (500, "d"), (400, "cd"), (100, "c"), (90, "xc"), (50, "l"), (40, "xl"), (10, "x"), (9, "ix"), (5, "v"), (4, "iv"), (1, "i")];
+    if n == 0 || n >= 4000 {
+        return n.to_string();
+    }
+    let mut out = String::new();
+    for (value, mark) in PARTS {
+        while n >= value {
+            out.push_str(mark);
+            n -= value;
+        }
+    }
+    out
+}
+
+/// The mark of a bullet: a disc, a ring one list deeper, a square below that (the web's `ul`).
+fn dot<'a>(t: Tokens, depth: usize) -> El<'a> {
+    let ink = fade(t.foreground, 0.8);
+    let side = t.s(5.0);
+    let mark = container(space().width(side).height(side)).style(move |_| match depth {
+        0 => surface(ink, Color::TRANSPARENT, side / 2.0),
+        1 => surface(Color::TRANSPARENT, ink, side / 2.0),
+        _ => surface(ink, Color::TRANSPARENT, 0.0),
+    });
+    container(mark).padding(Padding { left: t.s(8.0), ..Padding::ZERO }).into()
+}
+
+/// A task's checkbox, where its bullet would be.
+fn tick<'a>(t: Tokens, done: bool) -> El<'a> {
+    let side = t.s(13.0);
+    if done {
+        container(icon("check", t.s(10.0), t.primary_foreground)).center(side).style(move |_| surface(t.primary, Color::TRANSPARENT, 3.0)).into()
+    } else {
+        container(space()).width(side).height(side).style(move |_| surface(Color::TRANSPARENT, t.input, 3.0)).into()
+    }
+}
+
+/// Markdown in replies as the web draws it: links open, inline code and code blocks copy.
+pub(crate) struct CopyViewer<'b> {
+    pub t: Tokens,
+    pub copied: Option<&'b str>,
+    /// The switches of single blocks. Without them code wraps, cells are whole, and neither has
+    /// a switch.
+    blocks: Option<&'b Blocks>,
+    /// The reply's tables, and how many of them are drawn.
+    tables: &'b [crate::mdtable::Table],
+    drawn: Cell<usize>,
+    /// The reply's width, and how much of it the lists and quotes around the block being drawn take.
+    width: f32,
+    indent: Cell<f32>,
+    /// How deep in bulleted and in numbered lists the block being drawn is.
+    depth: Cell<(usize, usize)>,
+    /// The text being drawn is a table's cell: (semibold, wrapping).
+    cell: Cell<Option<(bool, bool)>>,
+}
+
+impl<'b> CopyViewer<'b> {
+    pub(crate) fn new(t: Tokens, copied: Option<&'b str>) -> Self {
+        Self { t, copied, blocks: None, tables: &[], drawn: Cell::new(0), width: LANE - 8.0, indent: Cell::new(0.0), depth: Cell::new((0, 0)), cell: Cell::new(None) }
+    }
+
+    /// For a reply in the chat: its blocks can be switched, its tables are laid out to `width`.
+    pub(crate) fn reply(mut self, blocks: &'b Blocks, tables: &'b [crate::mdtable::Table], width: f32) -> Self {
+        self.blocks = Some(blocks);
+        self.tables = tables;
+        self.width = width;
+        self
+    }
+
+    /// The items of a list, each behind its mark in a gutter (`mark` gets the item's place, and
+    /// whether it is a task that is done).
+    fn list<'a>(&self, settings: markdown::Settings, gutter: f32, bullets: &'a [markdown::Bullet], mark: impl Fn(usize, Option<bool>) -> El<'a>) -> El<'a>
+    where
+        'b: 'a,
+    {
+        let line = settings.text_size.0 * BODY_LINE;
+        self.indent.set(self.indent.get() + gutter);
+        let mut list = Column::new();
+        let mut loose = false;
+        for (k, bullet) in bullets.iter().enumerate() {
+            let (items, done) = match bullet {
+                markdown::Bullet::Point { items } => (items, None),
+                markdown::Bullet::Task { items, done } => (items, Some(*done)),
+            };
+            let lead = container(mark(k, done)).width(gutter).height(line).align_y(Alignment::Center);
+            let item = row![lead, markdown::view_with(items, settings, self)];
+            // 4 px between items; after one that ends in a block of its own, that block's margin.
+            let gap = if k == 0 { 0.0 } else if loose { settings.spacing.0 } else { 4.0 };
+            loose = items.len() > 1;
+            list = list.push(container(item).padding(Padding { top: gap, ..Padding::ZERO }));
+        }
+        self.indent.set(self.indent.get() - gutter);
+        list.into()
+    }
+
+    /// A table as iced lays it out: columns as wide as their content. For tables our own reading
+    /// of the reply did not find.
+    fn plain_table<'a>(&self, settings: markdown::Settings, columns: &'a [markdown::Column], rows: &'a [markdown::Row]) -> El<'a>
+    where
+        'b: 'a,
+    {
+        let t = self.t;
+        let cells = markdown::Settings { text_size: iced::Pixels(t.s(12.0)), spacing: iced::Pixels(14.0), ..settings };
+        // The table draws its lines in the theme's strong background: a theme of its own whose
+        // strong background is our hairline.
+        let line = crate::theme::edge(t.background, if t.dark { Color { a: 0.06, ..Color::WHITE } } else { t.border });
+        let theme = iced::Theme::custom_with_fn(
+            "Polaris table".to_string(),
+            t.iced_theme().palette(),
+            move |palette| {
+                let mut all = iced::theme::palette::Extended::generate(palette);
+                all.background.strong.color = line;
+                all
+            },
+        );
+        iced::widget::themer(Some(theme), markdown::table(self, cells, columns, rows)).into()
+    }
+}
+
+/// Links with this prefix copy the rest instead of opening anything.
+const COPY_LINK: &str = "polaris-copy:";
+
+impl<'a, 'b: 'a> markdown::Viewer<'a, Msg> for CopyViewer<'b> {
+    fn on_link_click(url: markdown::Uri) -> Msg {
+        match url.strip_prefix(COPY_LINK) {
+            Some(code) => Msg::CopyText(code.to_owned()),
+            None => Msg::LinkClicked(url),
+        }
+    }
+
+    /// Body text at 80 %; inline `code` copies itself when clicked (just that text). In a table
+    /// it is a cell: semibold in the header, on one line where cells are cut.
+    fn paragraph(&self, settings: markdown::Settings, text: &markdown::Text) -> El<'a> {
+        let size = settings.text_size.0;
+        let mut spans = weighted(copyable_spans(&text.spans(settings.style), self.t.foreground, self.t.s(12.0)));
+        let (strong, wraps) = self.cell.get().unwrap_or((false, true));
+        if strong {
+            for s in spans.iter_mut().filter(|s| s.highlight.is_none()) {
+                s.font = Some(uifont::semibold());
+            }
+        }
+        iced::widget::rich_text(spans)
+            .size(size)
+            .line_height(BODY_LINE)
+            .color(fade(self.t.foreground, 0.8))
+            .wrapping(if wraps { Wrapping::WordOrGlyph } else { Wrapping::None })
+            .on_link_click(Self::on_link_click)
+            .into()
+    }
+
+    /// Headings are semibold, in the full text color, 20 px after what came before.
+    fn heading(&self, settings: markdown::Settings, level: &'a markdown::HeadingLevel, text: &'a markdown::Text, index: usize) -> El<'a> {
+        use markdown::HeadingLevel as H;
+        let size = match level {
+            H::H1 => settings.h1_size,
+            H::H2 => settings.h2_size,
+            H::H3 => settings.h3_size,
+            H::H4 => settings.h4_size,
+            H::H5 => settings.h5_size,
+            H::H6 => settings.h6_size,
+        };
+        let ink = if matches!(level, H::H6) { self.t.muted_foreground } else { self.t.foreground };
+        let spans: Vec<_> = text.spans(settings.style).iter().cloned().map(|mut s| {
+            if s.highlight.is_none() {
+                s.font = Some(uifont::semibold());
+            }
+            s
+        }).collect();
+        container(iced::widget::rich_text(spans).size(size).line_height(1.3).color(ink).on_link_click(Self::on_link_click))
+            .padding(Padding { top: if index > 0 { 9.6 } else { 0.0 }, ..Padding::ZERO })
+            .into()
+    }
+
+    /// Pictures on this machine are shown; anything remote stays a link, so
+    /// reading a reply never fetches from the network.
+    fn image(&self, settings: markdown::Settings, url: &'a markdown::Uri, _title: &'a str, alt: &markdown::Text) -> El<'a> {
+        let path = std::path::Path::new(url.strip_prefix("file://").unwrap_or(url));
+        let picture = path.extension().and_then(|x| x.to_str()).is_some_and(|x| ["png", "jpg", "jpeg", "gif", "webp"].contains(&x.to_ascii_lowercase().as_str()));
+        if path.is_absolute() && picture && path.is_file() {
+            return container(iced::widget::image(iced::widget::image::Handle::from_path(path)).border_radius(10.0)).max_height(420).max_width(640).into();
+        }
+        let link = url.clone();
+        let words = iced::widget::rich_text(alt.spans(settings.style)).on_link_click(Self::on_link_click);
+        iced::widget::mouse_area(container(words).padding(8)).on_press(Msg::LinkClicked(link)).into()
+    }
+
+    /// A code block (`MarkdownCodeBlock`): its language at the top left, line wrap and Copy at
+    /// the top right, the code under them in the syntax theme's colors.
+    fn code_block(&self, settings: markdown::Settings, language: Option<&'a str>, code: &'a str, _lines: &'a [markdown::Text]) -> El<'a> {
+        let t = self.t;
+        let source = code.trim_end_matches('\n');
+        let key = block_key(source);
+        let wraps = self.blocks.is_none_or(|b| !b.unwrapped.contains(&key));
+        // ```ts title="queue.ts": the language is the first word.
+        let language = language.and_then(|l| l.split([' ', ',', '{', ':']).next()).unwrap_or("");
+        let mut tools = Row::new().spacing(2).align_y(Alignment::Center);
+        if self.blocks.is_some() {
+            tools = tools.push(press_mini(t, "text-wrap", if wraps { "Disable line wrap" } else { "Wrap lines" }, wraps, Msg::ToggleWrap(key)));
+        }
+        tools = tools.push(copy_mini(t, source, self.copied, "Copy code"));
+        let head = row![text(language).size(t.s(11.0)).color(fade(t.foreground, 0.72)).font(uifont::code_font()), space::horizontal(), tools].align_y(Alignment::Center).height(t.s(24.0));
+        let size = settings.code_size;
+        let lines = crate::code::lines(language, source).into_iter().map(|line| {
+            let mut spans: Vec<iced::advanced::text::Span<'a, markdown::Uri>> = line.into_iter().map(|(run, kind)| iced::advanced::text::Span::new(run).color(crate::code::ink(kind, t.dark, t.foreground))).collect();
+            if spans.is_empty() {
+                // An empty line keeps its height.
+                spans.push(iced::advanced::text::Span::new(" "));
+            }
+            let line: El<'a> = iced::widget::rich_text(spans).font(uifont::code_font()).size(size).line_height(17.9 / 13.0).wrapping(if wraps { Wrapping::WordOrGlyph } else { Wrapping::None }).into();
+            line
+        });
+        let pre = container(Column::with_children(lines)).padding(Padding { top: 12.8, right: 14.4, bottom: 12.8, left: 14.4 });
+        let body: El<'a> = if wraps {
+            pre.width(Length::Fill).into()
+        } else {
+            iced::widget::scrollable(pre).direction(iced::widget::scrollable::Direction::Horizontal(iced::widget::scrollable::Scrollbar::new().width(4).scroller_width(4))).into()
+        };
+        let bg = Color { a: if t.dark { 0.026 } else { 0.03 }, ..t.foreground };
+        let edge = if t.dark { Color::TRANSPARENT } else { fade(t.border, 0.7) };
+        container(column![container(head).padding(Padding { top: 6.0, right: 6.0, bottom: 0.0, left: 12.0 }), body]).width(Length::Fill).style(move |_| surface(bg, edge, 10.0)).into()
+    }
+
+    /// A bulleted list (`.chat-markdown ul`): the mark in a 20 px gutter, 4 px between items.
+    fn unordered_list(&self, settings: markdown::Settings, bullets: &'a [markdown::Bullet]) -> El<'a> {
+        let t = self.t;
+        let (bulleted, numbered) = self.depth.get();
+        self.depth.set((bulleted + 1, numbered));
+        let list = self.list(settings, t.s(20.0), bullets, |_, done| match done {
+            Some(done) => tick(t, done),
+            None => dot(t, bulleted),
+        });
+        self.depth.set((bulleted, numbered));
+        list
+    }
+
+    /// A numbered list (`.chat-markdown ol`): numbers, then letters and roman numerals by depth.
+    fn ordered_list(&self, settings: markdown::Settings, start: u64, bullets: &'a [markdown::Bullet]) -> El<'a> {
+        let t = self.t;
+        let size = settings.text_size.0;
+        let (bulleted, numbered) = self.depth.get();
+        let mark = move |n: u64| match numbered {
+            0 => n.to_string(),
+            1 => alpha(n),
+            _ => roman(n),
+        };
+        // One character fits the usual gutter; more widen it to their count plus one, in digits.
+        let widest = (0..bullets.len() as u64).map(|k| mark(start + k).chars().count()).max().unwrap_or(1);
+        let gutter = if widest <= 1 { t.s(20.0) } else { (widest as f32 + 1.0) * size * 0.54 };
+        self.depth.set((bulleted, numbered + 1));
+        let list = self.list(settings, gutter, bullets, |k, _| text(format!("{}.", mark(start + k as u64))).size(size).line_height(BODY_LINE).color(fade(t.foreground, 0.8)).width(gutter - size * 0.27).align_x(Alignment::End).into());
+        self.depth.set((bulleted, numbered));
+        list
+    }
+
+    /// A quote: a 2 px line at its left, its words quieter.
+    fn quote(&self, settings: markdown::Settings, contents: &'a [markdown::Item]) -> El<'a> {
+        let t = self.t;
+        let bar = container(space().width(2)).height(Length::Fill).style(move |_| surface(t.border, Color::TRANSPARENT, 0.0));
+        self.indent.set(self.indent.get() + 14.8);
+        let body = Column::with_children(contents.iter().enumerate().map(|(i, c)| markdown::item(self, settings, c, i))).spacing(settings.spacing.0);
+        self.indent.set(self.indent.get() - 14.8);
+        row![bar, body].spacing(12.8).height(Length::Shrink).into()
+    }
+
+    fn rule(&self, _settings: markdown::Settings) -> El<'a> {
+        hairline(self.t.border)
+    }
+
+    /// A table (`MarkdownTable`): as wide as the reply, 12 px cells, a hairline under every row;
+    /// under it the switch that cuts its cells to one line, and Copy.
+    fn table(&self, settings: markdown::Settings, columns: &'a [markdown::Column], rows: &'a [markdown::Row]) -> El<'a> {
+        let t = self.t;
+        // Ours is the next one with these headers.
+        let titles: Vec<String> = columns.iter().map(|c| crate::mdtable::plain(&c.header)).collect();
+        let tables: &'b [crate::mdtable::Table] = self.tables;
+        let from = self.drawn.get().min(tables.len());
+        let Some(found) = tables[from..].iter().position(|x| x.titles == titles) else {
+            return self.plain_table(settings, columns, rows);
+        };
+        self.drawn.set(from + found + 1);
+        let table = &tables[from + found];
+        let key = block_key(&table.source);
+        let whole = self.blocks.is_none_or(|b| !b.collapsed.contains(&key));
+        let cells = markdown::Settings { text_size: iced::Pixels(t.s(12.0)), spacing: iced::Pixels(4.0), ..settings };
+        let side = |k: usize| match table.align.get(k) {
+            Some(Align::Center) => Alignment::Center,
+            Some(Align::Right) => Alignment::End,
+            _ => Alignment::Start,
+        };
+        let mut all: Vec<El<'a>> = Vec::with_capacity((table.rows.len() + 1) * table.head.len());
+        self.cell.set(Some((true, false)));
+        for (k, c) in table.head.iter().enumerate() {
+            all.push(container(markdown::view_with(c.items(), cells, self)).padding(Padding { top: 8.8, bottom: 8.8, left: 12.0, right: 12.0 }).align_x(side(k)).clip(true).into());
+        }
+        self.cell.set(Some((false, whole)));
+        for row in &table.rows {
+            for (k, c) in row.iter().enumerate() {
+                all.push(container(markdown::view_with(c.items(), cells, self)).padding(Padding { top: 7.2, bottom: 7.2, left: 12.0, right: 12.0 }).align_x(side(k)).clip(true).into());
+            }
+        }
+        self.cell.set(None);
+        // A cell asks for 384 px at most; the header's are whole unless cells are cut.
+        let cap = t.s(384.0);
+        let sheet = crate::mdtable::grid(all, table.head.len(), (self.width - self.indent.get()).max(0.0), (if whole { f32::INFINITY } else { cap }, cap), fade(t.border, 0.6));
+        let sheet = iced::widget::scrollable(sheet).direction(iced::widget::scrollable::Direction::Horizontal(iced::widget::scrollable::Scrollbar::new().width(4).scroller_width(4)));
+        let mut foot = Row::new().align_y(Alignment::Center);
+        if self.blocks.is_some() {
+            foot = foot.push(press_mini(t, if whole { "minimize-2" } else { "maximize-2" }, if whole { "Collapse table cells" } else { "Expand table cells" }, whole, Msg::ToggleCells(key)));
+        }
+        foot = foot.push(space::horizontal()).push(copy_mini(t, &table.source, self.copied, "Copy table"));
+        column![sheet, foot].spacing(2).into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tool(name: &str) -> Message {
+        Message::Tool { id: String::new(), name: name.into(), summary: String::new(), output: None, is_error: false }
+    }
+
+    /// The words a reply's paragraphs would draw.
+    fn shown(reply: &Reply) -> String {
+        let style = markdown::Style::from_palette(iced::Theme::Dark.palette());
+        let mut said = Vec::new();
+        for item in reply.content.items() {
+            if let markdown::Item::Paragraph(text) = item {
+                said.push(text.spans(style).iter().map(|s| s.text.as_ref()).collect::<String>());
+            }
+        }
+        said.join("\n")
+    }
+
+    #[test]
+    fn a_reply_shows_its_words_while_they_arrive() {
+        let mut whole = String::new();
+        let mut reply: Option<Reply> = None;
+        for k in 1..=6 {
+            let chunk = format!("step {k} ");
+            whole.push_str(&chunk);
+            match reply.as_mut() {
+                Some(r) => r.push_str(&chunk, &whole),
+                None => reply = Some(Reply::parse(&chunk)),
+            }
+            assert_eq!(shown(reply.as_ref().unwrap()).trim(), whole.trim(), "after chunk {k}");
+        }
+    }
+
+    #[test]
+    fn the_column_keeps_clear_of_the_details_card() {
+        // The Electron window at 1366 px: a main area of 1104.
+        assert_eq!(lane_frame(1104.0, true), (44.0, 736.0));
+        assert_eq!(lane_frame(1104.0, false), (184.0, 736.0));
+        // Wide enough for both: centered.
+        assert_eq!(lane_frame(1500.0, true), (382.0, 736.0));
+        // Beside the right panel at 1366 px the chat has 564: the column takes all but 20 px a side.
+        assert_eq!(lane_frame(564.0, false), (20.0, 524.0));
+        // Too narrow: the column gives way, never the 20 px at its left.
+        assert_eq!(lane_frame(1000.0, true), (20.0, 656.0));
+        assert_eq!(lane_frame(30.0, false).1, 0.0);
+    }
+
+    #[test]
+    fn the_details_card_needs_a_readable_column_beside_it() {
+        // 640 for the column, 20 + 32 around it, 280 + 12 for the card.
+        assert!(details_fit(984.0));
+        assert!(!details_fit(983.0));
+        assert!(!details_fit(564.0), "beside the right panel in a 1366 px window it opens from its button");
+    }
+
+    #[test]
+    fn a_quote_chip_reads_on_one_line() {
+        assert_eq!(quote_label("Use  a\n\nmutex"), "Use a mutex");
+        assert_eq!(quote_label("## Done\n\nI added `clamp` next to **sum**."), "Done I added clamp next to sum.");
+        let label = quote_label(&"word ".repeat(40));
+        assert_eq!(label.chars().count(), 65, "64 characters and an ellipsis");
+        assert!(label.starts_with("word word") && label.ends_with("word…"));
+    }
+
+    #[test]
+    fn a_reply_is_quoted_once() {
+        let mut quotes = vec![];
+        assert!(quote_reply(&mut quotes, "  Use a mutex.\n"));
+        assert!(!quote_reply(&mut quotes, "Use a mutex."), "the same words again");
+        assert!(!quote_reply(&mut quotes, "  "), "nothing to quote");
+        assert!(quote_reply(&mut quotes, "Or a channel."));
+        assert_eq!(quotes, ["Use a mutex.", "Or a channel."]);
+    }
+
+    #[test]
+    fn durations_read_short() {
+        assert_eq!([duration(0), duration(42), duration(192), duration(3840)], ["0s", "42s", "3m 12s", "1h 4m"]);
+    }
+
+    #[test]
+    fn only_the_turns_latest_thought_leads() {
+        let think = || Message::Thinking { text: "x".into() };
+        let user = || Message::User { text: "go".into(), attachments: vec![], at: None, steer: false };
+        let msgs = vec![user(), think(), tool("Bash"), think(), user(), think()];
+        assert_eq!(turn_thoughts(&msgs, 1), vec![1, 3]);
+        assert_eq!(turn_thoughts(&msgs, 3), vec![1, 3]);
+        assert_eq!(turn_thoughts(&msgs, 5), vec![5]);
+    }
+
+    #[test]
+    fn a_steer_is_part_of_the_turn_it_steered() {
+        let user = || Message::User { text: "go".into(), attachments: vec![], at: None, steer: false };
+        let steer = || Message::User { text: "no, the other file".into(), attachments: vec![], at: None, steer: true };
+        let think = || Message::Thinking { text: "x".into() };
+        // The thoughts before and after it are one turn's.
+        let msgs = vec![user(), think(), steer(), think(), user(), think()];
+        assert_eq!(turn_thoughts(&msgs, 1), vec![1, 3]);
+        assert_eq!(turn_thoughts(&msgs, 5), vec![5]);
+    }
+
+    #[test]
+    fn failed_sends_are_spotted() {
+        let user = || Message::User { text: "go".into(), attachments: vec![], at: None, steer: false };
+        let err = || Message::Error { text: "boom".into() };
+        let reply = || Message::Assistant { text: "ok".into(), at: None };
+        assert!(send_failed(&[user(), err()], 0));
+        assert!(!send_failed(&[user(), reply(), err()], 0));
+        assert!(!send_failed(&[user()], 0), "still running is not failed");
+        assert!(!send_failed(&[user(), user(), err()], 0));
+    }
+
+    #[test]
+    fn a_message_shows_the_time_of_day_it_was_sent() {
+        // 5 December 2026, 17:50 UTC.
+        let at = 20_792 * 86_400 + 17 * 3600 + 50 * 60;
+        assert_eq!(clock(at, 0), "5:50 PM");
+        assert_eq!(clock(at, 3600), "6:50 PM");
+        assert_eq!(clock(at, -18 * 3600), "11:50 PM", "the day before, west of Greenwich");
+        assert_eq!([clock(20_792 * 86_400, 0), clock(20_792 * 86_400 + 12 * 3600 + 5 * 60, 0)], ["12:00 AM", "12:05 PM"]);
+    }
+
+    #[test]
+    fn nested_numbered_lists_count_in_letters_and_numerals() {
+        assert_eq!([alpha(1), alpha(26), alpha(27), alpha(52), alpha(53)], ["a", "z", "aa", "az", "ba"]);
+        assert_eq!([roman(1), roman(4), roman(9), roman(14), roman(2026)], ["i", "iv", "ix", "xiv", "mmxxvi"]);
+        assert_eq!(roman(0), "0");
+    }
+
+    #[test]
+    fn a_reply_keeps_its_tables_as_it_arrives() {
+        let mut reply = Reply::parse("| a | b |\n|---|---|\n");
+        assert_eq!(reply.tables.len(), 1);
+        assert!(reply.tables[0].rows.is_empty());
+        let whole = "| a | b |\n|---|---|\n| 1 | 2 |\n";
+        reply.push_str("| 1 | 2 |\n", whole);
+        assert_eq!((reply.tables.len(), reply.tables[0].rows.len()), (1, 1));
+        // A block is known by its text alone.
+        assert_eq!(block_key("x"), block_key("x"));
+        assert_ne!(block_key("x"), block_key("y"));
+    }
+
+    #[test]
+    fn inline_code_copies_itself() {
+        let mut code = iced::advanced::text::Span::<'static, markdown::Uri>::new("cargo test");
+        code.highlight = Some(iced::advanced::text::Highlight { background: Background::Color(Color::BLACK), border: Border::default() });
+        let plain = iced::advanced::text::Span::<'static, markdown::Uri>::new("run ");
+        let out = copyable_spans(&[plain, code], Color::WHITE, 12.0);
+        assert_eq!(out[0].link, None);
+        assert_eq!(out[1].link.as_deref(), Some("polaris-copy:cargo test"), "the copy is the code alone");
+        assert_eq!(out[1].text, "\u{a0}cargo test\u{a0}");
+        assert_eq!(out[1].size, Some(iced::Pixels(12.0)));
+        assert!(matches!(<CopyViewer as markdown::Viewer<'_, Msg>>::on_link_click(out[1].link.clone().unwrap()), Msg::CopyText(c) if c == "cargo test"));
+    }
+}

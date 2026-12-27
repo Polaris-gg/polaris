@@ -128,8 +128,9 @@ impl Store {
         anyhow::ensure!(old.is_dir(), "{} is gone", old.display());
         std::fs::create_dir_all(root).with_context(|| format!("cannot create {}", root.display()))?;
         let root = root.canonicalize()?;
-        anyhow::ensure!(!old.starts_with(&root), "{} is already in {}", p.name, root.display());
-        anyhow::ensure!(!root.starts_with(&old), "{} holds the projects folder", p.name);
+        let place = real(&old);
+        anyhow::ensure!(!place.starts_with(&root), "{} is already in {}", p.name, root.display());
+        anyhow::ensure!(!root.starts_with(&place), "{} holds the projects folder", p.name);
         let dest = crate::clone::numbered_dest(&root, &p.name)?;
         std::fs::rename(&old, &dest).map_err(|e| {
             if e.raw_os_error() == Some(18) {
@@ -139,8 +140,15 @@ impl Store {
                 anyhow::anyhow!("cannot move {}: {e}", old.display())
             }
         })?;
+        // A saved path may spell the folder another way than the project does (through a
+        // link such as macOS's `/var`, or a short name on Windows), so when the spelling
+        // differs the place it names is compared.
         let moved = |path: &mut PathBuf| {
-            if let Ok(rest) = path.strip_prefix(&old) {
+            let rest = match path.strip_prefix(&old) {
+                Ok(rest) => Some(rest.to_owned()),
+                Err(_) => real(path).strip_prefix(&place).ok().map(Path::to_owned),
+            };
+            if let Some(rest) = rest {
                 *path = if rest.as_os_str().is_empty() { dest.clone() } else { dest.join(rest) };
             }
         };
@@ -315,10 +323,48 @@ impl Store {
         Ok(id)
     }
 
+    /// "Fork from this response": a new thread that starts as `thread_id` stood at the end of the
+    /// turn message `at` is part of. It has the same project, agent, settings and checkout and
+    /// the messages up to there; its agent is told them with the first prompt
+    /// (`context::carry`), since it starts a session of its own.
+    pub fn fork_thread(&mut self, thread_id: &str, at: usize) -> Result<String> {
+        let src = self.state.threads.iter().find(|t| t.id == thread_id).context("That thread no longer exists.")?;
+        let end = crate::context::turn_end(&src.messages, at);
+        let mut t = Thread::new(new_id("thread"), src.project_id.clone(), src.provider, format!("{} fork", src.title), now_secs());
+        (t.model, t.effort, t.fast, t.access, t.worktree) = (src.model.clone(), src.effort.clone(), src.fast, src.access, src.worktree.clone());
+        t.messages = src.messages[..end].to_vec();
+        t.seed = Some(crate::context::carry(&src.title, &t.messages));
+        t.fork = Some(Fork { from: src.id.clone(), at: end });
+        let id = t.id.clone();
+        self.state.threads.push(t);
+        self.save()?;
+        Ok(id)
+    }
+
     /// Deletes a thread, with the agents added to it.
     pub fn delete_thread(&mut self, id: &str) -> Result<()> {
         self.state.threads.retain(|t| t.id != id && t.lead.as_deref() != Some(id));
         self.save()
+    }
+}
+
+/// `path` as the file system spells it: the deepest part of it that exists is resolved
+/// (links followed, and on Windows the long names), and the rest is attached as written.
+/// Two spellings of one place then compare equal, also for a path that is gone.
+fn real(path: &Path) -> PathBuf {
+    let mut rest = Vec::new();
+    let mut at = path;
+    loop {
+        if let Ok(found) = at.canonicalize() {
+            return rest.iter().rev().fold(found, |p, part| p.join(part));
+        }
+        match (at.parent(), at.file_name()) {
+            (Some(up), Some(name)) => {
+                rest.push(name.to_owned());
+                at = up;
+            }
+            _ => return path.to_owned(),
+        }
     }
 }
 
@@ -357,6 +403,40 @@ mod tests {
     }
 
     #[test]
+    fn a_thread_forks_at_the_end_of_a_turn() {
+        let dir = tmp("fork");
+        let proj = tmp("fork-proj");
+        let mut s = Store::open(dir.join("s.json")).unwrap();
+        let p = s.add_project(&proj).unwrap();
+        let src = s.add_thread(&p, ProviderKind::Codex).unwrap();
+        let user = |text: &str| Message::User { text: text.into(), attachments: vec![], at: None, steer: false };
+        let reply = |text: &str| Message::Assistant { text: text.into(), at: None };
+        {
+            let t = s.thread_mut(&src).unwrap();
+            t.title = "Login form".into();
+            (t.model, t.effort, t.session_id) = (Some("gpt-5.4".into()), Some("high".into()), Some("sess-1".into()));
+            t.messages = vec![user("fix it"), reply("fixed"), Message::Worked { secs: 3 }, user("and the test"), reply("done")];
+        }
+        let fork = s.fork_thread(&src, 1).unwrap();
+        let source = s.state.threads.iter().find(|t| t.id == src).unwrap().clone();
+        let t = s.state.threads.iter().find(|t| t.id == fork).unwrap().clone();
+        let json = |m: &[Message]| serde_json::to_string(m).unwrap();
+        assert_eq!(json(&t.messages), json(&source.messages[..3]), "the first turn, its Worked line included");
+        assert_eq!((t.title.as_str(), t.project_id.as_str(), t.provider), ("Login form fork", p.as_str(), ProviderKind::Codex));
+        assert_eq!((t.model.as_deref(), t.effort.as_deref()), (Some("gpt-5.4"), Some("high")), "same model and reasoning");
+        assert_eq!(t.fork, Some(Fork { from: src.clone(), at: 3 }));
+        assert_eq!(t.session_id, None, "a session of its own");
+        assert!(t.seed.as_deref().is_some_and(|c| c.contains("User: fix it") && c.contains("Assistant: fixed") && !c.contains("and the test")), "told what came along, no more");
+        assert_eq!(source.messages.len(), 5, "the source is left as it was");
+        // Kept across a restart, and a thread that never forked writes nothing about it.
+        let again = Store::open(dir.join("s.json")).unwrap();
+        assert_eq!(again.state.threads.iter().find(|t| t.id == fork).unwrap().fork, Some(Fork { from: src.clone(), at: 3 }));
+        let raw = std::fs::read_to_string(dir.join("s.json")).unwrap();
+        assert_eq!(raw.matches("\"fork\"").count(), 1, "only the fork has the field");
+        assert!(s.fork_thread("thread-gone", 0).is_err());
+    }
+
+    #[test]
     fn projects_move_into_the_projects_folder() {
         let dir = tmp("move");
         let work = tmp("move-work");
@@ -379,6 +459,36 @@ mod tests {
         assert_eq!(s.thread_mut(&t).unwrap().worktree.as_ref().unwrap().path, dest.join(".wt"));
         assert!(s.move_project_into(&app, &root).is_err(), "already there");
         assert_eq!(Store::open(dir.join("s.json")).unwrap().state.projects[0].path, dest, "saved");
+    }
+
+    #[test]
+    fn a_place_is_found_under_another_spelling() {
+        let dir = tmp("real");
+        std::fs::create_dir_all(dir.join("a/b")).unwrap();
+        let b = dir.join("a/b").canonicalize().unwrap();
+        // The parts that are gone are attached as written.
+        assert_eq!(real(&dir.join("a/b/gone/file.txt")), b.join("gone").join("file.txt"));
+        assert_eq!(real(&dir.join("a").join("..").join("a").join("b")), b);
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.join("a"), dir.join("link")).unwrap();
+            assert_eq!(real(&dir.join("link/b/gone")), b.join("gone"), "through a link");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_move_follows_a_path_saved_through_a_link() {
+        let dir = tmp("move-link");
+        let root = tmp("move-link-root");
+        std::fs::create_dir_all(dir.join("work/app")).unwrap();
+        std::os::unix::fs::symlink(dir.join("work"), dir.join("link")).unwrap();
+        let mut s = Store::open(dir.join("s.json")).unwrap();
+        let app = s.add_project(&dir.join("work/app")).unwrap();
+        let t = s.add_thread(&app, ProviderKind::Claude).unwrap();
+        s.thread_mut(&t).unwrap().worktree = Some(WorktreeRef { path: dir.join("link/app/.wt"), branch: "b".into(), base: None });
+        let dest = s.move_project_into(&app, &root).unwrap();
+        assert_eq!(s.thread_mut(&t).unwrap().worktree.as_ref().unwrap().path, dest.join(".wt"));
     }
 
     #[test]

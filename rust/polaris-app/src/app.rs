@@ -53,7 +53,7 @@ pub struct Live {
 }
 
 /// The picker's entry for "no custom font".
-pub const DEFAULT_FONT_LABEL: &str = "System default";
+pub const DEFAULT_FONT_LABEL: &str = "Default (Inter)";
 
 pub fn run() -> iced::Result {
     // The window opens at the size it had last time (screenshots keep the fixed size).
@@ -67,8 +67,11 @@ pub fn run() -> iced::Result {
         Some((w.trim().parse::<f32>().ok()?, h.trim().parse::<f32>().ok()?))
     });
     let (w, h) = forced.or(saved.filter(|(w, h)| *w >= 480.0 && *h >= 360.0)).unwrap_or((1280.0, 820.0));
-    iced::application(App::new, App::update, App::window_view)
-        .title("Polaris Rust")
+    let mut app = iced::application(App::new, App::update, App::window_view).default_font(crate::uifont::current());
+    for file in crate::uifont::BUNDLED {
+        app = app.font(file);
+    }
+    app.title("Polaris Rust")
         .theme(|app: &App| app.tokens().iced_theme())
         .subscription(App::subscription)
         .window(iced::window::Settings {
@@ -82,6 +85,7 @@ pub fn run() -> iced::Result {
         })
         .style(|_, _| iced::theme::Style { background_color: Color::TRANSPARENT, text_color: Color::WHITE })
         .antialiasing(true)
+        .scale_factor(|_| crate::shot::scale())
         .run()
 }
 
@@ -117,9 +121,9 @@ pub enum Section {
 impl Section {
     /// Same order and labels as the web app's settings sidebar.
     pub const ALL: [Section; 14] = [
-        Section::Project,
         Section::General,
         Section::Appearance,
+        Section::Project,
         Section::Keybindings,
         Section::SnapShots,
         Section::Providers,
@@ -157,7 +161,6 @@ impl Section {
 pub enum Page {
     Dashboard,
     Workspace,
-    Tools,
     Skills,
     Usage,
     Import,
@@ -189,6 +192,7 @@ pub enum Flag {
     ConfirmDelete,
     OpenLastThread,
     RightPanel,
+    Details,
     Calm,
     FontSmoothing,
     ComposerBeam,
@@ -205,7 +209,20 @@ pub enum PopupKind {
     DraftProject,
     Access,
     Usage,
+    /// The model picker.
+    Model,
+    /// The reasoning menu.
     Tune,
+    /// Where a new thread works: the project's folder or a worktree.
+    Checkout,
+    /// The branches of a new thread's project.
+    Branch,
+    /// The surfaces the right panel can open (its plus button).
+    Surfaces,
+    /// The thread details, over the chat where they have no room beside it.
+    Details,
+    /// The tools a tool's page can switch to (the arrow beside its name in the title bar).
+    Tools,
 }
 
 #[derive(Clone, Debug)]
@@ -253,7 +270,8 @@ pub enum Msg {
     Editor(text_editor::Action),
     Send,
     Stop,
-    Agent(String, AgentEvent),
+    /// An event of the thread's turn with this number (`turns.rs`).
+    Agent(String, u64, AgentEvent),
     CursorMoved(Point),
     OpenMenu(String),
     CloseMenu,
@@ -295,6 +313,18 @@ pub enum Msg {
     ProjectMenuFromThread(String),
     ToggleSettled,
     ToggleSnoozed,
+    ToggleWorking,
+    /// Folds the sidebar away, or brings it back.
+    ToggleSidebar,
+    /// To the page or thread shown before this one, and back again.
+    NavBack,
+    NavForward,
+    /// The sidebar's filter menu, open or closed.
+    FilterMenu(bool),
+    /// Lists one project's threads only; `None` lists all.
+    FilterProject(Option<String>),
+    /// A thread's menu, opened at its snooze choices.
+    SnoozeMenu(String),
     SetTheme(String),
     SetScheme(Scheme),
     SystemTheme(iced::theme::Mode),
@@ -313,6 +343,16 @@ pub enum Msg {
     Wipe,
     UsageTab(crate::pages::UsageTab),
     UsageDays(u32),
+    /// The Usage page's table: by day (or hour) rather than by model.
+    UsageBreakdown(bool),
+    /// Switches line wrap in the code block with this key.
+    ToggleWrap(u64),
+    /// Cuts the cells of the table with this key to one line, or shows them whole again.
+    ToggleCells(u64),
+    /// The list a word in the composer asks for (`@`, `/`, `$`).
+    Mention(crate::mention::MentionMsg),
+    /// Where the composer's card stands in the window.
+    ComposerAt(iced::Rectangle),
     ImportTab(crate::pages::ImportTab),
     SessionsScanned(Vec<polaris_core::import::Folder>),
     Task(crate::tasks::TaskMsg),
@@ -329,6 +369,10 @@ pub enum Msg {
     FrogProbe,
     ToggleFast,
     TuneTier(usize),
+    /// A level picked from the reasoning menu's rows: sets it and closes the menu.
+    PickLevel(usize),
+    /// A keyboard shortcut was pressed.
+    Shortcut(crate::keys::Action),
     TuneStep(i32),
     TuneEnd(bool),
     Snap(crate::snapshots::SnapMsg),
@@ -348,6 +392,8 @@ pub enum Msg {
     SkillSource(bool),
     OpenPopup(PopupKind),
     ClosePopup,
+    /// The Escape key: closes the topmost thing that is open over the window.
+    Escape,
     ModelQuery(String),
     SetRail(Rail),
     PickModel(String),
@@ -365,6 +411,9 @@ pub enum Msg {
     ProvidersLoaded(ProviderInfo),
     WindowResized(iced::Size),
     Search(String),
+    /// The settings sidebar's search field, and Enter in it (opens the first match).
+    SettingsSearch(String),
+    SettingsFound,
     OpenAdd,
     CloseAdd,
     NewPull(crate::new_pull::NewPullMsg),
@@ -387,7 +436,10 @@ pub enum Msg {
     CloseWindow,
     ResizeEdge(iced::window::Direction),
     GoWorkspace,
+    /// The sidebar's Tools button: the tool used last.
     GoTools,
+    /// A tool picked in the title bar's list.
+    OpenTool(Page),
     GoSkills,
     NewDoc,
     OpenDoc(String),
@@ -431,6 +483,11 @@ pub enum Msg {
     AttachPaths(Vec<PathBuf>),
     Attached(Vec<Result<polaris_core::attachment::Attachment, String>>),
     RemoveAttachment(usize),
+    /// Starts a new chat that carries this one up to the end of the turn the message is in.
+    ForkFrom(String, usize),
+    /// Quotes a reply in the composer, to answer it.
+    Reply(String, usize),
+    DropQuote(usize),
     /// A file is being dragged over the window.
     DropHover(bool),
     /// Ctrl+V in the composer: files or an image on the clipboard attach, text pastes.
@@ -563,6 +620,10 @@ pub struct App {
     pub attachments: Vec<polaris_core::attachment::Attachment>,
     /// Attachments picked in other threads and not sent yet (kept until the app closes).
     attachments_of: HashMap<String, Vec<polaris_core::attachment::Attachment>>,
+    /// Replies quoted in the composer: they go ahead of the next prompt (`context::with_quotes`).
+    pub quotes: Vec<String>,
+    /// Quotes waiting in other threads (kept until the app closes).
+    quotes_of: HashMap<String, Vec<String>>,
     /// A draft or the layout changed since the state was last saved (saved on the next tick).
     save_soon: bool,
     /// Empty threads turned into computer threads, and the project each came from.
@@ -574,6 +635,15 @@ pub struct App {
     pub hover_thread: Option<String>,
     pub show_settled: bool,
     pub show_snoozed: bool,
+    /// The pages and threads opened, for the back and forward arrows.
+    pub nav: crate::nav::Nav<(Page, Option<String>)>,
+    pub sidebar_closed: bool,
+    /// The Working shelf is folded.
+    pub hide_working: bool,
+    /// The sidebar's filter menu is open.
+    pub filter_open: bool,
+    /// The one project whose threads the sidebar lists.
+    pub project_filter: Option<String>,
     /// Whether the desktop is in dark mode, for "follow the system".
     pub system_dark: bool,
     /// Local time minus UTC, seconds (snooze times).
@@ -597,6 +667,10 @@ pub struct App {
     pub skills: Vec<polaris_core::skills::Skill>,
     pub hour: u32,
     pub search: String,
+    /// What the settings sidebar is searching for.
+    pub settings_search: String,
+    /// The tool the Tools button opens.
+    pub last_tool: Page,
     pub path_open: bool,
     /// Settings is asking whether to move the active projects into the projects folder.
     pub import_armed: bool,
@@ -612,12 +686,14 @@ pub struct App {
     /// The blurred window behind an open dialog.
     pub frost: Frost,
     pub bwrap: bool,
-    started: HashMap<String, Instant>,
+    pub started: HashMap<String, Instant>,
     pub notice: Option<String>,
     /// Running turns, so they can be stopped.
     pub running: HashMap<String, iced::task::Handle>,
+    /// Which turn of each thread is the live one: what an earlier one still says is dropped.
+    turns: crate::turns::Turns,
     /// Markdown cache for assistant messages, parallel to each thread's messages.
-    pub md: HashMap<String, Vec<Option<markdown::Content>>>,
+    pub md: HashMap<String, Vec<Option<crate::chat::Reply>>>,
     /// The composer card's bounds, for placing its pickers.
     pub pill_at: HashMap<PopupKind, iced::Rectangle>,
     /// Claude subscription usage (the composer's usage button).
@@ -649,6 +725,15 @@ pub struct App {
     history_loading: bool,
     pub usage_tab: crate::pages::UsageTab,
     pub usage_days: u32,
+    pub usage_by_day: bool,
+    /// What the reader switched on single code blocks and tables of replies.
+    pub blocks: crate::chat::Blocks,
+    /// The list the word at the composer's caret asks for, and the word (its kind, line and
+    /// start) whose list Escape put away.
+    pub mention: Option<crate::mention::Mention>,
+    pub mention_shut: Option<(crate::mention::Kind, usize, usize)>,
+    /// Where the composer's card stands, for the list on its top edge.
+    pub composer_at: Option<iced::Rectangle>,
     pub import_tab: crate::pages::ImportTab,
     /// Folders with CLI sessions (`None` while scanning), and the ticked ones.
     pub folders: Option<Vec<polaris_core::import::Folder>>,
@@ -671,8 +756,8 @@ pub struct App {
     pub live: HashMap<String, Live>,
     /// The model each thread's agent last said it runs (for the Discord card between turns).
     pub reported_model: HashMap<String, String>,
-    /// Tool calls so far in each running turn (a long, busy turn glows gold).
-    pub tool_calls: HashMap<String, usize>,
+    /// Watches the open thread's usage for the fall that flashes the composer.
+    pub quota_low: crate::fx::QuotaLow,
     /// Running turns that shared their project folder with another running agent.
     pub shared_turns: HashSet<String>,
     pub presence: polaris_core::discord::Presence,
@@ -717,6 +802,8 @@ impl App {
             editor: text_editor::Content::new(),
             attachments: vec![],
             attachments_of: HashMap::new(),
+            quotes: vec![],
+            quotes_of: HashMap::new(),
             save_soon: false,
             computer_from: HashMap::new(),
             drop_hover: false,
@@ -737,6 +824,11 @@ impl App {
             history_loading: false,
             usage_tab: crate::pages::UsageTab::Limits,
             usage_days: 30,
+            usage_by_day: false,
+            blocks: Default::default(),
+            mention: None,
+            mention_shut: None,
+            composer_at: None,
             import_tab: crate::pages::ImportTab::Sessions,
             folders: None,
             picked: HashSet::new(),
@@ -746,6 +838,11 @@ impl App {
             hover_thread: None,
             show_settled: false,
             show_snoozed: false,
+            nav: Default::default(),
+            sidebar_closed: false,
+            hide_working: false,
+            filter_open: false,
+            project_filter: None,
             system_dark: true,
             utc_offset: polaris_core::settle::local_offset(),
             cursor: Point::ORIGIN,
@@ -769,6 +866,8 @@ impl App {
             skills: vec![],
             hour: local_hour(),
             search: String::new(),
+            settings_search: String::new(),
+            last_tool: Page::Skills,
             path_open: false,
             import_armed: false,
             wipe_keep: true,
@@ -779,6 +878,7 @@ impl App {
             started: HashMap::new(),
             notice,
             running: HashMap::new(),
+            turns: Default::default(),
             md: HashMap::new(),
             pill_at: HashMap::new(),
             usage: None,
@@ -797,7 +897,7 @@ impl App {
             font_families: vec![],
             live: HashMap::new(),
             reported_model: HashMap::new(),
-            tool_calls: HashMap::new(),
+            quota_low: Default::default(),
             shared_turns: HashSet::new(),
             presence: polaris_core::discord::Presence::start(&client_id),
             started_at: now_secs(),
@@ -818,11 +918,61 @@ impl App {
         }
         match std::env::var("POLARIS_SHOT_PAGE").as_deref() {
             Ok("chat") => app.page = Page::Chat,
+            // A thread with nothing in it yet.
+            Ok("draft") => {
+                app.page = Page::Chat;
+                app.active_thread = app.store.state.threads.iter().find(|t| t.messages.is_empty()).map(|t| t.id.clone()).or(app.active_thread.take());
+            }
+            // The right panel: its list of surfaces, or one of them ("files", "git", ...).
+            Ok(page @ ("panel" | "files" | "git" | "agents" | "context" | "activity")) => {
+                app.page = Page::Chat;
+                app.store.state.settings.show_right_panel = true;
+                if let Some(s) = crate::panel::Surface::from_key(page) {
+                    app.panel.tabs = vec![crate::panel::Surface::Files, crate::panel::Surface::Git];
+                    if !app.panel.tabs.contains(&s) {
+                        app.panel.tabs.push(s);
+                    }
+                    app.panel.active = Some(s);
+                }
+            }
+            Ok("dashboard") => app.page = Page::Dashboard,
+            Ok("workspace") => app.page = Page::Workspace,
+            Ok("keybindings") => app.page = Page::Settings(Section::Keybindings),
+            Ok("integrations") => app.page = Page::Settings(Section::Integrations),
+            Ok("storage") => app.page = Page::Settings(Section::Storage),
+            Ok("archive") => app.page = Page::Settings(Section::Archive),
+            Ok("updates") => app.page = Page::Settings(Section::Updates),
+            Ok("source") => app.page = Page::Settings(Section::SourceControl),
+            Ok("acp") => app.page = Page::Settings(Section::AcpAgents),
+            Ok("project") => app.page = Page::Settings(Section::Project),
+            Ok("filter") => {
+                app.page = Page::Chat;
+                app.filter_open = true;
+            }
+            Ok("projmenu") => {
+                app.page = Page::Chat;
+                app.menu = app.store.state.projects.first().map(|p| ProjectMenu { project_id: p.id.clone(), at: Point::new(60.0, 120.0), mode: Menu::Main });
+            }
+            Ok("add") => {
+                app.page = Page::Chat;
+                app.path_open = true;
+            }
+            Ok("diff") => {
+                app.page = Page::Chat;
+                app.diff = Some("diff --git a/src/math.ts b/src/math.ts\nindex 3b1f2c1..9d0e7aa 100644\n--- a/src/math.ts\n+++ b/src/math.ts\n@@ -1,3 +1,7 @@\n export function sum(a: number, b: number) {\n   return a + b;\n }\n+\n+export function clamp(n: number, lo: number, hi: number) {\n+  return Math.min(hi, Math.max(lo, n));\n+}\n".to_owned());
+            }
             Ok("usage") => app.page = Page::Usage,
             Ok("appearance") => app.page = Page::Settings(Section::Appearance),
             Ok("general") => app.page = Page::Settings(Section::General),
-            Ok("storage") => app.page = Page::Settings(Section::Storage),
-            Ok("tools") => app.page = Page::Tools,
+            Ok("tools") => {
+                app.page = Page::Usage;
+                app.popup = Some(Popup { kind: PopupKind::Tools });
+                app.pill_at.insert(PopupKind::Tools, iced::Rectangle::new(Point::new(326.0, 6.0), iced::Size::new(80.0, 28.0)));
+            }
+            Ok("setsearch") => {
+                app.page = Page::Settings(Section::General);
+                app.settings_search = "font".into();
+            }
             Ok("menu") => {
                 // The oldest thread settled, the newest with its snooze menu open.
                 if let Some(old) = app.store.state.threads.iter_mut().min_by_key(|t| t.updated_at) {
@@ -918,6 +1068,8 @@ impl App {
         let probe = Task::perform(async { tokio::time::sleep(std::time::Duration::from_millis(2500)).await }, |_| Msg::FrogProbe);
         let scale = iced::window::latest().and_then(iced::window::scale_factor).map(|s| { crate::bot::set_scale(s); Msg::Nothing });
         let boot = Task::batch([all_git, scale, probe, load_providers(), usage, iced::system::theme().map(Msg::SystemTheme), started_again()].into_iter().chain(custom).chain(import).chain(crate::shot::boot()));
+        app.mark_read();
+        app.note_place();
         (app, boot)
     }
 
@@ -1054,13 +1206,48 @@ impl App {
             .map(|t| t.id.clone())
     }
 
+    /// What a keyboard shortcut does with what is in view; nothing where it does not apply.
+    fn shortcut(&self, action: crate::keys::Action) -> Option<Msg> {
+        use crate::keys::Action as A;
+        let chat = self.page == Page::Chat;
+        let thread = self.active_thread.clone().filter(|_| chat);
+        let project = self.active_project_id();
+        let popup = |kind: PopupKind| chat.then(|| if self.popup.as_ref().is_some_and(|p| p.kind == kind) { Msg::ClosePopup } else { Msg::OpenPopup(kind) });
+        match action {
+            A::Sidebar => Some(Msg::ToggleSidebar),
+            A::Back => Some(Msg::NavBack),
+            A::Forward => Some(Msg::NavForward),
+            A::Palette => Some(Msg::Palette(crate::palette::PaletteMsg::Toggle)),
+            A::Usage => Some(Msg::GoUsage),
+            A::NewThread => project.map(Msg::NewThread),
+            A::OpenFolder => project.map(Msg::OpenFolder),
+            A::Terminal => thread.map(Msg::Terminal),
+            A::RightPanel => chat.then_some(Msg::Toggle(Flag::RightPanel)),
+            // Closes the tab in view, as in the Electron app; with none open the key is left alone.
+            A::CloseRightPanel => self.panel.active.filter(|_| chat && self.settings().show_right_panel).map(|s| Msg::Panel(crate::panel::PanelMsg::Close(s))),
+            A::Diff => project.filter(|_| chat).map(|id| Msg::Panel(crate::panel::PanelMsg::ShowChanges(id))),
+            A::ModelPicker => popup(PopupKind::Model),
+            A::Effort => popup(PopupKind::Tune),
+            A::Access => popup(PopupKind::Access),
+            A::Settle => {
+                let lead = self.store.state.lead_of(thread.as_deref()?).to_owned();
+                let settled = self.thread(&lead).is_some_and(|t| self.place(t, now_secs()) == polaris_core::settle::Place::Settled);
+                Some(Msg::Settle(lead, !settled))
+            }
+            A::Model(n) => Some(Msg::QuickModel(n)),
+        }
+    }
+
     fn subscription(&self) -> Subscription<Msg> {
         Subscription::batch([
-            // The palette's keys work wherever focus is.
+            // Shortcuts and the palette's keys work wherever focus is.
             event::listen_with(|ev, _, _| match ev {
-                event::Event::Keyboard(iced::keyboard::Event::KeyPressed { key, modifiers, .. }) => match key.as_ref() {
-                    iced::keyboard::Key::Character("k") if modifiers.control() => Some(Msg::Palette(crate::palette::PaletteMsg::Toggle)),
-                    iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape) => Some(Msg::Palette(crate::palette::PaletteMsg::Close)),
+                event::Event::Keyboard(iced::keyboard::Event::KeyPressed { key, modifiers, text, .. }) => match key.as_ref() {
+                    // AltGr is Ctrl+Alt on Windows: a key that types a character there is not a shortcut.
+                    iced::keyboard::Key::Character(c) if modifiers.command() && !(modifiers.alt() && text.as_ref().is_some_and(|typed| typed.chars().any(|c| !c.is_control()))) => {
+                        crate::keys::action_for(c, modifiers.shift(), modifiers.alt()).map(Msg::Shortcut)
+                    }
+                    iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape) => Some(Msg::Escape),
                     iced::keyboard::Key::Named(iced::keyboard::key::Named::ArrowDown) => Some(Msg::Palette(crate::palette::PaletteMsg::Move(1))),
                     iced::keyboard::Key::Named(iced::keyboard::key::Named::ArrowRight) => Some(Msg::TuneStep(1)),
                     iced::keyboard::Key::Named(iced::keyboard::key::Named::ArrowLeft) => Some(Msg::TuneStep(-1)),
@@ -1073,6 +1260,11 @@ impl App {
             }),
             event::listen_with(|ev, status, _window| match ev {
                 event::Event::Mouse(mouse::Event::CursorMoved { position }) => Some(Msg::CursorMoved(position)),
+                // Letting go ends a drag of the right panel's edge, wherever the pointer is.
+                event::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => Some(Msg::Panel(crate::panel::PanelMsg::Drag(false))),
+                // The thumb buttons of a mouse.
+                event::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Back)) => Some(Msg::NavBack),
+                event::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Forward)) => Some(Msg::NavForward),
                 // Printable keys no focused widget used: they belong in the composer.
                 event::Event::Keyboard(iced::keyboard::Event::KeyPressed { text: Some(txt), modifiers, .. })
                     if status == event::Status::Ignored
@@ -1082,11 +1274,6 @@ impl App {
                         && txt.chars().all(|c| !c.is_control()) =>
                 {
                     Some(Msg::TypeAhead(txt.to_string()))
-                }
-                event::Event::Keyboard(iced::keyboard::Event::KeyPressed { key: iced::keyboard::Key::Character(c), modifiers, .. })
-                    if modifiers.control() =>
-                {
-                    c.as_str().parse::<usize>().ok().filter(|n| (1..=9).contains(n)).map(|n| Msg::QuickModel(n - 1))
                 }
                 event::Event::Window(iced::window::Event::FileDropped(path)) => Some(Msg::AttachPaths(vec![path])),
                 event::Event::Window(iced::window::Event::FileHovered(_)) => Some(Msg::DropHover(true)),
@@ -1115,7 +1302,7 @@ impl App {
                 t.messages
                     .iter()
                     .map(|m| match m {
-                        Message::Assistant { text } => Some(markdown::Content::parse(text)),
+                        Message::Assistant { text, .. } => Some(crate::chat::Reply::parse(text)),
                         _ => None,
                     })
                     .collect()
@@ -1134,10 +1321,24 @@ impl App {
     fn update(&mut self, msg: Msg) -> Task<Msg> {
         if matches!(msg, Msg::CursorMoved(_) | Msg::Editor(_) | Msg::DocEditor(_) | Msg::Send) { self.companion.control(crate::companion::Control::Activity); }
         let was = self.modal_open();
-        let (thread_before, text_before) = (self.active_thread.clone(), self.editor.text());
+        let stepping = matches!(msg, Msg::NavBack | Msg::NavForward);
+        let (page_before, thread_before, text_before) = (self.page, self.active_thread.clone(), self.editor.text());
         let task = self.update_inner(msg);
+        if self.page == Page::Chat && (page_before != Page::Chat || self.active_thread != thread_before) {
+            self.mark_read();
+        }
         self.swap_draft(thread_before, text_before);
+        self.quota_low.step(self.usage_left(), Instant::now());
+        // Whatever moved the composer's caret may have opened, changed or closed its list.
+        let task = Task::batch([task, self.refresh_mention()]);
+        if crate::view::TOOLS.iter().any(|x| x.0 == self.page) {
+            self.last_tool = self.page;
+        }
         self.keep_layout();
+        // Walking through the history must not add to it.
+        if !stepping {
+            self.note_place();
+        }
         match (was, self.modal_open()) {
             (false, true) => {
                 self.frost = Frost::Capturing;
@@ -1154,19 +1355,49 @@ impl App {
         }
     }
 
+    /// What Escape does: closes the topmost thing open over the window with that thing's own
+    /// message, so it goes exactly as its close button would. A dialog that is at work stays.
+    fn escape(&self) -> Option<Msg> {
+        let open = |layer| match layer {
+            Layer::Palette => self.palette.is_some(),
+            Layer::Fresh => self.fresh_open,
+            Layer::Diff => self.diff.is_some(),
+            Layer::Popup => self.popup.is_some(),
+            Layer::NewPull => self.new_pull.is_some(),
+            Layer::Add => self.add.is_some(),
+            Layer::Filter => self.filter_open,
+            Layer::ThreadMenu => self.thread_menu.is_some(),
+            Layer::ProjectMenu => self.menu.is_some(),
+        };
+        Some(match topmost(open)? {
+            Layer::Palette => Msg::Palette(crate::palette::PaletteMsg::Close),
+            Layer::Fresh => Msg::FreshClose,
+            Layer::Diff => Msg::CloseDiff,
+            Layer::Popup => Msg::ClosePopup,
+            Layer::NewPull if self.new_pull.as_ref().is_some_and(|np| np.busy) => return None,
+            Layer::NewPull => Msg::NewPull(crate::new_pull::NewPullMsg::Close),
+            Layer::Add => Msg::CloseAdd,
+            Layer::Filter => Msg::FilterMenu(false),
+            Layer::ThreadMenu => Msg::CloseThreadMenu,
+            Layer::ProjectMenu => Msg::CloseMenu,
+        })
+    }
+
     /// The arrangement as it is now, in the form the state file keeps.
     fn layout(&self) -> Layout {
         use crate::pages::{ImportTab, UsageTab};
-        let mut panel_closed: Vec<String> = crate::panel::Section::ALL.iter().filter(|s| self.panel.closed.contains(s)).map(|s| s.key().to_owned()).collect();
-        panel_closed.sort();
         let mut open_dirs: Vec<PathBuf> = self.panel.open_dirs.iter().cloned().collect();
         open_dirs.sort();
         Layout {
             window: (self.window.width > 0.0 && self.window.height > 0.0).then_some((self.window.width, self.window.height)),
-            panel_closed,
+            panel_tabs: self.panel.tabs.iter().map(|s| s.key().to_owned()).collect(),
+            panel_tab: self.panel.active.map(|s| s.key().to_owned()).unwrap_or_default(),
+            panel_width: self.panel.width,
             open_dirs,
             show_settled: self.show_settled,
             show_snoozed: self.show_snoozed,
+            sidebar_closed: self.sidebar_closed,
+            hide_working: self.hide_working,
             usage_tab: match self.usage_tab {
                 UsageTab::Cost => "cost",
                 UsageTab::Tokens => "tokens",
@@ -1179,16 +1410,21 @@ impl App {
                 ImportTab::Apps => "apps",
             }
             .into(),
+            tool: crate::view::tool_of(self.last_tool).1.to_owned(),
         }
     }
 
     /// Puts a saved arrangement back (at startup).
     fn restore_layout(&mut self, l: &Layout) {
         use crate::pages::{ImportTab, UsageTab};
-        self.panel.closed = crate::panel::Section::ALL.into_iter().filter(|s| l.panel_closed.iter().any(|k| k == s.key())).collect();
+        self.panel.tabs = l.panel_tabs.iter().filter_map(|k| crate::panel::Surface::from_key(k)).collect();
+        self.panel.tabs.dedup();
+        self.panel.active = crate::panel::Surface::from_key(&l.panel_tab).filter(|s| self.panel.tabs.contains(s)).or(self.panel.tabs.first().copied());
+        self.panel.width = l.panel_width;
         self.panel.open_dirs = l.open_dirs.iter().filter(|d| d.is_dir()).cloned().collect();
         self.show_settled |= l.show_settled;
         self.show_snoozed |= l.show_snoozed;
+        (self.sidebar_closed, self.hide_working) = (l.sidebar_closed, l.hide_working);
         match l.usage_tab.as_str() {
             "cost" => self.usage_tab = UsageTab::Cost,
             "tokens" => self.usage_tab = UsageTab::Tokens,
@@ -1206,6 +1442,9 @@ impl App {
         if let Some((w, h)) = l.window {
             self.window = iced::Size::new(w, h);
         }
+        if let Some(tool) = crate::view::TOOLS.iter().find(|x| x.1 == l.tool) {
+            self.last_tool = tool.0;
+        }
     }
 
     /// Notes a changed arrangement; it is written with the next save.
@@ -1217,7 +1456,66 @@ impl App {
         }
     }
 
-    /// Each thread keeps its own unsent text and attachments: leaving a thread stores them with it,
+    /// The thread on screen has been seen: what its agents finished is no news anymore.
+    fn mark_read(&mut self) {
+        let Some(lead) = self.active_lead().map(str::to_owned) else { return };
+        for th in self.store.state.threads.iter_mut().filter(|th| th.unread && (th.id == lead || th.lead.as_deref() == Some(lead.as_str()))) {
+            th.unread = false;
+            self.save_soon = true;
+        }
+    }
+
+    /// Adds the page on screen to the history, unless it is the place noted last.
+    fn note_place(&mut self) {
+        let thread = if self.page == Page::Chat { self.active_lead() } else { None };
+        if self.nav.current().is_some_and(|(page, id)| *page == self.page && id.as_deref() == thread) {
+            return;
+        }
+        let place = (self.page, thread.map(str::to_owned));
+        self.nav.visit(place);
+    }
+
+    /// Whether a place can still be opened (its thread may have been deleted since).
+    fn place_lives(&self, (_, thread): &(Page, Option<String>)) -> bool {
+        thread.as_deref().is_none_or(|id| self.thread(id).is_some())
+    }
+
+    /// Whether the back (or forward) arrow leads anywhere.
+    pub fn can_step(&self, forward: bool) -> bool {
+        if forward { self.nav.ahead().any(|p| self.place_lives(p)) } else { self.nav.behind().any(|p| self.place_lives(p)) }
+    }
+
+    /// One step through the places opened before (or after) this one, past threads deleted since.
+    fn step(&mut self, forward: bool) -> Task<Msg> {
+        let hops = if forward { self.nav.ahead().position(|p| self.place_lives(p)) } else { self.nav.behind().position(|p| self.place_lives(p)) };
+        let Some(hops) = hops else { return Task::none() };
+        let mut place = None;
+        for _ in 0..=hops {
+            place = if forward { self.nav.forward() } else { self.nav.back() };
+        }
+        place.map_or(Task::none(), |p| self.open_place(p))
+    }
+
+    /// Shows a place of the history.
+    fn open_place(&mut self, (page, thread): (Page, Option<String>)) -> Task<Msg> {
+        let go = match (page, thread) {
+            (Page::Chat, Some(id)) => Msg::SelectThread(id),
+            (Page::Chat, None) => {
+                (self.page, self.active_thread) = (Page::Chat, None);
+                return Task::none();
+            }
+            (Page::Dashboard, _) => Msg::GoHome,
+            (Page::Workspace, _) => Msg::GoWorkspace,
+            (Page::Skills, _) => Msg::GoSkills,
+            (Page::Usage, _) => Msg::GoUsage,
+            (Page::Import, _) => Msg::GoImport,
+            (Page::PullRequests, _) => Msg::GoPulls,
+            (Page::Settings(section), _) => Msg::GoSection(section),
+        };
+        self.update_inner(go)
+    }
+
+    /// Each thread keeps its own unsent text, attachments and quotes: leaving a thread stores them with it,
     /// opening one brings its own back. A message that both switched threads and filled the
     /// composer (a pull request review, a fresh chat) keeps what it filled in.
     fn swap_draft(&mut self, before: Option<String>, text_before: String) {
@@ -1238,11 +1536,16 @@ impl App {
             }
             let held = std::mem::take(&mut self.attachments);
             if !held.is_empty() {
-                self.attachments_of.insert(old, held);
+                self.attachments_of.insert(old.clone(), held);
+            }
+            let quoted = std::mem::take(&mut self.quotes);
+            if !quoted.is_empty() {
+                self.quotes_of.insert(old, quoted);
             }
         }
         if let Some(new) = self.active_thread.clone() {
             self.attachments = self.attachments_of.remove(&new).unwrap_or_default();
+            self.quotes = self.quotes_of.remove(&new).unwrap_or_default();
             if !filled {
                 let draft = self.thread(&new).map(|t| t.draft.clone()).unwrap_or_default();
                 self.editor = text_editor::Content::with_text(&draft);
@@ -1356,7 +1659,17 @@ impl App {
                 return Task::batch([self.fetch_quota(false), self.load_history(), self.load_pulls(Default::default(), Default::default())]);
             }
             Msg::GoWorkspace => self.page = Page::Workspace,
-            Msg::GoTools => self.page = Page::Tools,
+            Msg::GoTools => return self.update_inner(Msg::OpenTool(self.last_tool)),
+            Msg::OpenTool(page) => {
+                self.popup = None;
+                let go = match page {
+                    Page::Import => Msg::GoImport,
+                    Page::Usage => Msg::GoUsage,
+                    Page::PullRequests => Msg::GoPulls,
+                    _ => Msg::GoSkills,
+                };
+                return self.update_inner(go);
+            }
             Msg::GoSkills => {
                 self.load_skills();
                 self.page = Page::Skills;
@@ -1437,7 +1750,7 @@ impl App {
                 let shared = self.shared_turns.remove(&id);
                 let files = match self.thread(&id) {
                     Some(t) => {
-                        let turn = t.messages.iter().rposition(|m| matches!(m, Message::User { .. })).map_or(&t.messages[..], |i| &t.messages[i..]);
+                        let turn = t.messages.iter().rposition(Message::starts_turn).map_or(&t.messages[..], |i| &t.messages[i..]);
                         let summaries: Vec<&str> = turn.iter().filter_map(|m| if let Message::Tool { summary, .. } = m { Some(summary.as_str()) } else { None }).collect();
                         polaris_core::team::own_changes(files, &summaries, shared)
                     }
@@ -1459,23 +1772,24 @@ impl App {
                     return Task::batch([claude, self.fetch_quota(false)]);
                 }
                 self.model_query.clear();
-                if kind == PopupKind::Tune {
+                if kind == PopupKind::Model {
                     if let Some(t) = self.active_thread.as_deref().and_then(|id| self.thread(id)) {
                         self.rail = Rail::Of(t.provider);
                     }
                     // Ask OpenCode again which models this PC has, so a new login or install shows up.
-                    return load_providers();
+                    return Task::batch([load_providers(), iced::widget::operation::focus(crate::popups::MODEL_SEARCH_ID)]);
                 }
             }
             Msg::ClosePopup => self.popup = None,
+            Msg::Escape => {
+                if let Some(close) = self.escape() {
+                    return self.update_inner(close);
+                }
+            }
             Msg::ModelQuery(q) => self.model_query = q,
             Msg::SetRail(r) => self.rail = r,
             Msg::PickModel(id) => {
-                // In the composer's picker the reasoning bar sits under the list:
-                // stay open so it can be set for the new model too.
-                if !self.popup.as_ref().is_some_and(|p| p.kind == PopupKind::Tune) {
-                    self.popup = None;
-                }
+                self.popup = None;
                 if let (Some(tid), Some(m)) = (self.active_thread.clone(), catalog::find_model(&id)) {
                     if !self.provider_available(m.provider) {
                         return Task::none();
@@ -1496,6 +1810,13 @@ impl App {
                 }
             }
             Msg::TypeAhead(txt) => {
+                // With the right panel's list of surfaces in sight, a surface's letter opens it.
+                if let Some(s) = self.launcher_surface(&txt) {
+                    return self.panel_update(crate::panel::PanelMsg::Open(s));
+                }
+                if txt == "/" && matches!(self.page, Page::Settings(_)) && !self.modal_open() {
+                    return iced::widget::operation::focus(crate::settings_view::SEARCH_ID);
+                }
                 let open = self.page == Page::Chat
                     && self.active_thread.is_some()
                     && self.popup.is_none()
@@ -1542,6 +1863,7 @@ impl App {
             Msg::OpenAdd => {
                 self.menu = None;
                 self.popup = None;
+                self.filter_open = false;
                 self.add = Some(AddProject::new(self.projects_root()));
             }
             Msg::CloseAdd => self.add = None,
@@ -1629,6 +1951,13 @@ impl App {
                 }
             }
             Msg::Search(q) => self.search = q,
+            Msg::SettingsSearch(q) => self.settings_search = q,
+            Msg::SettingsFound => {
+                if let Some((_, section)) = crate::settings_view::search_settings(&self.settings_search).first().copied() {
+                    self.settings_search.clear();
+                    return self.update_inner(Msg::GoSection(section));
+                }
+            }
             Msg::SetDefaultProvider(p) => {
                 self.store.state.settings.default_provider = p;
                 self.provider = p;
@@ -1647,9 +1976,16 @@ impl App {
                 self.page = Page::Settings(Section::General);
                 self.menu = None;
             }
-            Msg::CloseSettings => self.page = Page::Dashboard,
+            Msg::CloseSettings => {
+                // Back to the main app: the last place that is neither Settings nor a tool's page
+                // (`components/sidebar/mainAppLocation.ts`).
+                let aside = |page: Page| matches!(page, Page::Settings(_)) || crate::view::TOOLS.iter().any(|x| x.0 == page);
+                let place = self.nav.behind().find(|p| !aside(p.0) && self.place_lives(p)).cloned();
+                return self.open_place(place.unwrap_or((Page::Dashboard, None)));
+            }
             Msg::GoSection(s) => {
                 self.popup = None;
+                self.settings_search.clear();
                 self.page = Page::Settings(s);
                 self.draft = None;
                 if s == Section::Providers {
@@ -1665,11 +2001,23 @@ impl App {
                 self.persist();
             }
             Msg::Toggle(flag) => {
+                // Without room beside the chat, the details open over it from their button.
+                if matches!(flag, Flag::Details) && !self.details_fit() {
+                    self.popup = match self.popup.take() {
+                        Some(p) if p.kind == PopupKind::Details => None,
+                        _ => Some(Popup { kind: PopupKind::Details }),
+                    };
+                    return Task::none();
+                }
+                if matches!(flag, Flag::RightPanel) {
+                    (self.panel.maximized, self.panel.dragging) = (false, false);
+                }
                 let s = &mut self.store.state.settings;
                 match flag {
                     Flag::ConfirmDelete => s.confirm_delete = !s.confirm_delete,
                     Flag::OpenLastThread => s.open_last_thread = !s.open_last_thread,
                     Flag::RightPanel => s.show_right_panel = !s.show_right_panel,
+                    Flag::Details => s.show_details = !s.show_details,
                     Flag::Calm => s.calm = !s.calm,
                     Flag::FontSmoothing => s.font_smoothing = !s.font_smoothing,
                     Flag::ComposerBeam => s.composer_beam = !s.composer_beam,
@@ -1766,7 +2114,12 @@ impl App {
             }
             Msg::ToggleHiddenSection => self.show_hidden = !self.show_hidden,
             Msg::Editor(action) => self.editor.perform(action),
-            Msg::CursorMoved(p) => self.cursor = p,
+            Msg::CursorMoved(p) => {
+                self.cursor = p;
+                if self.panel.dragging {
+                    return self.panel_update(crate::panel::PanelMsg::DragTo(p.x));
+                }
+            }
             Msg::OpenMenu(project_id) => {
                 self.menu = Some(ProjectMenu { project_id, at: self.cursor, mode: Menu::Main });
             }
@@ -1932,6 +2285,7 @@ impl App {
             }
             Msg::CreateWorktree(id) => {
                 self.thread_menu = None;
+                self.popup = None;
                 let Some(th) = self.thread(&id) else { return Task::none() };
                 if !self.store.state.movable_draft(&id) || self.running.contains_key(&id) { return Task::none() }
                 let Some(p) = self.project(&th.project_id).filter(|p| p.remote.is_none()) else { return Task::none() };
@@ -1985,6 +2339,23 @@ impl App {
             }
             Msg::ToggleSettled => self.show_settled = !self.show_settled,
             Msg::ToggleSnoozed => self.show_snoozed = !self.show_snoozed,
+            Msg::ToggleWorking => self.hide_working = !self.hide_working,
+            Msg::ToggleSidebar => self.sidebar_closed = !self.sidebar_closed,
+            Msg::NavBack => return self.step(false),
+            Msg::NavForward => return self.step(true),
+            Msg::FilterMenu(open) => {
+                (self.menu, self.thread_menu, self.popup) = (None, None, None);
+                self.filter_open = open;
+            }
+            Msg::FilterProject(id) => {
+                self.project_filter = id;
+                self.filter_open = false;
+            }
+            Msg::SnoozeMenu(thread_id) => {
+                self.menu = None;
+                self.utc_offset = polaris_core::settle::local_offset();
+                self.thread_menu = Some(ThreadMenu { thread_id, at: self.cursor, restoring: false, snoozing: true });
+            }
             Msg::SetTheme(id) => {
                 self.store.state.settings.theme = id;
                 let r = self.store.save();
@@ -2034,6 +2405,15 @@ impl App {
             m @ (Msg::ToggleFast | Msg::TuneTier(_) | Msg::TuneStep(_) | Msg::TuneEnd(_)) => {
                 self.tune_update(&m);
             }
+            Msg::PickLevel(index) => {
+                self.tune_update(&Msg::TuneTier(index));
+                self.popup = None;
+            }
+            Msg::Shortcut(action) => {
+                if let Some(msg) = self.shortcut(action) {
+                    return self.update(msg);
+                }
+            }
             Msg::Snap(msg) => return self.snap_update(msg),
             Msg::Panel(msg) => return self.panel_update(msg),
             Msg::GoPulls => return self.open_pulls_page(),
@@ -2045,6 +2425,19 @@ impl App {
             }
             Msg::UsageTab(tab) => self.usage_tab = tab,
             Msg::UsageDays(days) => self.usage_days = days,
+            Msg::UsageBreakdown(by_day) => self.usage_by_day = by_day,
+            Msg::ToggleWrap(key) => {
+                if !self.blocks.unwrapped.remove(&key) {
+                    self.blocks.unwrapped.insert(key);
+                }
+            }
+            Msg::Mention(m) => return self.mention_update(m),
+            Msg::ComposerAt(r) => self.composer_at = Some(r),
+            Msg::ToggleCells(key) => {
+                if !self.blocks.collapsed.remove(&key) {
+                    self.blocks.collapsed.insert(key);
+                }
+            }
             Msg::ImportTab(tab) => self.import_tab = tab,
             Msg::SessionsScanned(found) => {
                 self.picked.retain(|p| found.iter().any(|f| &f.path == p));
@@ -2179,7 +2572,10 @@ impl App {
                     self.menu = None;
                 }
             }
-            Msg::FreshOpen => self.fresh_open = true,
+            Msg::FreshOpen => {
+                self.thread_menu = None;
+                self.fresh_open = true;
+            }
             Msg::PickAgent(id) => {
                 let lead = self.store.state.lead_of(&id).to_owned();
                 self.crew_tab.insert(lead, id.clone());
@@ -2188,7 +2584,10 @@ impl App {
                 self.active_thread = Some(id);
                 self.page = Page::Chat;
             }
-            Msg::ToggleAddAgent => self.adding_agent = !self.adding_agent,
+            Msg::ToggleAddAgent => {
+                self.thread_menu = None;
+                self.adding_agent = !self.adding_agent;
+            }
             Msg::FreshClose => self.fresh_open = false,
             Msg::FreshStart(mode) => return self.fresh_start(mode),
             Msg::PickAttachments => {
@@ -2256,6 +2655,25 @@ impl App {
                     }
                 }
             }
+            Msg::ForkFrom(id, at) => match self.store.fork_thread(&id, at) {
+                Ok(fork) => return self.update_inner(Msg::SelectThread(fork)),
+                Err(e) => self.notice = Some(format!("{e:#}")),
+            },
+            Msg::Reply(id, at) => {
+                if self.active_thread.as_deref() == Some(id.as_str())
+                    && let Some(Message::Assistant { text, .. }) = self.thread(&id).and_then(|t| t.messages.get(at))
+                {
+                    let reply = text.clone();
+                    crate::chat::quote_reply(&mut self.quotes, &reply);
+                    // Quoted now or there already: what is typed next answers it.
+                    return iced::widget::operation::focus(COMPOSER_ID);
+                }
+            }
+            Msg::DropQuote(i) => {
+                if i < self.quotes.len() {
+                    self.quotes.remove(i);
+                }
+            }
             Msg::RemoveAttachment(i) => {
                 if i < self.attachments.len() {
                     self.attachments.remove(i);
@@ -2299,7 +2717,7 @@ impl App {
                 self.persist();
             }
             Msg::FontLoaded(Err(e)) => self.notice = Some(format!("Could not load the font ({e}).")),
-            Msg::FontLoaded(Ok(())) => {}
+            Msg::FontLoaded(Ok(())) => crate::uifont::refresh(),
             Msg::FamiliesLoaded(f) => self.font_families = f,
             Msg::Tick => {
                 self.ticks += 1;
@@ -2336,7 +2754,11 @@ impl App {
                 }
             }
             Msg::Shot(s) => return crate::shot::save(s),
-            Msg::Agent(thread_id, ev) => {
+            Msg::Agent(thread_id, turn, ev) => {
+                // A turn that was stopped or steered may still have events on their way.
+                if !self.turns.current(&thread_id, turn) {
+                    return Task::none();
+                }
                 self.companion.event(&thread_id, &ev);
                 let done = ev == AgentEvent::Done;
                 self.apply_event(&thread_id, ev);
@@ -2431,9 +2853,10 @@ impl App {
     }
 
     fn send(&mut self) -> Task<Msg> {
-        let prompt = self.editor.text().trim().to_owned();
+        // The replies quoted in the composer go ahead of what was typed.
+        let prompt = polaris_core::context::with_quotes(&self.quotes, self.editor.text().trim());
         let Some(thread_id) = self.active_thread.clone() else { return Task::none() };
-        if (prompt.is_empty() && self.attachments.is_empty()) || self.running.contains_key(&thread_id) {
+        if prompt.is_empty() && self.attachments.is_empty() {
             return Task::none();
         }
         let Some(project) = self.thread(&thread_id).and_then(|t| self.project(&t.project_id)) else { return Task::none() };
@@ -2441,18 +2864,39 @@ impl App {
             self.notice = Some("Attachments cannot be sent to a project on another machine yet. Remove them to send.".into());
             return Task::none();
         }
+        // Sent while the turn runs, it steers it (`ComposerPrimaryActions.tsx`): the agent is
+        // stopped where it is and goes on in the same session with what was said. The turn
+        // stays open, so its clock and the files it has changed so far carry over.
+        let steer = match self.running.remove(&thread_id) {
+            Some(h) => {
+                h.abort();
+                self.companion.cancel(&thread_id);
+                true
+            }
+            None => false,
+        };
         // The box clears only once the prompt is in the thread: a send that fails keeps the text.
         let before = self.thread(&thread_id).map_or(0, |t| t.messages.len());
-        let task = self.start_turn(thread_id.clone(), prompt, self.attachments.clone());
+        let task = self.start_turn_with(thread_id.clone(), prompt, self.attachments.clone(), steer);
         if self.thread(&thread_id).is_some_and(|t| t.messages.len() > before) {
             self.editor = text_editor::Content::new();
             self.attachments.clear();
+            self.quotes.clear();
+        } else if steer {
+            // It could not go on: the turn that was stopped for it is over, as if stopped by hand.
+            self.task_stopped(&thread_id, "Stopped.");
+            self.finish_turn(&thread_id);
         }
         task
     }
 
     /// Sends a prompt in a thread, whether or not it is the one on screen.
     pub fn start_turn(&mut self, thread_id: String, prompt: String, attachments: Vec<polaris_core::attachment::Attachment>) -> Task<Msg> {
+        self.start_turn_with(thread_id, prompt, attachments, false)
+    }
+
+    /// `steer`: the prompt goes on with the turn that was just stopped for it and starts none.
+    fn start_turn_with(&mut self, thread_id: String, prompt: String, attachments: Vec<polaris_core::attachment::Attachment>, steer: bool) -> Task<Msg> {
         if self.running.contains_key(&thread_id) {
             return Task::none();
         }
@@ -2482,9 +2926,20 @@ impl App {
         }
         // Compressed context from the chat this one replaced goes ahead of the first prompt, once.
         let seed = self.store.thread_mut(&thread_id).and_then(|t| t.seed.take());
+        // Steered before the agent said anything, it may not have taken in what was asked: that
+        // goes along again (`turns::steered`).
+        let (said, files) = if steer { crate::turns::steered(&thread.messages, &prompt, &attachments) } else { (prompt.clone(), attachments.clone()) };
+        // Claude Code runs a skill named as `/skill`; the composer writes `$skill` for every agent.
+        let names_a_skill = thread.provider == ProviderKind::Claude && remote.is_none() && said.split_whitespace().any(|w| w.starts_with(polaris_core::skills::is_currency));
+        let asked = if names_a_skill {
+            let pool = polaris_core::skills::list(&polaris_core::platform::home(), std::slice::from_ref(&project.path));
+            polaris_core::skills::for_claude(&said, &crate::mention::skill_names(&pool, ProviderKind::Claude))
+        } else {
+            said
+        };
         let mut sent = match &seed {
-            Some(s) => format!("{s}\n---\n{prompt}"),
-            None => prompt.clone(),
+            Some(s) => format!("{s}\n---\n{asked}"),
+            None => asked,
         };
         if let Some(b) = briefing {
             sent = format!("{b}---\n{sent}");
@@ -2494,7 +2949,7 @@ impl App {
                 t.title = if prompt.is_empty() { attachments.first().map(|a| a.name.clone()).unwrap_or_default() } else { provider_title(&prompt) };
             }
             t.revive();
-            t.messages.push(Message::User { text: prompt.clone(), attachments: attachments.clone() });
+            t.messages.push(Message::User { text: prompt.clone(), attachments, at: Some(now_secs()), steer });
             t.updated_at = now_secs();
         }
         self.touch_lead(&thread_id, true);
@@ -2505,7 +2960,7 @@ impl App {
             provider: thread.provider,
             project_dir: remote.as_ref().map_or_else(|| project.path.clone(), |(_, dir)| dir.into()),
             prompt: sent,
-            attachments,
+            attachments: files,
             session_id: thread.session_id.clone(),
             model: thread.model.clone().filter(|id| thread.provider != ProviderKind::Codex || id != catalog::CODEX_FALLBACK.id),
             effort: (thread.effort.is_some() || thread.provider == ProviderKind::Codex)
@@ -2518,16 +2973,20 @@ impl App {
             remote: remote.map(|(r, _)| r),
             acp: thread.model.as_deref().and_then(|m| m.strip_prefix("acp:")).and_then(|id| self.store.state.acp_agents.iter().find(|a| a.id == id)).cloned(),
         };
-        self.tool_calls.insert(thread_id.clone(), 0);
         self.live.insert(thread_id.clone(), Live { thinking: true, tool: None, since: now_secs(), model: thread.model.clone() });
-        self.started.insert(thread_id.clone(), Instant::now());
-        self.snapshots.insert(thread_id.clone(), polaris_core::git::snapshot(&project.path));
-        let id = thread_id.clone();
+        // A steered turn keeps its clock and its picture of the files from before it began.
+        if !(steer && self.started.contains_key(&thread_id)) {
+            self.started.insert(thread_id.clone(), Instant::now());
+        }
+        if !(steer && self.snapshots.contains_key(&thread_id)) {
+            self.snapshots.insert(thread_id.clone(), polaris_core::git::snapshot(&project.path));
+        }
+        let (id, turn) = (thread_id.clone(), self.turns.begin(&thread_id));
         let stream = iced::stream::channel(64, async move |mut out: iced::futures::channel::mpsc::Sender<Msg>| {
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
             let forward = async {
                 while let Some(ev) = rx.recv().await {
-                    let _ = out.send(Msg::Agent(id.clone(), ev)).await;
+                    let _ = out.send(Msg::Agent(id.clone(), turn, ev)).await;
                 }
             };
             future::join(provider::run_turn(req, tx), forward).await;
@@ -2642,9 +3101,15 @@ impl App {
 
     fn finish_turn(&mut self, thread_id: &str) {
         self.task_turn_ended(thread_id);
+        // A turn that ends out of sight is news in the sidebar until its thread is opened.
+        let lead = self.store.state.lead_of(thread_id).to_owned();
+        let seen = self.page == Page::Chat && self.active_lead() == Some(lead.as_str());
+        if !seen && let Some(t) = self.store.thread_mut(thread_id) {
+            t.unread = true;
+        }
         self.running.remove(thread_id);
+        self.turns.end(thread_id);
         self.live.remove(thread_id);
-        self.tool_calls.remove(thread_id);
         if let Some(start) = self.started.remove(thread_id) {
             let secs = start.elapsed().as_secs();
             if secs >= 1 {
@@ -2707,15 +3172,15 @@ impl App {
         match ev {
             AgentEvent::Session(id) => t.session_id = Some(id),
             AgentEvent::Text(s) => match t.messages.last_mut() {
-                Some(Message::Assistant { text }) => {
+                Some(Message::Assistant { text, .. }) => {
                     text.push_str(&s);
                     if let Some(Some(c)) = cache.last_mut() {
-                        c.push_str(&s);
+                        c.push_str(&s, text);
                     }
                 }
                 _ => {
-                    t.messages.push(Message::Assistant { text: s.clone() });
-                    cache.push(Some(markdown::Content::parse(&s)));
+                    t.messages.push(Message::Assistant { text: s.clone(), at: Some(now_secs()) });
+                    cache.push(Some(crate::chat::Reply::parse(&s)));
                 }
             },
             AgentEvent::Thinking(s) => match t.messages.last_mut() {
@@ -2754,7 +3219,6 @@ impl App {
         let Some(l) = self.live.get_mut(thread_id) else { return };
         match ev {
             AgentEvent::ToolUse { name, .. } => {
-                *self.tool_calls.entry(thread_id.to_owned()).or_default() += 1;
                 *l = Live { thinking: false, tool: Some(name.clone()), since: now_secs(), model: l.model.clone() };
             }
             AgentEvent::Text(_) if l.tool.as_deref() != Some("Writing") => {
@@ -2862,9 +3326,40 @@ fn provider_title(prompt: &str) -> String {
 }
 
 
+/// What can be open over the window and closed with Escape.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Layer {
+    Palette,
+    Fresh,
+    Diff,
+    Popup,
+    NewPull,
+    Add,
+    Filter,
+    ThreadMenu,
+    ProjectMenu,
+}
+
+/// The topmost of the layers that are open, in the order `view.rs` stacks them: the one Escape
+/// closes.
+fn topmost(open: impl Fn(Layer) -> bool) -> Option<Layer> {
+    use Layer::*;
+    [Palette, Fresh, Diff, Popup, NewPull, Add, Filter, ThreadMenu, ProjectMenu].into_iter().find(|layer| open(*layer))
+}
+
 #[cfg(test)]
 mod frost_tests {
     use super::*;
+
+    #[test]
+    fn escape_closes_what_is_on_top() {
+        assert_eq!(topmost(|_| false), None, "nothing open: Escape is nobody's");
+        assert_eq!(topmost(|l| l == Layer::ProjectMenu), Some(Layer::ProjectMenu));
+        // A pop-up opened from a dialog goes before the dialog, and the palette before everything.
+        assert_eq!(topmost(|l| matches!(l, Layer::Popup | Layer::NewPull | Layer::ThreadMenu)), Some(Layer::Popup));
+        assert_eq!(topmost(|l| matches!(l, Layer::Add | Layer::Filter)), Some(Layer::Add));
+        assert_eq!(topmost(|_| true), Some(Layer::Palette));
+    }
 
     #[test]
     fn the_card_names_the_model_in_use() {

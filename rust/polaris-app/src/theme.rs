@@ -1,5 +1,5 @@
-//! Design tokens copied from `apps/web/src/index.css` (light and dark).
-//! oklch values are converted at startup so they match the web exactly.
+//! Design tokens (light and dark), as the Electron app computes them from
+//! `apps/web/src/index.css` (read from its running page, so mixes and contrast steps are in).
 
 use iced::Color;
 
@@ -10,9 +10,16 @@ pub struct Tokens {
     pub scale: f32,
     pub background: Color,
     pub foreground: Color,
+    /// Cards and the composer.
     pub card: Color,
+    /// Menus, pop-ups and tooltips: always solid, a step above the cards.
+    pub popover: Color,
+    /// Your own messages.
+    pub bubble: Color,
     pub muted: Color,
     pub muted_foreground: Color,
+    /// Details that step back further: ages, machine names, tool steps.
+    pub meta: Color,
     pub accent: Color,
     pub border: Color,
     pub input: Color,
@@ -24,12 +31,30 @@ pub struct Tokens {
     pub sidebar: Color,
     pub sidebar_control: Color,
     pub row_hover: Color,
-    #[allow(dead_code)]
+    /// The selected row of the sidebar and its outline (light mode needs one on its white row).
     pub row_active: Color,
+    pub row_ring: Color,
     pub error: Color,
     pub error_surface: Color,
     pub success: Color,
     pub warning: Color,
+    /// Something is running.
+    pub info: Color,
+    /// An agent waits for an answer.
+    pub attention: Color,
+    /// The same four states as words on a surface (the web's `*-foreground`).
+    pub error_text: Color,
+    pub success_text: Color,
+    pub warning_text: Color,
+    pub info_text: Color,
+    /// Icons of the sidebar's own buttons.
+    pub sidebar_icon: Color,
+    /// Titles in the sidebar, its quieter words, the line along its edge and through its shelves.
+    pub sidebar_foreground: Color,
+    pub sidebar_muted: Color,
+    pub sidebar_line: Color,
+    /// What the header artwork darkens into before it thins out.
+    pub sidebar_stage: Color,
 }
 
 use polaris_core::themes::Colors;
@@ -126,68 +151,91 @@ impl Tokens {
 
     pub fn light() -> Self {
         let white = Color::WHITE;
-        let zinc25 = oklch(0.992, 0.0, 0.0);
-        let primary = oklch(0.5, 0.125, 168.0);
-        let background = zinc25;
+        let primary = hex(0x007955);
         Self {
             dark: false,
             scale: 1.0,
-            background,
+            background: hex(0xfcfcfc),
             foreground: hex(0x27272a),
             card: white,
+            popover: white,
+            bubble: hex(0xf4f4f5),
             muted: hex(0xfafafa),
-            muted_foreground: hex(0x71717a),
+            muted_foreground: hex(0x71717b),
+            meta: hex(0x71717b),
             accent: hex(0xf4f4f5),
             border: hex(0xe4e4e7),
-            input: hex(0xe4e4e7),
+            input: hex(0xd4d4d8),
             primary,
             primary_text: primary,
-            primary_hover: mix(background, primary, 0.9),
-            primary_subtle: alpha(primary, 0.12),
+            primary_hover: hex(0x008665),
+            primary_subtle: alpha(hex(0x007250), 0.12),
             primary_foreground: white,
             sidebar: hex(0xfafafa),
             sidebar_control: hex(0xf4f4f5),
-            row_hover: zinc25,
+            row_hover: hex(0xfcfcfc),
             row_active: white,
-            error: hex(0xdc2626),
-            error_surface: alpha(hex(0xdc2626), 0.1),
-            success: hex(0x16a34a),
-            warning: hex(0xd97706),
+            row_ring: alpha(Color::BLACK, 0.08),
+            error: hex(0xfb2c36),
+            error_surface: alpha(hex(0xff1b29), 0.08),
+            success: hex(0x00bc7d),
+            warning: hex(0xfe9a00),
+            info: hex(0x2b7fff),
+            attention: hex(0x4f39f6),
+            error_text: hex(0xc10007),
+            success_text: hex(0x008236),
+            warning_text: hex(0xbb4d00),
+            info_text: hex(0x1447e6),
+            sidebar_icon: hex(0xa8a8ae),
+            sidebar_foreground: hex(0x27272a),
+            sidebar_muted: hex(0x71717b),
+            sidebar_line: hex(0xe4e4e7),
+            sidebar_stage: hex(0xfafafa),
         }
     }
 
     pub fn dark() -> Self {
         let white = Color::WHITE;
-        // Sampled from the Electron app (dark): page #121212, composer #171717,
-        // sidebar #0c0c0c.
-        let background = hex(0x121212);
-        let card = hex(0x171717);
-        let primary = oklch(0.52, 0.13, 168.0);
-        let red = mix(hex(0xef4444), white, 0.1);
         Self {
             dark: true,
             scale: 1.0,
-            background,
+            background: hex(0x0a0a0a),
             foreground: hex(0xf5f5f5),
-            card,
+            card: hex(0x111111),
+            popover: hex(0x111111),
+            // The web's white at 4 % on the page.
+            bubble: hex(0x141414),
             muted: alpha(white, 0.03),
-            muted_foreground: mix(hex(0x737373), white, 0.1),
+            muted_foreground: hex(0x818181),
+            meta: hex(0x818181),
             accent: alpha(white, 0.04),
             border: alpha(white, 0.06),
             input: alpha(white, 0.08),
-            primary,
-            primary_text: oklch(0.77, 0.16, 166.0),
-            primary_hover: mix(background, primary, 0.9),
-            primary_subtle: alpha(primary, 0.18),
+            primary: hex(0x00805a),
+            primary_text: hex(0x00d49c),
+            primary_hover: hex(0x007251),
+            primary_subtle: alpha(hex(0x007e57), 0.18),
             primary_foreground: white,
-            sidebar: hex(0x0c0c0c),
+            sidebar: Color::BLACK,
             sidebar_control: alpha(white, 0.03),
             row_hover: alpha(white, 0.04),
-            row_active: alpha(white, 0.04),
-            error: red,
-            error_surface: alpha(red, 0.16),
-            success: hex(0x4ade80),
-            warning: hex(0xfbbf24),
+            row_active: alpha(hex(0xecf6f6), 0.11),
+            row_ring: Color::TRANSPARENT,
+            error: hex(0xfb414a),
+            error_surface: alpha(hex(0xf93a46), 0.16),
+            success: hex(0x00bc7d),
+            warning: hex(0xfe9a00),
+            info: hex(0x2b7fff),
+            attention: hex(0xa3b3ff),
+            error_text: hex(0xff6467),
+            success_text: hex(0x05df72),
+            warning_text: hex(0xffb900),
+            info_text: hex(0x50a2ff),
+            sidebar_icon: hex(0x545454),
+            sidebar_foreground: hex(0xf1f3f8),
+            sidebar_muted: hex(0xa3a3a3),
+            sidebar_line: alpha(white, 0.078),
+            sidebar_stage: hex(0x111111),
         }
     }
 
@@ -247,13 +295,18 @@ impl Tokens {
         let raised = get("surfaceRaised", self.card);
         let accent = get("accent", self.primary_text);
         let action = get("messageAction", self.primary);
+        let canvas = get("canvas", self.background);
+        let soft = get("mutedForeground", self.muted_foreground);
         Self {
-            background: get("canvas", self.background),
+            background: canvas,
             foreground: text,
             card: if dark { raised } else { get("surface", self.card) },
-            muted: raised,
-            muted_foreground: get("mutedForeground", self.muted_foreground),
-            accent: alpha(text, if dark { 0.06 } else { 0.05 }),
+            popover: raised,
+            bubble: mix(canvas, text, if dark { 0.04 } else { 0.05 }),
+            muted: alpha(text, 0.03),
+            muted_foreground: soft,
+            meta: soft,
+            accent: alpha(text, if dark { 0.04 } else { 0.05 }),
             border: alpha(get("border", self.border), 0.7),
             input: get("input", self.input),
             primary: action,
@@ -262,9 +315,15 @@ impl Tokens {
             primary_subtle: alpha(accent, 0.18),
             primary_foreground: get("messageActionForeground", self.primary_foreground),
             sidebar: get("sidebar", self.sidebar),
-            sidebar_control: alpha(text, 0.04),
+            sidebar_control: alpha(text, 0.03),
+            sidebar_icon: mix(get("sidebar", self.sidebar), soft, 0.6),
+            sidebar_foreground: text,
+            sidebar_muted: soft,
+            sidebar_line: if dark { alpha(text, 0.078) } else { get("border", self.border) },
+            sidebar_stage: get("sidebar", self.sidebar),
             row_hover: get("sidebarRowHover", self.row_hover),
             row_active: get("sidebarRowActive", self.row_active),
+            row_ring: Color::TRANSPARENT,
             error: get("error", self.error),
             error_surface: get("errorSurface", self.error_surface),
             warning: get("warning", self.warning),
@@ -301,6 +360,43 @@ mod tests {
         assert!(Tokens::dark().glass(0.5).muted.a < Tokens::dark().muted.a);
     }
 
+    /// WCAG contrast of `over` (flattened) on `under`.
+    fn contrast(over: Color, under: Color) -> f32 {
+        let lum = |c: Color| {
+            let f = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+            0.2126 * f(c.r) + 0.7152 * f(c.g) + 0.0722 * f(c.b)
+        };
+        let (a, b) = (lum(mix(under, over, over.a)), lum(under));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn text_and_states_stay_readable() {
+        for t in [Tokens::light(), Tokens::dark()] {
+            for under in [t.background, t.card, t.popover, mix(t.sidebar, t.row_active, t.row_active.a)] {
+                assert!(contrast(t.foreground, under) > 12.0, "text on {under:?}");
+                // Words in a state's color are the web's `*-foreground` roles.
+                for (name, c) in [("error", t.error_text), ("success", t.success_text), ("warning", t.warning_text), ("info", t.info_text), ("attention", t.attention), ("link", t.primary_text)] {
+                    assert!(contrast(c, under) >= 4.5, "{name} on {under:?} in dark {}: {}", t.dark, contrast(c, under));
+                }
+                // The web's own muted gray: readable, a little under AA on the selected row.
+                assert!(contrast(t.muted_foreground, under) >= 4.0, "muted on {under:?}: {}", contrast(t.muted_foreground, under));
+            }
+            assert!(contrast(t.primary_foreground, t.primary) >= 4.5, "button label");
+        }
+    }
+
+    #[test]
+    fn a_theme_fills_every_new_role() {
+        for (id, ..) in crate::palettes::THEMES {
+            for dark in [false, true] {
+                let t = Tokens::themed(id, dark);
+                assert!(t.popover.a == 1.0 && t.bubble.a == 1.0 && t.meta.a == 1.0, "{id}");
+                assert!(contrast(t.foreground, t.bubble) >= 4.5, "{id} dark {dark}: message {}", contrast(t.foreground, t.bubble));
+            }
+        }
+    }
+
     #[test]
     fn oklch_matches_css() {
         // oklch(0.5 0.125 168) is a dark teal-green; sanity-check the channels.
@@ -324,7 +420,8 @@ pub fn lane(t: Tokens, i: usize) -> Color {
     crate::fx::hsl(h + i as f32 * 137.5, s.max(0.45), l.clamp(0.45, 0.7))
 }
 
-fn to_hsl(c: Color) -> (f32, f32, f32) {
+/// `c` as hue (degrees), saturation and lightness.
+pub(crate) fn to_hsl(c: Color) -> (f32, f32, f32) {
     let (max, min) = (c.r.max(c.g).max(c.b), c.r.min(c.g).min(c.b));
     let l = (max + min) / 2.0;
     let d = max - min;
