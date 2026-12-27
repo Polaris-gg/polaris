@@ -422,6 +422,9 @@ impl App {
         if self.drop_hover && self.page == Page::Chat && self.active_thread.is_some() {
             layers = layers.push(self.drop_overlay(t));
         }
+        if let Some(v) = &self.viewer {
+            layers = layers.push(self.viewer_overlay(t, v));
+        }
         if let Some(p) = self.palette.as_ref().filter(|_| !capturing) {
             layers = layers.push(self.palette_overlay(t, p));
         }

@@ -1049,7 +1049,7 @@ impl App {
                     col = col.push(prose(t, words).size(t.s(BODY)).line_height(BODY_LINE).color(t.foreground));
                 }
                 if !attachments.is_empty() {
-                    col = col.push(row(attachments.iter().map(|a| attachment_chip(t, a, None))).spacing(6).wrap());
+                    col = col.push(row(attachment_chips(t, attachments, false)).spacing(6).wrap());
                 }
                 let bubble = container(col).padding(12).max_width((width * 0.8).max(200.0)).style(move |_| surface(t.bubble, Color::TRANSPARENT, 18.0));
                 let bubble = crate::winter::frost(bubble, 18.0).snow(8.0).key(crate::view::key_of(&(thread_id, idx)));
@@ -1325,7 +1325,7 @@ impl App {
         let mut body = Column::new();
         if !self.attachments.is_empty() || !self.quotes.is_empty() {
             let quotes = self.quotes.iter().enumerate().map(|(i, q)| quote_chip(t, q, Some(i)));
-            let chips = row(quotes.chain(self.attachments.iter().enumerate().map(|(i, a)| attachment_chip(t, a, Some(i))))).spacing(6).align_y(Alignment::Center).wrap();
+            let chips = row(quotes.chain(attachment_chips(t, &self.attachments, true))).spacing(6).align_y(Alignment::Center).wrap();
             body = body.push(container(chips).padding(Padding { top: 16.0, left: 16.0, right: 16.0, bottom: 0.0 }));
         }
         body = body.push(container(editor).padding(Padding { top: 12.0, right: 12.0, bottom: 4.0, left: 12.0 }));
@@ -1857,13 +1857,30 @@ fn control<'a>(t: Tokens, lead: El<'a>, label: Option<String>, open: bool, kind:
     crate::anim::probe(ui::tip(t, face, if open { "" } else { hint }, keys, Position::Top), move |r| Msg::PillAt(kind, r))
 }
 
-/// A small pill for an attached file. With an index it has a remove button (the composer).
-fn attachment_chip<'a>(t: Tokens, a: &'a polaris_core::attachment::Attachment, remove: Option<usize>) -> El<'a> {
-    if a.is_image() && a.path.is_file() {
+/// The chips of a message's attachments, or of the composer's with a remove button on each. A
+/// click on a picture shows it large, with the others of the same message beside it.
+fn attachment_chips<'a>(t: Tokens, all: &'a [polaris_core::attachment::Attachment], composing: bool) -> impl Iterator<Item = El<'a>> {
+    let shown = |a: &&polaris_core::attachment::Attachment| a.is_image() && a.path.is_file();
+    let pictures: Vec<_> = all.iter().filter(shown).map(|a| crate::viewer::Picture { path: a.path.clone(), name: a.name.clone() }).collect();
+    let mut nth = 0;
+    all.iter().enumerate().map(move |(i, a)| {
+        let open = shown(&a).then(|| {
+            nth += 1;
+            Msg::Viewer(crate::viewer::ViewerMsg::Open(pictures.clone(), nth - 1))
+        });
+        attachment_chip(t, a, composing.then_some(i), open)
+    })
+}
+
+/// A small pill for an attached file. With an index it has a remove button (the composer), and
+/// with a message it is a picture, which `open` shows large.
+fn attachment_chip<'a>(t: Tokens, a: &'a polaris_core::attachment::Attachment, remove: Option<usize>, open: Option<Msg>) -> El<'a> {
+    if let Some(open) = open {
         // The picture itself: large in the conversation, small while composing.
         let side = if remove.is_some() { 64.0 } else { 220.0 };
         let mut picture = iced::widget::image(iced::widget::image::Handle::from_path(&a.path)).border_radius(10.0);
         picture = if remove.is_some() { picture.width(side).height(side).content_fit(iced::ContentFit::Cover) } else { picture.width(iced::Length::Shrink).height(iced::Length::Fixed(side)).content_fit(iced::ContentFit::Contain) };
+        let picture = iced::widget::mouse_area(picture).on_press(open).interaction(iced::mouse::Interaction::ZoomIn);
         let Some(i) = remove else { return picture.into() };
         let close = button(icon("x", t.s(11.0), Color::WHITE)).on_press(Msg::RemoveAttachment(i)).padding(3).flat(Some(Color::from_rgba(0.0, 0.0, 0.0, 0.6)), Color::BLACK, Color::WHITE, 99.0);
         return stack![picture, container(close).padding(3).align_right(side)].width(side).height(side).into();
@@ -2226,10 +2243,9 @@ impl<'a, 'b: 'a> markdown::Viewer<'a, Msg> for CopyViewer<'b> {
     /// Pictures on this machine are shown; anything remote stays a link, so
     /// reading a reply never fetches from the network.
     fn image(&self, settings: markdown::Settings, url: &'a markdown::Uri, _title: &'a str, alt: &markdown::Text) -> El<'a> {
-        let path = std::path::Path::new(url.strip_prefix("file://").unwrap_or(url));
-        let picture = path.extension().and_then(|x| x.to_str()).is_some_and(|x| ["png", "jpg", "jpeg", "gif", "webp"].contains(&x.to_ascii_lowercase().as_str()));
-        if path.is_absolute() && picture && path.is_file() {
-            return container(iced::widget::image(iced::widget::image::Handle::from_path(path)).border_radius(10.0)).max_height(420).max_width(640).into();
+        if let Some(picture) = crate::viewer::Picture::of_url(url, &crate::viewer::words(alt)) {
+            let shown = container(iced::widget::image(iced::widget::image::Handle::from_path(&picture.path)).border_radius(10.0)).max_height(420).max_width(640);
+            return iced::widget::mouse_area(shown).on_press(Msg::Viewer(crate::viewer::ViewerMsg::OpenIn(picture, self.source))).interaction(iced::mouse::Interaction::ZoomIn).into();
         }
         let link = url.clone();
         let words = iced::widget::rich_text(alt.spans(settings.style)).on_link_click(Self::on_link_click);

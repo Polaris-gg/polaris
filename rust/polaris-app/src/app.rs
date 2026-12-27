@@ -521,6 +521,7 @@ pub enum Msg {
     Panel(crate::panel::PanelMsg),
     GoPulls,
     Palette(crate::palette::PaletteMsg),
+    Viewer(crate::viewer::ViewerMsg),
     /// Swallows clicks on a card so they do not close its backdrop.
     Nothing,
     HideFirstSteps,
@@ -971,6 +972,8 @@ pub struct App {
     /// Whether the app has checked that the GPU frog draws (after it had a moment to).
     pub frog_probed: bool,
     pub palette: Option<crate::palette::Palette>,
+    /// A picture of the chat, shown large.
+    pub viewer: Option<crate::viewer::Viewer>,
     pub history: Option<polaris_core::history::History>,
     history_loading: bool,
     pub usage_tab: crate::pages::UsageTab,
@@ -1087,6 +1090,7 @@ impl App {
             frog_preview: polaris_frog::State::Idle,
             frog_probed: false,
             palette: None,
+            viewer: None,
             history: None,
             history_loading: false,
             usage_tab: crate::pages::UsageTab::Limits,
@@ -1630,9 +1634,10 @@ impl App {
         if self.recall.as_ref().is_some_and(|p| self.active_thread != thread_before || self.editor.text() != p.recalled) {
             self.recall = None;
         }
-        // A selection is of the thread it was made in: its button does not follow elsewhere.
+        // A selection is of the thread it was made in: its button does not follow elsewhere, and
+        // neither does a picture shown large.
         if self.page != page_before || self.active_thread != thread_before {
-            self.cite = None;
+            (self.cite, self.viewer) = (None, None);
         }
         // A queued message is rewritten in its own thread's composer: elsewhere what was typed
         // stays behind as that thread's draft, and the message as it was.
@@ -1683,6 +1688,7 @@ impl App {
         match layer {
             Layer::KeywordListen => self.keywords.listening.is_some(),
             Layer::Palette => self.palette.is_some(),
+            Layer::Viewer => self.viewer.is_some(),
             Layer::Fresh => self.fresh_open,
             Layer::Diff => self.diff.is_some(),
             Layer::ModelMenu => self.open_model_menu().is_some(),
@@ -1715,6 +1721,7 @@ impl App {
         Some(match topmost(open)? {
             Layer::KeywordListen => Msg::Keyword(crate::keywords::KeywordMsg::Listen(None)),
             Layer::Palette => Msg::Palette(crate::palette::PaletteMsg::Close),
+            Layer::Viewer => Msg::Viewer(crate::viewer::ViewerMsg::Close),
             Layer::Fresh => Msg::FreshClose,
             Layer::Diff => Msg::CloseDiff,
             Layer::ModelMenu => Msg::CloseModelMenu,
@@ -2918,6 +2925,7 @@ impl App {
             Msg::Panel(msg) => return self.panel_update(msg),
             Msg::GoPulls => return self.open_pulls_page(),
             Msg::Palette(msg) => return self.palette_update(msg),
+            Msg::Viewer(msg) => return self.viewer_update(msg),
             Msg::Nothing => {}
             Msg::HideFirstSteps => {
                 self.store.state.settings.first_steps_hidden = true;
@@ -4719,6 +4727,8 @@ enum Layer {
     /// Settings is listening for a keyword's shortcut: Escape is its "never mind".
     KeywordListen,
     Palette,
+    /// A picture shown large.
+    Viewer,
     Fresh,
     Diff,
     ModelMenu,
@@ -4743,7 +4753,7 @@ enum Layer {
 /// closes.
 fn topmost(open: impl Fn(Layer) -> bool) -> Option<Layer> {
     use Layer::*;
-    [KeywordListen, Palette, Fresh, Diff, ModelMenu, Popup, Roblox, Rewind, PlanSave, NewPull, Add, PlanMenu, Filter, ThreadMenu, ProjectMenu, KeywordMenu, KeywordField].into_iter().find(|layer| open(*layer))
+    [KeywordListen, Palette, Viewer, Fresh, Diff, ModelMenu, Popup, Roblox, Rewind, PlanSave, NewPull, Add, PlanMenu, Filter, ThreadMenu, ProjectMenu, KeywordMenu, KeywordField].into_iter().find(|layer| open(*layer))
 }
 
 #[cfg(test)]
@@ -4768,6 +4778,7 @@ mod frost_tests {
         // While Settings listens for a shortcut, Escape ends that before anything else.
         assert_eq!(topmost(|_| true), Some(Layer::KeywordListen));
         assert_eq!(topmost(|l| l != Layer::KeywordListen), Some(Layer::Palette));
+        assert_eq!(topmost(|l| matches!(l, Layer::Viewer | Layer::Popup)), Some(Layer::Viewer));
     }
 
     #[test]
