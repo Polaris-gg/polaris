@@ -157,7 +157,7 @@ impl App {
         polaris_core::catalog::models()
             .into_iter()
             .filter(|m| m.provider != polaris_core::model::ProviderKind::Acp && self.provider_available(m.provider))
-            .map(|m| Choice(m.id.to_owned(), m.name.to_owned()))
+            .map(|m| Choice(m.id.to_owned(), self.settings().nickname(m.id).unwrap_or(m.name).to_owned()))
             .collect()
     }
 
@@ -837,7 +837,7 @@ impl App {
         .align_y(Alignment::Center);
         let mut describe = column![describe_bar, body].spacing(5);
         if writing {
-            let who = np.writer.as_deref().map(|id| polaris_core::catalog::model_name(polaris_core::catalog::find_model(id).map_or(polaris_core::model::ProviderKind::Claude, |m| m.provider), Some(id))).unwrap_or_default();
+            let who = np.writer.as_deref().map(|id| self.settings().model_label(polaris_core::catalog::find_model(id).map_or(polaris_core::model::ProviderKind::Claude, |m| m.provider), Some(id))).unwrap_or_default();
             let status = if np.written.is_empty() { format!("{who} is reading the changes…") } else { format!("{who} is writing…") };
             describe = describe.push(label(&status));
         }

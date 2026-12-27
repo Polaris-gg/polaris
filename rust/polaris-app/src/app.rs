@@ -178,6 +178,15 @@ pub enum Scheme {
     Dark,
 }
 
+/// Right-click on a model of the picker: the menu that gives it a nickname.
+#[derive(Clone, Debug)]
+pub struct ModelMenu {
+    pub model_id: String,
+    pub at: Point,
+    /// The nickname as typed so far, once the menu's field is open.
+    pub naming: Option<String>,
+}
+
 #[derive(Clone, Debug)]
 pub struct ThreadMenu {
     pub thread_id: String,
@@ -513,6 +522,14 @@ pub enum Msg {
     PickModel(String),
     PickAccess(Access),
     ToggleFavorite(String),
+    /// Right-click on a model of the picker.
+    OpenModelMenu(String),
+    CloseModelMenu,
+    /// Opens the menu's field, with the nickname the model has.
+    NicknameEdit,
+    NicknameInput(String),
+    NicknameSave,
+    NicknameReset,
     QuickModel(usize),
     /// A key nobody else took while a chat is open: focus the composer and type it there.
     TypeAhead(String),
@@ -825,6 +842,7 @@ pub struct App {
     pub new_pull: Option<crate::new_pull::NewPull>,
     pub popup: Option<Popup>,
     pub model_query: String,
+    pub model_menu: Option<ModelMenu>,
     pub rail: Rail,
     pub expanded: HashSet<(String, usize)>,
     pub panel: crate::panel::Panel,
@@ -1040,6 +1058,7 @@ impl App {
             new_pull: None,
             popup: None,
             model_query: String::new(),
+            model_menu: None,
             rail: Rail::Of(ProviderKind::Claude),
             copied: None,
             toast: None,
@@ -1346,6 +1365,11 @@ impl App {
         &self.store.state.settings
     }
 
+    /// The menu of a model in the picker, which is there only while the picker is.
+    pub fn open_model_menu(&self) -> Option<&ModelMenu> {
+        self.model_menu.as_ref().filter(|_| self.popup.as_ref().is_some_and(|p| p.kind == PopupKind::Model))
+    }
+
     fn import_task(&mut self, sources: Vec<polaris_core::import::Source>) -> Task<Msg> {
         self.importing = true;
         Task::perform(
@@ -1596,6 +1620,7 @@ impl App {
             Layer::Palette => self.palette.is_some(),
             Layer::Fresh => self.fresh_open,
             Layer::Diff => self.diff.is_some(),
+            Layer::ModelMenu => self.open_model_menu().is_some(),
             Layer::Popup => self.popup.is_some(),
             Layer::PlanSave => self.plan_save.is_some(),
             Layer::NewPull => self.new_pull.is_some(),
@@ -1609,6 +1634,7 @@ impl App {
             Layer::Palette => Msg::Palette(crate::palette::PaletteMsg::Close),
             Layer::Fresh => Msg::FreshClose,
             Layer::Diff => Msg::CloseDiff,
+            Layer::ModelMenu => Msg::CloseModelMenu,
             Layer::Popup => Msg::ClosePopup,
             Layer::PlanSave if self.plan_save.as_ref().is_some_and(|s| s.busy) => return None,
             Layer::PlanSave => Msg::Plan(PlanMsg::SaveClose),
@@ -2014,6 +2040,7 @@ impl App {
             }
             Msg::OpenPopup(kind) => {
                 self.popup = Some(Popup { kind });
+                self.model_menu = None;
                 if kind == PopupKind::Usage {
                     let stale = self.usage.as_ref().is_none_or(|u| now_secs().saturating_sub(u.fetched_at) > 60);
                     let claude = if stale { self.fetch_usage() } else { Task::none() };
@@ -2028,7 +2055,10 @@ impl App {
                     return Task::batch([load_providers(), iced::widget::operation::focus(crate::popups::MODEL_SEARCH_ID)]);
                 }
             }
-            Msg::ClosePopup => self.popup = None,
+            Msg::ClosePopup => {
+                self.popup = None;
+                self.model_menu = None;
+            }
             Msg::Escape => {
                 if let Some(close) = self.escape() {
                     return self.update_inner(close);
@@ -2038,6 +2068,7 @@ impl App {
             Msg::SetRail(r) => self.rail = r,
             Msg::PickModel(id) => {
                 self.popup = None;
+                self.model_menu = None;
                 if let (Some(tid), Some(m)) = (self.active_thread.clone(), catalog::find_model(&id)) {
                     if !self.provider_available(m.provider) {
                         return Task::none();
@@ -2111,6 +2142,41 @@ impl App {
                     None => f.push(id),
                 }
                 self.persist();
+            }
+            Msg::OpenModelMenu(model_id) => {
+                self.model_menu = Some(ModelMenu { model_id, at: self.cursor, naming: None });
+            }
+            Msg::CloseModelMenu => {
+                self.model_menu = None;
+                return iced::widget::operation::focus(crate::popups::MODEL_SEARCH_ID);
+            }
+            Msg::NicknameEdit => {
+                if let Some(menu) = &mut self.model_menu {
+                    menu.naming = Some(self.store.state.settings.nickname(&menu.model_id).unwrap_or_default().to_owned());
+                    return iced::widget::operation::focus(crate::popups::NICKNAME_ID).chain(iced::widget::operation::select_all(crate::popups::NICKNAME_ID));
+                }
+            }
+            Msg::NicknameInput(typed) => {
+                if let Some(ModelMenu { naming: Some(name), .. }) = &mut self.model_menu {
+                    *name = typed.chars().take(NICKNAME_MAX).collect();
+                }
+            }
+            Msg::NicknameSave => {
+                // A name with no words in it takes the nickname away, as Reset does.
+                if let Some(ModelMenu { model_id, naming: Some(name), .. }) = self.model_menu.take() {
+                    if self.store.state.settings.set_nickname(&model_id, &name) {
+                        self.persist();
+                    }
+                }
+                return iced::widget::operation::focus(crate::popups::MODEL_SEARCH_ID);
+            }
+            Msg::NicknameReset => {
+                if let Some(menu) = self.model_menu.take() {
+                    if self.store.state.settings.set_nickname(&menu.model_id, "") {
+                        self.persist();
+                    }
+                }
+                return iced::widget::operation::focus(crate::popups::MODEL_SEARCH_ID);
             }
             Msg::OpenAdd => {
                 self.menu = None;
@@ -4193,6 +4259,7 @@ impl App {
         // The model follows the open thread even when the card may not name it (another page).
         let model_thread = thread.or_else(|| self.active_thread.as_deref().and_then(|id| self.thread(id)));
         let model = card_model(
+            st,
             model_thread.map(|t| t.provider).unwrap_or(self.provider),
             live.and_then(|(_, l)| l.model.as_deref()),
             model_thread.and_then(|t| t.model.as_deref()),
@@ -4217,9 +4284,9 @@ impl App {
 /// The model the Discord card names: what the running turn's agent reported, else the
 /// thread's pick, else what its agent last reported, else the provider's default. Never the
 /// usage log: a Claude turn logs its side models (Haiku) too, so its newest entry is often not
-/// the model in use.
-fn card_model(provider: ProviderKind, live: Option<&str>, picked: Option<&str>, reported: Option<&str>) -> String {
-    catalog::model_name(provider, live.or(picked).or(reported))
+/// the model in use. A model with a nickname goes by it here too.
+fn card_model(st: &Settings, provider: ProviderKind, live: Option<&str>, picked: Option<&str>, reported: Option<&str>) -> String {
+    st.model_label(provider, live.or(picked).or(reported))
 }
 
 /// Reads the agent CLIs' transcripts off the UI thread.
@@ -4301,6 +4368,7 @@ enum Layer {
     Palette,
     Fresh,
     Diff,
+    ModelMenu,
     Popup,
     PlanSave,
     NewPull,
@@ -4315,7 +4383,7 @@ enum Layer {
 /// closes.
 fn topmost(open: impl Fn(Layer) -> bool) -> Option<Layer> {
     use Layer::*;
-    [Palette, Fresh, Diff, Popup, PlanSave, NewPull, Add, PlanMenu, Filter, ThreadMenu, ProjectMenu].into_iter().find(|layer| open(*layer))
+    [Palette, Fresh, Diff, ModelMenu, Popup, PlanSave, NewPull, Add, PlanMenu, Filter, ThreadMenu, ProjectMenu].into_iter().find(|layer| open(*layer))
 }
 
 #[cfg(test)]
@@ -4326,6 +4394,8 @@ mod frost_tests {
     fn escape_closes_what_is_on_top() {
         assert_eq!(topmost(|_| false), None, "nothing open: Escape is nobody's");
         assert_eq!(topmost(|l| l == Layer::ProjectMenu), Some(Layer::ProjectMenu));
+        // A model's menu is over the picker it was opened from.
+        assert_eq!(topmost(|l| matches!(l, Layer::Popup | Layer::ModelMenu)), Some(Layer::ModelMenu));
         // A pop-up opened from a dialog goes before the dialog, and the palette before everything.
         assert_eq!(topmost(|l| matches!(l, Layer::Popup | Layer::NewPull | Layer::ThreadMenu)), Some(Layer::Popup));
         assert_eq!(topmost(|l| matches!(l, Layer::Add | Layer::Filter)), Some(Layer::Add));
@@ -4337,13 +4407,28 @@ mod frost_tests {
 
     #[test]
     fn the_card_names_the_model_in_use() {
-        let c = ProviderKind::Claude;
+        let (c, st) = (ProviderKind::Claude, Settings::default());
         // A running turn: what the agent reported beats the pick.
-        assert_eq!(card_model(c, Some("claude-opus-5-5"), Some("claude-sonnet-5-5"), None), "Claude Opus 5.5");
+        assert_eq!(card_model(&st, c, Some("claude-opus-5-5"), Some("claude-sonnet-5-5"), None), "Claude Opus 5.5");
         // Between turns: the pick, else what the agent last reported, else the default.
-        assert_eq!(card_model(c, None, Some("claude-fable-5-2"), Some("claude-opus-5-5")), "Claude Fable 5.2");
-        assert_eq!(card_model(c, None, None, Some("claude-opus-5-5")), "Claude Opus 5.5");
-        assert_eq!(card_model(c, None, None, None), catalog::model_name(c, None));
+        assert_eq!(card_model(&st, c, None, Some("claude-fable-5-2"), Some("claude-opus-5-5")), "Claude Fable 5.2");
+        assert_eq!(card_model(&st, c, None, None, Some("claude-opus-5-5")), "Claude Opus 5.5");
+        assert_eq!(card_model(&st, c, None, None, None), catalog::model_name(c, None));
+    }
+
+    #[test]
+    fn the_card_names_a_model_by_its_nickname() {
+        use polaris_core::discord::{Snapshot, Status, render};
+        let (c, mut st) = (ProviderKind::Claude, Settings::default());
+        st.set_nickname("claude-opus-5-5", "Big O");
+        // What the agent reports for the model (a context tag) is still the model with the nickname.
+        assert_eq!(card_model(&st, c, Some("claude-opus-5-5[1m]"), None, None), "Big O");
+        assert_eq!(card_model(&st, c, None, Some("claude-fable-5-2"), None), "Claude Fable 5.2");
+        let card = render(&Snapshot { status: Some(Status::Working), model: card_model(&st, c, None, Some("claude-opus-5-5"), None), ..Default::default() });
+        assert_eq!(card.details, "Working with Big O");
+        // Taken away again, the card is back to the model's own name.
+        st.set_nickname("claude-opus-5-5", "");
+        assert_eq!(card_model(&st, c, None, Some("claude-opus-5-5"), None), "Claude Opus 5.5");
     }
 
     #[test]

@@ -1164,7 +1164,7 @@ impl App {
         } + if plans { 51.0 } else { 0.0 };
         let (effort_from, access_from) = if asking.is_some() { (860.0, 860.0) } else { (560.0 + wider, 660.0 + wider) };
         // A narrow column keeps the icons and drops labels from the right, so Send stays in view.
-        let model = control(t, crate::popups::model_mark_at(t, thread.provider, thread.model.as_deref(), 16.0), Some(polaris_core::catalog::model_name(thread.provider, thread.model.as_deref())), open(PopupKind::Model), PopupKind::Model, "Model", keys::hint(Action::ModelPicker));
+        let model = control(t, crate::popups::model_mark_at(t, thread.provider, thread.model.as_deref(), 16.0), Some(self.settings().model_label(thread.provider, thread.model.as_deref())), open(PopupKind::Model), PopupKind::Model, "Model", keys::hint(Action::ModelPicker));
         let effort_ink = if open(PopupKind::Tune) { t.foreground } else { t.muted_foreground };
         let effort = control(t, icon("brain", t.s(16.0), effort_ink).into(), (width >= effort_from).then(|| thread.reasoning_label()), open(PopupKind::Tune), PopupKind::Tune, "Reasoning", keys::hint(Action::Effort));
         let access_ink = if open(PopupKind::Access) { t.foreground } else { t.muted_foreground };

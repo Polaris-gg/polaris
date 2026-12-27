@@ -17,6 +17,8 @@ use polaris_core::model::*;
 
 /// The text field of the model picker, to put the cursor in it when the picker opens.
 pub const MODEL_SEARCH_ID: &str = "model-search";
+/// The field of a model's menu, where its nickname is typed.
+pub const NICKNAME_ID: &str = "model-nickname";
 /// The model picker: 360 px wide inside its edge, a 43 px search row over a list of 303 px.
 const MODEL_W: f32 = 362.0;
 const MODEL_SEARCH_H: f32 = 43.0;
@@ -259,7 +261,9 @@ impl App {
                 Rail::Starred => fav.iter().any(|f| f == m.id),
                 Rail::Of(p) => m.provider == p,
             };
-            let hit = if q.is_empty() { in_rail } else { m.name.to_lowercase().contains(&q) };
+            let nick = self.settings().nickname(m.id);
+            // A search finds a model by its nickname as well as by its own name.
+            let hit = if q.is_empty() { in_rail } else { m.name.to_lowercase().contains(&q) || nick.is_some_and(|n| n.to_lowercase().contains(&q)) };
             if !hit {
                 continue;
             }
@@ -269,8 +273,10 @@ impl App {
                 || (thread.model.is_none() && m.provider == thread.provider && (catalog::default_model(thread.provider).id == m.id || catalog::codex_default_id() == Some(m.id)));
             let starred = fav.iter().any(|f| f == m.id);
             let by = if locked { format!("{} is not installed: set it up", m.provider.label()) } else { m.provider.label().split(' ').next().unwrap_or("").to_owned() };
+            // A model with a nickname is listed by it, and keeps its own name beside its agent's.
+            let by = if nick.is_some() && !locked { format!("{by} · {}", m.name) } else { by };
             let words = column![
-                fit(m.name, t.s(12.0)).line(t.s(16.5)).font(uifont::medium()).color(if locked { t.muted_foreground } else { t.foreground }).width(Length::Fill),
+                fit(nick.unwrap_or(m.name), t.s(12.0)).line(t.s(16.5)).font(uifont::medium()).color(if locked { t.muted_foreground } else { t.foreground }).width(Length::Fill),
                 row![model_mark_at(t, m.provider, Some(m.id), 12.0), fit(by, t.s(12.0)).line(t.s(16.5)).color(fade(t.muted_foreground, 0.7)).width(Length::Fill)].spacing(6).align_y(Alignment::Center),
             ]
             .spacing(4)
@@ -286,7 +292,9 @@ impl App {
             tail = tail.push(ui::tip(t, star, if starred { "Remove from favorites" } else { "Add to favorites" }, None, Position::Top));
             // A model whose agent is missing leads to where it can be set up.
             let msg = if locked { Msg::GoSection(Section::Providers) } else { Msg::PickModel(m.id.to_owned()) };
-            list = list.push(menu_row(t, row![words, tail].spacing(8).align_y(Alignment::Center), chosen, msg));
+            let line = menu_row(t, row![words, tail].spacing(8).align_y(Alignment::Center), chosen, msg);
+            // Right-click: the model's own menu, where it is given a nickname.
+            list = list.push(mouse_area(line).on_right_press(Msg::OpenModelMenu(m.id.to_owned())));
         }
         if !any {
             let words = if self.rail == Rail::Starred && q.is_empty() { "Star a model to pin it here." } else { "No models found" };
@@ -305,6 +313,31 @@ impl App {
         });
         let line = container(space().width(1)).height(MODEL_SEARCH_H + list_h).style(move |_| surface(hair, Color::TRANSPARENT, 0.0));
         row![rail, line, body].into()
+    }
+
+    /// Right-click on a model of the picker: its nickname, given, changed or taken away. The
+    /// project menu's own way of renaming (`view.rs`): a field and Save, in the menu itself.
+    pub fn model_menu_overlay<'a>(&'a self, t: Tokens, menu: &'a ModelMenu) -> El<'a> {
+        let nick = self.settings().nickname(&menu.model_id);
+        let it = |name: &'static str, label: &'static str, msg: Msg| ui::item(label).icon(name).on(msg);
+        let (rows, height): (Vec<El<'a>>, f32) = match &menu.naming {
+            None => {
+                let mut rows = vec![it("pencil", if nick.is_some() { "Change nickname…" } else { "Give nickname…" }, Msg::NicknameEdit).el(t)];
+                if nick.is_some() {
+                    rows.push(it("rotate-ccw", "Reset nickname", Msg::NicknameReset).el(t));
+                }
+                let n = rows.len() as f32;
+                (rows, n * 28.0 + 8.0)
+            }
+            Some(name) => {
+                let own = catalog::find_model(&menu.model_id).map_or(menu.model_id.as_str(), |m| m.name);
+                let field = crate::fields::input("Nickname", name, Msg::NicknameInput, |i| {
+                    i.id(NICKNAME_ID).font(uifont::current()).on_submit(Msg::NicknameSave).size(t.s(14.0)).padding(6).style(move |_, s| input_style(t, s))
+                });
+                (vec![ui::menu_label(t, format!("Nickname for {own}")), container(field).padding(4).into(), it("check", "Save", Msg::NicknameSave).el(t)], 112.0)
+            }
+        };
+        ui::floating(t, self.window, ui::menu(t, 230.0, rows), menu.at, iced::Size::new(t.s(230.0), t.s(height)), Msg::CloseModelMenu)
     }
 
     /// The usage of the open thread's agent and a refresh button.
