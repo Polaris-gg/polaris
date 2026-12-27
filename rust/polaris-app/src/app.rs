@@ -4486,7 +4486,8 @@ impl App {
             // What a subagent did is kept with the subagent (`subagent.rs`), not in the reply.
             AgentEvent::Sub { parent, event } => {
                 t.sub_event(&parent, *event);
-                if self.sub_open.as_ref().is_some_and(|(owner, id)| owner == thread_id && *id == parent) {
+                let parent = t.sub_named(&parent).map(|s| s.id.as_str());
+                if self.sub_open.as_ref().is_some_and(|(owner, id)| owner == thread_id && Some(id.as_str()) == parent) {
                     self.sub_md_refresh();
                 }
             }

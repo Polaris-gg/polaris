@@ -344,7 +344,7 @@ A turn of Claude Code can hand parts of its work to agents of its own (its `Agen
 
 What a subagent does stays out of the reply. Claude Code marks it (`parent_tool_use_id` on the agent's frames, and the `task_started`, `task_progress` and `task_notification` notes; `provider/claude.rs`); before, the agent's steps showed as steps of the turn itself. It is kept beside the thread's messages, in `subagents` in the state file, written only when there are some (`polaris-core/src/subagent.rs`). The call that started the agent stays among the messages as the plain step it is, so a build from before shows the turn as it always did, and drops the rest when it saves. An agent still at work when its turn ends, or when the app closes, is marked stopped.
 
-Only Claude Code says what its subagents do so far: with the other providers such a call is a step like any other. OpenCode's work in the background, and its turn stays until they have reported (see _Providers_). Not ported: writing to a subagent, and its own thread in the sidebar.
+OpenCode 2.x's subagents show the same way (`opencode/session/child_update`, `provider/acp.rs`): they work in the background, so a row says how its agent is doing until that one has reported, and the turn stays for it (see _Providers_). A message of theirs shows once it is whole, and a subagent that a subagent started is a step of that one. With the other providers such a call is a step like any other. Not ported: writing to a subagent, and its own thread in the sidebar.
 
 ## Approvals
 
