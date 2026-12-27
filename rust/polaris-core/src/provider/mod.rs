@@ -77,6 +77,38 @@ pub struct Ask {
     pub detail: String,
     /// What it wants to know from the user ([`AskKind::Questions`]).
     pub questions: Vec<Question>,
+    /// The answers this request can take, where they are not the usual four under their usual
+    /// names: an agent that speaks ACP names its own (see [`Ask::offered`]).
+    pub offers: Vec<Offer>,
+}
+
+/// One answer a request for leave can take, as its button or its row in the menu says it (the
+/// Electron app's `ProviderApprovalOption`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Offer {
+    pub decision: Decision,
+    pub label: String,
+    /// What the agent warns of with this answer; may be empty.
+    pub warning: String,
+}
+
+impl Offer {
+    /// The answer under its usual name.
+    pub fn of(decision: Decision) -> Offer {
+        Offer { decision, label: decision.label().to_owned(), warning: String::new() }
+    }
+}
+
+impl Ask {
+    /// The answers to offer, in the order they were named: Decline and Approve are buttons,
+    /// the others stand in the menu beside them. Without names of the request's own these are
+    /// the Electron app's four (`DEFAULT_APPROVAL_OPTIONS`).
+    pub fn offered(&self) -> Vec<Offer> {
+        match self.offers.is_empty() {
+            true => [Decision::Cancel, Decision::Decline, Decision::ApproveForSession, Decision::Approve].map(Offer::of).into(),
+            false => self.offers.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,6 +130,9 @@ pub struct Question {
     pub options: Vec<Choice>,
     /// Several options may be picked.
     pub multi: bool,
+    /// Only one of the options can be the answer: the agent takes no words of the user's own
+    /// (the Electron app's `allowCustomAnswer: false`).
+    pub choices_only: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -201,14 +236,18 @@ pub struct TurnRequest {
 
 impl TurnRequest {
     /// The agent can turn to the user while it works: for leave to act, or with questions of
-    /// its own. Claude Code and Codex are spoken to this way so far.
+    /// its own. Claude Code, Codex and the agents that speak ACP are spoken to this way so far.
     pub fn two_way(&self) -> bool {
-        self.answers.is_some() && matches!(self.provider, ProviderKind::Claude | ProviderKind::Codex)
+        use ProviderKind::{Acp, Antigravity, Claude, Codex, Cursor, Grok};
+        self.answers.is_some() && matches!(self.provider, Claude | Codex | Antigravity | Cursor | Grok | Acp)
     }
 
     /// The agent asks before it acts, and the user answers.
     pub fn can_ask(&self) -> bool {
-        self.two_way() && claude::asks(self.access)
+        // Cursor's mode for Supervised (`ask`) neither edits nor runs commands: there is
+        // nothing it could ask leave for.
+        let looks_only = self.provider == ProviderKind::Cursor && self.access == crate::catalog::Access::Supervised;
+        self.two_way() && claude::asks(self.access) && !looks_only
     }
 
     /// Supervised means "look, do not touch" where nobody can be asked: the project is then
@@ -239,6 +278,13 @@ pub(crate) fn test_request(provider: ProviderKind, access: crate::catalog::Acces
         allowed: vec![],
         plan: false,
     }
+}
+
+/// What "always allow this session" left for an agent whose process ends with its turn is
+/// kept in rules of our own wording (see `codex::RULE` and `acp::RULE`). They are not Claude
+/// Code's, which reads the thread's rules as tool names.
+pub(crate) fn own_rule(rule: &str) -> bool {
+    rule.starts_with(codex::RULE) || rule.starts_with(acp::RULE)
 }
 
 /// The next answer of the user, or never one where nobody can be asked.

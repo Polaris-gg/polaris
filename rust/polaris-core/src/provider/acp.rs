@@ -6,14 +6,15 @@
 //! `initialize` → `authenticate` → `session/new|resume` → model and mode → `session/prompt`,
 //! turning `session/update` notifications into [`AgentEvent`]s.
 //!
-//! Polaris has no approval dialog (as with Codex and OpenCode), so a permission request is
-//! answered from the thread's access level instead of waiting for someone: see [`pick_option`].
+//! A permission request goes to the user where somebody is there and the access level asks
+//! (see [`needs_user`], after the Electron app's `acpPermissionDisposition`); otherwise the
+//! access level answers it: see [`pick_option`].
 
-use super::{AgentEvent, TurnRequest, short};
+use super::{AgentEvent, Answer, Ask, AskKind, Choice, Decision, Offer, Question, TurnRequest, next_answer, short};
 use crate::catalog::Access;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::process::Stdio;
 use std::time::Duration;
@@ -45,6 +46,20 @@ pub struct AcpSpec {
     pub client_meta: Value,
     pub init_meta: Value,
     pub effort: Effort,
+    pub asks: Asks,
+}
+
+/// How an agent's permission requests differ from the plain protocol.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Asks {
+    /// As ACP says.
+    #[default]
+    Plain,
+    /// Antigravity names the answers its own way and warns of some of them.
+    Antigravity,
+    /// Grok Build: under Auto it asks only what its own check refused, and only one of its
+    /// "always" answers ends with the session.
+    Grok,
 }
 
 /// How an agent is told the reasoning level; ACP has no one way.
@@ -72,7 +87,7 @@ pub async fn run(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>, spec: &Acp
         .spawn()
         .with_context(|| format!("could not start {}", spec.name))?;
     let mut conn = Conn::new(&mut child)?;
-    let mut turn = Turn::new(tx, req.access);
+    let mut turn = Turn::of(tx, req, spec.asks);
 
     let init = hello(&mut conn, &mut turn, spec).await?;
     sign_in(&mut conn, &mut turn, spec, &init).await?;
@@ -120,6 +135,7 @@ pub async fn run(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>, spec: &Acp
     }
 
     let result = conn.call("session/prompt", json!({"sessionId": session_id, "prompt": prompt_blocks(req)?}), &mut turn).await?;
+    turn.forget();
     if let Some((input, output)) = usage_of(&result) {
         let model = req.model.clone().unwrap_or_else(|| spec.name.to_ascii_lowercase());
         let _ = tx.send(AgentEvent::Cost { model, cost_usd: 0.0, input_tokens: input, output_tokens: output });
@@ -315,11 +331,103 @@ struct Turn<'a> {
     replaying: bool,
     /// The open session: updates of others (an agent's own sub-agents) are not this turn's output.
     session: Option<String>,
+    /// The turn's request, where there is one: the user's answers come through it.
+    req: Option<&'a TurnRequest>,
+    asks: Asks,
+    /// What the agent asked and still waits for, by the name the app knows the request under.
+    asked: HashMap<String, Pending>,
+    /// Somebody is still there to answer.
+    answering: bool,
+}
+
+/// A request the agent waits on.
+struct Pending {
+    /// The JSON-RPC id the answer goes back under.
+    rpc: Value,
+    /// The request as it came: the answer picks one of its options.
+    params: Value,
+    ask: Ask,
+    /// What "always allow this session" allows (see [`RULE`]).
+    rules: Vec<String>,
 }
 
 impl<'a> Turn<'a> {
     fn new(tx: &'a UnboundedSender<AgentEvent>, access: Access) -> Turn<'a> {
-        Turn { tx, access, tools: HashSet::new(), replaying: false, session: None }
+        Turn { tx, access, tools: HashSet::new(), replaying: false, session: None, req: None, asks: Asks::Plain, asked: HashMap::new(), answering: false }
+    }
+
+    /// A thread's turn: the user may be there to answer what the agent asks.
+    fn of(tx: &'a UnboundedSender<AgentEvent>, req: &'a TurnRequest, asks: Asks) -> Turn<'a> {
+        Turn { req: Some(req), asks, answering: req.two_way(), ..Turn::new(tx, req.access) }
+    }
+
+    /// The user's next answer, while a request waits for one.
+    async fn next_answer(&self) -> Option<Answer> {
+        match self.req {
+            Some(req) if self.answering && !self.asked.is_empty() => next_answer(req).await,
+            _ => std::future::pending().await,
+        }
+    }
+
+    /// A permission request of the agent: its answer where no user is needed, or `None` once
+    /// it was put to the user, whose answer comes later ([`Turn::answered`]).
+    fn permission(&mut self, params: &Value, rpc: &Value) -> Option<Value> {
+        let req = self.req.filter(|_| self.answering);
+        // A question of the agent's own comes the same way.
+        if is_question(params) {
+            return match req.filter(|req| req.two_way()).and_then(|_| question_of(params)) {
+                Some(ask) => self.wait(ask, params, rpc, vec![]),
+                None => Some(settled(None)),
+            };
+        }
+        let Some(req) = req.filter(|req| req.can_ask()) else { return Some(permission_outcome(params, self.access)) };
+        let rules = rules_of(params, self.asks);
+        let allowed = !rules.is_empty() && rules.iter().all(|rule| req.allowed.contains(rule));
+        match needs_user(params["toolCall"]["kind"].as_str(), self.access, self.asks) && !allowed {
+            true => self.wait(ask_of(params, rpc, self.asks), params, rpc, rules),
+            false => Some(settled(pick(params, true))),
+        }
+    }
+
+    /// Puts a request to the user.
+    fn wait(&mut self, mut ask: Ask, params: &Value, rpc: &Value, rules: Vec<String>) -> Option<Value> {
+        // Two requests for one tool call are two requests.
+        if self.asked.contains_key(&ask.id) {
+            ask.id = format!("{}#{rpc}", ask.id);
+        }
+        let _ = self.tx.send(AgentEvent::Ask(ask.clone()));
+        self.asked.insert(ask.id.clone(), Pending { rpc: rpc.clone(), params: params.clone(), ask, rules });
+        None
+    }
+
+    /// The user answered: the messages that tell the agent so. A question answered with none
+    /// of its options is put again, as the agent could not take the answer.
+    fn answered(&mut self, answer: Answer) -> Vec<Value> {
+        let Some(pending) = self.asked.remove(&answer.id) else { return vec![] };
+        let _ = self.tx.send(AgentEvent::AskGone(answer.id.clone()));
+        let Some(outcome) = outcome_of(&pending, &answer, self.asks) else {
+            let _ = self.tx.send(AgentEvent::Ask(pending.ask.clone()));
+            self.asked.insert(answer.id, pending);
+            return vec![];
+        };
+        let mut out = vec![json!({"jsonrpc": "2.0", "id": pending.rpc, "result": outcome})];
+        // Cancel declines and ends the turn.
+        if let (Decision::Cancel, Some(session)) = (answer.decision, &self.session)
+            && pending.ask.kind != AskKind::Questions
+        {
+            out.push(json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": session}}));
+        }
+        if answer.decision == Decision::ApproveForSession && !pending.rules.is_empty() {
+            let _ = self.tx.send(AgentEvent::Allowed(pending.rules));
+        }
+        out
+    }
+
+    /// The turn is over: what still waited is no longer asked.
+    fn forget(&mut self) {
+        for (id, _) in self.asked.drain() {
+            let _ = self.tx.send(AgentEvent::AskGone(id));
+        }
     }
 
     fn is_ours(&self, params: &Value) -> bool {
@@ -357,19 +465,44 @@ impl Conn {
         // Some Grok builds announce the end of a prompt and never answer the request itself.
         let mut complete: Option<(tokio::time::Instant, Value)> = None;
         loop {
-            let line = match &complete {
-                None => self.lines.next_line().await?,
-                Some((until, result)) => match tokio::time::timeout_at(*until, self.lines.next_line()).await {
-                    Ok(line) => line?,
-                    Err(_) => return Ok(result.clone()),
+            let read = async {
+                match &complete {
+                    None => self.lines.next_line().await.map(Some),
+                    // The grace after the prompt was said to be complete: `None` when it ran out.
+                    Some((until, _)) => tokio::time::timeout_at(*until, self.lines.next_line()).await.map_or(Ok(None), |line| line.map(Some)),
+                }
+            };
+            let line = tokio::select! {
+                line = read => match line? {
+                    Some(line) => line,
+                    None => return Ok(complete.map(|(_, result)| result).unwrap_or_default()),
                 },
+                answer = turn.next_answer() => {
+                    match answer {
+                        Some(answer) => {
+                            for message in turn.answered(answer) {
+                                self.send(message).await?;
+                            }
+                        }
+                        // Nobody is left to answer.
+                        None => turn.answering = false,
+                    }
+                    continue;
+                }
             };
             let Some(line) = line else { break };
             let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
             if msg["method"].is_string() {
                 match msg.get("id") {
                     Some(req_id) => {
-                        let reply = answer_request(&msg["method"], &msg["params"], req_id, turn);
+                        let reply = match msg["method"].as_str() {
+                            Some("session/request_permission") => match turn.permission(&msg["params"], req_id) {
+                                Some(result) => json!({"jsonrpc": "2.0", "id": req_id, "result": result}),
+                                // The user answers it.
+                                None => continue,
+                            },
+                            _ => json!({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": "not supported"}}),
+                        };
                         self.send(reply).await?;
                     }
                     None => {
@@ -397,39 +530,205 @@ impl Conn {
     }
 }
 
-/// The agent asked us for something: the JSON-RPC message that answers it.
-fn answer_request(method: &Value, params: &Value, id: &Value, turn: &Turn<'_>) -> Value {
-    match method.as_str() {
-        Some("session/request_permission") => json!({"jsonrpc": "2.0", "id": id, "result": permission_outcome(params, turn.access)}),
-        _ => json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": "not supported"}}),
-    }
-}
-
-fn permission_outcome(params: &Value, access: Access) -> Value {
-    match pick_option(params, access) {
+/// A permission request's answer: the option that was picked, or none of them.
+fn settled(option: Option<String>) -> Value {
+    match option {
         Some(id) => json!({"outcome": {"outcome": "selected", "optionId": id}}),
         None => json!({"outcome": {"outcome": "cancelled"}}),
     }
 }
 
-/// Which of a permission request's options to take. Nobody is there to ask, so the access level
-/// decides: Full and Auto allow, Auto-accept edits allows edits only, Supervised refuses (as
-/// OpenCode's `deny` does). A question the agent asks (`interaction_…`) is cancelled.
+fn permission_outcome(params: &Value, access: Access) -> Value {
+    settled(pick_option(params, access))
+}
+
+/// Which of a permission request's options to take where nobody is there to ask: the access
+/// level decides (see [`allows`]). A question the agent asks (`interaction_…`) is cancelled.
 pub fn pick_option(params: &Value, access: Access) -> Option<String> {
-    if params["toolCall"]["toolCallId"].as_str().is_some_and(|id| id.starts_with("interaction_")) {
+    if is_question(params) {
         return None;
     }
-    let allow = match access {
-        Access::Full | Access::Auto => true,
-        Access::AutoEdits => params["toolCall"]["kind"] == "edit",
-        Access::Supervised => false,
-    };
+    pick(params, allows(params["toolCall"]["kind"].as_str(), access))
+}
+
+/// The option that allows, or the one that refuses: for this once where there is such a one.
+fn pick(params: &Value, allow: bool) -> Option<String> {
     let kinds: &[&str] = if allow { &["allow_once", "allow_always"] } else { &["reject_once", "reject_always"] };
     let options = params["options"].as_array()?;
     kinds
         .iter()
         .find_map(|k| options.iter().find(|o| o["kind"] == *k && o["optionId"].as_str().is_some_and(|i| !i.trim().is_empty())))
         .and_then(|o| o["optionId"].as_str().map(str::to_owned))
+}
+
+/// ACP's tool kinds that only look.
+fn looks(kind: Option<&str>) -> bool {
+    matches!(kind, Some("read" | "search" | "think"))
+}
+
+/// ACP's tool kinds that change files.
+fn changes_files(kind: Option<&str>) -> bool {
+    matches!(kind, Some("edit" | "delete" | "move"))
+}
+
+/// What the access level allows where nobody is there to ask: Full and Auto everything,
+/// Auto-accept edits changes to files, Supervised nothing (as OpenCode's `deny` does). Looking
+/// is allowed throughout, as in the Electron app.
+fn allows(kind: Option<&str>, access: Access) -> bool {
+    looks(kind)
+        || match access {
+            Access::Full | Access::Auto => true,
+            Access::AutoEdits => changes_files(kind),
+            Access::Supervised => false,
+        }
+}
+
+/// Whether a permission request is the user's to answer, where somebody is there: the Electron
+/// app's `acpPermissionDisposition` for an agent that runs without a sandbox of ours. Looking
+/// never asks; Supervised asks for the rest; Auto-accept edits asks for what is not a change
+/// to files; Auto and Full access allow. Grok decides the ordinary itself under Auto and asks
+/// only what its own check refused: that is the user's.
+fn needs_user(kind: Option<&str>, access: Access, asks: Asks) -> bool {
+    !looks(kind)
+        && match access {
+            Access::Supervised => true,
+            Access::AutoEdits => !changes_files(kind),
+            Access::Auto => asks == Asks::Grok,
+            Access::Full => false,
+        }
+}
+
+/// The rules that "always allow this session" leaves start with this. An agent's process lasts
+/// one turn here, so the app keeps them for the thread's later turns, as it does for Codex
+/// (`codex::RULE`). A command is allowed by its exact words and a change by its files; for
+/// Grok, whose one session-long answer is for all edits, changes are allowed as a kind.
+pub(crate) const RULE: &str = "acp-";
+
+/// Grok's only "always" answer that ends with the session ("Yes, allow all edits during this
+/// session"); its others are kept for the whole project (the Electron app's `GrokAcpSupport`).
+const GROK_EDITS_SESSION: &str = "allow-edits-session";
+
+fn rules_of(params: &Value, asks: Asks) -> Vec<String> {
+    let call = &params["toolCall"];
+    match call["kind"].as_str() {
+        kind if changes_files(kind) && asks == Asks::Grok => vec![format!("{RULE}edits")],
+        kind if changes_files(kind) => {
+            let paths = call["locations"].as_array().into_iter().flatten().filter_map(|l| l["path"].as_str());
+            paths.filter(|path| !path.is_empty()).map(|path| format!("{RULE}file:{path}")).collect()
+        }
+        Some("execute") => command_of(call).map(|command| format!("{RULE}command:{command}")).into_iter().collect(),
+        _ => vec![],
+    }
+}
+
+/// The command of a tool call, where its input names one.
+fn command_of(call: &Value) -> Option<String> {
+    ["command", "CommandLine", "command_line", "commandLine"].iter().find_map(|key| match &call["rawInput"][*key] {
+        Value::String(line) if !line.trim().is_empty() => Some(line.trim().to_owned()),
+        Value::Array(parts) if !parts.is_empty() && parts.iter().all(Value::is_string) => Some(parts.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" ")),
+        _ => None,
+    })
+}
+
+/// The option of a request that an answer takes, if it has one for it.
+fn option_of(params: &Value, decision: Decision, asks: Asks) -> Option<String> {
+    let kind = match decision {
+        Decision::Approve => "allow_once",
+        Decision::ApproveForSession => "allow_always",
+        Decision::Decline => "reject_once",
+        Decision::Cancel => return None,
+    };
+    let id = |o: &Value| o["optionId"].as_str().map(str::trim).filter(|id| !id.is_empty()).map(str::to_owned);
+    let lasts = |o: &Value| asks != Asks::Grok || decision != Decision::ApproveForSession || o["optionId"].as_str().map(str::trim) == Some(GROK_EDITS_SESSION);
+    params["options"].as_array()?.iter().filter(|o| o["kind"] == kind && lasts(o)).find_map(id)
+}
+
+/// The answers a request can take, under the names the Electron app gives them for the agent
+/// (`antigravityApprovalOptions`, `grokApprovalOptions`): only what the request has an option for.
+fn offers_of(params: &Value, asks: Asks) -> Vec<Offer> {
+    use Decision::{Approve, ApproveForSession, Cancel, Decline};
+    let named = |decision: Decision, label: &str| option_of(params, decision, asks).map(|_| Offer { decision, label: label.to_owned(), warning: String::new() });
+    let cancel = Some(Offer::of(Cancel));
+    let offers = match asks {
+        Asks::Plain => [cancel, named(Decline, Decline.label()), named(ApproveForSession, ApproveForSession.label()), named(Approve, Approve.label())],
+        Asks::Grok => [cancel, named(Decline, Decline.label()), named(ApproveForSession, "Allow all edits this session"), named(Approve, Approve.label())],
+        Asks::Antigravity => {
+            let always = named(ApproveForSession, "Allow for this thread").map(|offer| Offer { warning: warning_of(params), ..offer });
+            [named(Approve, "Allow once"), always, named(Decline, "Deny"), cancel]
+        }
+    };
+    offers.into_iter().flatten().collect()
+}
+
+/// Antigravity marks "allow always" on shell and web tools with a warning of prompt injection
+/// (`_meta["agy.security.warning"]`).
+fn warning_of(params: &Value) -> String {
+    let always = params["options"].as_array().into_iter().flatten().find(|o| o["kind"] == "allow_always");
+    let warning = always.map(|o| &o["_meta"]["agy.security.warning"]);
+    let words = |key: &str| warning.and_then(|w| w[key].as_str()).map(str::trim).filter(|s| !s.is_empty());
+    words("message").or_else(|| words("title")).map(|s| short(s, 512)).unwrap_or_default()
+}
+
+/// A permission request as the user sees it.
+fn ask_of(params: &Value, rpc: &Value, asks: Asks) -> Ask {
+    let call = &params["toolCall"];
+    let kind = match call["kind"].as_str() {
+        Some("read" | "search" | "fetch") => AskKind::FileRead,
+        kind if changes_files(kind) => AskKind::FileChange,
+        _ => AskKind::Command,
+    };
+    let id = call["toolCallId"].as_str().filter(|id| !id.is_empty()).map_or_else(|| format!("permission-{rpc}"), str::to_owned);
+    Ask { id, kind, tool: tool_name(call), detail: tool_summary(call), questions: vec![], offers: offers_of(params, asks) }
+}
+
+/// Antigravity's questions share the permission method: their choices are not approvals.
+fn is_question(params: &Value) -> bool {
+    params["toolCall"]["toolCallId"].as_str().is_some_and(|id| id.starts_with("interaction_"))
+}
+
+/// What an option of a question is called.
+fn choice_label(option: &Value) -> String {
+    let name = option["name"].as_str().map(str::trim).filter(|name| !name.is_empty());
+    short(name.or(option["optionId"].as_str()).unwrap_or_default(), 512)
+}
+
+/// A question that came as a permission request, with the request's options to pick from
+/// (the Electron app's `extractAntigravityUserInputQuestion`). None when the options cannot be
+/// told apart.
+fn question_of(params: &Value) -> Option<Ask> {
+    let options = params["options"].as_array().filter(|options| !options.is_empty())?;
+    let mut ids = HashSet::new();
+    if !options.iter().all(|o| o["optionId"].as_str().is_some_and(|id| !id.trim().is_empty() && ids.insert(id))) {
+        return None;
+    }
+    let id = params["toolCall"]["toolCallId"].as_str()?.to_owned();
+    let asked = params["toolCall"]["title"].as_str().map(str::trim).filter(|title| !title.is_empty()).unwrap_or("Choose an option.");
+    let question = Question {
+        header: "Question".into(),
+        question: asked.chars().take(8000).collect(),
+        options: options.iter().map(|o| Choice { label: choice_label(o), description: String::new() }).collect(),
+        multi: false,
+        // The answer goes back as one of the request's options.
+        choices_only: true,
+    };
+    Some(Ask { id, kind: AskKind::Questions, tool: "question".into(), detail: String::new(), questions: vec![question], offers: vec![] })
+}
+
+/// The result an answered request is settled with. `None`: a question answered with words that
+/// are none of its options, which the agent could not take.
+fn outcome_of(pending: &Pending, answer: &Answer, asks: Asks) -> Option<Value> {
+    if pending.ask.kind != AskKind::Questions {
+        return Some(settled(option_of(&pending.params, answer.decision, asks)));
+    }
+    // No answer at all: the question was turned down.
+    let Some((_, said)) = answer.answers.first() else { return Some(settled(None)) };
+    let options: Vec<&Value> = pending.params["options"].as_array().into_iter().flatten().collect();
+    let named: Vec<&Value> = options.iter().copied().filter(|o| choice_label(o) == said.trim()).collect();
+    let picked = options.iter().copied().find(|o| o["optionId"].as_str() == Some(said.as_str())).or(match named.as_slice() {
+        [one] => Some(*one),
+        _ => None,
+    })?;
+    Some(settled(picked["optionId"].as_str().map(str::to_owned)))
 }
 
 fn notification(msg: &Value, turn: &mut Turn<'_>) {
@@ -585,11 +884,173 @@ mod tests {
         assert_eq!(pick_option(&request("edit", "t"), Access::AutoEdits).as_deref(), Some("a1"));
         assert_eq!(pick_option(&request("execute", "t"), Access::AutoEdits).as_deref(), Some("r1"));
         assert_eq!(pick_option(&request("edit", "t"), Access::Supervised).as_deref(), Some("r1"));
+        assert_eq!(pick_option(&request("delete", "t"), Access::AutoEdits).as_deref(), Some("a1"), "a deleted file is a changed file");
+        // Supervised is "look, do not touch": looking is allowed.
+        assert_eq!(pick_option(&request("read", "t"), Access::Supervised).as_deref(), Some("a1"));
+        assert_eq!(pick_option(&request("search", "t"), Access::AutoEdits).as_deref(), Some("a1"));
         assert_eq!(pick_option(&request("execute", "interaction_1"), Access::Full), None, "a question is cancelled, not approved");
         let only_allow = json!({"toolCall":{"toolCallId":"t","kind":"edit"},"options":[{"optionId":"a1","kind":"allow_once"}]});
         assert_eq!(pick_option(&only_allow, Access::Supervised), None, "nothing to refuse with: cancel");
         assert_eq!(permission_outcome(&request("edit", "t"), Access::Full), json!({"outcome":{"outcome":"selected","optionId":"a1"}}));
         assert_eq!(permission_outcome(&request("edit", "interaction_x"), Access::Full), json!({"outcome":{"outcome":"cancelled"}}));
+    }
+
+    fn turn_request(provider: crate::model::ProviderKind, access: Access, somebody_answers: bool) -> TurnRequest {
+        super::super::test_request(provider, access, somebody_answers)
+    }
+
+    /// A request for leave to run `npm test`, with ACP's three usual options.
+    fn command_request() -> Value {
+        json!({"sessionId":"s","toolCall":{"toolCallId":"t1","kind":"execute","title":"Run npm test","rawInput":{"command":"npm test"}},"options":[
+            {"optionId":"a1","name":"Allow","kind":"allow_once"},{"optionId":"a2","name":"Always allow","kind":"allow_always"},{"optionId":"r1","name":"Reject","kind":"reject_once"}]})
+    }
+
+    #[test]
+    fn somebody_there_is_asked_as_the_access_level_says() {
+        use Access::{Auto, AutoEdits, Full, Supervised};
+        // The Electron app's table (`acpPermissionDisposition`, no sandbox of ours).
+        for kind in ["execute", "edit", "delete", "move", "fetch", "other", "switch_mode"] {
+            assert!(needs_user(Some(kind), Supervised, Asks::Plain), "{kind}");
+            assert!(!needs_user(Some(kind), Auto, Asks::Plain) && !needs_user(Some(kind), Full, Asks::Grok), "{kind}");
+        }
+        assert!(needs_user(None, Supervised, Asks::Plain), "a tool of no kind is not known to be harmless");
+        for kind in ["read", "search", "think"] {
+            assert!([Supervised, AutoEdits, Auto, Full].iter().all(|a| !needs_user(Some(kind), *a, Asks::Grok)), "looking never asks: {kind}");
+        }
+        // Auto-accept edits: changes to files go through, the rest asks.
+        assert!(!needs_user(Some("edit"), AutoEdits, Asks::Plain) && !needs_user(Some("move"), AutoEdits, Asks::Plain));
+        assert!(needs_user(Some("execute"), AutoEdits, Asks::Plain) && needs_user(Some("fetch"), AutoEdits, Asks::Plain));
+        // Grok under Auto asks only what its own check refused: that is the user's.
+        assert!(needs_user(Some("execute"), Auto, Asks::Grok) && needs_user(Some("edit"), Auto, Asks::Grok));
+    }
+
+    #[test]
+    fn a_permission_request_is_put_to_the_user_and_answered_with_its_option() {
+        use crate::model::ProviderKind::Acp;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let req = turn_request(Acp, Access::Supervised, true);
+        let mut turn = Turn::of(&tx, &req, Asks::Plain);
+        turn.session = Some("s".into());
+        let said = |turn: &mut Turn<'_>, decision: Decision| {
+            assert_eq!(turn.permission(&command_request(), &json!(7)), None, "it waits for the user");
+            turn.answered(Answer { id: "t1".into(), decision, answers: vec![] })
+        };
+        let picked = |id: &str| json!({"jsonrpc":"2.0","id":7,"result":{"outcome":{"outcome":"selected","optionId":id}}});
+
+        assert_eq!(said(&mut turn, Decision::Approve), [picked("a1")]);
+        let ask = match rx.try_recv() {
+            Ok(AgentEvent::Ask(ask)) => ask,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!((ask.id.as_str(), ask.kind, ask.tool.as_str(), ask.detail.as_str()), ("t1", AskKind::Command, "Bash", "npm test"));
+        assert_eq!(ask.offered(), [Decision::Cancel, Decision::Decline, Decision::ApproveForSession, Decision::Approve].map(Offer::of));
+        assert_eq!(rx.try_recv(), Ok(AgentEvent::AskGone("t1".into())));
+
+        assert_eq!(said(&mut turn, Decision::Decline), [picked("r1")]);
+        // Cancel declines and ends the turn.
+        assert_eq!(said(&mut turn, Decision::Cancel), [
+            json!({"jsonrpc":"2.0","id":7,"result":{"outcome":{"outcome":"cancelled"}}}),
+            json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"s"}}),
+        ]);
+        // "Always allow" takes the agent's own option, and the app keeps the command for later turns.
+        while rx.try_recv().is_ok() {}
+        assert_eq!(said(&mut turn, Decision::ApproveForSession), [picked("a2")]);
+        let events: Vec<AgentEvent> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert!(events.contains(&AgentEvent::Allowed(vec!["acp-command:npm test".into()])), "{events:?}");
+        // An answer to nothing says nothing, and what still waits goes with the turn.
+        assert!(turn.answered(Answer { id: "t9".into(), decision: Decision::Approve, answers: vec![] }).is_empty());
+        assert_eq!(turn.permission(&command_request(), &json!(8)), None);
+        turn.forget();
+        let events: Vec<AgentEvent> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert_eq!(events.last(), Some(&AgentEvent::AskGone("t1".into())));
+    }
+
+    #[test]
+    fn what_needs_no_user_is_answered_at_once() {
+        use crate::model::ProviderKind::{Acp, Cursor, Grok};
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let allow = Some(json!({"outcome":{"outcome":"selected","optionId":"a1"}}));
+        let refuse = Some(json!({"outcome":{"outcome":"selected","optionId":"r1"}}));
+        let answer = |req: &TurnRequest, asks: Asks, params: &Value| Turn::of(&tx, req, asks).permission(params, &json!(1));
+        // What was allowed for the session in an earlier turn.
+        let mut req = turn_request(Acp, Access::Supervised, true);
+        req.allowed = vec!["acp-command:npm test".into()];
+        assert_eq!(answer(&req, Asks::Plain, &command_request()), allow);
+        // Looking, and what the access level allows.
+        assert_eq!(answer(&turn_request(Acp, Access::Supervised, true), Asks::Plain, &request("read", "t")), allow);
+        assert_eq!(answer(&turn_request(Acp, Access::AutoEdits, true), Asks::Plain, &request("edit", "t")), allow);
+        assert_eq!(answer(&turn_request(Acp, Access::Auto, true), Asks::Plain, &command_request()), allow);
+        assert_eq!(answer(&turn_request(Acp, Access::Full, true), Asks::Plain, &command_request()), allow);
+        // Nobody there: the access level answers, as before.
+        assert_eq!(answer(&turn_request(Acp, Access::Supervised, false), Asks::Plain, &command_request()), refuse);
+        assert_eq!(answer(&turn_request(Acp, Access::AutoEdits, false), Asks::Plain, &command_request()), refuse);
+        // Cursor's mode for Supervised only looks: what it still asks is refused.
+        assert_eq!(answer(&turn_request(Cursor, Access::Supervised, true), Asks::Plain, &command_request()), refuse);
+        assert!(rx.try_recv().is_err(), "none of these went to the user");
+        // And what does go to the user: Grok's requests under Auto, a command under Auto-accept edits.
+        assert_eq!(answer(&turn_request(Grok, Access::Auto, true), Asks::Grok, &command_request()), None);
+        assert_eq!(answer(&turn_request(Acp, Access::AutoEdits, true), Asks::Plain, &command_request()), None);
+        assert!(matches!(rx.try_recv(), Ok(AgentEvent::Ask(_))));
+    }
+
+    #[test]
+    fn the_answers_offered_are_those_the_agent_can_take() {
+        let labels = |params: &Value, asks: Asks| offers_of(params, asks).into_iter().map(|o| o.label).collect::<Vec<_>>();
+        assert_eq!(labels(&command_request(), Asks::Plain), ["Cancel", "Decline", "Always allow this session", "Approve"]);
+        let once = json!({"toolCall":{"toolCallId":"t","kind":"execute"},"options":[{"optionId":"a1","kind":"allow_once"},{"optionId":" ","kind":"reject_once"}]});
+        assert_eq!(labels(&once, Asks::Plain), ["Cancel", "Approve"], "an option without a name of its own cannot be taken");
+        // Grok keeps its "always" for a command with the project: only its session-long answer is offered.
+        assert_eq!(labels(&command_request(), Asks::Grok), ["Cancel", "Decline", "Approve"]);
+        let edit = json!({"toolCall":{"toolCallId":"t","kind":"edit","locations":[{"path":"/p/a.rs"}]},"options":[
+            {"optionId":"allow-once","kind":"allow_once"},{"optionId":"allow-edits-session","kind":"allow_always"},{"optionId":"reject-once","kind":"reject_once"}]});
+        assert_eq!(labels(&edit, Asks::Grok), ["Cancel", "Decline", "Allow all edits this session", "Approve"]);
+        assert_eq!(option_of(&edit, Decision::ApproveForSession, Asks::Grok).as_deref(), Some("allow-edits-session"));
+        assert_eq!((rules_of(&edit, Asks::Grok), rules_of(&edit, Asks::Plain)), (vec!["acp-edits".to_owned()], vec!["acp-file:/p/a.rs".to_owned()]));
+        // Antigravity's names, and its warning on "always".
+        let mut agy = command_request();
+        agy["options"][1]["_meta"] = json!({"agy.security.warning": {"title": "Careful", "message": " This command could be a prompt injection. "}});
+        let offers = offers_of(&agy, Asks::Antigravity);
+        assert_eq!(offers.iter().map(|o| o.label.as_str()).collect::<Vec<_>>(), ["Allow once", "Allow for this thread", "Deny", "Cancel"]);
+        assert_eq!(offers[1].warning, "This command could be a prompt injection.");
+        assert!(offers[0].warning.is_empty());
+        // A command is known by its words, however the agent names them; one that names none leaves no rule.
+        let argv = json!({"toolCall":{"kind":"execute","rawInput":{"command":["git","push"]}}});
+        assert_eq!(rules_of(&argv, Asks::Plain), ["acp-command:git push"]);
+        assert!(rules_of(&json!({"toolCall":{"kind":"execute","title":"Run something"}}), Asks::Plain).is_empty());
+        assert!(rules_of(&json!({"toolCall":{"kind":"edit"}}), Asks::Plain).is_empty());
+    }
+
+    #[test]
+    fn an_agents_own_question_is_asked_and_answered_with_its_option() {
+        use crate::model::ProviderKind::Antigravity;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let params = json!({"sessionId":"s","toolCall":{"toolCallId":"interaction_4","title":" Which database should the notes use? "},"options":[
+            {"optionId":"o1","name":"SQLite","kind":"allow_once"},{"optionId":"o2","name":" IndexedDB ","kind":"allow_once"},{"optionId":"o3","name":"","kind":"reject_once"}]});
+        // Under every access level, as long as somebody is there.
+        let req = turn_request(Antigravity, Access::Full, true);
+        let mut turn = Turn::of(&tx, &req, Asks::Antigravity);
+        assert_eq!(turn.permission(&params, &json!(3)), None);
+        let ask = match rx.try_recv() {
+            Ok(AgentEvent::Ask(ask)) => ask,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!((ask.id.as_str(), ask.kind, ask.questions.len()), ("interaction_4", AskKind::Questions, 1));
+        let q = &ask.questions[0];
+        assert_eq!((q.header.as_str(), q.question.as_str(), q.multi, q.choices_only), ("Question", "Which database should the notes use?", false, true));
+        assert_eq!(q.options.iter().map(|o| o.label.as_str()).collect::<Vec<_>>(), ["SQLite", "IndexedDB", "o3"]);
+        // Words that are none of the options: the question is put again.
+        let say = |words: &str| Answer { id: "interaction_4".into(), decision: Decision::Approve, answers: vec![(q.question.clone(), words.into())] };
+        assert!(turn.answered(say("Postgres")).is_empty());
+        assert_eq!(rx.try_recv(), Ok(AgentEvent::AskGone("interaction_4".into())));
+        assert_eq!(rx.try_recv(), Ok(AgentEvent::Ask(ask.clone())));
+        assert_eq!(turn.answered(say("IndexedDB")), [json!({"jsonrpc":"2.0","id":3,"result":{"outcome":{"outcome":"selected","optionId":"o2"}}})]);
+        // Turned down, or nobody there, or options that cannot be told apart: cancelled.
+        assert_eq!(turn.permission(&params, &json!(4)), None);
+        assert_eq!(turn.answered(Answer { id: "interaction_4".into(), decision: Decision::Decline, answers: vec![] }), [json!({"jsonrpc":"2.0","id":4,"result":{"outcome":{"outcome":"cancelled"}}})]);
+        let alone = turn_request(Antigravity, Access::Full, false);
+        assert_eq!(Turn::of(&tx, &alone, Asks::Antigravity).permission(&params, &json!(5)), Some(json!({"outcome":{"outcome":"cancelled"}})));
+        let twins = json!({"toolCall":{"toolCallId":"interaction_5"},"options":[{"optionId":"o1"},{"optionId":"o1"}]});
+        assert_eq!(turn.permission(&twins, &json!(6)), Some(json!({"outcome":{"outcome":"cancelled"}})));
     }
 
     #[test]
@@ -656,6 +1117,43 @@ mod tests {
         drop(tx);
         assert_eq!((rx.recv().await, rx.recv().await), (Some(AgentEvent::Text("mine".into())), Some(AgentEvent::Text(" too".into()))));
         assert!(rx.try_recv().is_err());
+    }
+
+    /// The "agent" asks for leave, reads until its request is answered, and ends the prompt
+    /// with the option it was given.
+    #[tokio::test]
+    async fn the_users_answer_reaches_the_agent_while_the_prompt_runs() {
+        if cfg!(windows) {
+            return;
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (answer_tx, answers) = super::super::Answers::channel();
+        let mut req = turn_request(crate::model::ProviderKind::Acp, Access::Supervised, false);
+        req.answers = Some(answers);
+        let mut turn = Turn::of(&tx, &req, Asks::Plain);
+        let script = r#"printf '%s\n' "$1"
+while read -r line; do
+  case "$line" in *'"id":77'*)
+    option=$(printf '%s' "$line" | sed 's/.*"optionId":"\([^"]*\)".*/\1/')
+    printf '{"jsonrpc":"2.0","id":1,"result":{"stopReason":"%s"}}\n' "$option"
+    exit 0;;
+  esac
+done"#;
+        let asks = json!({"jsonrpc": "2.0", "id": 77, "method": "session/request_permission", "params": command_request()}).to_string();
+        let mut child = tokio::process::Command::new("sh").args(["-c", script, "sh", &asks]).stdin(Stdio::piped()).stdout(Stdio::piped()).kill_on_drop(true).spawn().unwrap();
+        let mut conn = Conn::new(&mut child).unwrap();
+        // The user declines as soon as the request shows.
+        let user = async {
+            while let Some(event) = rx.recv().await {
+                if let AgentEvent::Ask(ask) = event {
+                    answer_tx.send(Answer { id: ask.id, decision: Decision::Decline, answers: vec![] }).unwrap();
+                    break;
+                }
+            }
+        };
+        let both = async { tokio::join!(conn.call("session/prompt", json!({}), &mut turn), user).0 };
+        let result = tokio::time::timeout(Duration::from_secs(30), both).await.expect("the agent got its answer").unwrap();
+        assert_eq!(result["stopReason"], "r1");
     }
 
     #[test]

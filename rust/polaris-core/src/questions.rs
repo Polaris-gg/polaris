@@ -131,7 +131,7 @@ mod tests {
     use crate::provider::Choice;
 
     fn question(text: &str, options: &[&str], multi: bool) -> Question {
-        Question { header: "Q".into(), question: text.into(), options: options.iter().map(|o| Choice { label: (*o).into(), description: String::new() }).collect(), multi }
+        Question { header: "Q".into(), question: text.into(), options: options.iter().map(|o| Choice { label: (*o).into(), description: String::new() }).collect(), multi, choices_only: false }
     }
 
     #[test]

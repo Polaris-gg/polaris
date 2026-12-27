@@ -8,8 +8,8 @@ use crate::model::AcpAgent;
 use anyhow::{Context, Result};
 use tokio::sync::mpsc::UnboundedSender;
 
-/// Nothing is known about an arbitrary agent's modes: permission requests are answered from the
-/// access level instead (`acp::pick_option`).
+/// Nothing is known about an arbitrary agent's modes: its permission requests go to the user or
+/// are answered from the access level instead (`acp::needs_user`, `acp::pick_option`).
 fn no_mode(_: Access) -> Option<&'static str> {
     None
 }
@@ -27,6 +27,7 @@ pub fn spec(agent: &AcpAgent) -> AcpSpec {
         client_meta: serde_json::Value::Null,
         init_meta: serde_json::Value::Null,
         effort: acp::Effort::None,
+        asks: acp::Asks::Plain,
     }
 }
 
