@@ -45,6 +45,7 @@ pub fn spec(access: Access) -> AcpSpec {
         calls: acp::Calls::Plain,
         stop: acp::Stop::Kill,
         forms: false,
+        family: None,
     }
 }
 

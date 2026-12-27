@@ -57,6 +57,23 @@ pub struct AcpSpec {
     /// The agent may put a form to the user (`elicitation/create`), which is how OpenCode asks
     /// its own questions: said to it only where somebody is there to answer.
     pub forms: bool,
+    /// Its sub-agents work in sessions of their own that can outlast the prompt (OpenCode):
+    /// how the turn keeps up with them.
+    pub family: Option<Family>,
+}
+
+/// An agent whose sub-agents work in the background. OpenCode's tool that starts one returns
+/// at once: the prompt is answered while they still work, and when one reports, the session
+/// that started it goes on by itself, outside any prompt, with nothing on the line to mark
+/// the end of that. So the turn stays until the agent's own records say that nothing is left
+/// ([`Conn::follow`]), and a stop reaches each of them ([`settle`]): telling only the prompt
+/// leaves them at work, and they wake the session again.
+#[derive(Clone, Copy, Debug)]
+pub struct Family {
+    /// Which of `sessions` (the turn's own, then those of the sub-agents the agent told of)
+    /// still have work by its records, where `since` (ms since 1970) is when the turn began;
+    /// `None` when the records cannot be read.
+    pub busy: fn(sessions: &[String], since: u64) -> Option<Vec<String>>,
 }
 
 /// When an agent says what a tool call is about.
@@ -117,6 +134,9 @@ pub struct Ended {
     pub spent: Option<f64>,
     /// The context window: the tokens in it and its size, as far as the agent said.
     pub context: (Option<u64>, Option<u64>),
+    /// The turn stayed for its sub-agents ([`Family`]): what they and the session did after
+    /// the prompt's answer is in neither count above.
+    pub followed: bool,
 }
 
 pub async fn run(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>, spec: &AcpSpec) -> Result<()> {
@@ -146,6 +166,8 @@ pub async fn drive(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>, spec: &A
     let conn = link.conn.as_mut().context("no connection")?;
     let mut turn = Turn::of(tx, req, spec.asks);
     turn.tools = Tools::new(spec.calls);
+    turn.paragraphs = spec.family.is_some();
+    let began = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_millis() as u64);
 
     let init = hello(conn, &mut turn, spec).await?;
     sign_in(conn, &mut turn, spec, &init).await?;
@@ -179,6 +201,7 @@ pub async fn drive(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>, spec: &A
     if let Some(held) = &link.held {
         held.enter(&session_id);
     }
+    conn.family = spec.family.map(|family| (family, session_id.clone(), began));
 
     if let Some(model) = req.model.as_deref().filter(|m| !matches!(*m, "default" | "Default")) {
         let meta = match (spec.effort, req.effort.as_deref()) {
@@ -203,16 +226,29 @@ pub async fn drive(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>, spec: &A
 
     req.ready().await;
     let result = conn.call("session/prompt", json!({"sessionId": session_id, "prompt": prompt_blocks(req)?}), &mut turn).await;
+    // Sub-agents it left at work go on, and the turn with them ([`Family`]). Where the user
+    // ended the turn, they end too.
+    let followed = match (&result, spec.family) {
+        (Ok(answer), Some(family)) if !conn.kids.seen.is_empty() => match answer["stopReason"] == "cancelled" {
+            true => {
+                settle(conn).await;
+                Ok(false)
+            }
+            false => conn.follow(&mut turn, family, &session_id, began).await.map(|()| true),
+        },
+        _ => Ok(false),
+    };
     // Over either way: what still waited for an answer is no longer asked.
     turn.forget();
     let result = match result {
         Err(e) if needs_auth(&format!("{e:#}")) => bail!("{} is not signed in. {}", spec.name, spec.sign_in_hint),
         other => other?,
     };
+    let followed = followed?;
     if let Some(note) = stop_note(result["stopReason"].as_str()) {
         let _ = tx.send(AgentEvent::Error(note.to_owned()));
     }
-    let ended = Ended { session: session_id, tokens: usage_of(&result), spent: turn.spent, context: turn.context };
+    let ended = Ended { session: session_id, tokens: usage_of(&result), spent: turn.spent, context: turn.context, followed };
     link.close().await;
     Ok(ended)
 }
@@ -396,6 +432,36 @@ struct Conn {
     /// The agent's requests that the user has not answered yet: the request's id, and the
     /// result that turns it down.
     asked: Vec<(Value, Value)>,
+    /// The sub-agents the agent told of, where it has a [`Family`].
+    kids: Kids,
+    /// The family, the turn's session and when the turn began, once the session is open: what
+    /// a stop needs to reach the sub-agents ([`settle`]).
+    family: Option<(Family, String, u64)>,
+}
+
+/// The sessions of an agent's sub-agents, as it tells of them.
+#[derive(Debug, Default)]
+struct Kids {
+    /// Each one it told of, in that order.
+    seen: Vec<String>,
+    /// Those it has not said to be over.
+    open: HashSet<String>,
+}
+
+impl Kids {
+    /// Takes in what the agent says of a sub-agent's state (OpenCode: `created`, `running`,
+    /// then `completed`, `interrupted` or `failed`).
+    fn note(&mut self, msg: &Value) {
+        let told = &msg["params"];
+        let (Some(id), true) = (told["childSessionId"].as_str(), msg["method"] == CHILD_UPDATE && told["type"] == "status") else { return };
+        if !self.seen.iter().any(|seen| seen == id) {
+            self.seen.push(id.to_owned());
+        }
+        match told["status"].as_str() {
+            Some("created" | "running") => self.open.insert(id.to_owned()),
+            _ => self.open.remove(id),
+        };
+    }
 }
 
 /// The agents that are told of a stop ([`Stop::Cancel`]) and are at a turn or on their way out
@@ -508,8 +574,9 @@ const CANCEL_LIMIT: Duration = Duration::from_secs(8);
 const LEAVE_LIMIT: Duration = Duration::from_secs(3);
 
 /// Ends a turn the agent's own way: it is told that the prompt is cancelled, its answer to the
-/// prompt is waited for (closing its input before that would cut the stop short), and then
-/// it is left to go.
+/// prompt is waited for (closing its input before that would cut the stop short), its
+/// sub-agents are stopped where they work on by themselves ([`settle`]), and then it is left
+/// to go.
 async fn wind_down(mut conn: Conn, child: tokio::process::Child) {
     if let Some((session, prompt)) = conn.prompt.take() {
         let answered = async {
@@ -520,14 +587,10 @@ async fn wind_down(mut conn: Conn, child: tokio::process::Child) {
             }
             while let Ok(Some(line)) = conn.lines.next_line().await {
                 let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
-                if msg["method"].is_string() {
-                    let Some(id) = msg.get("id") else { continue };
-                    let reply = match msg["method"].as_str() {
-                        Some("session/request_permission") => json!({"jsonrpc": "2.0", "id": id, "result": settled(None)}),
-                        Some("elicitation/create") => json!({"jsonrpc": "2.0", "id": id, "result": form_refused()}),
-                        _ => json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": "not supported"}}),
-                    };
+                if let Some(reply) = refusal(&msg) {
                     conn.send(reply).await.ok()?;
+                } else if msg["method"].is_string() {
+                    conn.kids.note(&msg);
                 } else if msg["id"] == prompt {
                     return Some(());
                 }
@@ -535,8 +598,90 @@ async fn wind_down(mut conn: Conn, child: tokio::process::Child) {
             None
         };
         let _ = tokio::time::timeout(CANCEL_LIMIT, answered).await;
+    } else {
+        // The prompt was answered and the turn stayed for its sub-agents: what one of them
+        // had asked leave for is turned down all the same.
+        for (rpc, no) in std::mem::take(&mut conn.asked) {
+            let _ = conn.send(json!({"jsonrpc": "2.0", "id": rpc, "result": no})).await;
+        }
     }
+    settle(&mut conn).await;
     leave(conn, child).await;
+}
+
+/// The answer to what an agent asks once its turn is over: leave is not given.
+fn refusal(msg: &Value) -> Option<Value> {
+    let id = msg.get("id").filter(|_| msg["method"].is_string())?;
+    Some(match msg["method"].as_str() {
+        Some("session/request_permission") => json!({"jsonrpc": "2.0", "id": id, "result": settled(None)}),
+        Some("elicitation/create") => json!({"jsonrpc": "2.0", "id": id, "result": form_refused()}),
+        _ => json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": "not supported"}}),
+    })
+}
+
+/// How long the sessions of a turn that is over may take to stop, how long each look at the
+/// line takes meanwhile, and after how long a session that still works is told again.
+const SETTLE_LIMIT: Duration = Duration::from_secs(5);
+const SETTLE_TICK: Duration = Duration::from_millis(100);
+const SETTLE_AGAIN: Duration = Duration::from_millis(600);
+
+/// Stops what a turn's sub-agents still do, and what its own session does when they report
+/// ([`Family`]): each session that works is told to close, which interrupts it, until the
+/// agent's records say that nothing is left. Telling the sub-agents is not enough: one that
+/// is interrupted reports to the session that started it, which wakes that one (OpenCode
+/// 2.6.7 then started another sub-agent). Where the records cannot be read, the sub-agents
+/// the agent has not said to be over are told, and then, twice, the turn's own session.
+async fn settle(conn: &mut Conn) {
+    let Some((family, session, since)) = conn.family.clone().filter(|_| !conn.kids.seen.is_empty()) else { return };
+    let until = tokio::time::Instant::now() + SETTLE_LIMIT;
+    // When each session was last told, and how often.
+    let mut told: HashMap<String, (tokio::time::Instant, u32)> = HashMap::new();
+    let mut quiet: Option<tokio::time::Instant> = None;
+    while tokio::time::Instant::now() < until {
+        let sessions: Vec<String> = std::iter::once(&session).chain(&conn.kids.seen).cloned().collect();
+        let busy: Vec<String> = match (family.busy)(&sessions, since) {
+            Some(busy) => busy,
+            None if !conn.kids.open.is_empty() => conn.kids.open.iter().cloned().collect(),
+            None => match told.get(&session) {
+                Some((at, times)) if *times >= 2 && at.elapsed() >= SETTLE_AGAIN => return,
+                _ => vec![session.clone()],
+            },
+        };
+        if !busy.is_empty() {
+            quiet = None;
+        } else if quiet.get_or_insert_with(tokio::time::Instant::now).elapsed() >= FOLLOW_SETTLE {
+            return;
+        }
+        for id in busy {
+            let times = match told.get(&id) {
+                Some((at, _)) if at.elapsed() < SETTLE_AGAIN => continue,
+                Some((_, times)) => *times,
+                None => 0,
+            };
+            conn.next_id += 1;
+            let close = json!({"jsonrpc": "2.0", "id": conn.next_id, "method": "session/close", "params": {"sessionId": id}});
+            if conn.send(close).await.is_err() {
+                return;
+            }
+            told.insert(id, (tokio::time::Instant::now(), times + 1));
+        }
+        match tokio::time::timeout(SETTLE_TICK, conn.lines.next_line()).await {
+            Ok(Ok(Some(line))) => {
+                let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
+                match refusal(&msg) {
+                    Some(reply) => {
+                        if conn.send(reply).await.is_err() {
+                            return;
+                        }
+                    }
+                    None => conn.kids.note(&msg),
+                }
+            }
+            // It left, or its output broke.
+            Ok(_) => return,
+            Err(_) => {}
+        }
+    }
 }
 
 /// Closes the agent's input, which is how it is told to go, and kills it only if it stays.
@@ -554,6 +699,8 @@ pub struct Tools {
     seen: HashSet<String>,
     /// Calls that wait for their input ([`Calls::InputLater`]), as they came.
     held: HashMap<String, Value>,
+    /// Calls the agent has not said to be over.
+    running: HashSet<String>,
     calls: Calls,
 }
 
@@ -582,6 +729,11 @@ struct Turn<'a> {
     asked: HashMap<String, Pending>,
     /// Somebody is still there to answer.
     answering: bool,
+    /// A message that follows another with nothing shown between them begins a paragraph
+    /// (OpenCode, whose session goes on with a new message when a sub-agent reports), and
+    /// the message that is being written.
+    paragraphs: bool,
+    writing: Option<String>,
 }
 
 /// A request the agent waits on.
@@ -597,7 +749,7 @@ struct Pending {
 
 impl<'a> Turn<'a> {
     fn new(tx: &'a UnboundedSender<AgentEvent>, access: Access) -> Turn<'a> {
-        Turn { tx, access, tools: Tools::default(), spent: None, context: (None, None), replaying: false, session: None, req: None, asks: Asks::Plain, asked: HashMap::new(), answering: false }
+        Turn { tx, access, tools: Tools::default(), spent: None, context: (None, None), replaying: false, session: None, req: None, asks: Asks::Plain, asked: HashMap::new(), answering: false, paragraphs: false, writing: None }
     }
 
     /// A thread's turn: the user may be there to answer what the agent asks.
@@ -692,6 +844,18 @@ impl<'a> Turn<'a> {
     }
 }
 
+/// While a turn stays for its sub-agents ([`Conn::follow`]): how often the agent's records
+/// are asked, how long they must say that nothing is left, with nothing arriving, before the
+/// turn is over, and how many times in a row they may stay unread before the line alone is
+/// gone by.
+const FOLLOW_TICK: Duration = Duration::from_millis(250);
+const FOLLOW_SETTLE: Duration = Duration::from_millis(750);
+const FOLLOW_UNREAD: u32 = 8;
+/// Going by the line alone: how long nothing may arrive, once the sub-agents are over, before
+/// the turn is. The session goes on a while after the last of them has reported, and a model
+/// may think that long before its first word. (Tests do not wait that long.)
+const FOLLOW_BLIND: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 20 });
+
 /// How long the answer to a prompt may still take once the agent has said the prompt is complete.
 const COMPLETE_GRACE: Duration = Duration::from_secs(2);
 
@@ -703,6 +867,8 @@ impl Conn {
             next_id: 0,
             prompt: None,
             asked: vec![],
+            kids: Kids::default(),
+            family: None,
         })
     }
 
@@ -744,51 +910,17 @@ impl Conn {
                     None => return Ok(complete.map(|(_, result)| result).unwrap_or_default()),
                 },
                 answer = turn.next_answer() => {
-                    match answer {
-                        Some(answer) => {
-                            for message in turn.answered(answer) {
-                                self.asked.retain(|(rpc, _)| *rpc != message["id"]);
-                                self.send(message).await?;
-                            }
-                        }
-                        // Nobody is left to answer.
-                        None => turn.answering = false,
-                    }
+                    self.pass(answer, turn).await?;
                     continue;
                 }
             };
             let Some(line) = line else { break };
             let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
             if msg["method"].is_string() {
-                match msg.get("id") {
-                    Some(req_id) => {
-                        let reply = match msg["method"].as_str() {
-                            Some("session/request_permission") => match turn.permission(&msg["params"], req_id) {
-                                Some(result) => json!({"jsonrpc": "2.0", "id": req_id, "result": result}),
-                                // The user answers it.
-                                None => {
-                                    self.asked.push((req_id.clone(), settled(None)));
-                                    continue;
-                                }
-                            },
-                            Some("elicitation/create") => match turn.form(&msg["params"], req_id) {
-                                Some(result) => json!({"jsonrpc": "2.0", "id": req_id, "result": result}),
-                                None => {
-                                    self.asked.push((req_id.clone(), form_refused()));
-                                    continue;
-                                }
-                            },
-                            _ => json!({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": "not supported"}}),
-                        };
-                        self.send(reply).await?;
-                    }
-                    None => {
-                        if method == "session/prompt" && msg["method"].as_str().is_some_and(|m| m.ends_with("x.ai/session/prompt_complete")) && turn.is_ours(&msg["params"]) {
-                            complete.get_or_insert((tokio::time::Instant::now() + COMPLETE_GRACE, json!({"stopReason": msg["params"]["stopReason"]})));
-                        }
-                        notification(&msg, turn)
-                    }
+                if msg.get("id").is_none() && method == "session/prompt" && msg["method"].as_str().is_some_and(|m| m.ends_with("x.ai/session/prompt_complete")) && turn.is_ours(&msg["params"]) {
+                    complete.get_or_insert((tokio::time::Instant::now() + COMPLETE_GRACE, json!({"stopReason": msg["params"]["stopReason"]})));
                 }
+                self.hear(&msg, turn).await?;
             } else if msg["id"] == id {
                 if let Some(e) = msg.get("error").filter(|e| !e.is_null()) {
                     bail!("{}", short(e["message"].as_str().unwrap_or("the agent reported an error"), 400));
@@ -797,6 +929,112 @@ impl Conn {
             }
         }
         bail!("the agent closed the connection")
+    }
+
+    /// The user's answer goes to the agent; `None`: nobody is left to answer.
+    async fn pass(&mut self, answer: Option<Answer>, turn: &mut Turn<'_>) -> Result<()> {
+        let Some(answer) = answer else {
+            turn.answering = false;
+            return Ok(());
+        };
+        for message in turn.answered(answer) {
+            self.asked.retain(|(rpc, _)| *rpc != message["id"]);
+            self.send(message).await?;
+        }
+        Ok(())
+    }
+
+    /// What the agent sends of its own accord: a request is answered, or put to the user and
+    /// answered later, and a notification becomes events.
+    async fn hear(&mut self, msg: &Value, turn: &mut Turn<'_>) -> Result<()> {
+        let Some(req_id) = msg.get("id") else {
+            self.kids.note(msg);
+            notification(msg, turn);
+            return Ok(());
+        };
+        let reply = match msg["method"].as_str() {
+            Some("session/request_permission") => match turn.permission(&msg["params"], req_id) {
+                Some(result) => json!({"jsonrpc": "2.0", "id": req_id, "result": result}),
+                // The user answers it.
+                None => {
+                    self.asked.push((req_id.clone(), settled(None)));
+                    return Ok(());
+                }
+            },
+            Some("elicitation/create") => match turn.form(&msg["params"], req_id) {
+                Some(result) => json!({"jsonrpc": "2.0", "id": req_id, "result": result}),
+                None => {
+                    self.asked.push((req_id.clone(), form_refused()));
+                    return Ok(());
+                }
+            },
+            _ => json!({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": "not supported"}}),
+        };
+        self.send(reply).await
+    }
+
+    /// Stays with a prompt that was answered while sub-agents it started still work
+    /// ([`Family`]): what the session says goes on as the turn's output and what is asked is
+    /// answered, until the agent's records say that nothing is left, with nothing arriving.
+    /// Where the records stay unread the line alone is gone by: the sub-agents are over, no
+    /// call is open, nothing came for a while; what the session may still be at is stopped
+    /// then ([`settle`]), since the line cannot tell.
+    async fn follow(&mut self, turn: &mut Turn<'_>, family: Family, session: &str, since: u64) -> Result<()> {
+        // What the session wrote is whole: it writes no more of that before a sub-agent reports.
+        let _ = turn.tx.send(AgentEvent::Said);
+        let mut heard = tokio::time::Instant::now();
+        let mut idle: Option<tokio::time::Instant> = None;
+        let (mut unread, mut waited) = (0, false);
+        loop {
+            let line = tokio::select! {
+                line = tokio::time::timeout(FOLLOW_TICK, self.lines.next_line()) => match line {
+                    Ok(line) => Some(line?),
+                    Err(_) => None,
+                },
+                answer = turn.next_answer() => {
+                    self.pass(answer, turn).await?;
+                    continue;
+                }
+            };
+            match line {
+                Some(Some(line)) => {
+                    (heard, idle) = (tokio::time::Instant::now(), None);
+                    if let Ok(msg) = serde_json::from_str::<Value>(&line)
+                        && msg["method"].is_string()
+                    {
+                        self.hear(&msg, turn).await?;
+                    }
+                    continue;
+                }
+                // The agent left by itself: nothing more can come.
+                Some(None) => return Ok(()),
+                None => {}
+            }
+            // Nothing on the line for a tick: is anything left?
+            waited |= !self.kids.open.is_empty();
+            if !self.asked.is_empty() {
+                idle = None;
+                continue;
+            }
+            let sessions: Vec<String> = std::iter::once(session.to_owned()).chain(self.kids.seen.iter().cloned()).collect();
+            match (family.busy)(&sessions, since) {
+                Some(busy) if !busy.is_empty() => (unread, idle) = (0, None),
+                Some(_) => {
+                    unread = 0;
+                    if idle.get_or_insert_with(tokio::time::Instant::now).elapsed() >= FOLLOW_SETTLE && heard.elapsed() >= FOLLOW_SETTLE {
+                        return Ok(());
+                    }
+                }
+                None => {
+                    unread += 1;
+                    let over = self.kids.open.is_empty() && turn.tools.running.is_empty();
+                    if unread >= FOLLOW_UNREAD && over && (!waited || heard.elapsed() >= FOLLOW_BLIND) {
+                        settle(self).await;
+                        return Ok(());
+                    }
+                }
+            }
+        }
     }
 
     async fn call_within(&mut self, method: &str, params: Value, turn: &mut Turn<'_>) -> Result<Value> {
@@ -1112,6 +1350,9 @@ fn outcome_of(pending: &Pending, answer: &Answer, asks: Asks) -> Option<Value> {
 
 /// OpenCode marks what a subagent did, where it tells it in the session that started it.
 const CHILD_SESSION: &str = "opencode/child-session";
+/// To a client that asked for it, it tells of a sub-agent's session apart: its state, and
+/// what it does there.
+const CHILD_UPDATE: &str = "opencode/session/child_update";
 
 fn notification(msg: &Value, turn: &mut Turn<'_>) {
     if msg["method"] != "session/update" || turn.replaying || !turn.is_ours(&msg["params"]) {
@@ -1127,7 +1368,21 @@ fn notification(msg: &Value, turn: &mut Turn<'_>) {
         turn.spent = update["cost"]["amount"].as_f64().or(turn.spent);
         turn.context = (update["used"].as_u64().or(turn.context.0), update["size"].as_u64().or(turn.context.1));
     }
-    for e in map_update(update, &mut turn.tools) {
+    let mut events = map_update(update, &mut turn.tools);
+    if turn.paragraphs {
+        match (events.first_mut(), update["messageId"].as_str()) {
+            (Some(AgentEvent::Text(text)), Some(message)) => {
+                if turn.writing.as_deref().is_some_and(|last| last != message) {
+                    text.insert_str(0, "\n\n");
+                }
+                turn.writing = Some(message.to_owned());
+            }
+            // A step or a thought stands between two messages.
+            (Some(AgentEvent::ToolUse { .. } | AgentEvent::ToolResult { .. } | AgentEvent::Thinking(_)), _) => turn.writing = None,
+            _ => {}
+        }
+    }
+    for e in events {
         let _ = turn.tx.send(e);
     }
 }
@@ -1154,6 +1409,11 @@ pub fn map_update(u: &Value, tools: &mut Tools) -> Vec<AgentEvent> {
 
 fn tool_events(u: &Value, tools: &mut Tools) -> Vec<AgentEvent> {
     let Some(id) = u["toolCallId"].as_str() else { return vec![] };
+    match u["status"].as_str() {
+        Some("pending" | "in_progress") => tools.running.insert(id.to_owned()),
+        Some("completed" | "failed") => tools.running.remove(id),
+        _ => false,
+    };
     let mut out = vec![];
     if !tools.seen.contains(id) {
         // The agent has not said yet what the call does: the step waits for its next update.
@@ -1831,6 +2091,182 @@ echo left >> "$1""#;
         let child = scripted("cat > /dev/null; echo left >> \"$1\"", []).arg(&log).spawn().unwrap();
         Link::new(child, Stop::Cancel).unwrap().close().await;
         assert_eq!(std::fs::read_to_string(&log).unwrap_or_default(), "left\n");
+    }
+
+    fn child(session: &str, status: &str) -> Value {
+        json!({"jsonrpc": "2.0", "method": "opencode/session/child_update", "params": {"rootSessionId": "s", "childSessionId": session, "parentSessionId": "s", "depth": 1, "type": "status", "status": status}})
+    }
+
+    fn says(session: &str, kind: &str, message: &str, text: &str) -> Value {
+        json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session, "update": {"sessionUpdate": kind, "messageId": message, "content": {"type": "text", "text": text}}}})
+    }
+
+    #[test]
+    fn sub_agents_are_kept_track_of_as_the_agent_tells_of_them() {
+        let mut kids = Kids::default();
+        for (session, status) in [("a", "created"), ("a", "running"), ("b", "created"), ("a", "completed")] {
+            kids.note(&child(session, status));
+        }
+        // What a sub-agent does is no word on its state, and neither is what the session says.
+        kids.note(&json!({"method": "opencode/session/child_update", "params": {"childSessionId": "c", "type": "update", "update": {"sessionUpdate": "agent_message_chunk"}}}));
+        kids.note(&says("s", "agent_message_chunk", "m", "hey"));
+        assert_eq!((kids.seen.clone(), kids.open.iter().cloned().collect::<Vec<_>>()), (vec!["a".to_owned(), "b".to_owned()], vec!["b".to_owned()]));
+        kids.note(&child("b", "interrupted"));
+        kids.note(&child("d", "failed"));
+        assert!(kids.open.is_empty() && kids.seen == ["a", "b", "d"]);
+    }
+
+    #[test]
+    fn a_message_that_follows_another_begins_a_paragraph_where_the_session_goes_on_by_itself() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut turn = Turn::new(&tx, Access::Full);
+        turn.paragraphs = true;
+        for (kind, message, text) in [("agent_message_chunk", "m1", "I asked a sub-agent. "), ("agent_message_chunk", "m1", "I will say what it finds."), ("agent_message_chunk", "m2", "It found the line."), ("agent_thought_chunk", "m3:reasoning:0", "One more look."), ("agent_message_chunk", "m3", "Done.")] {
+            notification(&says("s", kind, message, text), &mut turn);
+        }
+        let told: Vec<AgentEvent> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        let text = |text: &str| AgentEvent::Text(text.into());
+        // A thought between two messages shows as a row of its own: nothing to set apart.
+        assert_eq!(told, [text("I asked a sub-agent. "), text("I will say what it finds."), text("\n\nIt found the line."), AgentEvent::Thinking("One more look.".into()), text("Done.")]);
+        // Any other agent's messages are left as they come.
+        let mut plain = Turn::new(&tx, Access::Full);
+        notification(&says("s", "agent_message_chunk", "m1", "a"), &mut plain);
+        notification(&says("s", "agent_message_chunk", "m2", "b"), &mut plain);
+        assert_eq!((rx.try_recv(), rx.try_recv()), (Ok(text("a")), Ok(text("b"))));
+    }
+
+    /// Stand-in records: a session has work for as long as a file of its name lies here.
+    fn marks() -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("polaris-acp-family-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn marked(sessions: &[String], _since: u64) -> Option<Vec<String>> {
+        Some(sessions.iter().filter(|session| marks().join(session.as_str()).exists()).cloned().collect())
+    }
+
+    fn unread(_sessions: &[String], _since: u64) -> Option<Vec<String>> {
+        None
+    }
+
+    /// The "agent" answers its prompt while its sub-agent still works; half a second later the
+    /// sub-agent is over and the session writes on, and then nothing is left.
+    #[tokio::test]
+    async fn a_turn_stays_until_the_sub_agents_have_reported_and_the_session_has_said_so() {
+        if no_sh() {
+            return;
+        }
+        let script = r#"read -r line
+touch "$1/follow-child"
+printf '%s\n' "$L1" "$L2" '{"jsonrpc":"2.0","id":1,"result":{"stopReason":"end_turn"}}'
+sleep 0.5
+touch "$1/follow-session"; rm -f "$1/follow-child"
+printf '%s\n' "$L3" "$L4"
+sleep 0.4
+rm -f "$1/follow-session"
+cat > /dev/null"#;
+        let lines = [child("follow-child", "running"), says("follow-session", "agent_message_chunk", "m1", "I will say what it finds."), child("follow-child", "completed"), says("follow-session", "agent_message_chunk", "m2", "It found the line.")];
+        let mut agent = scripted(script, lines).arg(marks()).spawn().unwrap();
+        let mut conn = Conn::new(&mut agent).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut turn = Turn::new(&tx, Access::Full);
+        (turn.session, turn.paragraphs) = (Some("follow-session".into()), true);
+        let began = std::time::Instant::now();
+        let turned = tokio::time::timeout(Duration::from_secs(30), async {
+            let answer = conn.call("session/prompt", json!({"sessionId": "follow-session"}), &mut turn).await?;
+            assert_eq!((answer["stopReason"].as_str(), conn.kids.open.len()), (Some("end_turn"), 1), "the prompt is answered while the sub-agent works");
+            conn.follow(&mut turn, Family { busy: marked }, "follow-session", 0).await
+        })
+        .await;
+        assert!(matches!(turned, Ok(Ok(()))), "{turned:?}");
+        // Not before the session had written on and its records were clear for a while.
+        assert!(began.elapsed() >= Duration::from_millis(900) + FOLLOW_SETTLE, "{:?}", began.elapsed());
+        let told: Vec<AgentEvent> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert_eq!(told, [AgentEvent::Text("I will say what it finds.".into()), AgentEvent::Said, AgentEvent::Text("\n\nIt found the line.".into())]);
+    }
+
+    /// Without records to go by, the turn is over when the sub-agents are and nothing has come
+    /// for a while, and the session is told to close in case it still writes.
+    #[tokio::test]
+    async fn without_records_a_turn_goes_by_what_arrives() {
+        if no_sh() {
+            return;
+        }
+        let log = std::env::temp_dir().join(format!("polaris-acp-blind-{}", std::process::id()));
+        let _ = std::fs::remove_file(&log);
+        let script = r#"read -r line
+printf '%s\n' "$L1" '{"jsonrpc":"2.0","id":1,"result":{"stopReason":"end_turn"}}'
+sleep 0.7
+printf '%s\n' "$L2" "$L3"
+while read -r line; do
+  case "$line" in *'"session/close"'*) echo close >> "$1";; esac
+done
+echo left >> "$1""#;
+        let lines = [child("blind-child", "running"), child("blind-child", "completed"), says("blind-session", "agent_message_chunk", "m2", "It found the line.")];
+        let agent = scripted(script, lines).arg(&log).spawn().unwrap();
+        let mut link = Link::new(agent, Stop::Cancel).unwrap();
+        let conn = link.conn.as_mut().unwrap();
+        conn.family = Some((Family { busy: unread }, "blind-session".into(), 0));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut turn = Turn::new(&tx, Access::Full);
+        let began = std::time::Instant::now();
+        let turned = tokio::time::timeout(Duration::from_secs(40), async {
+            conn.call("session/prompt", json!({"sessionId": "blind-session"}), &mut turn).await?;
+            conn.follow(&mut turn, Family { busy: unread }, "blind-session", 0).await
+        })
+        .await;
+        assert!(matches!(turned, Ok(Ok(()))), "{turned:?}");
+        assert!(began.elapsed() >= Duration::from_millis(700) + FOLLOW_BLIND, "{:?}", began.elapsed());
+        assert_eq!((rx.try_recv(), rx.try_recv()), (Ok(AgentEvent::Said), Ok(AgentEvent::Text("It found the line.".into()))));
+        link.close().await;
+        assert_eq!(std::fs::read_to_string(&log).unwrap_or_default(), "close\nclose\nleft\n");
+    }
+
+    /// The "agent" notes which sessions it is told to close. Its sub-agent, once closed,
+    /// wakes the session that started it, as OpenCode's do.
+    #[tokio::test]
+    async fn a_stop_reaches_the_sub_agents_and_the_session_they_wake() {
+        if no_sh() {
+            return;
+        }
+        let log = std::env::temp_dir().join(format!("polaris-acp-settle-{}", std::process::id()));
+        let _ = std::fs::remove_file(&log);
+        let script = r#"while read -r line; do
+  case "$line" in
+    *'"session/prompt"'*) touch "$1/stop-child"; printf '%s\n' "$L1" '{"jsonrpc":"2.0","id":1,"result":{"stopReason":"end_turn"}}';;
+    *'"session/close"'*'"stop-child"'*) echo "close child" >> "$2"; touch "$1/stop-session"; rm -f "$1/stop-child"; printf '%s\n' "$L2";;
+    *'"session/close"'*'"stop-session"'*) echo "close session" >> "$2"; rm -f "$1/stop-session";;
+  esac
+done
+echo left >> "$2""#;
+        let lines = [child("stop-child", "running"), child("stop-child", "interrupted")];
+        let agent = scripted(script, lines).arg(marks()).arg(&log).spawn().unwrap();
+        let mut link = Link::new(agent, Stop::Cancel).unwrap();
+        let conn = link.conn.as_mut().unwrap();
+        conn.family = Some((Family { busy: marked }, "stop-session".into(), 0));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut turn = Turn::new(&tx, Access::Full);
+        let stopped = tokio::time::timeout(Duration::from_secs(30), async {
+            conn.call("session/prompt", json!({"sessionId": "stop-session"}), &mut turn).await.unwrap();
+            // The user stops the turn while it stays for the sub-agent.
+            tokio::select! {
+                _ = conn.follow(&mut turn, Family { busy: marked }, "stop-session", 0) => false,
+                _ = tokio::time::sleep(Duration::from_millis(600)) => true,
+            }
+        })
+        .await;
+        assert_eq!(stopped, Ok(true), "the sub-agent still worked");
+        drop(link);
+        let until = std::time::Instant::now() + Duration::from_secs(20);
+        let noted = loop {
+            let noted = std::fs::read_to_string(&log).unwrap_or_default();
+            if noted.ends_with("left\n") || std::time::Instant::now() > until {
+                break noted;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(noted, "close child\nclose session\nleft\n");
     }
 
     #[test]
