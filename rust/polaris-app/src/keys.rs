@@ -26,6 +26,8 @@ pub enum Action {
     Access,
     OpenIn,
     Settle,
+    /// Puts the prompt aside, or brings one back.
+    Stash,
     /// The nth model of the list (0 is the first).
     Model(usize),
 }
@@ -80,6 +82,7 @@ pub const SHORTCUTS: &[Shortcut] = &[
     on("w", Action::CloseRightPanel, "Close the right panel"),
     on("d", Action::Diff, "Show the uncommitted changes"),
     on("o", Action::OpenIn, "Open the project in your editor"),
+    on("s", Action::Stash, "Stash the prompt, or bring a stashed one back"),
     shift("s", Action::Settle, "Settle the thread, or bring it back"),
     on("u", Action::Usage, "Open Usage"),
 ];

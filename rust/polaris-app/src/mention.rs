@@ -574,6 +574,13 @@ impl App {
                 list.into()
             }
         };
+        self.composer_drawer(t, body)
+    }
+
+    /// `body` in a drawer that stands on the composer's top edge, over whatever is behind it.
+    pub(crate) fn composer_drawer<'a>(&self, t: Tokens, body: El<'a>) -> Option<El<'a>> {
+        let at = self.composer_at?;
+        let width = (at.width - 2.0 * INSET).max(120.0);
         // `ComposerBanner.Surface`: the card's color, a faint edge, and a shadow under it.
         let (bg, edge) = (Color { a: t.popover.a, ..crate::theme::mix_pub(t.background, t.card, 0.8) }, if t.dark { Color { a: 0.05, ..Color::WHITE } } else { t.border });
         let drawer = container(body).width(width).style(move |_| container::Style {

@@ -491,6 +491,7 @@ pub enum Msg {
     Keyword(crate::keywords::KeywordMsg),
     /// Where the composer's card stands in the window.
     ComposerAt(iced::Rectangle),
+    Stash(crate::stash::StashMsg),
     ImportTab(crate::pages::ImportTab),
     SessionsScanned(Vec<polaris_core::import::Folder>),
     Task(crate::tasks::TaskMsg),
@@ -987,6 +988,9 @@ pub struct App {
     pub mention_shut: Option<(crate::mention::Kind, usize, usize)>,
     /// Where the composer's card stands, for the list on its top edge.
     pub composer_at: Option<iced::Rectangle>,
+    /// The open list of stashed prompts, and the prompt that just went into it.
+    pub stash_menu: Option<crate::stash::StashMenu>,
+    pub stash_pulse: Option<String>,
     pub import_tab: crate::pages::ImportTab,
     /// Folders with CLI sessions (`None` while scanning), and the ticked ones.
     pub folders: Option<Vec<polaris_core::import::Folder>>,
@@ -1100,6 +1104,8 @@ impl App {
             mention: None,
             mention_shut: None,
             composer_at: None,
+            stash_menu: None,
+            stash_pulse: None,
             import_tab: crate::pages::ImportTab::Sessions,
             folders: None,
             picked: HashSet::new(),
@@ -1534,6 +1540,7 @@ impl App {
                 let settled = self.thread(&lead).is_some_and(|t| self.place(t, now_secs()) == polaris_core::settle::Place::Settled);
                 Some(Msg::Settle(lead, !settled))
             }
+            A::Stash => chat.then_some(Msg::Stash(crate::stash::StashMsg::Key)),
             A::Model(n) => Some(Msg::QuickModel(n)),
         }
     }
@@ -1652,6 +1659,7 @@ impl App {
         // While an agent's questions wait, what stands in the composer is the answer to the one
         // on show, however it got there: typed, pasted, or come back with its thread.
         let retyped = !self.questions.is_empty() && self.editor.text() != text_before;
+        let moved_on = self.page != page_before || self.active_thread != thread_before || self.editor.text() != text_before;
         self.swap_draft(thread_before, text_before);
         if retyped {
             self.question_typed();
@@ -1659,6 +1667,10 @@ impl App {
         self.quota_low.step(self.usage_left(), Instant::now());
         // Whatever moved the composer's caret may have opened, changed or closed its list.
         let task = Task::batch([task, self.refresh_mention()]);
+        // The stash's list is a quick pick, not a panel: typing on, or anything else opening, ends it.
+        if self.stash_menu.is_some() && (moved_on || self.mention.is_some() || self.popup.is_some() || self.modal_open()) {
+            self.stash_menu = None;
+        }
         if crate::view::TOOLS.iter().any(|x| x.0 == self.page) {
             self.last_tool = self.page;
         }
@@ -1704,6 +1716,7 @@ impl App {
             Layer::ThreadMenu => self.thread_menu.is_some() || self.panel.tab_menu.is_some(),
             Layer::ProjectMenu => self.menu.is_some(),
             Layer::KeywordMenu => self.keywords.menu.is_some(),
+            Layer::Stash => self.stash_menu.is_some(),
             Layer::KeywordField => self.keywords.adding.is_some() && self.settings().keywords_on && self.page == Page::Chat,
         }
     }
@@ -1740,6 +1753,7 @@ impl App {
             Layer::ThreadMenu => Msg::CloseThreadMenu,
             Layer::ProjectMenu => Msg::CloseMenu,
             Layer::KeywordMenu => Msg::Keyword(crate::keywords::KeywordMsg::CloseMenu),
+            Layer::Stash => Msg::Stash(crate::stash::StashMsg::Close),
             Layer::KeywordField => Msg::Keyword(crate::keywords::KeywordMsg::Adding(None)),
         })
     }
@@ -2942,6 +2956,7 @@ impl App {
             Msg::Mention(m) => return self.mention_update(m),
             Msg::Keyword(m) => return self.keyword_update(m),
             Msg::ComposerAt(r) => self.composer_at = Some(r),
+            Msg::Stash(m) => return self.stash_update(m),
             Msg::ToggleCells(key) => {
                 if !self.blocks.collapsed.remove(&key) {
                     self.blocks.collapsed.insert(key);
@@ -4744,8 +4759,11 @@ enum Layer {
     Filter,
     ThreadMenu,
     ProjectMenu,
-    /// The menu of a keyword's chip, and under everything the strip's own field.
+    /// The menu of a keyword's chip.
     KeywordMenu,
+    /// The list of stashed prompts over the composer.
+    Stash,
+    /// Under everything: the keyword strip's own field.
     KeywordField,
 }
 
@@ -4753,7 +4771,7 @@ enum Layer {
 /// closes.
 fn topmost(open: impl Fn(Layer) -> bool) -> Option<Layer> {
     use Layer::*;
-    [KeywordListen, Palette, Viewer, Fresh, Diff, ModelMenu, Popup, Roblox, Rewind, PlanSave, NewPull, Add, PlanMenu, Filter, ThreadMenu, ProjectMenu, KeywordMenu, KeywordField].into_iter().find(|layer| open(*layer))
+    [KeywordListen, Palette, Viewer, Fresh, Diff, ModelMenu, Popup, Roblox, Rewind, PlanSave, NewPull, Add, PlanMenu, Filter, ThreadMenu, ProjectMenu, KeywordMenu, Stash, KeywordField].into_iter().find(|layer| open(*layer))
 }
 
 #[cfg(test)]
@@ -4779,6 +4797,7 @@ mod frost_tests {
         assert_eq!(topmost(|_| true), Some(Layer::KeywordListen));
         assert_eq!(topmost(|l| l != Layer::KeywordListen), Some(Layer::Palette));
         assert_eq!(topmost(|l| matches!(l, Layer::Viewer | Layer::Popup)), Some(Layer::Viewer));
+        assert_eq!(topmost(|l| matches!(l, Layer::Stash | Layer::KeywordField)), Some(Layer::Stash));
     }
 
     #[test]

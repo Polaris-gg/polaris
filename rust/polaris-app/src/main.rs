@@ -31,6 +31,7 @@ mod reorder;
 mod stacked;
 mod streamed;
 mod star;
+mod stash;
 mod companion;
 mod cover;
 mod dashboard;
