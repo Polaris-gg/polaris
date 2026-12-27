@@ -248,6 +248,10 @@ One click on the composer's model button opens the model list with the **Reasoni
 
 Excalidraw boards and rich-text docs, skills studio (editing), voice, video backgrounds, keyword flames shader, liquid-gooey, Calm mode's palette and shorter wording (Calm mode here only stops the decorative motion), pairing and T3 Connect, SnapShot accessibility text, forges other than GitHub, Forgejo and Gitea, customizing the dashboard, embedded terminal.
 
+## Recalling a prompt
+
+As in a terminal, and as in the Electron app (`composerPromptHistory.ts`): the **up arrow in an empty composer** brings back the thread's last prompt, again the one before, and stops at the oldest; the **down arrow** walks forward and past the newest leaves the composer empty. The history is the open thread's own sent prompts, read from its messages at each key press (`polaris-core/src/recall.rs`), so nothing more is stored. The same prompt sent several times in a row comes back once, and what the app composed itself (a plan handed over to be carried out) is left out. A draft is never replaced: with words of your own in the composer both arrows move the caret, and a recalled prompt you edit is a draft from then on, even when you undo the edit by hand. In a recalled prompt of several lines the arrows first move the caret, and step on only from its first line (up) or its last (down). Nothing is recalled while the agent waits for an approval or an answer, while a queued message is being rewritten, or into a composer that holds a file, an image or a quote, since the old prompt would go out with the new context.
+
 ## Composer lists and copying
 
 Shift+Enter on a list line (`- `, `* `, `+ `, `- [ ] `, `1. `) starts the next item with the same indent and marker (numbers count up); on an empty item it removes the marker and ends the list (`composer_lists.rs`). Every reply has a **Copy** button for its Markdown text, and every code block in a reply has its own **Copy** button (a custom `markdown::Viewer` in `view.rs`); the button shows "Copied" for the last thing copied.
