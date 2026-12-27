@@ -94,8 +94,13 @@ fn should_force_x11(wayland: bool, has_x11: bool, want_x11: bool, want_wayland: 
 
 fn main() -> iced::Result {
     polaris_core::platform::repair_path();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    // Windows: the app starts itself like this to ask a turn to stop, and leaves again.
+    if let Some(code) = polaris_core::platform::ctrl_c_helper(&args) {
+        std::process::exit(code);
+    }
     // A desktop shortcut runs this: capture and leave, without a window.
-    if let Some(code) = snapshots::command_line(&std::env::args().skip(1).collect::<Vec<_>>()) {
+    if let Some(code) = snapshots::command_line(&args) {
         std::process::exit(code);
     }
     match polaris_core::instance::claim(std::env::args_os().nth(1).as_deref().map(std::path::Path::new)) {

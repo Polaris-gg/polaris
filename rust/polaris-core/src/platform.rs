@@ -22,8 +22,80 @@ pub fn cmd(program: impl AsRef<OsStr>) -> Command {
         c.env("PATH", path);
     }
     #[cfg(windows)]
-    std::os::windows::process::CommandExt::creation_flags(&mut c, NO_WINDOW);
+    {
+        std::os::windows::process::CommandExt::creation_flags(&mut c, NO_WINDOW);
+        console::hear_ctrl_c();
+    }
     c
+}
+
+/// Windows: asking a program to stop as Ctrl+C does. There is no SIGTERM there, and a program
+/// can send Ctrl+C only to the console it is attached to; each program [`cmd`] starts has one
+/// of its own, without a window.
+#[cfg(windows)]
+mod console {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn AttachConsole(process: u32) -> i32;
+        fn FreeConsole() -> i32;
+        fn SetConsoleCtrlHandler(handler: Option<unsafe extern "system" fn(u32) -> i32>, add: i32) -> i32;
+        fn GenerateConsoleCtrlEvent(event: u32, group: u32) -> i32;
+    }
+
+    /// The programs started from here on hear Ctrl+C. Whether one ignores it is inherited:
+    /// started by something that does (a launcher, a shell's background job), Polaris would
+    /// hand that on, and a turn could only be killed.
+    pub fn hear_ctrl_c() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        // SAFETY: no handler is passed: the call only clears this process's "ignore Ctrl+C" flag.
+        ONCE.call_once(|| unsafe {
+            SetConsoleCtrlHandler(None, 0);
+        });
+    }
+
+    /// Sends Ctrl+C to the programs on the console of `process`. The caller leaves its own
+    /// console for that and ignores Ctrl+C from then on: only for a process started to do this.
+    pub fn send_ctrl_c(process: u32) -> bool {
+        // SAFETY: calls into kernel32 that take numbers and no pointers.
+        unsafe {
+            FreeConsole();
+            if AttachConsole(process) == 0 {
+                return false;
+            }
+            SetConsoleCtrlHandler(None, 1);
+            let sent = GenerateConsoleCtrlEvent(0, 0) != 0;
+            // The console starts a thread in each of its programs to tell them: stay for that.
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            FreeConsole();
+            sent
+        }
+    }
+}
+
+/// Windows: with this argument and a process id the app, started once more, sends that
+/// process's console Ctrl+C and leaves (see [`terminate`]).
+#[cfg(windows)]
+pub const CTRL_C_ARG: &str = "--send-ctrl-c";
+
+/// The app's own program, which [`terminate`] starts with [`CTRL_C_ARG`].
+#[cfg(windows)]
+static CTRL_C_SENDER: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// The first thing the app does with its arguments. Windows: asked to send Ctrl+C
+/// ([`CTRL_C_ARG`] and a process id), it does that and returns the exit code to leave with;
+/// otherwise it notes its program, so that a turn can be asked to stop. Nothing elsewhere.
+pub fn ctrl_c_helper(args: &[String]) -> Option<i32> {
+    #[cfg(windows)]
+    {
+        if let [flag, process] = args && flag == CTRL_C_ARG {
+            return Some(if process.parse().is_ok_and(console::send_ctrl_c) { 0 } else { 1 });
+        }
+        if let Ok(me) = std::env::current_exe() {
+            let _ = CTRL_C_SENDER.set(me);
+        }
+    }
+    let _ = args;
+    None
 }
 
 /// The same for tokio.
@@ -560,8 +632,9 @@ pub fn open_terminal(dir: &std::path::Path) -> std::io::Result<()> {
 /// Stops an agent process the way Ctrl+C would, so it can save its state, then kills it
 /// if it is still running after `grace`. Returns at once; the waiting happens on a thread.
 /// A sandboxed agent runs under bubblewrap, which would kill it outright on SIGTERM, so
-/// the signal goes to the program bubblewrap started instead. Windows has no SIGTERM, so
-/// there the process is killed right away.
+/// the signal goes to the program bubblewrap started instead. Windows has no SIGTERM: there
+/// the app starts itself once more to send the process's console Ctrl+C ([`ctrl_c_helper`]),
+/// and where no app told its program (a test, an example) the process is killed right away.
 pub fn terminate(mut child: tokio::process::Child, grace: std::time::Duration) {
     if !matches!(child.try_wait(), Ok(None)) {
         return;
@@ -584,6 +657,27 @@ pub fn terminate(mut child: tokio::process::Child, grace: std::time::Duration) {
             std::thread::spawn(move || {
                 let until = std::time::Instant::now() + grace;
                 while std::time::Instant::now() < until {
+                    if !matches!(child.try_wait(), Ok(None)) {
+                        return;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                let _ = child.start_kill();
+            });
+            return;
+        }
+    }
+    #[cfg(windows)]
+    if let Some(pid) = child.id() && let Some(me) = CTRL_C_SENDER.get() {
+        // Started before this returns: when the app is closing, a thread would not live to do it.
+        let asked = cmd(me).arg(CTRL_C_ARG).arg(pid.to_string())
+            .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
+            .spawn();
+        if let Ok(mut asked) = asked {
+            std::thread::spawn(move || {
+                let until = std::time::Instant::now() + grace;
+                let sent = asked.wait().is_ok_and(|s| s.success());
+                while sent && std::time::Instant::now() < until {
                     if !matches!(child.try_wait(), Ok(None)) {
                         return;
                     }
@@ -663,6 +757,38 @@ mod tests {
         assert_eq!(signal_targets(12, &tree), [12]);
         // bubblewrap that has not started its program yet: nothing to signal, so kill.
         assert!(signal_targets(10, &|p| (true, if p == 10 { vec![11] } else { vec![] })).is_empty());
+    }
+
+    /// The two other parts in the test below, which starts this test program again for them
+    /// (`POLARIS_TEST_PART`): a program that waits, and the one that sends it Ctrl+C. Run as
+    /// a test it does nothing.
+    #[cfg(windows)]
+    #[test]
+    fn a_part_in_the_ctrl_c_test() {
+        match std::env::var("POLARIS_TEST_PART").as_deref() {
+            Ok("wait") => std::thread::sleep(std::time::Duration::from_secs(30)),
+            Ok(process) => std::process::exit(if process.parse().is_ok_and(console::send_ctrl_c) { 0 } else { 1 }),
+            Err(_) => {}
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_program_with_a_console_of_its_own_is_stopped_by_ctrl_c() {
+        let part = |part: &str| {
+            let mut c = cmd(std::env::current_exe().unwrap());
+            c.args(["--exact", "platform::tests::a_part_in_the_ctrl_c_test"]).env("POLARIS_TEST_PART", part)
+                .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+            c
+        };
+        let mut waiting = part("wait").spawn().unwrap();
+        // Time to start: the console is its own from the first moment, the default handler is not.
+        std::thread::sleep(std::time::Duration::from_millis(700));
+        let asked = std::time::Instant::now();
+        assert!(part(&waiting.id().to_string()).status().unwrap().success(), "Ctrl+C could not be sent");
+        // 0xC000013A is how Windows ends a program at Ctrl+C; a kill would leave 1, the full wait 0.
+        assert_eq!(waiting.wait().unwrap().code(), Some(0xC000_013A_u32 as i32));
+        assert!(asked.elapsed() < std::time::Duration::from_secs(10));
     }
 
     #[test]
