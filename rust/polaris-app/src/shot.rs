@@ -76,6 +76,12 @@ pub fn boot() -> Option<Task<Msg>> {
         ]),
         _ => Task::none(),
     };
+    // POLARIS_SHOT_PASTES=<ms>:<text>|<ms>:<text> puts each text in the composer at its time,
+    // and sends nothing.
+    let pastes = std::env::var("POLARIS_SHOT_PASTES").unwrap_or_default();
+    let pasted = Task::batch(pastes.split('|').filter_map(|one| one.split_once(':')).filter_map(|(ms, words)| Some((ms.trim().parse::<u64>().ok()?, words.to_owned()))).map(|(ms, words)| {
+        Task::perform(tokio::time::sleep(Duration::from_millis(ms)), move |_| Msg::PasteText(Some(words.clone())))
+    }));
     Some(Task::batch([
         open,
         typed,
@@ -83,6 +89,7 @@ pub fn boot() -> Option<Task<Msg>> {
         taken,
         sent,
         steered,
+        pasted,
         Task::perform(tokio::time::sleep(Duration::from_millis(ms)), |_| ())
             .then(|_| iced::window::latest())
             .and_then(iced::window::screenshot)

@@ -181,7 +181,7 @@ impl App {
     /// The answers that are no buttons of the approval itself (`ComposerPendingApprovalActions`).
     fn approval_popup<'a>(&'a self, t: Tokens, thread: &'a Thread) -> El<'a> {
         use polaris_core::provider::Decision;
-        let Some(ask) = self.asks.get(&thread.id).and_then(|a| a.first()) else { return space().into() };
+        let Some(ask) = self.approval_ask(&thread.id) else { return space().into() };
         let mut list = Column::new().spacing(1);
         for decision in [Decision::Cancel, Decision::ApproveForSession] {
             list = list.push(ui::item(decision.label()).on(Msg::Answer(thread.id.clone(), ask.id.clone(), decision)).el(t));

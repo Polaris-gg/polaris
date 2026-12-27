@@ -91,13 +91,27 @@ impl Draft {
 }
 
 /// What the composer's button says while questions wait (`formatPendingPrimaryActionLabel`).
-pub fn action_label(index: usize, last: bool, sending: bool) -> &'static str {
-    match (sending, last) {
-        (true, _) => "Submitting...",
-        (false, false) => "Next question",
-        (false, true) if index > 0 => "Submit answers",
-        (false, true) => "Submit answer",
+/// `compact`: the composer is narrow, and a word must do.
+pub fn action_label(index: usize, last: bool, sending: bool, compact: bool) -> &'static str {
+    match (sending, compact, last) {
+        (true, ..) => "Submitting...",
+        (false, true, false) => "Next",
+        (false, true, true) => "Submit",
+        (false, false, false) => "Next question",
+        (false, false, true) if index > 0 => "Submit answers",
+        (false, false, true) => "Submit answer",
     }
+}
+
+/// Under this width of the composer its buttons for an agent's questions are the short ones
+/// (`COMPOSER_FOOTER_WIDE_ACTIONS_COMPACT_BREAKPOINT_PX`).
+pub const COMPACT_UNDER: f32 = 780.0;
+
+/// The option a key picks: the digits 1 to 9 pick the first nine options, by their place.
+pub fn digit(typed: &str, options: usize) -> Option<usize> {
+    let mut chars = typed.chars();
+    let digit = chars.next().filter(|_| chars.next().is_none())?.to_digit(10)? as usize;
+    (1..=options.min(9)).contains(&digit).then(|| digit - 1)
 }
 
 /// A draft the user had in the composer, with an answer that gave way to an option after it
@@ -188,10 +202,19 @@ mod tests {
 
     #[test]
     fn the_button_says_what_pressing_it_does() {
-        assert_eq!(action_label(0, true, false), "Submit answer");
-        assert_eq!(action_label(1, true, false), "Submit answers");
-        assert_eq!(action_label(0, false, false), "Next question");
-        assert_eq!(action_label(2, true, true), "Submitting...");
+        assert_eq!(action_label(0, true, false, false), "Submit answer");
+        assert_eq!(action_label(1, true, false, false), "Submit answers");
+        assert_eq!(action_label(0, false, false, false), "Next question");
+        assert_eq!(action_label(2, true, true, false), "Submitting...");
+        // In a narrow composer a word must do.
+        assert_eq!([action_label(0, false, false, true), action_label(1, true, false, true), action_label(1, true, true, true)], ["Next", "Submit", "Submitting..."]);
+    }
+
+    #[test]
+    fn a_digit_picks_the_option_at_its_place() {
+        assert_eq!([digit("1", 3), digit("3", 3), digit("4", 3), digit("0", 3)], [Some(0), Some(2), None, None]);
+        // Only the first nine have a digit, and only a digit alone picks.
+        assert_eq!([digit("9", 12), digit("12", 12), digit("a", 3), digit("", 3)], [Some(8), None, None, None]);
     }
 
     #[test]

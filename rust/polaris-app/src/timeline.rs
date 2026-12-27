@@ -275,6 +275,8 @@ pub enum Action {
     Web,
     Agent,
     Plan,
+    /// The agent put questions to the user.
+    Ask,
     Other,
 }
 
@@ -288,6 +290,7 @@ impl Action {
             "webfetch" | "websearch" | "web_search" => Action::Web,
             "task" | "agent" => Action::Agent,
             "todowrite" => Action::Plan,
+            "askuserquestion" => Action::Ask,
             _ => Action::Other,
         }
     }
@@ -301,6 +304,7 @@ impl Action {
             Action::Web => "globe",
             Action::Agent => "bot",
             Action::Plan => "list-checks",
+            Action::Ask => "message-circle",
             Action::Other => "wrench",
         }
     }
@@ -326,6 +330,8 @@ impl Action {
             Action::Agent => format!("Ran {}", s("agent", "agents")),
             Action::Plan if n == 1 => "Updated the plan".to_owned(),
             Action::Plan => format!("Updated the plan {n} times"),
+            Action::Ask if n == 1 => "Asked a question".to_owned(),
+            Action::Ask => format!("Asked {n} times"),
             Action::Other => format!("Used {}", s("tool", "tools")),
         }
     }
@@ -402,6 +408,8 @@ pub fn label(name: &str, summary: &str) -> String {
         (Action::Agent, false) => format!("Ran an agent: {s}"),
         (Action::Agent, true) => "Ran an agent".to_owned(),
         (Action::Plan, _) => "Updated the plan".to_owned(),
+        (Action::Ask, false) => format!("Asked: {s}"),
+        (Action::Ask, true) => "Asked a question".to_owned(),
         (Action::Other, false) => format!("{name} {s}"),
         (Action::Other, true) => name.to_owned(),
     }
