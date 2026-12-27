@@ -36,6 +36,8 @@ pub fn frost_picture(w: u32, h: u32, rgba: Vec<u8>) -> Option<iced::widget::imag
 
 /// Widget id of the composer's editor (typing anywhere in a chat lands there).
 pub const COMPOSER_ID: &str = "composer";
+/// The path field of the dialog that saves a plan into the workspace.
+pub const PLAN_PATH_ID: &str = "plan-path";
 
 /// The family the interface wears: an uploaded font, else a picked system family.
 pub fn ui_family(st: &Settings) -> Option<String> {
@@ -308,6 +310,44 @@ pub struct QuestionState {
     pub stash: String,
 }
 
+/// What the user does with a proposed plan's card (`ProposedPlanCard.tsx`).
+#[derive(Debug, Clone)]
+pub enum PlanMsg {
+    /// The card's "…" button: the thread, and the plan (the step that proposed it).
+    Menu(String, String),
+    CloseMenu,
+    /// The menu's rows, for the plan the menu is of.
+    Copy,
+    Download,
+    /// The name of the file it went to, or nothing when the user picked none.
+    Downloaded(Result<Option<String>, String>),
+    SaveOpen,
+    /// The dialog "Save plan to workspace": its path, its button, how the writing went.
+    SavePath(String),
+    Save,
+    Saved(Result<String, String>),
+    SaveClose,
+}
+
+/// The menu of a plan's card, open at a point of the window.
+#[derive(Debug, Clone)]
+pub struct PlanMenu {
+    pub thread_id: String,
+    pub plan_id: String,
+    pub at: Point,
+}
+
+/// The dialog that saves a plan into the thread's folder.
+#[derive(Debug, Clone)]
+pub struct PlanSave {
+    pub thread_id: String,
+    pub plan_id: String,
+    /// Where to, relative to that folder.
+    pub path: String,
+    pub busy: bool,
+    pub error: Option<String>,
+}
+
 /// A queued message that is being rewritten in the composer.
 #[derive(Debug, Clone)]
 pub struct QueueEdit {
@@ -563,6 +603,7 @@ pub enum Msg {
     SendAs(polaris_core::queue::Mode),
     Queue(QueueMsg),
     Question(QuestionMsg),
+    Plan(PlanMsg),
     SetFollowUp(polaris_core::model::FollowUp),
     /// Shows what a subagent did in the panel at the right: the thread it is of, and its id.
     OpenSubagent(String, String),
@@ -717,6 +758,11 @@ pub struct App {
     pub answered: HashSet<String>,
     /// The answers in the making to an agent's questions, by thread.
     pub questions: HashMap<String, QuestionState>,
+    /// The menu of a plan's card, and the dialog that saves a plan into the workspace.
+    pub plan_menu: Option<PlanMenu>,
+    pub plan_save: Option<PlanSave>,
+    /// The plans of threads as Markdown, in the order of `Thread::plans`: parsed when they change.
+    pub plan_md: HashMap<String, Vec<crate::chat::PlanMd>>,
     /// What the user allowed for the session, by thread: later turns start with it. Not kept
     /// when the app closes.
     pub allowed: HashMap<String, Vec<String>>,
@@ -913,6 +959,9 @@ impl App {
             answer_tx: HashMap::new(),
             answered: HashSet::new(),
             questions: HashMap::new(),
+            plan_menu: None,
+            plan_save: None,
+            plan_md: HashMap::new(),
             allowed: HashMap::new(),
             sub_open: None,
             sub_md: Vec::new(),
@@ -1427,6 +1476,10 @@ impl App {
 
     /// Markdown cache for a thread, built on first use.
     pub fn markdown_for(&mut self, thread_id: &str) {
+        if !self.plan_md.contains_key(thread_id) {
+            let plans = self.thread(thread_id).map(|t| t.plans.iter().map(crate::chat::PlanMd::parse).collect()).unwrap_or_default();
+            self.plan_md.insert(thread_id.to_owned(), plans);
+        }
         if self.md.contains_key(thread_id) {
             return;
         }
@@ -1445,9 +1498,9 @@ impl App {
         self.md.insert(thread_id.to_owned(), cache);
     }
 
-    /// A dialog (new chat, add project, new pull request, diff, palette) is open.
+    /// A dialog (new chat, add project, new pull request, diff, palette, saving a plan) is open.
     pub fn modal_open(&self) -> bool {
-        self.fresh_open || self.add.is_some() || self.new_pull.is_some() || self.diff.is_some() || self.palette.is_some()
+        self.fresh_open || self.add.is_some() || self.new_pull.is_some() || self.diff.is_some() || self.palette.is_some() || self.plan_save.is_some()
     }
 
     /// Every message goes through here: when a dialog opens, the window is
@@ -1517,8 +1570,10 @@ impl App {
             Layer::Fresh => self.fresh_open,
             Layer::Diff => self.diff.is_some(),
             Layer::Popup => self.popup.is_some(),
+            Layer::PlanSave => self.plan_save.is_some(),
             Layer::NewPull => self.new_pull.is_some(),
             Layer::Add => self.add.is_some(),
+            Layer::PlanMenu => self.plan_menu.is_some(),
             Layer::Filter => self.filter_open,
             Layer::ThreadMenu => self.thread_menu.is_some(),
             Layer::ProjectMenu => self.menu.is_some(),
@@ -1528,6 +1583,9 @@ impl App {
             Layer::Fresh => Msg::FreshClose,
             Layer::Diff => Msg::CloseDiff,
             Layer::Popup => Msg::ClosePopup,
+            Layer::PlanSave if self.plan_save.as_ref().is_some_and(|s| s.busy) => return None,
+            Layer::PlanSave => Msg::Plan(PlanMsg::SaveClose),
+            Layer::PlanMenu => Msg::Plan(PlanMsg::CloseMenu),
             Layer::NewPull if self.new_pull.as_ref().is_some_and(|np| np.busy) => return None,
             Layer::NewPull => Msg::NewPull(crate::new_pull::NewPullMsg::Close),
             Layer::Add => Msg::CloseAdd,
@@ -2327,6 +2385,7 @@ impl App {
                         h.abort();
                     }
                     self.md.remove(t);
+                    self.plan_md.remove(t);
                 }
                 if self.active_thread.as_ref().is_some_and(|a| doomed.contains(a)) {
                     self.active_thread = None;
@@ -2703,6 +2762,7 @@ impl App {
                         h.abort();
                     }
                     self.md.remove(g);
+                    self.plan_md.remove(g);
                     self.crew_tab.retain(|_, tab| tab != g);
                 }
                 if self.active_thread.as_ref().is_some_and(|a| gone.contains(a)) {
@@ -2726,6 +2786,7 @@ impl App {
             Msg::SendAs(mode) => return self.send(mode),
             Msg::Queue(msg) => return self.queue_update(msg),
             Msg::Question(msg) => return self.question_update(msg),
+            Msg::Plan(msg) => return self.plan_update(msg),
             Msg::Answer(thread_id, id, decision) => {
                 self.popup = None;
                 let answer = polaris_core::provider::Answer { id: id.clone(), decision, answers: vec![] };
@@ -3059,7 +3120,8 @@ impl App {
             .and_then(|t| t.worktree.as_ref()).map_or(&project.path, |w| &w.path)
     }
 
-    fn thread_dir(&self, id: &str) -> Option<PathBuf> {
+    /// The folder a thread works in on this computer: its worktree, else its project's.
+    pub(crate) fn thread_dir(&self, id: &str) -> Option<PathBuf> {
         let th = self.thread(id)?;
         let project = self.project(&th.project_id)?;
         if project.remote.is_some() { return None }
@@ -3669,6 +3731,87 @@ impl App {
         self.persist();
     }
 
+    /// A plan's card: its menu, copying, downloading, and saving into the workspace.
+    fn plan_update(&mut self, msg: PlanMsg) -> Task<Msg> {
+        use polaris_core::plan;
+        match msg {
+            PlanMsg::Menu(thread_id, plan_id) => {
+                (self.menu, self.thread_menu, self.popup, self.filter_open) = (None, None, None, false);
+                self.plan_menu = Some(PlanMenu { thread_id, plan_id, at: self.cursor });
+            }
+            PlanMsg::CloseMenu => self.plan_menu = None,
+            PlanMsg::Copy => {
+                let Some((_, _, markdown)) = self.plan_picked() else { return Task::none() };
+                let words = plan::export(&markdown);
+                self.copied = Some(words.clone());
+                return Task::batch([iced::clipboard::write(words), self.show_toast("Copied the plan".into())]);
+            }
+            PlanMsg::Download => {
+                let Some((_, _, markdown)) = self.plan_picked() else { return Task::none() };
+                return Task::perform(download_plan(plan::file_name(&markdown), plan::export(&markdown)), |r| Msg::Plan(PlanMsg::Downloaded(r)));
+            }
+            PlanMsg::Downloaded(Ok(None)) => {}
+            PlanMsg::Downloaded(Ok(Some(name))) => return self.show_toast(format!("Saved {name}")),
+            PlanMsg::Downloaded(Err(e)) => self.notice = Some(format!("Could not save plan: {e}")),
+            PlanMsg::SaveOpen => {
+                let Some((thread_id, plan_id, markdown)) = self.plan_picked() else { return Task::none() };
+                if self.thread_dir(&thread_id).is_none() {
+                    self.notice = Some("This thread does not have a workspace path to save into.".into());
+                    return Task::none();
+                }
+                self.plan_save = Some(PlanSave { thread_id, plan_id, path: plan::file_name(&markdown), busy: false, error: None });
+                return iced::widget::operation::focus(PLAN_PATH_ID);
+            }
+            PlanMsg::SavePath(path) => {
+                if let Some(save) = self.plan_save.as_mut().filter(|s| !s.busy) {
+                    save.path = path;
+                    save.error = None;
+                }
+            }
+            PlanMsg::Save => {
+                let Some(save) = self.plan_save.as_ref().filter(|s| !s.busy) else { return Task::none() };
+                let relative = save.path.trim().to_owned();
+                let root = self.thread_dir(&save.thread_id);
+                let words = self.thread(&save.thread_id).and_then(|t| t.plan(&save.plan_id)).map(|p| plan::export(&p.markdown));
+                let file = match (&root, words) {
+                    (Some(root), Some(words)) if !relative.is_empty() => plan::workspace_file(root, &relative).map(|file| (file, words)).ok_or_else(|| format!("Workspace file path must be relative to the project root: {relative}")),
+                    (Some(_), Some(_)) => Err("Enter a workspace path".to_owned()),
+                    _ => Err("This thread does not have a workspace path to save into.".to_owned()),
+                };
+                let Some(save) = self.plan_save.as_mut() else { return Task::none() };
+                match file {
+                    Ok((file, words)) => {
+                        (save.busy, save.error) = (true, None);
+                        return Task::perform(write_plan(file, words, relative), |r| Msg::Plan(PlanMsg::Saved(r)));
+                    }
+                    Err(why) => save.error = Some(why),
+                }
+            }
+            PlanMsg::Saved(Ok(path)) => {
+                self.plan_save = None;
+                return self.show_toast(format!("Plan saved to workspace: {path}"));
+            }
+            PlanMsg::Saved(Err(e)) => {
+                if let Some(save) = &mut self.plan_save {
+                    (save.busy, save.error) = (false, Some(format!("Could not save plan: {e}")));
+                }
+            }
+            PlanMsg::SaveClose => {
+                if self.plan_save.as_ref().is_some_and(|s| !s.busy) {
+                    self.plan_save = None;
+                }
+            }
+        }
+        Task::none()
+    }
+
+    /// The plan the open menu is of: its thread, its id and its words. The menu closes.
+    fn plan_picked(&mut self) -> Option<(String, String, String)> {
+        let menu = self.plan_menu.take()?;
+        let markdown = self.thread(&menu.thread_id)?.plan(&menu.plan_id)?.markdown.clone();
+        Some((menu.thread_id, menu.plan_id, markdown))
+    }
+
     /// Folds one agent event into the thread's messages and markdown cache.
     fn apply_event(&mut self, thread_id: &str, ev: AgentEvent) {
         match &ev {
@@ -3769,6 +3912,8 @@ impl App {
                 cache.push(None);
             }
             AgentEvent::ToolResult { id, output, is_error } => {
+                // A plan that was taken in is refused only so that the turn ends there: no failure.
+                let is_error = is_error && t.plan(&id).is_none();
                 for m in t.messages.iter_mut().rev() {
                     if let Message::Tool { id: tid, output: o, is_error: e, .. } = m {
                         if *tid == id {
@@ -3789,6 +3934,16 @@ impl App {
                 }
             }
             AgentEvent::SubState { id, state } => t.sub_state(&id, state, now_secs()),
+            // A plan stands at the step that handed it in (one is made for a plan without).
+            AgentEvent::Plan { id, markdown } => {
+                let id = if id.is_empty() { format!("plan-{}", t.plans.len() + 1) } else { id };
+                if !t.messages.iter().any(|m| matches!(m, Message::Tool { id: step, .. } if *step == id)) {
+                    t.messages.push(Message::Tool { id: id.clone(), name: "ExitPlanMode".into(), summary: String::new(), output: None, is_error: false });
+                    cache.push(None);
+                }
+                t.propose(&id, markdown);
+                self.plan_md.insert(thread_id.to_owned(), t.plans.iter().map(crate::chat::PlanMd::parse).collect());
+            }
             AgentEvent::Error(text) => {
                 t.messages.push(Message::Error { text });
                 cache.push(None);
@@ -3910,6 +4065,29 @@ fn provider_title(prompt: &str) -> String {
 }
 
 
+/// Asks where a plan goes and writes it there: the file's name, or nothing when the dialog was
+/// closed. Where the system has no dialog it goes to the downloads folder, under a free name.
+async fn download_plan(name: String, words: String) -> Result<Option<String>, String> {
+    use polaris_core::platform::{self, SaveAs};
+    let file = match platform::save_as("Save plan", &name).await {
+        SaveAs::Picked(file) => file,
+        SaveAs::Cancelled => return Ok(None),
+        SaveAs::NoDialog => platform::free_name(&platform::downloads(), &name),
+    };
+    std::fs::write(&file, words).map_err(|e| format!("{}: {e}", file.display()))?;
+    Ok(Some(file.file_name().map_or_else(|| file.display().to_string(), |n| n.to_string_lossy().into_owned())))
+}
+
+/// Writes a plan into the workspace, making the folders on the way. Gives back the path as it
+/// was typed.
+async fn write_plan(file: PathBuf, words: String, relative: String) -> Result<String, String> {
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(&file, words).map_err(|e| e.to_string())?;
+    Ok(relative)
+}
+
 /// What can be open over the window and closed with Escape.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Layer {
@@ -3917,8 +4095,10 @@ enum Layer {
     Fresh,
     Diff,
     Popup,
+    PlanSave,
     NewPull,
     Add,
+    PlanMenu,
     Filter,
     ThreadMenu,
     ProjectMenu,
@@ -3928,7 +4108,7 @@ enum Layer {
 /// closes.
 fn topmost(open: impl Fn(Layer) -> bool) -> Option<Layer> {
     use Layer::*;
-    [Palette, Fresh, Diff, Popup, NewPull, Add, Filter, ThreadMenu, ProjectMenu].into_iter().find(|layer| open(*layer))
+    [Palette, Fresh, Diff, Popup, PlanSave, NewPull, Add, PlanMenu, Filter, ThreadMenu, ProjectMenu].into_iter().find(|layer| open(*layer))
 }
 
 #[cfg(test)]
@@ -3942,6 +4122,9 @@ mod frost_tests {
         // A pop-up opened from a dialog goes before the dialog, and the palette before everything.
         assert_eq!(topmost(|l| matches!(l, Layer::Popup | Layer::NewPull | Layer::ThreadMenu)), Some(Layer::Popup));
         assert_eq!(topmost(|l| matches!(l, Layer::Add | Layer::Filter)), Some(Layer::Add));
+        // A plan's menu is under the dialogs, and the dialog that saves a plan over them.
+        assert_eq!(topmost(|l| matches!(l, Layer::PlanMenu | Layer::ThreadMenu)), Some(Layer::PlanMenu));
+        assert_eq!(topmost(|l| matches!(l, Layer::PlanSave | Layer::Add | Layer::PlanMenu)), Some(Layer::PlanSave));
         assert_eq!(topmost(|_| true), Some(Layer::Palette));
     }
 

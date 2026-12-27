@@ -605,7 +605,7 @@ impl App {
         let steps = |range: &std::ops::Range<usize>| self.work_list(t, thread, range.start, &thread.messages[range.clone()]);
         // A call that started a subagent is drawn as that agent, not as a step.
         let sub = |id: &str| thread.subagent(id).map(|s| s.status == SubStatus::Running);
-        let lines = crate::timeline::rows_with(&thread.messages, start, live, &|key| self.expanded.contains(&(thread.id.clone(), key)), &sub);
+        let lines = crate::timeline::rows_with(&thread.messages, start, live, &|key| self.expanded.contains(&(thread.id.clone(), key)), &sub, &|id: &str| thread.plan(id).is_some());
         // Where the conversation was forked, or came from: a divider ahead of the turn after.
         // One above the messages in sight waits until they are shown.
         let marks = crate::timeline::fork_marks(thread, &self.store.state.threads);
@@ -627,6 +627,7 @@ impl App {
                 }
                 Line::Thought { at } => below(self.thought(t, thread, *at, true), gap),
                 Line::Step { at } => below(self.step_row(t, thread, *at, true), gap),
+                Line::Plan { at } => below(self.plan_card(t, thread, *at, width), 16.0),
                 Line::Group { range, open } => {
                     let head = self.work_summary(t, &thread.messages[range.clone()], toggle(range.start));
                     if *open { below(column![head, crate::anim::grow(steps(range))].into(), listed) } else { below(head, gap) }
@@ -649,6 +650,111 @@ impl App {
             msgs = msgs.push(fork_divider(t, mark));
         }
         msgs
+    }
+
+    /// A plan the agent proposed (`ProposedPlanCard.tsx`): its title, the menu of what can be
+    /// done with it, and its words. A long one shows its first lines until it is unfolded.
+    fn plan_card<'a>(&'a self, t: Tokens, thread: &'a Thread, at: usize, width: f32) -> El<'a> {
+        use polaris_core::plan;
+        let Some(Message::Tool { id, .. }) = thread.messages.get(at) else { return space().into() };
+        let Some(k) = thread.plans.iter().position(|p| p.id == *id) else { return space().into() };
+        let p = &thread.plans[k];
+        let md = self.plan_md.get(&thread.id).and_then(|all| all.get(k));
+        let key = crate::timeline::PLAN_KEY + at;
+        let (folds, open) = (plan::folds(&p.markdown), self.expanded.contains(&(thread.id.clone(), key)));
+        let badge = container(text("Plan").size(t.s(12.0)).font(uifont::medium()).color(t.foreground).wrapping(Wrapping::None))
+            .center_y(t.s(18.0))
+            .padding([0, 4])
+            .style(move |_| surface(t.muted, Color::TRANSPARENT, 4.0));
+        let title = fit(plan::title(&p.markdown).unwrap_or_else(|| "Proposed plan".to_owned()), t.s(14.0)).font(uifont::medium()).color(t.foreground).width(Length::Fill);
+        let more = ui::btn("").icon("ellipsis").small().on(Msg::Plan(PlanMsg::Menu(thread.id.clone(), p.id.clone()))).el(t);
+        let head = row![row![badge, title].spacing(8).align_y(Alignment::Center).width(Length::Fill), more].spacing(12).align_y(Alignment::Center);
+        // Inside the row's 4 px, the card's line and its 20 px.
+        let room = width - 8.0 - 2.0 - 40.0;
+        let draw = |r: &'a Reply| -> El<'a> { markdown::view_with(r.content.items(), md_settings(t), &CopyViewer::new(t, self.copied.as_deref()).card(&self.blocks, &r.tables, room)) };
+        let words: El<'a> = match md {
+            Some(m) => draw(m.preview.as_ref().filter(|_| !open).unwrap_or(&m.full)),
+            None => prose(t, plan::displayed(&p.markdown)).size(t.s(BODY)).line_height(BODY_LINE).color(fade(t.foreground, 0.8)).into(),
+        };
+        let mut all = column![head].width(Length::Fill);
+        if folds && !open {
+            // The first lines, cut at 416 px, going over into the card at their end.
+            let veil = iced::gradient::Linear::new(std::f32::consts::PI).add_stop(0.0, Color { a: 0.0, ..t.card }).add_stop(0.5, Color { a: 0.8, ..t.card }).add_stop(1.0, Color { a: 0.95, ..t.card });
+            let dusk = container(space()).width(Length::Fill).height(t.s(96.0)).style(move |_| container::Style { background: Some(Background::Gradient(veil.into())), ..Default::default() });
+            let cut = container(words).width(Length::Fill).max_height(t.s(416.0)).clip(true);
+            all = all.push(container(stack![cut, container(dusk).width(Length::Fill).height(Length::Fill).align_y(Alignment::End)]).padding(Padding { top: 16.0, ..Padding::ZERO }));
+        } else {
+            all = all.push(container(words).width(Length::Fill).padding(Padding { top: 16.0, ..Padding::ZERO }));
+        }
+        if folds {
+            let toggle = ui::btn(if open { "Collapse plan" } else { "Expand plan" }).on(Msg::ToggleWork(thread.id.clone(), key)).el(t);
+            all = all.push(container(toggle).center_x(Length::Fill).padding(Padding { top: 16.0, ..Padding::ZERO }));
+        }
+        let (bg, edge) = (Color { a: 0.7 * t.card.a, ..t.card }, fade(t.border, 0.8));
+        container(container(all).padding(20).width(Length::Fill).style(move |_| surface(bg, edge, 24.0))).padding([2, 4]).width(Length::Fill).into()
+    }
+
+    /// What can be done with a plan, under its card's "…" button: the menu ends where the
+    /// button ends.
+    pub fn plan_menu_overlay<'a>(&'a self, t: Tokens, menu: &'a PlanMenu) -> El<'a> {
+        use polaris_core::plan;
+        let words = self.thread(&menu.thread_id).and_then(|th| th.plan(&menu.plan_id)).map(|p| plan::export(&p.markdown));
+        // Just copied (the note about it is still up): the row says so, as the web's does.
+        let copied = self.toast.is_some() && words.is_some() && self.copied == words;
+        let local = self.thread_dir(&menu.thread_id).is_some();
+        let rows = [
+            ui::item(if copied { "Copied!" } else { "Copy to clipboard" }).on(Msg::Plan(PlanMsg::Copy)).el(t),
+            ui::item("Download as markdown").on(Msg::Plan(PlanMsg::Download)).el(t),
+            ui::item("Save to workspace").on(local.then_some(Msg::Plan(PlanMsg::SaveOpen))).el(t),
+        ];
+        let (w, h) = (184.0, 3.0 * ui::CONTROL + 10.0);
+        let at = iced::Point::new(menu.at.x - t.s(w) + 12.0, menu.at.y + 16.0);
+        ui::floating(t, self.window, ui::menu(t, w, rows), at, iced::Size::new(t.s(w), t.s(h)), Msg::Plan(PlanMsg::CloseMenu))
+    }
+
+    /// The dialog that saves a plan into the thread's folder ("Save plan to workspace").
+    pub fn plan_save_overlay<'a>(&'a self, t: Tokens, save: &'a PlanSave) -> El<'a> {
+        use polaris_core::plan;
+        let root = self.thread_dir(&save.thread_id).map_or_else(|| "the workspace".to_owned(), |d| d.display().to_string());
+        let name = self.thread(&save.thread_id).and_then(|th| th.plan(&save.plan_id)).map_or_else(|| "plan.md".to_owned(), |p| plan::file_name(&p.markdown));
+        let close = (!save.busy).then_some(Msg::Plan(PlanMsg::SaveClose));
+        let title = text("Save plan to workspace").size(t.s(20.0)).line_height(1.0).font(uifont::semibold()).color(t.foreground);
+        let note = iced::widget::rich_text::<(), Msg, iced::Theme, iced::Renderer>([
+            iced::widget::span("Enter a path relative to ").font(uifont::current()),
+            iced::widget::span(root).font(uifont::code_font()),
+            iced::widget::span(".").font(uifont::current()),
+        ])
+        .size(t.s(14.0))
+        .color(t.muted_foreground);
+        let head = container(column![title, note].spacing(8)).padding(Padding { top: 24.0, left: 24.0, right: 24.0, bottom: 12.0 }).width(Length::Fill);
+        let label = text("Workspace path").size(t.s(12.0)).font(uifont::medium()).color(t.foreground);
+        let field = crate::fields::input(&name, &save.path, |s| Msg::Plan(PlanMsg::SavePath(s)), |i| {
+            i.id(PLAN_PATH_ID).font(uifont::current()).size(t.s(14.0)).padding([7, 11]).on_submit(Msg::Plan(PlanMsg::Save)).style(move |_, s| ui::field_style(t, s))
+        });
+        let mut panel = column![label, field].spacing(6);
+        if let Some(e) = &save.error {
+            panel = panel.push(text(e.as_str()).size(t.s(12.0)).color(t.error_text));
+        }
+        let panel = container(panel).padding(Padding { top: 4.0, left: 24.0, right: 24.0, bottom: 24.0 }).width(Length::Fill);
+        let buttons = row![
+            ui::btn("Cancel").on_maybe(close.clone()).el(t),
+            ui::btn(if save.busy { "Saving..." } else { "Save" }).primary().on_maybe((!save.busy).then_some(Msg::Plan(PlanMsg::Save))).el(t),
+        ]
+        .spacing(8);
+        // The foot stands on a tint that ends in the dialog's own corners.
+        let tint = Color { a: 0.72 * t.muted.a, ..t.muted };
+        let foot = container(row![space::horizontal(), buttons]).padding([16, 24]).width(Length::Fill).style(move |_| container::Style {
+            background: Some(Background::Color(tint)),
+            border: Border { radius: iced::border::Radius { top_left: 0.0, top_right: 0.0, bottom_right: ui::DIALOG_RADIUS - 1.0, bottom_left: ui::DIALOG_RADIUS - 1.0 }, ..Default::default() },
+            ..Default::default()
+        });
+        let x = button(icon("x", t.s(16.0), t.muted_foreground)).on_press_maybe(close.clone()).padding(6).flat(None, t.accent, t.muted_foreground, 8.0);
+        let sheet = column![head, panel, ui::line(t), foot].width(Length::Fill);
+        let width = t.s(576.0).min(self.window.width - 32.0).max(280.0);
+        let card = container(stack![sheet, container(x).width(Length::Fill).align_x(Alignment::End).padding(8)]).padding(1).width(width).style(ui::dialog_style(t));
+        // A click beside the dialog closes it, unless the plan is being written.
+        let backdrop = iced::widget::mouse_area(container(space()).width(Length::Fill).height(Length::Fill)).on_press(close.unwrap_or(Msg::Nothing));
+        stack![backdrop, container(crate::anim::reveal(solid(card), t.card, ui::DIALOG_RADIUS).pop()).center(Length::Fill)].into()
     }
 
     /// The agents a turn started for parts of its work (`V2SubagentGroup`): their marks, how
@@ -1617,6 +1723,20 @@ impl Reply {
     }
 }
 
+/// A proposed plan's Markdown, parsed once: all of it, and its first lines for the card of a
+/// long one while that is folded.
+pub struct PlanMd {
+    pub full: Reply,
+    pub preview: Option<Reply>,
+}
+
+impl PlanMd {
+    pub fn parse(plan: &Plan) -> Self {
+        use polaris_core::plan::{PREVIEW_LINES, displayed, folds, preview};
+        Self { full: Reply::parse(&displayed(&plan.markdown)), preview: folds(&plan.markdown).then(|| Reply::parse(&preview(&plan.markdown, PREVIEW_LINES))) }
+    }
+}
+
 /// `a`, `b` … `z`, `aa`: the marks of a numbered list inside another.
 fn alpha(mut n: u64) -> String {
     let mut out = Vec::new();
@@ -1699,6 +1819,15 @@ impl<'b> CopyViewer<'b> {
         self.tables = tables;
         self.width = width;
         self.source = Some(at as u64);
+        self
+    }
+
+    /// For Markdown in a card of the chat (a proposed plan): drawn as a reply's, but part of
+    /// none, so a selection of it is not cited.
+    pub(crate) fn card(mut self, blocks: &'b Blocks, tables: &'b [crate::mdtable::Table], width: f32) -> Self {
+        self.blocks = Some(blocks);
+        self.tables = tables;
+        self.width = width;
         self
     }
 

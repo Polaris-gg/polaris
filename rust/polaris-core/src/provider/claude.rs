@@ -5,7 +5,8 @@
 //! (`--permission-prompt-tool stdio`, the way the Claude Agent SDK's `canUseTool` gets it):
 //! a `control_request` line on its stdout, answered by a `control_response` line on its
 //! stdin. That is leave to use a tool in the access modes that ask first, and in every mode
-//! the questions of its `AskUserQuestion` tool. The shapes are the SDK's
+//! the questions of its `AskUserQuestion` tool and the plan its `ExitPlanMode` tool hands in:
+//! the plan is kept for the user to read, and the agent is told to stop there. The shapes are the SDK's
 //! (`SDKControlPermissionRequest`, `PermissionResult`), the answers the Electron app's
 //! (`permissionResultFromDecision`, `claudeSdkUserInputAnswers`). Nothing else is needed for
 //! it: the CLI's own description of its input says that "initialize is optional", and that
@@ -69,6 +70,20 @@ pub fn asks(access: Access) -> bool {
 
 /// The tool Claude Code puts questions to the user with.
 const QUESTION_TOOL: &str = "AskUserQuestion";
+
+/// The tool Claude Code hands in a plan with, to leave plan mode and build.
+const PLAN_TOOL: &str = "ExitPlanMode";
+
+/// What the agent is told once its plan is with the user (the Electron app's words).
+const PLAN_CAPTURED: &str = "The client captured your proposed plan. Stop here and wait for the user's feedback or implementation request in a later turn.";
+
+/// What the agent is told when its plan cannot be shown.
+const NO_PLAN: &str = "The plan could not be read. Give your plan in your reply instead, and end your turn there.";
+
+/// The plan in the input of an `ExitPlanMode` call (`claudeProposedPlan`).
+pub fn plan_of(input: &Value) -> Option<String> {
+    input["plan"].as_str().map(str::trim).filter(|plan| !plan.is_empty()).map(str::to_owned)
+}
 
 /// A line of the CLI that is about the conversation between it and us, not part of the turn.
 #[derive(Debug, PartialEq)]
@@ -349,9 +364,17 @@ async fn turn(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>) -> Result<()>
                     Some(Control::Ask { id }) => {
                         let request = &v["request"];
                         let ask = ask_of(&id, request);
-                        // What needs no user: questions nobody could read, and, where the mode
-                        // does not ask, leave to use a tool.
+                        // What needs no user: a plan, which is kept for them while the agent is
+                        // told to stop; questions nobody could read; and, where the mode does
+                        // not ask, leave to use a tool.
                         let ours = match ask.kind {
+                            _ if ask.tool == PLAN_TOOL => Some(match plan_of(&request["input"]) {
+                                Some(markdown) => {
+                                    let _ = tx.send(AgentEvent::Plan { id: str_of(&request["tool_use_id"]), markdown });
+                                    refusal(&id, request, PLAN_CAPTURED)
+                                }
+                                None => refusal(&id, request, NO_PLAN),
+                            }),
                             AskKind::Questions => ask.questions.is_empty().then(|| refusal(&id, request, NO_QUESTIONS)),
                             _ => (!asks(req.access)).then(|| allow_response(&id, request)),
                         };
@@ -766,6 +789,18 @@ mod tests {
         assert_eq!(result["updatedInput"]["questions"], v["request"]["input"]["questions"]);
         assert_eq!(result["updatedInput"]["answers"], serde_json::json!({"Which library should format dates?": "dayjs", "Which outputs do you want?": "CSV, JSON"}));
         assert_eq!(result["updatedInput"].as_object().map(|o| o.len()), Some(2));
+    }
+
+    #[test]
+    fn a_plan_is_read_from_the_call_that_hands_it_in() {
+        assert_eq!(plan_of(&serde_json::json!({"plan": "  # Sync\n\n1. Queue\n  "})).as_deref(), Some("# Sync\n\n1. Queue"));
+        assert_eq!(plan_of(&serde_json::json!({"plan": "   "})), None);
+        assert_eq!(plan_of(&serde_json::json!({"allowedPrompts": []})), None);
+        // The agent is told to stop with the words the Electron app uses.
+        let request = serde_json::json!({"subtype": "can_use_tool", "tool_name": "ExitPlanMode", "input": {"plan": "# P"}, "tool_use_id": "toolu_9"});
+        let said: Value = serde_json::from_str(&refusal("req_9", &request, PLAN_CAPTURED)).unwrap();
+        assert_eq!(said["response"]["response"], serde_json::json!({"behavior": "deny", "message": PLAN_CAPTURED, "toolUseID": "toolu_9"}));
+        assert!(PLAN_CAPTURED.starts_with("The client captured your proposed plan."));
     }
 
     #[test]

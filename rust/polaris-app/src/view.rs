@@ -367,6 +367,9 @@ impl App {
         if self.filter_open {
             layers = layers.push(self.filter_overlay(t));
         }
+        if let Some(menu) = &self.plan_menu {
+            layers = layers.push(self.plan_menu_overlay(t, menu));
+        }
         // Dialogs: hidden for the one frame the window is captured, then over a blurred copy of it.
         let capturing = matches!(self.frost, Frost::Capturing);
         if let Frost::Open { since, picture } = &self.frost {
@@ -379,6 +382,9 @@ impl App {
         }
         if let Some(np) = self.new_pull.as_ref().filter(|_| !capturing) {
             layers = layers.push(self.new_pull_overlay(t, np));
+        }
+        if let Some(save) = self.plan_save.as_ref().filter(|_| !capturing) {
+            layers = layers.push(self.plan_save_overlay(t, save));
         }
         if let Some(pop) = &self.popup {
             layers = layers.push(self.popup_overlay(t, pop));

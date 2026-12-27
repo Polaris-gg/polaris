@@ -207,6 +207,31 @@ pub struct Thread {
     /// The agents this thread's agent started for parts of its work (`subagent.rs`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub subagents: Vec<Subagent>,
+    /// The plans the agent proposed here before building (`plan.rs`), oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plans: Vec<Plan>,
+}
+
+/// A plan the agent proposed before it builds.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Plan {
+    /// The tool call that proposed it: the step with this id is its place in the timeline.
+    pub id: String,
+    pub markdown: String,
+    #[serde(default)]
+    pub status: PlanStatus,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PlanStatus {
+    /// It waits for the user's word.
+    #[default]
+    Active,
+    /// The agent was asked to carry it out.
+    Completed,
+    /// A later plan took its place.
+    Superseded,
 }
 
 /// An agent that another agent started for a part of its work.
@@ -338,7 +363,30 @@ pub struct WorktreeRef {
 impl Thread {
     /// An empty thread.
     pub fn new(id: String, project_id: String, provider: ProviderKind, title: String, updated_at: u64) -> Thread {
-        Thread { id, project_id, provider, title, session_id: None, model: None, effort: None, fast: false, access: Default::default(), messages: vec![], updated_at, seed: None, settled: None, snoozed_until: None, snoozed_at: None, draft: String::new(), lead: None, worktree: None, unread: false, fork: None, queued: vec![], queue_held: false, subagents: vec![] }
+        Thread { id, project_id, provider, title, session_id: None, model: None, effort: None, fast: false, access: Default::default(), messages: vec![], updated_at, seed: None, settled: None, snoozed_until: None, snoozed_at: None, draft: String::new(), lead: None, worktree: None, unread: false, fork: None, queued: vec![], queue_held: false, subagents: vec![], plans: vec![] }
+    }
+
+    /// The plan that the tool call under `id` proposed.
+    pub fn plan(&self, id: &str) -> Option<&Plan> {
+        self.plans.iter().find(|p| p.id == id)
+    }
+
+    /// The agent proposed a plan with the tool call under `id`. It takes the place of the plans
+    /// that still waited for the user's word.
+    pub fn propose(&mut self, id: &str, markdown: String) {
+        if let Some(known) = self.plans.iter_mut().find(|p| p.id == id) {
+            known.markdown = markdown;
+            return;
+        }
+        for waiting in self.plans.iter_mut().filter(|p| p.status == PlanStatus::Active) {
+            waiting.status = PlanStatus::Superseded;
+        }
+        self.plans.push(Plan { id: id.to_owned(), markdown, status: PlanStatus::Active });
+    }
+
+    /// The plan that waits for the user's word: the latest one, until it is carried out.
+    pub fn open_plan(&self) -> Option<&Plan> {
+        self.plans.last().filter(|p| p.status == PlanStatus::Active)
     }
 
     /// The reasoning level a turn runs with: the picked one, or the closest its model offers.
