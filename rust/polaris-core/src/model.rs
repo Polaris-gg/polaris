@@ -518,6 +518,10 @@ pub struct Settings {
     /// Offered words the user turned down: they are not offered again.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub keywords_dismissed: Vec<String>,
+    /// The editor a project was last opened in from a thread's card ([`crate::editors`]):
+    /// "Open in" names it while it is installed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_editor: Option<String>,
     /// A font the user uploaded; replaces the interface font (not code or diffs).
     #[serde(default)]
     pub custom_font: Option<CustomFont>,
@@ -1016,6 +1020,8 @@ mod layout_tests {
         assert!(!old.keywords_on && old.keywords.is_empty() && old.keyword_offers && old.keywords_dismissed.is_empty());
         let written = serde_json::to_string(&old).unwrap();
         assert!(!written.contains("keywords_on") && !written.contains("\"keywords\"") && !written.contains("keywords_dismissed"));
+        // The editor used last is another such part.
+        assert!(old.last_editor.is_none() && !written.contains("last_editor"));
         let mut st = old;
         st.keywords_on = true;
         crate::keywords::add(&mut st.keywords, "polaris-core").unwrap();

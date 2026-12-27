@@ -13,6 +13,7 @@ pub mod catalog;
 pub mod checkpoint;
 pub mod context;
 pub mod discord;
+pub mod editors;
 pub mod files;
 pub mod font;
 pub mod forgejo;
