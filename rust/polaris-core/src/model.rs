@@ -86,6 +86,9 @@ pub struct Project {
     /// The built-in "Computer" project: threads that work in your home folder, not in a project.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub computer: bool,
+    /// Its agents edit what is open in Roblox Studio ([`crate::roblox`]), not files in `path`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub roblox: bool,
 }
 
 fn yes() -> bool {

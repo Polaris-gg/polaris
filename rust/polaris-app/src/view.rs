@@ -403,6 +403,9 @@ impl App {
         if let Some(r) = self.rewind.as_ref().filter(|_| !capturing) {
             layers = layers.push(self.rewind_overlay(t, r));
         }
+        if let Some(g) = self.roblox.as_ref().filter(|_| !capturing) {
+            layers = layers.push(self.roblox_overlay(t, g));
+        }
         if let Some(pop) = &self.popup {
             layers = layers.push(self.popup_overlay(t, pop));
         }
@@ -629,7 +632,7 @@ impl App {
         let (rows, height): (Vec<El<'a>>, f32) = match &menu.mode {
             Menu::Main => {
                 let delete = if self.settings().confirm_delete { Msg::MenuMode(Menu::ConfirmDelete) } else { Msg::DeleteProject(id.clone()) };
-                let rows = vec![
+                let mut rows = vec![
                     it("square-pen", "New thread", Msg::NewThread(id.clone())).el(t),
                     it("copy-plus", "Duplicate in a new thread", Msg::DuplicateProject(id.clone())).el(t),
                     it("pencil", "Rename…", Msg::MenuMode(Menu::Rename(p.name.clone()))).el(t),
@@ -643,7 +646,12 @@ impl App {
                     it(if p.hidden { "eye" } else { "eye-off" }, if p.hidden { "Show" } else { "Hide" }, Msg::SetHidden(id.clone(), !p.hidden)).el(t),
                     it("trash", "Delete…", delete).danger().el(t),
                 ];
-                (rows, 10.0 * 28.0 + 2.0 * 9.0 + 8.0)
+                let mut lines = 10.0;
+                if p.roblox {
+                    rows.insert(3, it("box", "Roblox Studio setup", Msg::Roblox(crate::roblox_view::RobloxMsg::Open(id.clone()))).el(t));
+                    lines += 1.0;
+                }
+                (rows, lines * 28.0 + 2.0 * 9.0 + 8.0)
             }
             Menu::ConfirmDelete => {
                 let ask = column![

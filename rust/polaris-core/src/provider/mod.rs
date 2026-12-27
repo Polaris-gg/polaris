@@ -276,6 +276,9 @@ pub struct TurnRequest {
     pub hold: Option<Gate>,
     /// Where the windows it opens go (see [`crate::screen`]). `None`: on the user's screen.
     pub seat: Option<crate::screen::Seat>,
+    /// A file with MCP servers for this turn only (Claude Code's; the other agents take no
+    /// notice). It must be there: Claude Code does not start without it.
+    pub mcp: Option<PathBuf>,
 }
 
 impl TurnRequest {
@@ -332,6 +335,7 @@ pub(crate) fn test_request(provider: ProviderKind, access: crate::catalog::Acces
         plan: false,
         hold: None,
         seat: None,
+        mcp: None,
     }
 }
 
