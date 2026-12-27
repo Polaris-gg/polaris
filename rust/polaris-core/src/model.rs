@@ -292,6 +292,10 @@ pub struct Settings {
     pub show_details: bool,
     #[serde(default)]
     pub isolate_new_projects: bool,
+    /// Where Polaris's projects folder is: `clone::IN_DOCUMENTS` or `clone::IN_HOME`;
+    /// empty picks Documents when there is one (`clone::projects_root`).
+    #[serde(default)]
+    pub projects_in: String,
     /// Calm mode: no beams, orbs or hopping bots.
     #[serde(default)]
     pub calm: bool,

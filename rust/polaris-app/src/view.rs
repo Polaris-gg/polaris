@@ -599,6 +599,7 @@ impl App {
                 let delete = if self.settings().confirm_delete { Msg::MenuMode(Menu::ConfirmDelete) } else { Msg::DeleteProject(id.clone()) };
                 let rows = vec![
                     it("square-pen", "New thread", Msg::NewThread(id.clone())).el(t),
+                    it("copy-plus", "Duplicate in a new thread", Msg::DuplicateProject(id.clone())).el(t),
                     it("pencil", "Rename…", Msg::MenuMode(Menu::Rename(p.name.clone()))).el(t),
                     ui::menu_rule(t),
                     it("shield", if p.isolated { "Turn isolation off" } else { "Isolate this project" }, Msg::Isolate(id.clone(), !p.isolated)).el(t),
@@ -610,7 +611,7 @@ impl App {
                     it(if p.hidden { "eye" } else { "eye-off" }, if p.hidden { "Show" } else { "Hide" }, Msg::SetHidden(id.clone(), !p.hidden)).el(t),
                     it("trash", "Delete…", delete).danger().el(t),
                 ];
-                (rows, 9.0 * 28.0 + 2.0 * 9.0 + 8.0)
+                (rows, 10.0 * 28.0 + 2.0 * 9.0 + 8.0)
             }
             Menu::ConfirmDelete => {
                 let ask = column![

@@ -103,7 +103,6 @@ pub enum NewPullMsg {
     /// Opens the dialog for a project, or the one in view.
     Open(Option<String>),
     Close,
-    Project(String),
     /// The repositories found in a project's folder.
     Repos(String, Vec<PathBuf>),
     /// Make the pull request from another of them.
@@ -286,12 +285,6 @@ impl App {
                 // A push in flight finishes on its own; only the dialog goes.
                 self.new_pull = None;
             }
-            NewPullMsg::Project(id) => {
-                let mut np = NewPull::new(id.clone());
-                np.writer = self.new_pull.as_ref().and_then(|old| old.writer.clone()).or_else(|| self.default_writer());
-                self.new_pull = Some(np);
-                return self.find_repos(id);
-            }
             NewPullMsg::Repos(id, dirs) => {
                 let Some(np) = self.new_pull.as_mut().filter(|np| np.project_id == id) else { return Task::none() };
                 np.dir = dirs.first().cloned();
@@ -340,8 +333,9 @@ impl App {
                     if np.body.text().trim().is_empty() {
                         np.body = text_editor::Content::with_text(&o.suggested_body());
                     }
-                    if np.branch.is_empty() && o.needs_branch(&o.base) {
-                        np.branch = polaris_core::pulls::branch_from_title(&np.title);
+                    // The branch it goes from: the one checked out, or a new one when that is the base.
+                    if np.branch.is_empty() {
+                        np.branch = if o.needs_branch(&o.base) { polaris_core::pulls::branch_from_title(&np.title) } else { o.branch.clone() };
                     }
                 }
                 let first = np.repo.is_none() && np.repo_edit.is_none();
@@ -636,34 +630,28 @@ impl App {
 
     fn new_pull_form<'a>(&'a self, t: Tokens, np: &'a NewPull) -> El<'a> {
         let label = |s: &str| text(s.to_owned()).size(t.s(12.0)).color(t.muted_foreground);
-        let projects = self.pull_projects();
-        let project = projects.iter().find(|c| c.0 == np.project_id).cloned();
+        let project = self.project(&np.project_id).map(|p| p.name.clone()).unwrap_or_default();
         let mut col = Column::new().spacing(12);
+        // The pull request comes from one of this project's repositories, picked here.
+        let repos = self.repo_choices(np);
+        let picked = np.dir.as_ref().and_then(|d| repos.iter().find(|c| c.0 == d.display().to_string()).cloned());
+        let folder: El<'a> = if repos.is_empty() {
+            text(if np.dirs.is_none() { "Looking for repositories…" } else { "No repository" }).size(t.s(13.0)).color(t.muted_foreground).into()
+        } else {
+            ghost_pick(t, repos, picked, |c: Choice| wrap(NewPullMsg::Repo(c))).into()
+        };
         col = col.push(
             row![
                 icon("folder", t.s(14.0), t.muted_foreground),
-                ghost_pick(t, projects, project, |c: Choice| wrap(NewPullMsg::Project(c.0))),
+                text(project).size(t.s(13.0)).color(t.muted_foreground),
+                text("/").size(t.s(13.0)).color(t.muted_foreground),
+                folder,
                 space::horizontal(),
                 button(icon("refresh-cw", t.s(13.0), t.muted_foreground)).on_press_maybe((!np.busy).then_some(wrap(NewPullMsg::Reload))).padding(6).flat(None, t.accent, t.muted_foreground, 6.0),
             ]
             .spacing(6)
             .align_y(Alignment::Center),
         );
-        // Which repository, when the project folder holds several or the one is inside it.
-        let repos = self.repo_choices(np);
-        let root = self.project(&np.project_id).map(|p| self.checkout_path(p));
-        if repos.len() > 1 || np.dir.as_ref().is_some_and(|d| Some(d) != root) {
-            let picked = np.dir.as_ref().and_then(|d| repos.iter().find(|c| c.0 == d.display().to_string()).cloned());
-            col = col.push(
-                row![
-                    icon("git-branch", t.s(14.0), t.muted_foreground),
-                    label("Repository folder"),
-                    ghost_pick(t, repos, picked, |c: Choice| wrap(NewPullMsg::Repo(c))),
-                ]
-                .spacing(6)
-                .align_y(Alignment::Center),
-            );
-        }
 
         let o = match &np.outline {
             None => return col.push(text("Reading the folder…").size(t.s(13.0)).color(t.muted_foreground)).into(),
@@ -691,11 +679,8 @@ impl App {
             bases.insert(0, np.base.clone());
         }
         let needs_branch = o.needs_branch(&np.base);
-        let from: El<'a> = if needs_branch {
-            crate::fields::input("new-branch-name", &np.branch, |s| wrap(NewPullMsg::Branch(s)), |i| i.font(crate::uifont::current()).size(t.s(13.0)).padding([6, 8]).width(200).style(move |_, s| input_style(t, s)))
-        } else {
-            chip(t, &o.branch)
-        };
+        let renamed = !needs_branch && np.branch.trim() != o.branch;
+        let from: El<'a> = crate::fields::input("branch-name", &np.branch, |s| wrap(NewPullMsg::Branch(s)), |i| i.font(crate::uifont::current()).size(t.s(13.0)).padding([6, 8]).width(260).style(move |_, s| input_style(t, s)));
         col = col.push(
             row![icon("git-branch", t.s(14.0), t.muted_foreground), from, icon("arrow-right", t.s(13.0), t.muted_foreground), ghost_pick(t, bases, Some(np.base.clone()), |b: String| wrap(NewPullMsg::Base(b)))]
                 .spacing(8)
@@ -703,6 +688,8 @@ impl App {
         );
         if needs_branch {
             col = col.push(label(&format!("You are on {}: the pull request goes from a new branch, started here with your work.", np.base)));
+        } else if renamed {
+            col = col.push(label(&format!("The pull request goes from a new branch with this name, started from {} with your work.", o.branch)));
         }
 
         // What it holds: commits and changed files.
@@ -983,7 +970,8 @@ fn plan_of(np: &NewPull, o: &Outline) -> Plan {
         title: np.title.trim().to_owned(),
         body: np.body.text().trim_end().to_owned(),
         draft: np.draft,
-        new_branch: o.needs_branch(&np.base).then(|| np.branch.clone()),
+        // On the base, or renamed: a new branch, started where the checked-out one is.
+        new_branch: (o.needs_branch(&np.base) || np.branch.trim() != o.branch).then(|| np.branch.trim().to_owned()),
         commit: np.commit && !o.uncommitted.is_empty(),
         identity: o.needs_identity.then(|| (np.ident_name.trim().to_owned(), np.ident_email.trim().to_owned())),
         save_identity: o.needs_identity && np.save_identity,
@@ -1001,10 +989,6 @@ fn set_text(content: &mut text_editor::Content, s: &str) {
 
 fn plural(n: usize) -> &'static str {
     if n == 1 { "" } else { "s" }
-}
-
-fn chip<'a>(t: Tokens, label: &str) -> El<'a> {
-    container(text(label.to_owned()).size(t.s(12.0)).font(iced::Font::MONOSPACE)).padding([4, 8]).style(move |_| surface(t.accent, Color::TRANSPARENT, 6.0)).into()
 }
 
 fn file_line<'a>(t: Tokens, f: &polaris_core::model::FileChange) -> El<'a> {
@@ -1046,7 +1030,7 @@ fn primary_button<'a>(t: Tokens, label: &str, msg: Option<Msg>) -> El<'a> {
 /// A repository's name in the folder picker: its path inside the project folder.
 fn repo_label(root: &std::path::Path, dir: &std::path::Path) -> String {
     match dir.strip_prefix(root) {
-        Ok(rel) if rel.as_os_str().is_empty() => "This folder".into(),
+        Ok(rel) if rel.as_os_str().is_empty() => "project folder".into(),
         Ok(rel) => rel.display().to_string(),
         Err(_) => dir.display().to_string(),
     }
@@ -1059,7 +1043,7 @@ mod tests {
     #[test]
     fn repositories_are_named_by_their_place_in_the_project() {
         let root = std::path::Path::new("/work/site");
-        assert_eq!(repo_label(root, root), "This folder");
+        assert_eq!(repo_label(root, root), "project folder");
         assert_eq!(repo_label(root, &root.join("backend")), "backend");
         assert_eq!(repo_label(root, &root.join("libs/core")), "libs/core");
     }
@@ -1083,5 +1067,8 @@ mod tests {
         assert_eq!(np.body.text().trim_end(), "C");
         let on_feature = Outline { branch: "fix-it".into(), ..o };
         assert_eq!(plan_of(&np, &on_feature).new_branch, None);
+        // Renamed on a feature branch: a new branch with the new name.
+        np.branch = " fix-it-better ".into();
+        assert_eq!(plan_of(&np, &on_feature).new_branch.as_deref(), Some("fix-it-better"));
     }
 }
