@@ -952,7 +952,7 @@ impl App {
                 .align_y(Alignment::Center);
                 list = list.push(quiet(container(face).center_y(t.s(28.0)).padding([0, 8]).width(Length::Fill), (!current).then(|| Msg::Panel(PanelMsg::Switch(p.id.clone(), b.clone()))), t.accent, 6.0).selected(current, fade(t.foreground, 0.08), None));
             }
-            col = col.push(container(list).padding(4).width(Length::Fill).style(ui::popover(t, 10.0)));
+            col = col.push(container(list).padding(ui::MENU_PAD).width(Length::Fill).style(ui::popover(t, ui::MENU_RADIUS)));
             col = col.push(space().height(4));
         }
 

@@ -24,7 +24,7 @@ const MODEL_W: f32 = 362.0;
 const MODEL_SEARCH_H: f32 = 43.0;
 const MODEL_LIST_H: f32 = 303.0;
 /// Between a pop-up and the button that opened it.
-const GAP: f32 = 4.0;
+const GAP: f32 = 6.0;
 
 pub fn provider_mark<'a>(t: Tokens, p: ProviderKind) -> El<'a> {
     crate::icons::provider_logo(crate::pages::logo_id(p), t.s(15.0), t)
@@ -53,11 +53,24 @@ pub fn access_icon_name(a: Access) -> &'static str {
     }
 }
 
-/// A row of a composer menu: 6 px corners, 4 by 8 px inside. The chosen one stays lit, and the
+/// A row of a composer menu: 6 by 10 px inside, its corners concentric with the menu's. The chosen one stays lit, and the
 /// arrow keys reach it.
 pub fn menu_row<'a>(t: Tokens, content: impl Into<El<'a>>, chosen: bool, msg: Msg) -> El<'a> {
-    let face = button(container(content).padding([4, 8]).width(Length::Fill)).padding(0).width(Length::Fill).on_press(msg.clone()).style(move |_, _| button::Style { text_color: t.foreground, ..Default::default() });
-    crate::anim::hover(face, t.accent, 6.0).selected(chosen, fade(t.foreground, 0.08), None).runs(msg).into()
+    let face = button(container(content).padding([6, 10]).width(Length::Fill)).padding(0).width(Length::Fill).on_press(msg.clone()).style(move |_, _| button::Style { text_color: t.foreground, ..Default::default() });
+    crate::anim::hover(face, t.accent, ui::ROW_RADIUS).selected(chosen, fade(t.foreground, 0.08), None).runs(msg).into()
+}
+
+/// The name of a composer menu, over its rows.
+pub const HEAD_H: f32 = 30.0;
+
+pub fn menu_head<'a>(t: Tokens, name: &'a str) -> El<'a> {
+    text(name).size(t.s(12.0)).font(uifont::medium()).color(t.muted_foreground).width(Length::Fill).into()
+}
+
+/// The check at the end of the chosen row; the others keep its place.
+pub fn check<'a>(t: Tokens, chosen: bool) -> El<'a> {
+    let glyph: El<'a> = if chosen { icon("check", t.s(14.0), t.primary_text).into() } else { space().into() };
+    container(glyph).center(t.s(16.0)).into()
 }
 
 /// Whether a pop-up grows in as the Electron app's popovers do (`ui/popover.tsx`). The others
@@ -90,23 +103,23 @@ impl App {
         }
         // What it shows, how wide it is, and the space inside its edge.
         let (content, w, pad): (El<'a>, f32, f32) = match popup.kind {
-            PopupKind::DraftProject => (self.project_popup(t, thread), 320.0, 4.0),
-            PopupKind::Access => (self.access_popup(t, thread), 347.0, 4.0),
+            PopupKind::DraftProject => (self.project_popup(t, thread), 320.0, ui::MENU_PAD),
+            PopupKind::Access => (self.access_popup(t, thread), 347.0, ui::MENU_PAD),
             PopupKind::Usage => (self.usage_popup(t, thread), 340.0, 6.0),
             PopupKind::Model => (self.model_popup(t, thread, self.model_list_height()), MODEL_W, 1.0),
-            PopupKind::Tune => (self.tune_popup(t, thread), 250.0, 4.0),
-            PopupKind::Checkout => (self.checkout_popup(t, thread), 220.0, 4.0),
-            PopupKind::Branch => (self.branch_popup(t, thread), 260.0, 4.0),
+            PopupKind::Tune => (self.tune_popup(t, thread), 250.0, ui::MENU_PAD),
+            PopupKind::Checkout => (self.checkout_popup(t, thread), 220.0, ui::MENU_PAD),
+            PopupKind::Branch => (self.branch_popup(t, thread), 260.0, ui::MENU_PAD),
             PopupKind::Surfaces => match self.project(&thread.project_id) {
-                Some(p) => (self.surfaces_popup(t, p), 200.0, 4.0),
+                Some(p) => (self.surfaces_popup(t, p), 200.0, ui::MENU_PAD),
                 None => return space().into(),
             },
-            PopupKind::Approval => (self.approval_popup(t, thread), 216.0, 4.0),
+            PopupKind::Approval => (self.approval_popup(t, thread), 216.0, ui::MENU_PAD),
             // `MenuPopup align="end" side="top"` of the arrow beside "Implement".
-            PopupKind::Implement => (ui::item("Implement in a new thread").on(Msg::Plan(PlanMsg::ImplementNew)).el(t), 208.0, 4.0),
+            PopupKind::Implement => (ui::item("Implement in a new thread").on(Msg::Plan(PlanMsg::ImplementNew)).el(t), 208.0, ui::MENU_PAD),
             PopupKind::Details | PopupKind::Tools => return space().into(),
         };
-        let boxed = crate::anim::keys(solid(container(content).width(w).padding(pad).style(ui::popover(t, 10.0))));
+        let boxed = crate::anim::keys(solid(container(content).width(w).padding(pad).style(ui::popover(t, ui::MENU_RADIUS))));
         if popup.kind == PopupKind::DraftProject {
             // Under the project's name in the heading, centered on it.
             let r = r.unwrap_or_default();
@@ -122,7 +135,7 @@ impl App {
         let ends = matches!(popup.kind, PopupKind::Usage | PopupKind::Branch | PopupKind::Approval | PopupKind::Implement);
         // The Electron app's menus and selects are there at once; its popovers (the model picker,
         // the usage card) grow from 98 %, away from the corner nearest their button.
-        let boxed: El<'a> = if grows(popup.kind) { crate::anim::reveal(boxed, t.popover, 10.0).popover((if ends { 1.0 } else { 0.0 }, if below { 0.0 } else { 1.0 })).into() } else { boxed };
+        let boxed: El<'a> = if grows(popup.kind) { crate::anim::reveal(boxed, t.popover, ui::MENU_RADIUS).popover((if ends { 1.0 } else { 0.0 }, if below { 0.0 } else { 1.0 })).into() } else { boxed };
         let left = match r {
             Some(r) if ends => r.x + r.width - w,
             Some(r) => r.x,
@@ -198,10 +211,12 @@ impl App {
 
     /// What the agent may do without asking: each choice with what it means under it.
     fn access_popup<'a>(&'a self, t: Tokens, thread: &'a Thread) -> El<'a> {
-        let mut col = Column::new();
+        let mut col = column![container(menu_head(t, "Access")).center_y(t.s(HEAD_H)).padding([0, 10])];
         for a in Access::ALL {
-            let head = row![icon(access_icon_name(a), t.s(14.0), t.muted_foreground), text(a.label()).size(t.s(14.0)).font(uifont::medium())].spacing(6).align_y(Alignment::Center).height(t.s(20.0));
-            col = col.push(menu_row(t, column![head, text(a.hint()).size(t.s(12.0)).color(t.muted_foreground)].spacing(2), thread.access == a, Msg::PickAccess(a)));
+            let chosen = thread.access == a;
+            let mark = container(icon(access_icon_name(a), t.s(16.0), if chosen { t.foreground } else { t.muted_foreground })).center_y(t.s(20.0));
+            let words = column![container(text(a.label()).size(t.s(14.0)).font(uifont::medium())).center_y(t.s(20.0)), text(a.hint()).size(t.s(12.0)).color(t.muted_foreground)].spacing(2).width(Length::Fill);
+            col = col.push(menu_row(t, row![mark, words, container(check(t, chosen)).center_y(t.s(20.0))].spacing(10), chosen, Msg::PickAccess(a)));
         }
         col.into()
     }
@@ -276,7 +291,7 @@ impl App {
             // A model with a nickname is listed by it, and keeps its own name beside its agent's.
             let by = if nick.is_some() && !locked { format!("{by} · {}", m.name) } else { by };
             let words = column![
-                fit(nick.unwrap_or(m.name), t.s(12.0)).line(t.s(16.5)).font(uifont::medium()).color(if locked { t.muted_foreground } else { t.foreground }).width(Length::Fill),
+                fit(nick.unwrap_or(m.name), t.s(13.0)).line(t.s(17.0)).font(uifont::medium()).color(if locked { t.muted_foreground } else { t.foreground }).width(Length::Fill),
                 row![model_mark_at(t, m.provider, Some(m.id), 12.0), fit(by, t.s(12.0)).line(t.s(16.5)).color(fade(t.muted_foreground, 0.7)).width(Length::Fill)].spacing(6).align_y(Alignment::Center),
             ]
             .spacing(4)
@@ -304,11 +319,11 @@ impl App {
         let rail = iced::widget::scrollable(container(rail).padding([4, 0]))
             .direction(iced::widget::scrollable::Direction::Vertical(iced::widget::scrollable::Scrollbar::hidden()))
             .height(MODEL_SEARCH_H + list_h);
-        let rail = container(rail).width(44).style(move |_| container::Style { background: Some(Background::Color(fade(t.muted, 0.3))), border: Border { radius: iced::border::left(9.0), ..Default::default() }, ..Default::default() });
+        let rail = container(rail).width(44).style(move |_| container::Style { background: Some(Background::Color(fade(t.muted, 0.3))), border: Border { radius: iced::border::left(ui::MENU_RADIUS - 1.0), ..Default::default() }, ..Default::default() });
         let list = container(smooth(t, container(list).padding(Padding { top: 10.0, right: 12.0, bottom: 10.0, left: 12.0 }), key_of(&self.rail), false)).height(list_h);
         let body = container(column![search, list]).width(Length::Fill).style(move |_| container::Style {
             background: Some(Background::Color(fade(t.muted, 0.4))),
-            border: Border { radius: iced::border::right(9.0), ..Default::default() },
+            border: Border { radius: iced::border::right(ui::MENU_RADIUS - 1.0), ..Default::default() },
             ..Default::default()
         });
         let line = container(space().width(1)).height(MODEL_SEARCH_H + list_h).style(move |_| surface(hair, Color::TRANSPARENT, 0.0));
@@ -353,14 +368,14 @@ impl App {
         match kind {
             PopupKind::Model => MODEL_SEARCH_H + MODEL_LIST_H + 2.0,
             PopupKind::Tune => crate::tune::popup_height(thread),
-            PopupKind::Access => 194.0,
+            PopupKind::Access => 256.0,
             PopupKind::Usage => 300.0,
             // A row for each answer in the menu.
             PopupKind::Approval => {
                 let rows = self.approval_ask(&thread.id).map_or(2, |ask| ask.offered().iter().filter(|offer| crate::chat::in_approval_menu(offer.decision)).count());
-                8.0 + 28.0 * rows as f32
+                2.0 * ui::MENU_PAD + 28.0 * rows as f32
             }
-            PopupKind::Implement => 36.0,
+            PopupKind::Implement => 2.0 * ui::MENU_PAD + 28.0,
             PopupKind::DraftProject | PopupKind::Checkout | PopupKind::Branch | PopupKind::Surfaces | PopupKind::Details | PopupKind::Tools => 0.0,
         }
     }
