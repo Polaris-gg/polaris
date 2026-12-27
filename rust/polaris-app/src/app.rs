@@ -4110,7 +4110,7 @@ impl App {
                 cache.push(None);
             }
             AgentEvent::Done => self.finish_turn(thread_id),
-            AgentEvent::Model(_) | AgentEvent::Cost { .. } | AgentEvent::Context { .. } | AgentEvent::OpenCodeContext { .. } | AgentEvent::Ask(_) | AgentEvent::AskGone(_) | AgentEvent::Allowed(_) => {}
+            AgentEvent::Model(_) | AgentEvent::Cost { .. } | AgentEvent::Context { .. } | AgentEvent::OpenCodeContext { .. } | AgentEvent::Ask(_) | AgentEvent::AskGone(_) | AgentEvent::Allowed(_) | AgentEvent::Todo(_) => {}
         }
     }
 

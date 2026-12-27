@@ -42,6 +42,7 @@ pub mod store;
 pub mod subagent;
 pub mod team;
 pub mod themes;
+pub mod todo;
 pub mod update;
 pub mod usage;
 pub mod worktree;

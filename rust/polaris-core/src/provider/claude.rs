@@ -550,7 +550,18 @@ pub fn parse_value(v: &Value) -> Vec<AgentEvent> {
                 match block["type"].as_str() {
                     Some("tool_use") => {
                         let (id, name, input) = (str_of(&block["id"]), str_of(&block["name"]), &block["input"]);
-                        tell(AgentEvent::ToolUse { id: id.clone(), name: name.clone(), summary: tool_summary(input) });
+                        // A call to the list of steps (`TodoWrite`, or `TaskCreate` and
+                        // `TaskUpdate`) is told by what it does to the list.
+                        let listed = crate::todo::op(&id, &name, input);
+                        let summary = listed.as_ref().map_or_else(|| tool_summary(input), |op| short(&op.summary(), 160));
+                        tell(AgentEvent::ToolUse { id: id.clone(), name: name.clone(), summary });
+                        // The agent's own list goes over the composer. A subagent's list is its
+                        // own affair, as in the Electron app.
+                        if parent.is_none()
+                            && let Some(op) = listed
+                        {
+                            tell(AgentEvent::Todo(op));
+                        }
                         // The call that starts a subagent (`Agent`; `Task` in earlier versions).
                         if parent.is_none() && matches!(name.as_str(), "Agent" | "Task") && input["prompt"].is_string() {
                             let text = |key: &str| input[key].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
@@ -868,6 +879,40 @@ mod tests {
         // A tool named Task that starts nothing (a to-do tool, say) is a plain step.
         let todo = r#"{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"tool_use","id":"t9","name":"Task","input":{"subject":"Write tests"}}]}}"#;
         assert_eq!(parse_line(todo).len(), 1);
+    }
+
+    /// The agent's own list of steps: written whole, or made task by task.
+    #[test]
+    fn the_agents_list_of_steps_is_read_from_its_tool_calls() {
+        use crate::todo::{Change, Op, Status, Todo};
+        let write = r#"{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"tool_use","id":"toolu_T","name":"TodoWrite","input":{"todos":[{"content":"Read the code","status":"completed","activeForm":"Reading the code"},{"content":"Fix the drain","status":"in_progress","activeForm":"Fixing the drain"}]}}]}}"#;
+        assert_eq!(
+            parse_line(write),
+            vec![
+                AgentEvent::ToolUse { id: "toolu_T".into(), name: "TodoWrite".into(), summary: "Fix the drain".into() },
+                AgentEvent::Todo(Op::Write(vec![Todo { text: "Read the code".into(), status: Status::Completed }, Todo { text: "Fix the drain".into(), status: Status::Running }])),
+            ]
+        );
+        // A subagent's list is its own: the call is one of its steps, and that is all.
+        let inner = write.replace(r#""parent_tool_use_id":null"#, r#""parent_tool_use_id":"toolu_A""#);
+        assert!(matches!(&parse_line(&inner)[..], [AgentEvent::Sub { parent, event }] if parent == "toolu_A" && matches!(&**event, AgentEvent::ToolUse { summary, .. } if summary == "Fix the drain")));
+        // The task tools, which the CLI has beside it.
+        let create = r#"{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"tool_use","id":"toolu_C","name":"TaskCreate","input":{"subject":"Write the test","description":"A test for the drain.","activeForm":"Writing the test"}}]}}"#;
+        assert_eq!(
+            parse_line(create),
+            vec![AgentEvent::ToolUse { id: "toolu_C".into(), name: "TaskCreate".into(), summary: "Write the test".into() }, AgentEvent::Todo(Op::Create { call: "toolu_C".into(), text: "Write the test".into() })]
+        );
+        let update = r#"{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"tool_use","id":"toolu_U","name":"TaskUpdate","input":{"taskId":"1","status":"in_progress"}}]}}"#;
+        assert_eq!(
+            parse_line(update),
+            vec![
+                AgentEvent::ToolUse { id: "toolu_U".into(), name: "TaskUpdate".into(), summary: "#1 started".into() },
+                AgentEvent::Todo(Op::Update { task: "1".into(), change: Change { status: Some(Status::Running), ..Default::default() } }),
+            ]
+        );
+        // Any other tool keeps its most telling argument.
+        let other = r#"{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"tool_use","id":"toolu_B","name":"Bash","input":{"command":"ls"}}]}}"#;
+        assert_eq!(parse_line(other), vec![AgentEvent::ToolUse { id: "toolu_B".into(), name: "Bash".into(), summary: "ls".into() }]);
     }
 
     #[test]

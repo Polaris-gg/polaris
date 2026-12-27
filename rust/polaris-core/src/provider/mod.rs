@@ -42,6 +42,8 @@ pub enum AgentEvent {
     /// The agent proposed a plan and waits for the user's word on it. `id`: the tool call that
     /// proposed it.
     Plan { id: String, markdown: String },
+    /// The agent wrote to its list of steps (`todo.rs`).
+    Todo(crate::todo::Op),
     Done,
     Error(String),
 }
