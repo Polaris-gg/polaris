@@ -77,7 +77,7 @@ The first start of `polaris` writes `~/.local/share/applications/polaris-rust.de
 cd rust
 cargo run -p polaris-app --release            # or: ... -- /path/to/repo to open a folder
 POLARIS_THEME=light cargo run -p polaris-app  # dark is the default
-cargo test
+cargo test                                    # on Windows, POLARIS_TEST_SH=1 adds the tests that play an agent with Git's sh
 cargo run -p polaris-core --example turn -- claude /path/to/repo 1 "your prompt"   # drive a provider without the UI
 ```
 
