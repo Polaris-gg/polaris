@@ -86,7 +86,7 @@ impl App {
             border: Border { color: crate::theme::edge(bg, fade(t.foreground, 0.1)), width: 1.0, radius: 22.0.into() },
             ..Default::default()
         });
-        solid(card)
+        solid(crate::winter::frost(card, 22.0).snow(8.0).key(crate::view::key_of(&"details")))
     }
 
     /// The rows about a project's repository, on the card and in the Project tab: the branch (a

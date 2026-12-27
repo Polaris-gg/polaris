@@ -218,7 +218,7 @@ impl<'a> Btn<'a> {
         if self.look != Look::Ghost {
             face = face.base(fade(bg, k), line.map(|c| fade(c, k)), shadow);
         }
-        face.into()
+        crate::winter::frost(face, radius).ice(if self.look == Look::Ghost { 0.0 } else { 0.8 * k }).el()
     }
 }
 
@@ -323,7 +323,8 @@ pub fn badge<'a>(t: Tokens, label: impl Into<Cow<'a, str>>, color: Color) -> El<
 /// A menu's surface around its rows.
 /// Its rows touch, 28 px apart as the Electron app's (`ui/menu.tsx`), and the arrow keys walk them.
 pub fn menu<'a>(t: Tokens, width: f32, rows: impl IntoIterator<Item = El<'a>>) -> El<'a> {
-    crate::anim::keys(crate::view::solid(container(Column::with_children(rows).width(Length::Fill)).padding(MENU_PAD).width(t.s(width)).style(popover(t, MENU_RADIUS))))
+    let list = container(Column::with_children(rows).width(Length::Fill)).padding(MENU_PAD).width(t.s(width)).style(popover(t, MENU_RADIUS));
+    crate::anim::keys(crate::view::solid(crate::winter::frost(list, MENU_RADIUS)))
 }
 
 /// A menu at a point of the window, kept inside it, over a layer that closes it on a click
@@ -469,7 +470,7 @@ pub fn tile_style(t: Tokens, radius: f32) -> impl Fn(&iced::Theme) -> container:
 }
 
 pub fn card<'a>(t: Tokens, content: impl Into<El<'a>>) -> El<'a> {
-    container(content).width(Length::Fill).style(card_style(t, CARD_RADIUS)).into()
+    crate::winter::frost(container(content).width(Length::Fill).style(card_style(t, CARD_RADIUS)), CARD_RADIUS).snow(7.0).el()
 }
 
 /// Rows in one card, told apart by hairlines.
@@ -626,7 +627,7 @@ pub fn dialog<'a>(t: Tokens, width: f32, title: impl Into<Cow<'a, str>>, note: i
     if !buttons.is_empty() {
         all = all.push(row![space().width(Length::Fill), iced::widget::Row::with_children(buttons).spacing(8)]);
     }
-    crate::view::solid(container(all).padding(20).width(t.s(width)).style(dialog_style(t)))
+    crate::view::solid(crate::winter::frost(container(all).padding(20).width(t.s(width)).style(dialog_style(t)), DIALOG_RADIUS))
 }
 
 pub fn dialog_style(t: Tokens) -> impl Fn(&iced::Theme) -> container::Style + Copy {

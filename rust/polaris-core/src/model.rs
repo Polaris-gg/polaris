@@ -492,6 +492,12 @@ pub struct Settings {
     /// The subtle always-on beam around the composer (off by default, as in Electron).
     #[serde(default)]
     pub idle_beam: bool,
+    /// Snow falls behind the pages and settles on cards, messages and the composer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub snow: bool,
+    /// Frost on the edges of cards, menus and buttons, and cooler lines.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ice: bool,
     /// Starred model ids.
     #[serde(default)]
     pub favorites: Vec<String>,

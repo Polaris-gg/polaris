@@ -1020,7 +1020,8 @@ impl App {
                     list = list.push(container(text(format!("+{} more", files.len() - 10)).size(t.s(11.0)).color(t.muted_foreground)).padding([4, 8]));
                 }
                 let bg = if t.dark { fade(t.input, 0.2) } else { t.muted };
-                container(column![container(head).padding(Padding { top: 6.0, bottom: 6.0, left: 12.0, right: 6.0 }), container(list).padding(8)]).width(Length::Fill).style(move |_| surface(bg, Color::TRANSPARENT, 8.0)).into()
+                let files = container(column![container(head).padding(Padding { top: 6.0, bottom: 6.0, left: 12.0, right: 6.0 }), container(list).padding(8)]).width(Length::Fill).style(move |_| surface(bg, Color::TRANSPARENT, 8.0));
+                crate::winter::frost(files, 8.0).snow(6.0).key(crate::view::key_of(&(thread_id, idx))).el()
             }
             Message::User { text: s, attachments, at, steer } => {
                 let failed = !s.is_empty() && send_failed(&thread.messages, idx);
@@ -1037,6 +1038,7 @@ impl App {
                     col = col.push(row(attachments.iter().map(|a| attachment_chip(t, a, None))).spacing(6).wrap());
                 }
                 let bubble = container(col).padding(12).max_width((width * 0.8).max(200.0)).style(move |_| surface(t.bubble, Color::TRANSPARENT, 18.0));
+                let bubble = crate::winter::frost(bubble, 18.0).snow(8.0).key(crate::view::key_of(&(thread_id, idx)));
                 let bubble: El<'a> = row![space::horizontal(), bubble].into();
                 // One that steered the running turn says so above it (`UserMessageIntentMarker`).
                 let bubble: El<'a> = if *steer { column![steer_mark(t), bubble].spacing(4).into() } else { bubble };
@@ -1338,28 +1340,32 @@ impl App {
         // The list a typed `@`, `/` or `$` opens stands on this card's top edge.
         card = crate::anim::probe(card, Msg::ComposerAt);
 
-        let mut all = Column::new();
+        let mut strips: Vec<El<'a>> = vec![];
         // What sits on the composer's top edge: the messages queued behind the running turn,
         // then what the agent waits for, or else its list of steps; then the usage limit, or
         // that the thread is put away.
         if let Some(queue) = self.queue_banner(t, thread, running) {
-            all = all.push(queue);
+            strips.push(queue);
         }
         if let Some(approval) = self.approval_banner(t, thread) {
-            all = all.push(approval);
+            strips.push(approval);
         } else if let Some(question) = self.question_banner(t, thread) {
-            all = all.push(question);
+            strips.push(question);
         } else if let Some(plan) = self.plan_banner(t, thread) {
-            all = all.push(plan);
+            strips.push(plan);
         } else if let Some(tasks) = self.tasks_banner(t, thread, running, width) {
-            all = all.push(tasks);
+            strips.push(tasks);
         }
         if !running && self.out_of_usage() {
-            all = all.push(self.limit_bar(t, thread));
+            strips.push(self.limit_bar(t, thread));
         } else if let Some(banner) = self.put_away_banner(t, thread).filter(|_| !thread.messages.is_empty()) {
-            all = all.push(banner);
+            strips.push(banner);
         }
-        all = all.push(card);
+        // Snow lies on whatever is topmost: the first strip, or else the composer itself.
+        let bare = strips.is_empty();
+        let mut all = Column::with_children(strips.into_iter().enumerate().map(|(i, s)| crate::winter::frost(s, 16.0).inset(22.0).ice(0.8).snow(if i == 0 { 7.0 } else { 0.0 }).el()));
+        let snow = if bare { 9.0 } else { 0.0 };
+        all = all.push(crate::winter::frost(card, COMPOSER_RADIUS).snow(snow).key(crate::view::key_of(&"composer")));
         // Under a new thread's composer: where it will work (`composer-context-strip`).
         if thread.messages.is_empty() && project.is_some_and(|p| !p.computer) {
             all = all.push(self.context_strip(t, thread, project));
@@ -2244,7 +2250,8 @@ impl<'a, 'b: 'a> markdown::Viewer<'a, Msg> for CopyViewer<'b> {
         };
         let bg = Color { a: if t.dark { 0.026 } else { 0.03 }, ..t.foreground };
         let edge = if t.dark { Color::TRANSPARENT } else { fade(t.border, 0.7) };
-        container(column![container(head).padding(Padding { top: 6.0, right: 6.0, bottom: 0.0, left: 12.0 }), body]).width(Length::Fill).style(move |_| surface(bg, edge, 10.0)).into()
+        let block = container(column![container(head).padding(Padding { top: 6.0, right: 6.0, bottom: 0.0, left: 12.0 }), body]).width(Length::Fill).style(move |_| surface(bg, edge, 10.0));
+        crate::winter::frost(block, 10.0).snow(6.0).el()
     }
 
     /// A bulleted list (`.chat-markdown ul`): the mark in a 20 px gutter, 4 px between items.

@@ -156,6 +156,33 @@ impl Tokens {
         self.glass(solid.max(OVER_TEXT))
     }
 
+    /// These tokens under ice: lines and tints turn a cold blue and surfaces take a breath of it.
+    /// Words keep their colors.
+    pub fn icy(self) -> Self {
+        let ice = if self.dark { hex(0xb9e4f7) } else { hex(0x7fbfe2) };
+        // A thin line gets colder and shows more; a solid one only leans to blue.
+        let line = |c: Color| {
+            let thin = c.a < 0.3;
+            alpha(mix(c, ice, if thin { 0.75 } else { 0.3 }), if thin { c.a * 1.6 } else { c.a })
+        };
+        let face = |c: Color| alpha(mix(c, ice, if self.dark { 0.045 } else { 0.09 }), c.a);
+        let tint = |c: Color| if c.a < 0.3 { alpha(mix(c, ice, 0.6), c.a * 1.25) } else { face(c) };
+        Self {
+            card: face(self.card),
+            popover: face(self.popover),
+            bubble: face(self.bubble),
+            muted: tint(self.muted),
+            accent: tint(self.accent),
+            border: line(self.border),
+            input: line(self.input),
+            row_hover: tint(self.row_hover),
+            row_active: tint(self.row_active),
+            sidebar_control: tint(self.sidebar_control),
+            sidebar_line: line(self.sidebar_line),
+            ..self
+        }
+    }
+
     /// Scaled text size.
     pub fn s(&self, px: f32) -> f32 {
         (px * self.scale).round()
@@ -390,7 +417,7 @@ mod tests {
 
     #[test]
     fn text_and_states_stay_readable() {
-        for t in [Tokens::light(), Tokens::dark()] {
+        for t in [Tokens::light(), Tokens::dark(), Tokens::light().icy(), Tokens::dark().icy()] {
             for under in [t.background, t.card, t.popover, mix(t.sidebar, t.row_active, t.row_active.a)] {
                 assert!(contrast(t.foreground, under) > 12.0, "text on {under:?}");
                 // Words in a state's color are the web's `*-foreground` roles.
@@ -410,7 +437,9 @@ mod tests {
             for dark in [false, true] {
                 let t = Tokens::themed(id, dark);
                 assert!(t.popover.a == 1.0 && t.bubble.a == 1.0 && t.meta.a == 1.0, "{id}");
-                assert!(contrast(t.foreground, t.bubble) >= 4.5, "{id} dark {dark}: message {}", contrast(t.foreground, t.bubble));
+                for t in [t, t.icy()] {
+                    assert!(contrast(t.foreground, t.bubble) >= 4.5, "{id} dark {dark}: message {}", contrast(t.foreground, t.bubble));
+                }
             }
         }
     }
