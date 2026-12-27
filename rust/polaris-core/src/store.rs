@@ -128,8 +128,9 @@ impl Store {
         anyhow::ensure!(old.is_dir(), "{} is gone", old.display());
         std::fs::create_dir_all(root).with_context(|| format!("cannot create {}", root.display()))?;
         let root = root.canonicalize()?;
-        anyhow::ensure!(!old.starts_with(&root), "{} is already in {}", p.name, root.display());
-        anyhow::ensure!(!root.starts_with(&old), "{} holds the projects folder", p.name);
+        let place = real(&old);
+        anyhow::ensure!(!place.starts_with(&root), "{} is already in {}", p.name, root.display());
+        anyhow::ensure!(!root.starts_with(&place), "{} holds the projects folder", p.name);
         let dest = crate::clone::numbered_dest(&root, &p.name)?;
         std::fs::rename(&old, &dest).map_err(|e| {
             if e.raw_os_error() == Some(18) {
@@ -139,8 +140,15 @@ impl Store {
                 anyhow::anyhow!("cannot move {}: {e}", old.display())
             }
         })?;
+        // A saved path may spell the folder another way than the project does (through a
+        // link such as macOS's `/var`, or a short name on Windows), so when the spelling
+        // differs the place it names is compared.
         let moved = |path: &mut PathBuf| {
-            if let Ok(rest) = path.strip_prefix(&old) {
+            let rest = match path.strip_prefix(&old) {
+                Ok(rest) => Some(rest.to_owned()),
+                Err(_) => real(path).strip_prefix(&place).ok().map(Path::to_owned),
+            };
+            if let Some(rest) = rest {
                 *path = if rest.as_os_str().is_empty() { dest.clone() } else { dest.join(rest) };
             }
         };
@@ -340,6 +348,26 @@ impl Store {
     }
 }
 
+/// `path` as the file system spells it: the deepest part of it that exists is resolved
+/// (links followed, and on Windows the long names), and the rest is attached as written.
+/// Two spellings of one place then compare equal, also for a path that is gone.
+fn real(path: &Path) -> PathBuf {
+    let mut rest = Vec::new();
+    let mut at = path;
+    loop {
+        if let Ok(found) = at.canonicalize() {
+            return rest.iter().rev().fold(found, |p, part| p.join(part));
+        }
+        match (at.parent(), at.file_name()) {
+            (Some(up), Some(name)) => {
+                rest.push(name.to_owned());
+                at = up;
+            }
+            _ => return path.to_owned(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -431,6 +459,36 @@ mod tests {
         assert_eq!(s.thread_mut(&t).unwrap().worktree.as_ref().unwrap().path, dest.join(".wt"));
         assert!(s.move_project_into(&app, &root).is_err(), "already there");
         assert_eq!(Store::open(dir.join("s.json")).unwrap().state.projects[0].path, dest, "saved");
+    }
+
+    #[test]
+    fn a_place_is_found_under_another_spelling() {
+        let dir = tmp("real");
+        std::fs::create_dir_all(dir.join("a/b")).unwrap();
+        let b = dir.join("a/b").canonicalize().unwrap();
+        // The parts that are gone are attached as written.
+        assert_eq!(real(&dir.join("a/b/gone/file.txt")), b.join("gone").join("file.txt"));
+        assert_eq!(real(&dir.join("a").join("..").join("a").join("b")), b);
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.join("a"), dir.join("link")).unwrap();
+            assert_eq!(real(&dir.join("link/b/gone")), b.join("gone"), "through a link");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_move_follows_a_path_saved_through_a_link() {
+        let dir = tmp("move-link");
+        let root = tmp("move-link-root");
+        std::fs::create_dir_all(dir.join("work/app")).unwrap();
+        std::os::unix::fs::symlink(dir.join("work"), dir.join("link")).unwrap();
+        let mut s = Store::open(dir.join("s.json")).unwrap();
+        let app = s.add_project(&dir.join("work/app")).unwrap();
+        let t = s.add_thread(&app, ProviderKind::Claude).unwrap();
+        s.thread_mut(&t).unwrap().worktree = Some(WorktreeRef { path: dir.join("link/app/.wt"), branch: "b".into(), base: None });
+        let dest = s.move_project_into(&app, &root).unwrap();
+        assert_eq!(s.thread_mut(&t).unwrap().worktree.as_ref().unwrap().path, dest.join(".wt"));
     }
 
     #[test]
