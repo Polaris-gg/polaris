@@ -9,7 +9,7 @@ use crate::app::Msg;
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::widget::{Operation, Tree, tree};
 use iced::advanced::{Clipboard, Renderer as _, Shell, Widget, overlay, renderer};
-use iced::{Event, Length, Point, Rectangle, Size, Task, Vector, mouse};
+use iced::{Event, Length, Point, Rectangle, Size, Task, Vector, keyboard, mouse};
 use std::time::{Duration, Instant};
 
 pub fn boot() -> Option<Task<Msg>> {
@@ -148,6 +148,13 @@ pub fn beam_at() -> Option<f32> {
 
 type El<'a> = iced::Element<'a, Msg>;
 
+/// The key of a scripted stroke.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Pressed {
+    Named(keyboard::key::Named),
+    Char(char),
+}
+
 /// One thing the scripted pointer does.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Act {
@@ -160,11 +167,99 @@ enum Act {
     Taps(u8),
     /// Lines of the wheel; down is negative.
     Wheel(f32),
+    /// A key goes down and up again while these modifiers are held.
+    Key(Pressed, keyboard::Modifiers),
+}
+
+/// A stroke as a script writes it: `shift+tab`, `enter`, `ctrl+k`. The key is a name or one
+/// character; `shift`, `ctrl`, `alt` and `cmd` are held with it.
+fn stroke(words: &str) -> Option<(Pressed, keyboard::Modifiers)> {
+    use keyboard::{Modifiers, key::Named};
+    let mut held = Modifiers::empty();
+    let mut key = None;
+    for part in words.split('+') {
+        let named = match part.to_ascii_lowercase().as_str() {
+            "shift" => {
+                held |= Modifiers::SHIFT;
+                continue;
+            }
+            "ctrl" => {
+                held |= Modifiers::CTRL;
+                continue;
+            }
+            "alt" => {
+                held |= Modifiers::ALT;
+                continue;
+            }
+            "cmd" => {
+                held |= Modifiers::LOGO;
+                continue;
+            }
+            "tab" => Named::Tab,
+            "enter" => Named::Enter,
+            "escape" => Named::Escape,
+            "backspace" => Named::Backspace,
+            "delete" => Named::Delete,
+            "space" => Named::Space,
+            "up" => Named::ArrowUp,
+            "down" => Named::ArrowDown,
+            "left" => Named::ArrowLeft,
+            "right" => Named::ArrowRight,
+            "home" => Named::Home,
+            "end" => Named::End,
+            _ => {
+                let mut letters = part.chars();
+                match (letters.next(), letters.next()) {
+                    (Some(one), None) => key = Some(Pressed::Char(one)),
+                    _ => return None,
+                }
+                continue;
+            }
+        };
+        key = Some(Pressed::Named(named));
+    }
+    key.map(|key| (key, held))
+}
+
+/// A stroke as the window tells of it: the modifiers go down, the key goes down and up, and the
+/// modifiers are let go.
+fn strokes(pressed: Pressed, held: keyboard::Modifiers) -> Vec<Event> {
+    use keyboard::key::{Named, NativeCode, Physical};
+    use keyboard::{Key, Location, Modifiers};
+    let (key, modified_key, text) = match pressed {
+        Pressed::Named(named) => {
+            let text = match named {
+                Named::Enter => Some("\r"),
+                Named::Tab => Some("\t"),
+                Named::Space => Some(" "),
+                _ => None,
+            };
+            (Key::Named(named), Key::Named(named), text.map(Into::into))
+        }
+        Pressed::Char(c) => {
+            let plain: String = c.to_lowercase().collect();
+            let cased: String = if held.shift() { c.to_uppercase().collect() } else { plain.clone() };
+            // With Ctrl, Alt or the logo key held, a letter is a shortcut and writes nothing.
+            let writes = !held.intersects(Modifiers::CTRL | Modifiers::ALT | Modifiers::LOGO);
+            (Key::Character(plain.as_str().into()), Key::Character(cased.as_str().into()), writes.then(|| cased.as_str().into()))
+        }
+    };
+    let physical_key = Physical::Unidentified(NativeCode::Unidentified);
+    let location = Location::Standard;
+    let down = keyboard::Event::KeyPressed { key: key.clone(), modified_key: modified_key.clone(), physical_key, location, modifiers: held, text, repeat: false };
+    let up = keyboard::Event::KeyReleased { key, modified_key, physical_key, location, modifiers: held };
+    let mut out = vec![Event::Keyboard(down), Event::Keyboard(up)];
+    if !held.is_empty() {
+        out.insert(0, Event::Keyboard(keyboard::Event::ModifiersChanged(held)));
+        out.push(Event::Keyboard(keyboard::Event::ModifiersChanged(Modifiers::empty())));
+    }
+    out
 }
 
 /// A pointer script as acts. Its steps are separated by spaces: `wait:<ms>`, `move:<x>,<y>`,
 /// `click:<x>,<y>`, `double:<x>,<y>`, `triple:<x>,<y>`, `right:<x>,<y>`,
-/// `drag:<x0>,<y0>,<x1>,<y1>` and `wheel:<x>,<y>,<lines>`. A step that does not read is left out.
+/// `drag:<x0>,<y0>,<x1>,<y1>`, `wheel:<x>,<y>,<lines>` and `key:<stroke>` (see [`stroke`]). A
+/// step that does not read is left out.
 fn acts(script: &str) -> Vec<Act> {
     use mouse::Button::{Left, Right};
     let mut out = Vec::new();
@@ -185,6 +280,7 @@ fn acts(script: &str) -> Vec<Act> {
                 out.push(Act::Release(Left));
             }
             ("wheel", 3) => out.extend([Act::Move(at(0)), Act::Wheel(n[2])]),
+            ("key", _) => out.extend(stroke(rest).map(|(key, held)| Act::Key(key, held))),
             _ => {}
         }
     }
@@ -214,6 +310,8 @@ struct Puppet<'a> {
 /// clicks with it, one act a frame, in place of the real one: a screenshot can then show what a
 /// click opened, a row under the pointer or what dragging selected. A ring marks where it is.
 /// It reaches the widgets of the view, not the lists that iced lays over the window itself.
+/// A key it presses goes to the view as well: the widget with the focus hears it, the app-wide
+/// shortcuts do not, since iced hands those out before the view is asked.
 pub fn puppet<'a>(content: impl Into<El<'a>>) -> El<'a> {
     static ACTS: std::sync::OnceLock<Vec<Act>> = std::sync::OnceLock::new();
     let acts = ACTS.get_or_init(|| std::env::var("POLARIS_SHOT_ACTS").map(|s| acts(&s)).unwrap_or_default());
@@ -261,7 +359,7 @@ impl Widget<Msg, iced::Theme, iced::Renderer> for Puppet<'_> {
             return;
         }
         let st = tree.state.downcast_mut::<PuppetState>();
-        let mut acted = Vec::new();
+        let mut acted: Vec<Event> = Vec::new();
         if let Event::Window(iced::window::Event::RedrawRequested(now)) = event
             && st.next < self.acts.len()
         {
@@ -270,6 +368,7 @@ impl Widget<Msg, iced::Theme, iced::Renderer> for Puppet<'_> {
                 st.next += 1;
                 st.due = Some(*now + Duration::from_millis(if let Act::Wait(ms) = act { ms } else { 0 }));
                 let left = mouse::Button::Left;
+                let pointer = |events: Vec<mouse::Event>| events.into_iter().map(Event::Mouse).collect();
                 acted = match act {
                     Act::Wait(_) => vec![],
                     Act::Move(position) => {
@@ -277,12 +376,13 @@ impl Widget<Msg, iced::Theme, iced::Renderer> for Puppet<'_> {
                         // The app hears of the real pointer only: it is told where this one is,
                         // so that a menu opens where the script clicked.
                         shell.publish(Msg::CursorMoved(position));
-                        vec![mouse::Event::CursorMoved { position }]
+                        pointer(vec![mouse::Event::CursorMoved { position }])
                     }
-                    Act::Press(button) => vec![mouse::Event::ButtonPressed(button)],
-                    Act::Release(button) => vec![mouse::Event::ButtonReleased(button)],
-                    Act::Taps(n) => (0..n).flat_map(|_| [mouse::Event::ButtonPressed(left), mouse::Event::ButtonReleased(left)]).collect(),
-                    Act::Wheel(y) => vec![mouse::Event::WheelScrolled { delta: mouse::ScrollDelta::Lines { x: 0.0, y } }],
+                    Act::Press(button) => pointer(vec![mouse::Event::ButtonPressed(button)]),
+                    Act::Release(button) => pointer(vec![mouse::Event::ButtonReleased(button)]),
+                    Act::Taps(n) => pointer((0..n).flat_map(|_| [mouse::Event::ButtonPressed(left), mouse::Event::ButtonReleased(left)]).collect()),
+                    Act::Wheel(y) => pointer(vec![mouse::Event::WheelScrolled { delta: mouse::ScrollDelta::Lines { x: 0.0, y } }]),
+                    Act::Key(key, held) => strokes(key, held),
                 };
             }
             match st.due.filter(|due| due > now) {
@@ -294,7 +394,7 @@ impl Widget<Msg, iced::Theme, iced::Renderer> for Puppet<'_> {
         let child = &mut tree.children[0];
         self.content.as_widget_mut().update(child, event, layout, cursor, renderer, clipboard, shell, viewport);
         for act in acted {
-            self.content.as_widget_mut().update(child, &Event::Mouse(act), layout, cursor, renderer, clipboard, shell, viewport);
+            self.content.as_widget_mut().update(child, &act, layout, cursor, renderer, clipboard, shell, viewport);
         }
     }
     fn mouse_interaction(&self, tree: &Tree, layout: Layout<'_>, _cursor: mouse::Cursor, viewport: &Rectangle, renderer: &iced::Renderer) -> mouse::Interaction {
@@ -337,5 +437,36 @@ mod tests {
         assert_eq!((drag.len(), drag[1], drag[10]), (11, Act::Press(Left), Act::Release(Left)));
         assert_eq!(drag[9], Act::Move(Point::new(80.0, 40.0)), "it ends where it was told to");
         assert_eq!(acts("double:5,6 triple:7,8"), [Act::Move(Point::new(5.0, 6.0)), Act::Taps(2), Act::Move(Point::new(7.0, 8.0)), Act::Taps(3)]);
+    }
+
+    #[test]
+    fn a_script_presses_keys() {
+        use keyboard::key::Named;
+        use keyboard::{Key, Modifiers};
+        assert_eq!(
+            acts("key:shift+tab key:enter key:Ctrl+k key:1 key:nope key: key:shift"),
+            [
+                Act::Key(Pressed::Named(Named::Tab), Modifiers::SHIFT),
+                Act::Key(Pressed::Named(Named::Enter), Modifiers::empty()),
+                Act::Key(Pressed::Char('k'), Modifiers::CTRL),
+                Act::Key(Pressed::Char('1'), Modifiers::empty()),
+            ],
+            "a stroke needs a key, and a key that is not known is left out"
+        );
+        // The window tells of the modifier first and lets it go last.
+        let told = strokes(Pressed::Named(Named::Tab), Modifiers::SHIFT);
+        assert_eq!(told.len(), 4);
+        assert_eq!(told[0], Event::Keyboard(keyboard::Event::ModifiersChanged(Modifiers::SHIFT)));
+        assert!(matches!(&told[1], Event::Keyboard(keyboard::Event::KeyPressed { key: Key::Named(Named::Tab), modifiers, repeat: false, .. }) if modifiers.shift()));
+        assert!(matches!(&told[2], Event::Keyboard(keyboard::Event::KeyReleased { key: Key::Named(Named::Tab), .. })));
+        assert_eq!(told[3], Event::Keyboard(keyboard::Event::ModifiersChanged(Modifiers::empty())));
+        // A letter writes itself, in capitals under Shift, and nothing as a shortcut.
+        let text = |events: Vec<Event>| match events.into_iter().find(|e| matches!(e, Event::Keyboard(keyboard::Event::KeyPressed { .. }))) {
+            Some(Event::Keyboard(keyboard::Event::KeyPressed { text, .. })) => text.map(|t| t.to_string()),
+            _ => None,
+        };
+        assert_eq!(text(strokes(Pressed::Char('a'), Modifiers::empty())).as_deref(), Some("a"));
+        assert_eq!(text(strokes(Pressed::Char('a'), Modifiers::SHIFT)).as_deref(), Some("A"));
+        assert_eq!(text(strokes(Pressed::Char('k'), Modifiers::CTRL)), None);
     }
 }
