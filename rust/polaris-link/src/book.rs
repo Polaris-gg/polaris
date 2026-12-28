@@ -1,6 +1,7 @@
 //! What is kept on disk, in a folder of its own only the user can read: this computer's key, the
-//! devices it was paired with, and whether it lets them in.
+//! devices it was paired with, whether it lets them in, and its relay.
 
+use crate::relay::Relay;
 use crate::wire::Level;
 use anyhow::{Context, Result};
 use iroh::SecretKey;
@@ -28,11 +29,13 @@ struct Kept {
     /// The same each time, so that devices find the computer again.
     port: u16,
     devices: Vec<Device>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    relay: Option<Relay>,
 }
 
 impl Default for Kept {
     fn default() -> Self {
-        Kept { enabled: false, port: PORT, devices: vec![] }
+        Kept { enabled: false, port: PORT, devices: vec![], relay: None }
     }
 }
 
@@ -63,6 +66,15 @@ impl Book {
 
     pub fn port(&self) -> u16 {
         self.kept.port
+    }
+
+    /// The relay devices come in through where they cannot do so directly.
+    pub fn relay(&self) -> Option<&Relay> {
+        self.kept.relay.as_ref()
+    }
+
+    pub fn set_relay(&mut self, relay: Option<Relay>) -> Result<()> {
+        self.change(|k| k.relay = relay)
     }
 
     pub fn devices(&self) -> &[Device] {
@@ -183,6 +195,22 @@ mod tests {
         std::fs::write(dir.join("key"), "short").unwrap();
         assert!(Key::in_folder(&dir).is_err());
         assert_eq!(std::fs::read(dir.join("key")).unwrap(), b"short");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_relay_is_kept_with_the_devices() {
+        let dir = std::env::temp_dir().join(format!("polaris-link-relay-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let relay = Relay::new("https://relay.example.com", "s3cret").unwrap();
+        let kept = || std::fs::read_to_string(dir.join("devices.json")).unwrap();
+        let mut book = Book::open(&dir).unwrap();
+        book.set_enabled(true).unwrap();
+        assert!(!kept().contains("relay"), "without one the file is as it was before there were relays");
+        book.set_relay(Some(relay.clone())).unwrap();
+        assert_eq!(Book::open(&dir).unwrap().relay(), Some(&relay));
+        book.set_relay(None).unwrap();
+        assert!(!kept().contains("s3cret") && Book::open(&dir).unwrap().enabled());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

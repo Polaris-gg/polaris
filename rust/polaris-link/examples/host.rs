@@ -11,6 +11,7 @@
 #[path = "../tests/stand_in/mod.rs"]
 mod stand_in;
 
+use polaris_link::book::Book;
 use polaris_link::host::{Host, HostEvent, PairAsk};
 use polaris_link::relay::Relay;
 use polaris_link::wire::Level;
@@ -34,7 +35,8 @@ fn level(word: &str) -> Option<Level> {
 async fn main() -> anyhow::Result<()> {
     let Some(dir) = std::env::args().nth(1) else { anyhow::bail!("usage: host <folder> [relay]") };
     let relay = std::env::args().nth(2).map(|url| Relay::new(&url, &std::env::var("RELAY_TOKEN").unwrap_or_default())).transpose()?;
-    let (host, mut events) = Host::start(Path::new(&dir), "Example computer", relay).await?;
+    Book::open(Path::new(&dir))?.set_relay(relay)?;
+    let (host, mut events) = Host::start(Path::new(&dir), "Example computer").await?;
     println!("listening at {:?}", host.place().at);
     if let Some(port) = host.port_taken() {
         println!("Another program has port {port}: devices paired before do not find this computer.");
@@ -54,6 +56,7 @@ async fn main() -> anyhow::Result<()> {
                 Some(HostEvent::PairGone(key)) => asks.retain(|a| a.key != key),
                 Some(HostEvent::Devices) => println!("connected now: {}", host.online().len()),
                 Some(HostEvent::Trouble(why)) => println!("{why}"),
+                Some(HostEvent::Relay) => println!("the relay: {:?}", host.relayed()),
                 _ => {}
             },
             line = lines.next_line() => {

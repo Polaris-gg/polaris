@@ -21,6 +21,7 @@ use polaris_core::questions::Draft;
 use polaris_core::queue::Mode;
 use polaris_link::book::Book;
 use polaris_link::host::{Host, HostEvent, PAIRING, PairAsk};
+use polaris_link::relay::{Relay, Relayed};
 use polaris_link::wire::{self, Command, Level};
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -38,6 +39,11 @@ const MESSAGES: usize = 200;
 const EARLIER: usize = 100;
 /// What toasts about a device that wants to come in go by.
 const TOPIC: &str = "pairing";
+/// Devices that are connected hear of another relay within this time, before the host starts anew
+/// with it.
+const NEWS: Duration = Duration::from_secs(1);
+/// How to set up a relay.
+const STEPS: &str = "https://github.com/polaris-gg/polaris/blob/main/relay/README.md";
 
 /// An event on its way through a message, which has to be `Clone`: taken out once.
 pub type Parcel = Arc<Mutex<Option<HostEvent>>>;
@@ -54,6 +60,14 @@ pub enum LinkMsg {
     Decide(u64, bool),
     SetLevel(String, Level),
     Remove(String),
+    /// The relay is being set up or changed, or not any more.
+    Form(bool),
+    /// Something was typed there: the address (0) or the token (1).
+    Type(usize, String),
+    SaveRelay,
+    DropRelay,
+    /// Start anew, with the relay that was set.
+    Restart,
     /// Look whether there is something new to tell.
     Look,
 }
@@ -69,6 +83,8 @@ pub struct Link {
     error: Option<String>,
     /// The pairing link on show.
     ticket: Option<Shown>,
+    /// The relay being set up.
+    form: Option<Form>,
     asks: Vec<PairAsk>,
     picks: HashMap<u64, Level>,
     /// Devices that are connected now.
@@ -78,6 +94,12 @@ pub struct Link {
     told: Option<Instant>,
     /// A look is on its way.
     due: bool,
+}
+
+/// A relay's address and its token as typed so far, and what is wrong with them.
+struct Form {
+    typed: [String; 2],
+    error: Option<String>,
 }
 
 /// A pairing link and its QR code, which is drawn `side` wide and high.
@@ -105,7 +127,7 @@ fn start() -> Task<Msg> {
     let stream = iced::stream::channel(64, async move |mut out: iced::futures::channel::mpsc::Sender<Msg>| {
         use iced::futures::SinkExt;
         let name = polaris_core::platform::computer_name();
-        match Host::start(&folder(), &name, None).await {
+        match Host::start(&folder(), &name).await {
             Err(e) => drop(out.send(Msg::Link(LinkMsg::Started(Err(format!("{e:#}"))))).await),
             Ok((host, mut events)) => {
                 let _ = out.send(Msg::Link(LinkMsg::Started(Ok(Arc::new(host))))).await;
@@ -316,6 +338,32 @@ impl App {
                     done = h.remove(&id);
                 }
             }
+            LinkMsg::Form(open) => {
+                let relay = host.and_then(|h| h.place().relay);
+                self.link.form = open.then(|| Form { typed: relay.map_or_else(Default::default, |r| [r.url, r.token]), error: None });
+            }
+            LinkMsg::Type(i, text) => {
+                if let Some(f) = &mut self.link.form {
+                    (f.typed[i], f.error) = (text, None);
+                }
+            }
+            LinkMsg::SaveRelay => {
+                if let Some(f) = &mut self.link.form {
+                    match Relay::new(&f.typed[0], &f.typed[1]) {
+                        Ok(relay) => return self.link_relay(Some(relay)),
+                        Err(e) => f.error = Some(e.to_string()),
+                    }
+                }
+            }
+            LinkMsg::DropRelay => return self.link_relay(None),
+            LinkMsg::Restart => {
+                if host.is_some() {
+                    self.link.stop();
+                    self.hush(TOPIC);
+                    (self.link.wanted, self.link.starting) = (true, true);
+                    return start();
+                }
+            }
             LinkMsg::Look => {
                 // `link_tell` does the telling, after every message.
                 self.link.due = false;
@@ -328,6 +376,18 @@ impl App {
             self.failed("Could not save your devices", e);
         }
         Task::none()
+    }
+
+    /// Takes another relay, or none.
+    fn link_relay(&mut self, relay: Option<Relay>) -> Task<Msg> {
+        let Some(host) = &self.link.host else { return Task::none() };
+        let same = host.place().relay == relay;
+        if let Err(e) = host.set_relay(relay) {
+            self.failed("Could not save the relay", e);
+            return Task::none();
+        }
+        self.link.form = None;
+        if same { Task::none() } else { Task::perform(tokio::time::sleep(NEWS), |()| Msg::Link(LinkMsg::Restart)) }
     }
 
     fn link_event(&mut self, event: HostEvent, host: &Host) -> Task<Msg> {
@@ -356,6 +416,8 @@ impl App {
                 }
             }
             HostEvent::Trouble(why) => self.failed("Could not save your devices", why),
+            // The card asks the host itself.
+            HostEvent::Relay => {}
             HostEvent::Command { device, command, reply } => {
                 let (outcome, task) = self.link_command(device.level, command);
                 reply.send(outcome);
@@ -592,6 +654,7 @@ impl App {
             rows.push(container(text(e).size(t.s(12.0)).color(t.error_text)).padding([12, 16]).into());
         }
         let Some(host) = &link.host else { return card(t, Some("Your devices"), rows) };
+        let relay = host.place().relay;
 
         for ask in &link.asks {
             let picked = link.picked(ask.key);
@@ -613,7 +676,11 @@ impl App {
                 let picture = image(shown.code.clone()).width(shown.side).height(shown.side).filter_method(image::FilterMethod::Nearest).border_radius(8);
                 let side = column![
                     text("Scan this with the other device, or paste the link there. Then allow the device here.").size(t.s(13.0)).color(t.foreground),
-                    small("It works once, for ten minutes. Until then it is a secret: do not share it or show it in a screenshot.".into()),
+                    small(if relay.is_some() {
+                        "It works once, for ten minutes. The relay's token is in it as well, and stays good after that: never share it or show it in a screenshot.".into()
+                    } else {
+                        "It works once, for ten minutes. Until then it is a secret: do not share it or show it in a screenshot.".into()
+                    }),
                     row![copy_button(t, "Copy link", shown.link.clone(), self.copied.as_deref()), small_button(t, "Cancel", Msg::Link(LinkMsg::EndPair), false)].spacing(8),
                 ]
                 .spacing(12)
@@ -623,7 +690,11 @@ impl App {
             _ => rows.push(setting_row(
                 t,
                 "Pair a device",
-                "It has to be on the same network. If it cannot connect, let Polaris through this computer's firewall.",
+                if relay.is_some() {
+                    "It can be on the same network, or anywhere else through your relay."
+                } else {
+                    "It has to be on the same network. If it cannot connect, let Polaris through this computer's firewall."
+                },
                 small_button(t, "Show code", Msg::Link(LinkMsg::Pair), false),
             )),
         }
@@ -634,7 +705,47 @@ impl App {
             let controls = row![level, small_button(t, "Remove", Msg::Link(LinkMsg::Remove(d.id.clone())), true)].spacing(8).align_y(Alignment::Center);
             rows.push(setting_row(t, &d.name, &format!("{seen}. {}", hint(d.level)), controls.into()));
         }
+        rows.push(self.s_relay(t, relay, host.relayed()));
         card(t, Some("Your devices"), rows)
+    }
+
+    /// The relay: a server of the user's own, for devices that cannot reach this computer directly.
+    fn s_relay(&self, t: Tokens, relay: Option<Relay>, stands: Relayed) -> El<'_> {
+        let edit = |label| small_button(t, label, Msg::Link(LinkMsg::Form(true)), false);
+        let Some(form) = &self.link.form else {
+            let Some(relay) = relay else {
+                let about = "For devices that are elsewhere, such as a phone on mobile data. It runs on a server of yours and cannot read what goes through it.";
+                return setting_row(t, "Relay", about, edit("Set up"));
+            };
+            let controls = row![edit("Change"), small_button(t, "Remove", Msg::Link(LinkMsg::DropRelay), true)].spacing(8);
+            return setting_row(t, "Relay", &relay_line(&relay, stands), controls.into());
+        };
+        let save = Msg::Link(LinkMsg::SaveRelay);
+        let field = |i: usize, hint: &'static str, share: u16| -> El<'_> {
+            let done = save.clone();
+            crate::fields::input(hint, &form.typed[i], move |s| Msg::Link(LinkMsg::Type(i, s)), move |f| {
+                let f = f.font(crate::uifont::current()).size(t.s(13.0)).padding([7, 10]).width(Length::FillPortion(share));
+                f.secure(i == 1).on_submit(done).style(move |_, s| input_style(t, s))
+            })
+        };
+        let buttons = row![
+            small_button(t, "How to set one up", Msg::LinkClicked(STEPS.into()), false),
+            space::horizontal(),
+            small_button(t, "Cancel", Msg::Link(LinkMsg::Form(false)), false),
+            ui::btn("Save").small().primary().on(save.clone()).el(t),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+        let mut words = column![
+            text("Relay").size(t.s(14.0)).font(crate::uifont::medium()).color(t.foreground),
+            text("Its address, and the token out of its settings. Your devices hear of it when they connect the next time.").size(t.s(12.0)).color(t.muted_foreground),
+        ]
+        .spacing(6);
+        if let Some(e) = &form.error {
+            words = words.push(text(e.as_str()).size(t.s(12.0)).color(t.error_text));
+        }
+        let fields = row![field(0, "https://relay.example.com", 3), field(1, "Token", 2)].spacing(8);
+        container(column![words, fields, buttons].spacing(12)).padding([14, 16]).into()
     }
 }
 
@@ -656,6 +767,16 @@ fn place(mut at: Vec<String>) -> String {
         (true, _) => "On, but this computer is in no network.".into(),
         (_, 0) => format!("On, at {}.", at.join(", ")),
         (_, n) => format!("On, at {} and {n} more.", at.join(", ")),
+    }
+}
+
+/// The relay's name, and how this computer stands with it.
+fn relay_line(relay: &Relay, stands: Relayed) -> String {
+    let name = relay.url.split_once("://").map_or(relay.url.as_str(), |(_, name)| name).trim_end_matches('/');
+    match stands {
+        Relayed::Connected => format!("Connected to {name}. Your devices can be anywhere."),
+        Relayed::Refused => format!("{name} does not take this token."),
+        Relayed::Away => format!("{name} does not answer. Devices on the same network still connect."),
     }
 }
 
@@ -764,6 +885,9 @@ mod tests {
         assert_eq!(at(2), "On, at 10.0.0.1:47811, 10.0.0.2:47811.");
         assert_eq!(at(5), "On, at 10.0.0.1:47811, 10.0.0.2:47811, 10.0.0.3:47811 and 2 more.");
         assert_eq!(spaced("012345"), "012 345");
+        let relay = Relay::new("https://relay.example.com:8443", "s3cret").unwrap();
+        let lines = [Relayed::Connected, Relayed::Refused, Relayed::Away].map(|r| relay_line(&relay, r));
+        assert!(lines.iter().all(|l| l.contains("relay.example.com:8443") && !l.contains("s3cret") && !l.contains("//")), "{lines:?}");
         assert_eq!([5, 60, 7300, 200_000].map(ago), ["just now", "1 minute ago", "2 hours ago", "2 days ago"]);
     }
 }

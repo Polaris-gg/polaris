@@ -24,7 +24,7 @@ pub mod wire;
 
 use anyhow::{Context, Result};
 use iroh::dns::DnsResolver;
-use iroh::endpoint::{BindOpts, Connection, Endpoint, NetReportConfig, PortmapperConfig, presets};
+use iroh::endpoint::{BindOpts, Connection, Endpoint, NetReportConfig, PortmapperConfig, RelayStatus, presets};
 use iroh::{RelayMode, SecretKey, Watcher};
 use relay::{Relay, Relayed};
 
@@ -63,7 +63,11 @@ async fn endpoint(key: SecretKey, port: u16, listen: bool, relay: Option<&Relay>
 
 /// How an endpoint stands with its relay.
 fn relayed(endpoint: &Endpoint) -> Relayed {
-    match endpoint.home_relay_status().get().first() {
+    standing(&endpoint.home_relay_status().get())
+}
+
+fn standing(status: &[RelayStatus]) -> Relayed {
+    match status.first() {
         Some(r) if r.is_connected() => Relayed::Connected,
         Some(r) if r.auth_denied_reason().is_some() => Relayed::Refused,
         _ => Relayed::Away,

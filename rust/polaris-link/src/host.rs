@@ -57,6 +57,8 @@ pub enum HostEvent {
     Earlier { thread: String, before: usize, reply: Earlier },
     /// Something could not be kept on disk: for the user here, not for the device.
     Trouble(String),
+    /// How this computer stands with its relay is no longer the same ([`Host::relayed`]).
+    Relay,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -151,7 +153,7 @@ struct Inner {
 pub struct Host {
     endpoint: Endpoint,
     inner: Arc<Inner>,
-    tasks: [tokio::task::JoinHandle<()>; 2],
+    tasks: [tokio::task::JoinHandle<()>; 3],
     runtime: tokio::runtime::Handle,
     taken: Option<u16>,
 }
@@ -202,12 +204,13 @@ fn same(a: &str, b: &str) -> bool {
 }
 
 impl Host {
-    /// Starts to listen. `dir`: where the key and the devices are kept; `name`: what devices
-    /// call this computer; `relay`: how they get to it where they cannot do so directly. It need
-    /// not answer ([`Host::relayed`]). Must be called in a tokio runtime.
-    pub async fn start(dir: &Path, name: &str, relay: Option<Relay>) -> Result<(Host, mpsc::UnboundedReceiver<HostEvent>)> {
-        relay.as_ref().map(Relay::config).transpose()?;
+    /// Starts to listen. `dir`: where the key, the devices and the relay are kept; `name`: what
+    /// devices call this computer. The relay need not answer ([`Host::relayed`]). Must be called in
+    /// a tokio runtime.
+    pub async fn start(dir: &Path, name: &str) -> Result<(Host, mpsc::UnboundedReceiver<HostEvent>)> {
         let book = Book::open(dir)?;
+        // A newer Polaris may have kept one that this version cannot use.
+        let relay = book.relay().filter(|r| r.config().is_ok()).cloned();
         let key = Key::in_folder(dir)?.0;
         let until = Instant::now() + PORT;
         let (endpoint, taken) = loop {
@@ -262,8 +265,20 @@ impl Host {
                 }
             }
         });
+        let relaying = tokio::spawn({
+            let (mut status, inner) = (endpoint.home_relay_status(), inner.clone());
+            async move {
+                let mut before = crate::standing(&status.get());
+                while let Ok(now) = status.updated().await {
+                    let now = crate::standing(&now);
+                    if std::mem::replace(&mut before, now) != now {
+                        let _ = inner.events.send(HostEvent::Relay);
+                    }
+                }
+            }
+        });
         let runtime = tokio::runtime::Handle::current();
-        Ok((Host { endpoint, inner, tasks: [accepting, moving], runtime, taken }, heard))
+        Ok((Host { endpoint, inner, tasks: [accepting, moving, relaying], runtime, taken }, heard))
     }
 
     /// Ends all connections and listens no more. The port is free once the host is dropped.
@@ -288,15 +303,17 @@ impl Host {
         Place { id: addr.id.to_string(), at: addr.ip_addrs().copied().collect(), relay: self.inner.at.borrow().1.clone() }
     }
 
-    /// Tells the devices that are connected of another relay, or that there is none any more, so
-    /// that they find this computer once it has changed over. It does so when it is started with
-    /// that one: give the news a second to get out before.
-    pub fn tell_relay(&self, relay: Option<Relay>) {
+    /// Takes another relay, or none. This computer changes over with its next start, and devices
+    /// that are connected hear of it at once, so that they find it again: give the news a second
+    /// to get out before.
+    pub fn set_relay(&self, relay: Option<Relay>) -> Result<()> {
+        lock(&self.inner.book).set_relay(relay.clone())?;
         self.inner.at.send_if_modified(|(_, old)| {
             let changed = *old != relay;
             *old = relay;
             changed
         });
+        Ok(())
     }
 
     /// How this computer stands with the relay it was started with. Without one it is
@@ -659,7 +676,7 @@ mod tests {
     async fn a_pairing_link_works_for_ten_minutes() {
         let dir = std::env::temp_dir().join(format!("polaris-link-old-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let (host, _events) = Host::start(&dir, "Mac mini", None).await.unwrap();
+        let (host, _events) = Host::start(&dir, "Mac mini").await.unwrap();
         let ticket = host.pair();
         assert!(host.pairing());
         let left = lock(&host.inner.pairing).as_ref().unwrap().until - Instant::now();

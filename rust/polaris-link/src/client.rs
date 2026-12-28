@@ -189,7 +189,7 @@ mod tests {
     async fn a_newer_device_is_told_what_its_host_does_not_know() {
         let dir = std::env::temp_dir().join(format!("polaris-link-newer-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let (host, mut events) = Host::start(&dir, "Mac mini", None).await.unwrap();
+        let (host, mut events) = Host::start(&dir, "Mac mini").await.unwrap();
         let (key, ticket) = (Key::generate(), host.pair());
         let allow = async {
             while let Some(e) = events.recv().await {

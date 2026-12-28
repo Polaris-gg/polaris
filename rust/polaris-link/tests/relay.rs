@@ -192,8 +192,13 @@ async fn a_connected_device_hears_of_another_relay() {
     };
     assert_eq!(next().await.relay, None);
     let relay = Relay::new("https://relay.example.com", TOKEN).unwrap();
-    mac.host().tell_relay(Some(relay.clone()));
-    assert_eq!(next().await, Place { relay: Some(relay), ..mac.host().place() });
-    mac.host().tell_relay(None);
-    assert_eq!(next().await.relay, None);
+    mac.host().set_relay(Some(relay.clone())).unwrap();
+    assert_eq!(next().await, Place { relay: Some(relay.clone()), ..mac.host().place() });
+    // The computer has it after its next start.
+    mac.close().await;
+    mac.open().await;
+    assert_eq!(mac.host().place().relay, Some(relay));
+    while next().await != mac.host().place() {}
+    mac.host().set_relay(None).unwrap();
+    while next().await.relay.is_some() {}
 }

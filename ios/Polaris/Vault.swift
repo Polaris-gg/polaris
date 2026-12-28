@@ -19,36 +19,70 @@ func words(_ error: Error) -> String {
     return error.localizedDescription
 }
 
-/// This device's key, by which computers know it. It stays in the keychain of this device and gets
+/// What nobody else may have: this device's key, by which computers know it, and where they are,
+/// as the token of a relay can be part of that. It stays in the keychain of this device and gets
 /// into no backup.
 enum Vault {
-    private static let item: [String: Any] = [
-        kSecClass as String: kSecClassGenericPassword,
-        kSecAttrService as String: "polaris-link",
-        kSecAttrAccount as String: "key",
-    ]
-
     /// The key, made the first time.
     static func key() throws -> Data {
-        var find = item
+        if let key = try read("key") {
+            return key
+        }
+        let key = newKey()
+        try write("key", key)
+        return key
+    }
+
+    /// Where a computer was last.
+    static func place(of computer: String) throws -> String {
+        guard let place = try read("place " + computer) else {
+            throw Problem("This device does not know any more where the computer is. Pair it again.")
+        }
+        return String(decoding: place, as: UTF8.self)
+    }
+
+    static func keep(place: String, of computer: String) throws {
+        try write("place " + computer, Data(place.utf8))
+    }
+
+    static func forget(_ computer: String) {
+        SecItemDelete(item("place " + computer) as CFDictionary)
+    }
+
+    private static func item(_ name: String) -> [String: Any] {
+        [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: "polaris-link",
+            kSecAttrAccount as String: name,
+        ]
+    }
+
+    /// `nil`: it is not there. Any other error may pass, and a new key would lock this device out
+    /// everywhere.
+    private static func read(_ name: String) throws -> Data? {
+        var find = item(name)
         find[kSecReturnData as String] = true
         var found: CFTypeRef?
         let status = SecItemCopyMatching(find as CFDictionary, &found)
-        if status == errSecSuccess, let key = found as? Data {
-            return key
+        if status == errSecItemNotFound {
+            return nil
         }
-        // Any other error may pass, and a new key would lock this device out everywhere.
-        guard status == errSecItemNotFound else {
+        guard status == errSecSuccess, let data = found as? Data else {
             throw Problem("The keychain cannot be read now (\(status)).")
         }
-        var add = item
-        let key = newKey()
-        add[kSecValueData as String] = key
-        add[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-        let saved = SecItemAdd(add as CFDictionary, nil)
-        guard saved == errSecSuccess else {
-            throw Problem("This device's key cannot be kept in the keychain (\(saved)).")
+        return data
+    }
+
+    private static func write(_ name: String, _ data: Data) throws {
+        let new = [kSecValueData as String: data]
+        var status = SecItemUpdate(item(name) as CFDictionary, new as CFDictionary)
+        if status == errSecItemNotFound {
+            var add = item(name).merging(new) { $1 }
+            add[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+            status = SecItemAdd(add as CFDictionary, nil)
         }
-        return key
+        guard status == errSecSuccess else {
+            throw Problem("The keychain does not take what this device has to keep (\(status)).")
+        }
     }
 }
