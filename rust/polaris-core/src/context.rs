@@ -492,7 +492,7 @@ mod tests {
         assert_eq!((readable("Just words."), headline(&sent)), ("Just words.".into(), "Look at these.".into()));
         assert_eq!(headline(&with_quotes(&comments, "")), "Review: queue.ts L1 to L2");
         assert_eq!(headline(&with_quotes(&["the plan".into()], "")), "the plan");
-        assert!(compact(&Thread { messages: vec![user(&sent, false)], ..Thread::new("t".into(), "p".into(), Default::default(), "T".into(), 0) }).contains("- Asked: Look at these. queue.ts L1 to L2: Why two? queue.ts L3: Name it.\n"));
+        assert!(compact(&Thread { messages: vec![user(&sent, false)], ..Thread::new("t".into(), "p".into(), crate::model::ProviderKind::Claude, "T".into(), 0) }).contains("- Asked: Look at these. queue.ts L1 to L2: Why two? queue.ts L3: Name it.\n"));
     }
 
     #[test]

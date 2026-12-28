@@ -259,8 +259,8 @@ fn form_face<'a>(t: Tokens, form: &'a Form) -> El<'a> {
     let field = crate::fields::editor(field, &format!("{section}:{:?}", form.ends), &form.words, act(section.clone()));
     let hint = if cfg!(target_os = "macos") { "⌘ Enter to add" } else { "Ctrl Enter to add" };
     let foot = row![
-        text(hint).size(t.s(10.0)).color(fade(t.muted_foreground, 0.7)).wrapping(Wrapping::None),
-        space::horizontal(),
+        // It gives way to the buttons where the column is narrow.
+        fit(hint, t.s(10.0)).color(fade(t.muted_foreground, 0.7)).width(Length::Fill),
         ui::btn("Cancel").small().ghost().ink(t.muted_foreground).on(on(RemarkMsg::Cancel)).el(t),
         ui::btn("Comment").small().primary().on_maybe((!form.blank()).then(|| on(RemarkMsg::Save))).el(t),
     ];

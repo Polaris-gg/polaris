@@ -297,8 +297,8 @@ mod tests {
         // Row 0 is what is left out above, then "four", "five", "six", "5", "6", "seven" and its end.
         assert_eq!(noted(false, &[(0, old(5)), (1, new(5)), (2, new(4))]), [(2, 2), (4, 0), (7, 1)]);
         assert_eq!(noted(false, &[(0, new(7)), (1, new(7))]), [(8, 1), (9, 0)], "after the word that the file ends there, the one being written under the other");
-        // Beside each other "five" and "5" share a row.
-        assert_eq!(noted(true, &[(0, old(5)), (1, new(5)), (2, old(4))]), [(2, 2), (4, 0), (5, 1)]);
+        // Beside each other "five" and "5" share a row, and so do the notes under it.
+        assert_eq!(noted(true, &[(0, old(5)), (1, new(5)), (2, old(4))]), [(2, 2), (4, 1), (5, 0)]);
         assert_eq!(noted(false, &[(0, new(3)), (1, old(40))]), [], "their lines are not on show");
         // A line that stayed can be told by both of its numbers.
         assert_eq!(noted(false, &[(0, old(7))]), [(8, 0)]);

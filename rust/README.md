@@ -154,6 +154,7 @@ Each section below folds, with a badge for what is going on (agents working, cha
   - **Which changes** is picked at the left: _Changes_ since the branch left the one it is based on, with what is not committed yet; _Uncommitted_ since the last commit; the _Latest turn_ or an earlier one. A click on a commit in the Git tab shows that one here. Beside it stands the branch it is compared with, as far as that can be told what `gh` was told (`gh-merge-base`), else the remote's default branch, `main` or `master`; a click picks another. The list follows the folder: it is read again after each step of the agent, after a turn, when the window gets the focus and with the arrow, while a selection and the place in the list stay.
   - **A file's head** opens and closes it, a click on the squares beside its name copies the path, and a right-click has the menu of _Changed files_ below. A head stays at the top while its lines pass under it. Lines that did not change are left out; a click on their bar brings back 100 at each end. Dragging selects code (of one side, and without numbers or signs), Ctrl+C copies it.
   - **The bar at the right** closes or opens all files, puts old and new under or beside each other, wraps long lines, counts changes of blanks too, and shows the files as a tree, where a click goes to one. These stay as they were left (`diff` in the state file's settings).
+  - **A comment on lines** (`remarks.rs`, `diff_view/notes.rs`, `polaris-core/src/remark.rs`; the Electron app's `AnnotatableCodeView`) works here and in an open file. Click the "+" at the line under the pointer or a line's number, or drag over several numbers, and a field opens under them. Ctrl+Enter (⌘+Enter) or _Comment_ keeps what you wrote, as a note under the lines and as a chip in the composer; Escape or _Cancel_ gives it up. Make as many as you like, in several files and in the changes of several turns: they all go to the agent with your next message, each with its file, its lines and their code, also when you type nothing else. Pointing at a chip shows what it is about, a click goes to the lines, and its ✕ or the bin at the note takes the comment away.
   - Long lists stay quick, since only the lines in sight are drawn. The first 2 MB of a patch are read at once, the files after that when they are opened, up to 1 MB of each.
 - **Agents**: this thread's agents (each in its tab colour) and, under _Elsewhere in this project_, the other threads working now or in the last two hours, with what each is doing; a click switches to it. _Add to this thread_ adds an agent (see above). With _Tell each agent what the others are doing_ on (default), each prompt starts with a short briefing (`polaris-core/src/team.rs`): who else works in the folder, what they were asked, which files they changed, and to leave their work alone (no reverting, no discarding git commands). When agents ran at the same time, a turn's changed-files card keeps only the files its own tool calls named.
 - **Files**: _Find a file_ searches the whole folder by name (`files::search`: skips `.git`, `node_modules`, `target` and other build folders, stops after 60 000 entries); a found file opens, a found folder opens in the tree. The tree lists folders first, `.git` left out, with guides for depth, and is read in the background and again after each turn; one button closes every open folder.
@@ -532,6 +533,22 @@ A sent message shows its quotes as chips over its words (`context::split_quotes`
 **Cite** quotes a part of a reply instead of its start: select text in a reply and a small "Cite" button comes up where the pointer let go (the Electron app's `AssistantSelectionToolbar`). A click puts the selected text in the composer as a chip, whole, and opens the field for a comment on it. The button waits half a second, so that a double or triple click can finish first, and it goes away when the list is scrolled with the wheel or the mouse is pressed anywhere else. Only text of one reply can be cited: a selection that reaches into another message, or that lies in a message of your own, in thinking or in tool output, gets no button. Beyond 8000 characters the button reads "Shorten selection" and does nothing (`citations::CITE_MAX`, the Electron app's `ASSISTANT_CITATION_MAX_TEXT_LENGTH`).
 
 **A comment on a quote** says something about just those words (`AssistantCitationCommentEditor`). Its field opens at the selection after **Cite**, and over a chip in the composer with the chip's pencil; the quoted words stay marked in the chat meanwhile. Enter saves it, Ctrl+Enter (⌘+Enter) also sends the message, Shift+Enter begins a new line, and a click elsewhere keeps what is written. Escape and **Cancel** give it up, and right after **Cite** the quote with it. The chip then shows the comment in place of the quote, and pointing at it the quote. The state file keeps a quote with a comment as the text above (`context::Quote`), so an older version shows both as the quote.
+
+**A comment on lines** of a file or of the changes (see _Diff_ above) waits among these quotes and has a chip of its own colour, with the file's name and the numbers. An agent reads it the way the Electron app writes it for plain-text clients, after the quotes and what was typed, and the state file keeps it as that text (`remark::write`):
+
+````
+<review_comment sectionId="unstaged" sectionTitle="Uncommitted" filePath="src/queue.ts" rangeLabel="+12 to +13" startIndex="4" endIndex="5">
+what was said about them
+
+```diff
+@@ -0,0 +12,2 @@
++the lines
++themselves
+```
+</review_comment>
+````
+
+Over a sent message the chip shows the same as before, and a click opens the file at that line. A thread that begins with nothing but comments is named after the first ("Review: queue.ts L12 to L13").
 
 ## Edit from here
 
