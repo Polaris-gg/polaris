@@ -59,7 +59,7 @@ What differs outside Linux: no isolation; no pasting images or files from the cl
 
 ## Build it yourself (Linux)
 
-Polaris builds from source into one binary, `polaris`. Checked on Arch (CachyOS) with Rust 1.99; any Rust new enough for edition 2024 (1.85 or later) works.
+Polaris builds from source into one binary, `polaris`. Checked on Arch (CachyOS) with Rust 1.99; Rust 1.91 or later works.
 
 **1. Build tools and libraries**
 
@@ -125,6 +125,7 @@ Found a vulnerability? Please open a private security advisory on GitHub rather 
 | ------------------- | ------------------------------------------------- |
 | `rust/polaris-app`  | The native UI (Iced 0.14)                         |
 | `rust/polaris-core` | No UI: state, agents, sandbox, usage and the rest |
+| `rust/polaris-link` | Connections to your other devices                  |
 | `docs/screenshots`  | Screenshots                                       |
 | `AGENTS.md`         | How to work on this repository                    |
 

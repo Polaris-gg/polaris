@@ -4,7 +4,7 @@ A native rewrite of Polaris in Rust, with no webview and no Node. The earlier Ty
 
 ## Install on Linux
 
-Polaris builds from source into one binary, `polaris`, and needs no Node or webview. Checked on Arch (CachyOS) with Rust 1.99; any Rust new enough for edition 2024 (1.85 or later) works.
+Polaris builds from source into one binary, `polaris`, and needs no Node or webview. Checked on Arch (CachyOS) with Rust 1.99; Rust 1.91 or later works.
 
 **Install a release (no build tools needed)**
 
@@ -86,6 +86,7 @@ State is one JSON file, `$POLARIS_HOME/rust-state.json` (default `~/.polaris`).
 ## Layout
 
 - `polaris-core`: no UI. `model`/`store` (projects, threads, messages), `provider/{claude,codex,opencode,acp,…}` (drivers → `AgentEvent`), `sandbox` (bubblewrap), `remote` (ssh), `history` (usage), `pulls`, `schedule`, `snapshot`, `themes`.
+- `polaris-link`: connections to your other devices (see _Polaris Link_).
 - `polaris-app`: Iced 0.14 UI. `theme.rs` holds the design tokens copied from `apps/web/src/index.css` (oklch converted at startup), `app.rs` state and updates, `view.rs` drawing.
 
 ## Providers
@@ -184,6 +185,25 @@ Off by default (Settings → SnapShots). The composer's camera button captures a
 ## Connections (SSH)
 
 Settings → Connections adds SSH hosts and projects on them (`polaris-core/src/remote.rs`). Turns run as `ssh -T -o BatchMode=yes … sh -c …`: keys only, host trust as you set it up, agent forwarding off. The remote machine needs a POSIX `sh` and the agent CLI, signed in there. A watcher in the remote script stops the agent when the connection closes. Remote projects have no git panel, file changes, attachments or isolation. Tested with real Claude and OpenCode turns through a local stand-in for `ssh`, **not yet against a second machine**. Pairing, network access and T3 Connect are not part of this app.
+
+## Polaris Link (your devices)
+
+For following and steering the agents on this computer from another device of yours. So far there is only the crate, `polaris-link`: **the app does not use it yet**, so there is nothing to switch on. It does not know the other crates, so that a phone app can use it.
+
+- **Connections** are QUIC with TLS 1.3 between two keys (`iroh`), set up to talk to no server: no relay, no address lookup, no opening of ports in the router. A host listens on UDP port 47811, for IPv4 and IPv6. If another program has that port it takes any other, and says so (`Host::port_taken`), as paired devices do not find it then. A device is told where the host is now whenever it connects or the host moves; if the host moves while the device is away, they have to be paired again.
+- **Pairing** (`ticket.rs`, `host.rs`): a link with the host's public key, its addresses and a code that works once, for ten minutes. Somebody at the host then has to allow the device. Meanwhile both sides show the same six digits, which each works out from the secrets of that connection: a device picks its own name, so the digits are what tells yours from one that got hold of the link.
+- **Levels**, checked by the host for every command: _View only_, _Reply and approve_, _Full access_ (`wire::Level`). They take effect at once, and a device that is removed is cut off.
+- **What is sent** (`wire.rs`): JSON messages of types made for it, never Polaris's state. A device gets the last 256 KB of the thread it watches, then only what changes, at most ten times a second, and earlier messages when it asks. No message is longer than 1 MB: long texts are cut (64 KB; a tool's input and output 16 KB), and a request for approval that was cut says so. A command the host does not know is answered with an error. Nothing is sent again by itself after a connection dropped.
+- **Kept on disk** (`book.rs`): the key and the devices, in a folder of their own that only you can read (on Windows, as your profile folder is). A phone can keep its key elsewhere (`Key::from_bytes`).
+
+To try it, with stand-in agents, in two terminals:
+
+```sh
+cargo run -p polaris-link --example host -- /tmp/computer            # then: pair
+cargo run -p polaris-link --example remote -- /tmp/phone '<the link>'  # later without the link
+```
+
+Tested between two programs on one Windows computer, **not yet between two computers**.
 
 ## Look
 
