@@ -87,7 +87,7 @@ pub const SHORTCUTS: &[Shortcut] = &[
     on("j", Action::Terminal, "Open a terminal in the thread's folder"),
     alt("b", Action::RightPanel, "Show or hide the right panel"),
     on("w", Action::CloseRightPanel, "Close the right panel"),
-    on("d", Action::Diff, "Show the uncommitted changes"),
+    on("d", Action::Diff, "Show or hide the changes"),
     on("o", Action::OpenIn, "Open the project in your editor"),
     on("s", Action::Stash, "Stash the prompt, or bring a stashed one back"),
     shift("Enter", Action::SteerQueued, "Send the first queued message now, as a steer"),

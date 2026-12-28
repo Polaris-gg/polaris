@@ -16,6 +16,8 @@ polaris-link = { path = "../polaris-link" }
 glam = "0.25"
 # The text engine iced uses (patched in vendor/), for its font smoothing switch.
 cosmic-text = { version = "0.15", default-features = false }
+# How many cells a sign takes, to measure code without shaping it (grid.rs).
+unicode-width = "0.2"
 iced = { version = "0.14", features = ["tokio", "markdown", "advanced", "svg", "canvas", "lazy", "image"] }
 # iced's own parts, for running the app without a window (headless.rs).
 iced_runtime = "0.14"

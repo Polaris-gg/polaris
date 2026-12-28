@@ -7,13 +7,14 @@
 //! taken, and when the files may go back.
 
 use crate::checkpoint;
-use crate::model::State;
+use crate::model::{FileChange, State};
 use anyhow::{Result, bail};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+use tokio::time::timeout;
 
 /// The Electron app's words when the folder is not the thread's alone
 /// (`SHARED_WORKSPACE_RESTORE_MESSAGE`).
@@ -30,6 +31,19 @@ pub const CAPTURE_LIMIT: Duration = Duration::from_secs(20);
 /// as the app runs, so that the same long work is not started with every prompt.
 static SLOW: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::default);
 
+/// A turn that begins this soon after the last one ended in its folder (the next one in the queue)
+/// begins with the files as that one left them. They are not recorded twice.
+const AT_ONCE: Duration = Duration::from_secs(3);
+
+/// By folder: the checkpoint of the turn that ended there last, and when it was done. Locked while
+/// one is being taken.
+type Last = Arc<tokio::sync::Mutex<Option<(String, Instant)>>>;
+static ENDED: LazyLock<Mutex<HashMap<PathBuf, Last>>> = LazyLock::new(Default::default);
+
+fn ended_in(dir: &Path) -> Last {
+    ENDED.lock().unwrap_or_else(PoisonError::into_inner).entry(dir.to_owned()).or_default().clone()
+}
+
 /// The checkpoint of a thread's folder as it was when the turn of the prompt sent at `sent`
 /// (Unix seconds, the prompt's `at`) began. The time names it, so a prompt that leaves the
 /// conversation can never lend its checkpoint to another one.
@@ -37,11 +51,47 @@ pub fn checkpoint_of(thread_id: &str, sent: u64) -> String {
     checkpoint::turn_ref(thread_id, sent as usize)
 }
 
+/// The checkpoint of the folder as that turn left it.
+pub fn end_of(thread_id: &str, sent: u64) -> String {
+    checkpoint::ref_for(thread_id, &format!("end/{sent}"))
+}
+
 /// Takes the checkpoint `name` of `dir` before a turn begins, off the caller's thread, and says
 /// whether it stands. One that is not done within `limit` is given up: the turn begins, and what
 /// the capture writes when it does end is removed again, since the agent may have changed files
 /// by then.
 pub async fn capture_before(dir: PathBuf, name: String, limit: Duration) -> bool {
+    let began = Instant::now();
+    let last = ended_in(&dir);
+    // The turn before it may still be on its way out.
+    let Ok(mut last) = timeout(limit, last.lock()).await else { return false };
+    if let Some((ended, _)) = last.take().filter(|(_, at)| at.elapsed() < AT_ONCE) {
+        let (dir, name) = (dir.clone(), name.clone());
+        if tokio::task::spawn_blocking(move || checkpoint::copy(&dir, &ended, &name)).await.is_ok_and(|r| r.is_ok()) {
+            return true;
+        }
+    }
+    drop(last);
+    capture(dir, name, limit.saturating_sub(began.elapsed())).await
+}
+
+/// Records what is in `dir` as a turn that began with the prompt of `sent` ends, and says which
+/// files the turn changed. `None`: there is nothing to compare with, or it took longer than `limit`.
+pub async fn capture_after(dir: PathBuf, thread_id: &str, sent: u64, limit: Duration) -> Option<Vec<FileChange>> {
+    let (from, to) = (checkpoint_of(thread_id, sent), end_of(thread_id, sent));
+    let last = ended_in(&dir);
+    let mut last = last.lock().await;
+    *last = None;
+    if !capture(dir.clone(), to.clone(), limit).await {
+        return None;
+    }
+    *last = Some((to.clone(), Instant::now()));
+    drop(last);
+    tokio::task::spawn_blocking(move || crate::review::files(&dir, &from, &to).ok()).await.ok().flatten()
+}
+
+/// Takes the checkpoint `name` within `limit`, or not at all.
+async fn capture(dir: PathBuf, name: String, limit: Duration) -> bool {
     if SLOW.lock().is_ok_and(|slow| slow.contains(&dir)) {
         return false;
     }
@@ -56,7 +106,7 @@ pub async fn capture_before(dir: PathBuf, name: String, limit: Duration) -> bool
             done => done.is_ok(),
         }
     });
-    match tokio::time::timeout(limit, job).await {
+    match timeout(limit, job).await {
         Ok(done) => done.unwrap_or(false),
         Err(_) => {
             late.store(true, Ordering::SeqCst);
@@ -103,7 +153,7 @@ pub fn restore(dir: &Path, thread_id: &str, sent: Option<u64>) -> Result<String>
 
 /// Removes the checkpoints of prompts that left the conversation.
 pub fn forget(dir: &Path, thread_id: &str, sent: &[u64]) {
-    let gone: Vec<String> = sent.iter().map(|s| checkpoint_of(thread_id, *s)).collect();
+    let gone: Vec<String> = sent.iter().flat_map(|s| [checkpoint_of(thread_id, *s), end_of(thread_id, *s)]).collect();
     checkpoint::delete(dir, &gone);
 }
 
@@ -169,6 +219,38 @@ mod tests {
         assert!(!checkpoint::exists(&dir, &later) && checkpoint::exists(&dir, &name));
         forget_thread(&dir, "thread-1");
         assert!(!checkpoint::exists(&dir, &name) && checkpoint::exists(&dir, &backup), "the backup is the user's");
+    }
+
+    #[test]
+    fn a_turn_changed_what_is_different_at_its_end() {
+        let dir = repo("ends");
+        let hash = |name: &str| String::from_utf8(crate::git::command(&dir).unwrap().args(["rev-parse", name]).output().unwrap().stdout).unwrap();
+        let begins = |sent: u64| wait(capture_before(dir.clone(), checkpoint_of("t", sent), CAPTURE_LIMIT));
+        let ends = |sent: u64| wait(capture_after(dir.clone(), "t", sent, CAPTURE_LIMIT));
+        let change = |path: &str, added: usize, removed: usize| FileChange { path: path.into(), added, removed };
+        fs::write(dir.join("mine.txt"), "was there before\n").unwrap();
+        assert!(begins(1));
+        // The agent changes a file, makes one, and commits both: that is still what it did.
+        fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();
+        fs::write(dir.join("new.txt"), "n\n").unwrap();
+        run(&dir, &["add", "a.txt", "new.txt"]);
+        run(&dir, &["commit", "-q", "-m", "by the agent"]);
+        assert_eq!(ends(1), Some(vec![change("a.txt", 1, 0), change("new.txt", 1, 0)]));
+        // The next one in the queue begins where it ended, with the same commit.
+        assert!(begins(2));
+        assert_eq!(hash(&checkpoint_of("t", 2)), hash(&end_of("t", 1)));
+        assert_eq!(ends(2), Some(vec![]));
+        // That holds for one turn. The one after it looks again.
+        assert!(begins(3));
+        fs::write(dir.join("mine.txt"), "changed by hand\n").unwrap();
+        assert!(begins(4));
+        assert_ne!(hash(&checkpoint_of("t", 4)), hash(&checkpoint_of("t", 3)));
+        // Nothing to compare with: its beginning was not recorded.
+        assert_eq!(ends(5), None);
+        forget(&dir, "t", &[1]);
+        assert!(!checkpoint::exists(&dir, &end_of("t", 1)));
+        forget_thread(&dir, "t");
+        assert_eq!(checkpoint::list(&dir, "t"), Vec::<String>::new());
     }
 
     #[test]

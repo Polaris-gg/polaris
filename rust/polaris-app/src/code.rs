@@ -196,6 +196,23 @@ struct Carry {
 
 type Runs = Vec<(usize, usize, Kind)>;
 
+/// The language of a file, by its name: something [`lines`] knows, or a word that it does not.
+pub fn language_of(path: &str) -> &str {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    match name {
+        "Cargo.lock" | "poetry.lock" | "uv.lock" | ".gitconfig" | ".editorconfig" | ".npmrc" => "toml",
+        "pubspec.lock" => "yaml",
+        "composer.lock" | ".babelrc" | ".eslintrc" | ".prettierrc" => "json",
+        ".bashrc" | ".bash_profile" | ".profile" | ".zshrc" | ".envrc" => "sh",
+        "Gemfile" | "Rakefile" | "Podfile" | "Vagrantfile" => "ruby",
+        "Jenkinsfile" => "groovy",
+        _ if name.starts_with(".env") => "env",
+        _ if name.starts_with("Dockerfile") => "dockerfile",
+        // Without an ending the name itself: `Makefile`.
+        _ => name.rsplit('.').next().unwrap_or(name),
+    }
+}
+
 /// The lines of `code`, each cut into runs of one kind. Every byte of a line is in one run.
 pub fn lines<'a>(language: &str, code: &'a str) -> Vec<Vec<(&'a str, Kind)>> {
     let lang = Lang::of(language);
