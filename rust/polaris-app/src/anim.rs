@@ -31,6 +31,12 @@ pub fn ease_css(t: f32) -> f32 {
     bezier(0.4, 0.0, 0.2, 1.0, t)
 }
 
+/// CSS `ease-in-out`, `cubic-bezier(0.42, 0, 0.58, 1)`, as script animations name it (Tailwind's
+/// class of that name is [`ease_css`]).
+pub fn ease_in_out_css(t: f32) -> f32 {
+    bezier(0.42, 0.0, 0.58, 1.0, t)
+}
+
 /// CSS `ease-out`, `cubic-bezier(0, 0, 0.58, 1)`: slower to settle than [`ease_out`].
 pub fn ease_out_css(t: f32) -> f32 {
     bezier(0.0, 0.0, 0.58, 1.0, t)
@@ -110,12 +116,14 @@ pub struct Track {
     pub top: f32,
     pub offset: f32,
     pub view: f32,
+    /// Where it is going, or is.
+    pub to: f32,
     /// Go there: a place in the list that is to be at its top.
     pub goal: Option<f32>,
 }
 
 thread_local! {
-    pub static TRACK: std::cell::Cell<Track> = const { std::cell::Cell::new(Track { key: 0, top: 0.0, offset: 0.0, view: 0.0, goal: None }) };
+    pub static TRACK: std::cell::Cell<Track> = const { std::cell::Cell::new(Track { key: 0, top: 0.0, offset: 0.0, view: 0.0, to: 0.0, goal: None }) };
 }
 
 /// How long the list takes to a message picked on the map.
@@ -407,7 +415,7 @@ impl<M, T, R: iced::advanced::Renderer> Widget<M, T, R> for SmoothScroll<'_, M, 
                 st.glide_to(to, GO);
                 st.last_scroll = Some(Instant::now());
             }
-            TRACK.set(Track { key: self.key, top: bounds.y, offset: st.offset(), view: st.view_h, goal: None });
+            TRACK.set(Track { key: self.key, top: bounds.y, offset: st.offset(), view: st.view_h, to: st.target, goal: None });
         }
         match event {
             Event::Mouse(mouse::Event::WheelScrolled { delta }) if cursor.is_over(bounds) && !shell.is_event_captured() => {

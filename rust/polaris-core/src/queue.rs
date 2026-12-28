@@ -143,7 +143,7 @@ pub fn preview(message: &Queued) -> String {
         return words;
     }
     if let Some(quote) = message.quotes.first() {
-        return format!("Quote: {}", quote.split_whitespace().collect::<Vec<_>>().join(" "));
+        return format!("Quote: {}", quote.label().split_whitespace().collect::<Vec<_>>().join(" "));
     }
     match message.attachments.as_slice() {
         [] => "Queued message".to_owned(),

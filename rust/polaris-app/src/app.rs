@@ -7,6 +7,7 @@ use iced::{Color, Point, Subscription, Task, event, mouse};
 use crate::add_project::{AddProject, AddSource};
 use polaris_core::platform::Pick;
 use polaris_core::catalog::{self, Access};
+use polaris_core::context::Quote;
 use polaris_core::model::*;
 use polaris_core::provider::{self, AgentEvent, TurnRequest};
 use polaris_core::store::Store;
@@ -296,6 +297,8 @@ pub struct ProjectMenu {
 #[derive(Debug, Clone)]
 pub struct CiteAt {
     pub text: String,
+    /// The reply it is of.
+    pub source: u64,
     /// Where the pointer let go, in the window.
     pub at: iced::Point,
     n: u64,
@@ -399,7 +402,7 @@ pub struct QueueEdit {
     pub thread_id: String,
     pub index: usize,
     /// What the composer held before: its text, attachments and quotes come back afterwards.
-    draft: (String, Vec<polaris_core::attachment::Attachment>, Vec<String>),
+    draft: (String, Vec<polaris_core::attachment::Attachment>, Vec<Quote>),
 }
 
 #[derive(Debug, Clone)]
@@ -668,6 +671,8 @@ pub enum Msg {
     CiteReady(u64),
     /// Quotes the selected text of a reply in the composer.
     Cite,
+    /// The quotes in the composer and over sent messages (`citations.rs`).
+    Quote(crate::citations::QuoteMsg),
     /// Sends the other way while a turn runs: steers where sending queues, queues where it steers.
     SendOther,
     /// Sends one way, whatever the setting says (the scripted sends of a screenshot run).
@@ -835,7 +840,9 @@ pub struct App {
     /// Attachments picked in other threads and not sent yet (kept until the app closes).
     pub(crate) attachments_of: HashMap<String, Vec<polaris_core::attachment::Attachment>>,
     /// Replies quoted in the composer: they go ahead of the next prompt (`context::with_quotes`).
-    pub quotes: Vec<String>,
+    pub quotes: Vec<Quote>,
+    /// What the user is saying about one of them.
+    pub comment: Option<crate::citations::Comment>,
     /// Selected text of a reply that can be cited, and the button for it.
     pub cite: Option<CiteAt>,
     cite_n: u64,
@@ -871,7 +878,7 @@ pub struct App {
     /// What that subagent said, as Markdown: one entry a step, parsed when the steps change.
     pub sub_md: Vec<Option<iced::widget::markdown::Content>>,
     /// Quotes waiting in other threads (kept until the app closes).
-    pub(crate) quotes_of: HashMap<String, Vec<String>>,
+    pub(crate) quotes_of: HashMap<String, Vec<Quote>>,
     /// A draft or the layout changed since the state was last saved (saved on the next tick).
     pub(crate) save_soon: bool,
     /// Empty threads turned into computer threads, and the project each came from.
@@ -1090,6 +1097,7 @@ impl App {
             attachments: vec![],
             attachments_of: HashMap::new(),
             quotes: vec![],
+            comment: None,
             cite: None,
             cite_n: 0,
             queue_open: true,
@@ -1697,7 +1705,8 @@ impl App {
         // A selection is of the thread it was made in: its button does not follow elsewhere, and
         // neither does a picture shown large.
         if self.page != page_before || self.active_thread != thread_before {
-            (self.cite, self.viewer) = (None, None);
+            (self.cite, self.viewer, self.comment) = (None, None, None);
+            crate::select::unmark();
         }
         // A queued message is rewritten in its own thread's composer: elsewhere what was typed
         // stays behind as that thread's draft, and the message as it was.
@@ -1772,6 +1781,7 @@ impl App {
             Layer::FileMenu => self.file_menu.is_some(),
             Layer::ProjectMenu => self.menu.is_some(),
             Layer::KeywordMenu => self.keywords.menu.is_some(),
+            Layer::Comment => self.comment.is_some(),
             Layer::Stash => self.stash_menu.is_some(),
             Layer::KeywordField => self.keywords.adding.is_some() && self.settings().keywords_on && self.page == Page::Chat,
         }
@@ -1812,6 +1822,7 @@ impl App {
             Layer::FileMenu => Msg::File(crate::file_menu::FileMsg::Close),
             Layer::ProjectMenu => Msg::CloseMenu,
             Layer::KeywordMenu => Msg::Keyword(crate::keywords::KeywordMsg::CloseMenu),
+            Layer::Comment => Msg::Quote(crate::citations::QuoteMsg::Cancel),
             Layer::Stash => Msg::Stash(crate::stash::StashMsg::Close),
             Layer::KeywordField => Msg::Keyword(crate::keywords::KeywordMsg::Adding(None)),
         })
@@ -3320,7 +3331,7 @@ impl App {
                     && let Some(Message::Assistant { text, .. }) = self.thread(&id).and_then(|t| t.messages.get(at))
                 {
                     let reply = text.clone();
-                    crate::chat::quote_reply(&mut self.quotes, &reply);
+                    self.quote_reply(&reply);
                     // Quoted now or there already: what is typed next answers it.
                     return iced::widget::operation::focus(COMPOSER_ID);
                 }
@@ -3333,10 +3344,10 @@ impl App {
             Msg::Selected(selected) => {
                 self.cite = None;
                 // Only a reply can be cited, and only when all that is selected is part of one.
-                if let Some(s) = selected.filter(|s| s.source.is_some() && !s.text.trim().is_empty()) {
+                if let Some((s, source)) = selected.filter(|s| !s.text.trim().is_empty()).and_then(|s| s.source.map(|source| (s, source))) {
                     self.cite_n += 1;
                     let n = self.cite_n;
-                    self.cite = Some(CiteAt { text: s.text, at: s.at, n, shown: false });
+                    self.cite = Some(CiteAt { text: s.text, source, at: s.at, n, shown: false });
                     // `SELECTION_MULTI_CLICK_INTERVAL_MS`
                     return Task::perform(tokio::time::sleep(std::time::Duration::from_millis(500)), move |_| Msg::CiteReady(n));
                 }
@@ -3346,14 +3357,8 @@ impl App {
                     cite.shown = true;
                 }
             }
-            Msg::Cite => {
-                if let Some(cite) = self.cite.take()
-                    && crate::chat::cite(&mut self.quotes, &cite.text)
-                {
-                    crate::select::clear();
-                    return iced::widget::operation::focus(COMPOSER_ID);
-                }
-            }
+            Msg::Cite => return self.cite_selection(),
+            Msg::Quote(m) => return self.quote_update(m),
             Msg::RemoveAttachment(i) => {
                 if i < self.attachments.len() {
                     self.attachments.remove(i);
@@ -4895,6 +4900,8 @@ enum Layer {
     ProjectMenu,
     /// The menu of a keyword's chip.
     KeywordMenu,
+    /// The field for a comment on a quote.
+    Comment,
     /// The list of stashed prompts over the composer.
     Stash,
     /// Under everything: the keyword strip's own field.
@@ -4905,7 +4912,7 @@ enum Layer {
 /// closes.
 fn topmost(open: impl Fn(Layer) -> bool) -> Option<Layer> {
     use Layer::*;
-    [KeywordListen, ScriptListen, Palette, Viewer, Fresh, Diff, ModelMenu, Popup, Script, Roblox, Rewind, PlanSave, NewPull, Add, PlanMenu, Filter, FileMenu, ThreadMenu, ProjectMenu, KeywordMenu, Stash, KeywordField].into_iter().find(|layer| open(*layer))
+    [KeywordListen, ScriptListen, Palette, Viewer, Fresh, Diff, ModelMenu, Popup, Script, Roblox, Rewind, PlanSave, NewPull, Add, PlanMenu, Filter, FileMenu, ThreadMenu, ProjectMenu, KeywordMenu, Comment, Stash, KeywordField].into_iter().find(|layer| open(*layer))
 }
 
 #[cfg(test)]
@@ -4948,6 +4955,7 @@ mod frost_tests {
         assert_eq!(topmost(|l| matches!(l, Layer::Script | Layer::ThreadMenu)), Some(Layer::Script));
         assert_eq!(topmost(|l| matches!(l, Layer::Viewer | Layer::Popup)), Some(Layer::Viewer));
         assert_eq!(topmost(|l| matches!(l, Layer::Stash | Layer::KeywordField)), Some(Layer::Stash));
+        assert_eq!(topmost(|l| matches!(l, Layer::Comment | Layer::KeywordField)), Some(Layer::Comment));
         assert_eq!(topmost(|l| matches!(l, Layer::FileMenu | Layer::KeywordField)), Some(Layer::FileMenu));
     }
 

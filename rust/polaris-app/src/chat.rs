@@ -8,6 +8,7 @@
 use crate::anim::Band;
 use crate::app::*;
 use crate::bot::Mood;
+use crate::citations::Place;
 use crate::fit::fit;
 use crate::fx;
 use crate::icons::icon;
@@ -241,60 +242,6 @@ fn stopped_divider<'a>(t: Tokens, early: bool) -> El<'a> {
     divider(t, "x", t.error, "Run interrupted", Some(small(t, how, fade(t.error, 0.7)).into()), "", None)
 }
 
-/// The first words of a quote on one line and without the marks of its markdown, as its chip
-/// shows them (`AssistantCitationChip.tsx`).
-fn quote_label(quote: &str) -> String {
-    let plain: Vec<&str> = quote.lines().map(|l| l.trim_start().trim_start_matches(['#', '>']).trim_start()).collect();
-    let flat = plain.join(" ").replace(['`', '*'], "").split_whitespace().collect::<Vec<_>>().join(" ");
-    match flat.char_indices().nth(64) {
-        Some((end, _)) => format!("{}…", &flat[..end]),
-        None => flat,
-    }
-}
-
-/// Puts a reply's opening words among the composer's quotes, once. `false`: there was nothing
-/// new to quote.
-pub(crate) fn quote_reply(quotes: &mut Vec<String>, reply: &str) -> bool {
-    let quote = polaris_core::context::excerpt(reply);
-    let new = !quote.is_empty() && !quotes.contains(&quote);
-    if new {
-        quotes.push(quote);
-    }
-    new
-}
-
-/// The longest selection that can be cited (`ASSISTANT_CITATION_MAX_TEXT_LENGTH`).
-pub(crate) const CITE_MAX: usize = 8000;
-
-/// Puts selected text of a reply in the composer as a quote. `false`: it is too long, or
-/// nothing but blanks.
-pub(crate) fn cite(quotes: &mut Vec<String>, selected: &str) -> bool {
-    let quote = selected.trim();
-    if quote.is_empty() || quote.chars().count() > CITE_MAX {
-        return false;
-    }
-    if !quotes.iter().any(|q| q == quote) {
-        quotes.push(quote.to_owned());
-    }
-    true
-}
-
-/// A quoted reply as a chip (`ContextChip` of kind "citation"): in a sent message, or in the
-/// composer with a button that drops it. Pointing at it shows more of the quote.
-fn quote_chip<'a>(t: Tokens, quote: &str, remove: Option<usize>) -> El<'a> {
-    let accent = crate::theme::oklch(0.62, 0.16, 259.0);
-    let ink = crate::theme::mix_pub(t.foreground, accent, 0.22);
-    let bg = fade(accent, 0.11);
-    let line = crate::theme::edge(bg, Color { a: 0.34 + 0.66 * t.border.a, ..crate::theme::mix_pub(t.border, accent, 0.34) });
-    let label = container(fit(quote_label(quote), t.s(12.0)).font(uifont::medium()).color(ink).line(t.s(15.0))).max_width(t.s(192.0));
-    let mut r = row![icon("quote", t.s(14.0), ink), label].spacing(4).align_y(Alignment::Center);
-    if let Some(i) = remove {
-        r = r.push(button(icon("x", t.s(11.0), ink)).on_press(Msg::DropQuote(i)).padding(2).flat(None, fade(accent, 0.17), ink, 99.0));
-    }
-    let chip = container(r).padding([1, 6]).style(move |_| surface(bg, line, 6.0));
-    ui::tip(t, chip, clip_chars(quote, 300), None, Position::Top)
-}
-
 /// "Steer" over a message sent to steer the running turn (`UserMessageIntentMarker` in
 /// `MessagesTimeline.tsx`): at the right, an arrow and the word.
 fn steer_mark<'a>(t: Tokens) -> El<'a> {
@@ -389,30 +336,6 @@ fn step_details<'a>(t: Tokens, given: &str, output: Option<&str>, said: &str) ->
 }
 
 impl App {
-    /// The button at the end of a reply's selected text (`AssistantSelectionToolbar.tsx`): a
-    /// glass pill where the pointer let go, which quotes the selection in the composer.
-    pub(crate) fn cite_layer<'a>(&'a self, t: Tokens) -> Option<El<'a>> {
-        let cite = self.cite.as_ref().filter(|c| c.shown && self.page == Page::Chat)?;
-        let too_long = cite.text.trim().chars().count() > CITE_MAX;
-        let label = if too_long { "Shorten selection" } else { "Cite" };
-        let ink = if too_long { t.muted_foreground } else { t.foreground };
-        let face = row![icon("quote", t.s(14.0), t.muted_foreground), text(label).size(t.s(12.0)).font(uifont::medium()).color(ink).wrapping(Wrapping::None)].spacing(4).align_y(Alignment::Center);
-        let glass = Color { a: 0.92 * t.popover.a, ..t.background };
-        let pill = button(container(face).center_y(t.s(24.0)).padding([0, 7])).padding(0).on_press_maybe((!too_long).then_some(Msg::Cite)).style(move |_, status| {
-            let hot = matches!(status, button::Status::Hovered | button::Status::Pressed);
-            button::Style {
-                background: Some(Background::Color(glass)),
-                border: Border { color: crate::theme::edge(glass, if hot { t.border } else { fade(t.border, 0.6) }), width: 1.0, radius: 99.0.into() },
-                shadow: Shadow { color: Color::from_rgba(0.0, 0.0, 0.0, 0.18), offset: Vector::new(0.0, 1.0), blur_radius: 3.0 },
-                text_color: ink,
-                ..Default::default()
-            }
-        });
-        let size = iced::Size::new(t.s(if too_long { 142.0 } else { 58.0 }), t.s(24.0));
-        let (left, top) = ui::place_in(self.window, cite.at, size);
-        Some(container(pill).padding(Padding { top, left, ..Padding::ZERO }).into())
-    }
-
     // --------------------------------------------------------------- the pane
 
     pub(crate) fn chat_pane<'a>(&'a self, t: Tokens) -> El<'a> {
@@ -637,24 +560,49 @@ impl App {
 
     // ----------------------------------------------------------- the timeline
 
+    /// The first message of a thread that its timeline shows; the ones before it are to be asked for.
+    fn shown_from(&self, thread: &Thread) -> usize {
+        thread.messages.len().saturating_sub(self.limits.get(&thread.id).copied().unwrap_or(60))
+    }
+
+    /// The rows of a thread's timeline from the message at `start` on.
+    fn timeline_rows(&self, thread: &Thread, start: usize) -> Vec<crate::timeline::Row> {
+        // A call that started a subagent is drawn as that agent, not as a step.
+        let sub = |id: &str| thread.subagent(id).map(|s| s.status == SubStatus::Running);
+        crate::timeline::rows_with(&thread.messages, start, self.running.contains_key(&thread.id), &|key| self.expanded.contains(&(thread.id.clone(), key)), &sub, &|id: &str| thread.plan(id).is_some())
+    }
+
+    /// Has the timeline show the message at `at`: the earlier ones as far back as the prompt of
+    /// its turn, and the turn itself when it is folded over it.
+    pub(crate) fn show_message(&mut self, id: &str, at: usize) {
+        use crate::timeline::{Row as Line, TURN_KEY};
+        let Some(thread) = self.thread(id) else { return };
+        let turn = thread.messages[..at].iter().rposition(Message::starts_turn).unwrap_or(0);
+        let start = self.shown_from(thread).min(turn);
+        let (all, lines) = (thread.messages.len(), self.timeline_rows(thread, start));
+        let there = lines.iter().any(|l| matches!(l, Line::Message { at: k, .. } if *k == at));
+        let fold = lines.iter().rev().find_map(|l| if let Line::Fold { at: k, .. } = l { Some(*k).filter(|k| *k <= at) } else { None });
+        if all - start > 60 {
+            self.limits.insert(id.to_owned(), all - start);
+        }
+        if let Some(k) = fold.filter(|_| !there) {
+            self.expanded.insert((id.to_owned(), TURN_KEY + k));
+        }
+    }
+
     /// The message list. `timeline::rows` says which rows it has; this draws them.
     fn timeline<'a>(&'a self, t: Tokens, thread: &'a Thread, width: f32) -> Column<'a, Msg> {
         use crate::timeline::{Row as Line, TURN_KEY};
         let mut msgs = Column::new().width(Length::Fill);
-        let n = thread.messages.len();
-        let limit = self.limits.get(&thread.id).copied().unwrap_or(60);
-        let start = n.saturating_sub(limit);
+        let start = self.shown_from(thread);
         let below = |el: El<'a>, px: f32| -> El<'a> { container(el).width(Length::Fill).padding(Padding { bottom: px, ..Padding::ZERO }).into() };
         if start > 0 {
             let more = ui::btn(format!("Show {} earlier messages", start.min(60))).ghost().small().on(Msg::ShowEarlier(thread.id.clone())).el(t);
             msgs = msgs.push(below(container(more).center_x(Length::Fill).into(), 16.0));
         }
-        let live = self.running.contains_key(&thread.id);
         let toggle = |key: usize| Msg::ToggleWork(thread.id.clone(), key);
         let steps = |range: &std::ops::Range<usize>| self.work_list(t, thread, range.start, &thread.messages[range.clone()]);
-        // A call that started a subagent is drawn as that agent, not as a step.
-        let sub = |id: &str| thread.subagent(id).map(|s| s.status == SubStatus::Running);
-        let lines = crate::timeline::rows_with(&thread.messages, start, live, &|key| self.expanded.contains(&(thread.id.clone(), key)), &sub, &|id: &str| thread.plan(id).is_some());
+        let lines = self.timeline_rows(thread, start);
         // Where the conversation was forked, or came from: a divider ahead of the turn after.
         // One above the messages in sight waits until they are shown.
         let marks = crate::timeline::fork_marks(thread, &self.store.state.threads);
@@ -1102,7 +1050,7 @@ impl App {
                 let (quotes, words) = polaris_core::context::split_quotes(s);
                 let mut col = column![].spacing(8).align_x(if quotes.is_empty() { Alignment::End } else { Alignment::Start });
                 if !quotes.is_empty() {
-                    col = col.push(row(quotes.iter().map(|q| quote_chip(t, q, None))).spacing(6).wrap());
+                    col = col.push(row(quotes.iter().map(|q| crate::citations::chip(t, q, Place::Sent(thread_id, idx)))).spacing(6).wrap());
                 }
                 if !words.is_empty() {
                     col = col.push(prose(t, words).size(t.s(BODY)).line_height(BODY_LINE).color(t.foreground));
@@ -1424,7 +1372,7 @@ impl App {
 
         let mut body = Column::new();
         if !self.attachments.is_empty() || !self.quotes.is_empty() {
-            let quotes = self.quotes.iter().enumerate().map(|(i, q)| quote_chip(t, q, Some(i)));
+            let quotes = self.quotes.iter().enumerate().map(|(i, q)| crate::citations::chip(t, q, Place::Composer(&thread.id, i, self.comment.as_ref().is_some_and(|c| c.is_on(i)))));
             let chips = row(quotes.chain(attachment_chips(t, &self.attachments, true))).spacing(6).align_y(Alignment::Center).wrap();
             body = body.push(container(chips).padding(Padding { top: 16.0, left: 16.0, right: 16.0, bottom: 0.0 }));
         }
@@ -2591,37 +2539,6 @@ mod tests {
         assert!(details_fit(984.0));
         assert!(!details_fit(983.0));
         assert!(!details_fit(564.0), "beside the right panel in a 1366 px window it opens from its button");
-    }
-
-    #[test]
-    fn a_quote_chip_reads_on_one_line() {
-        assert_eq!(quote_label("Use  a\n\nmutex"), "Use a mutex");
-        assert_eq!(quote_label("## Done\n\nI added `clamp` next to **sum**."), "Done I added clamp next to sum.");
-        let label = quote_label(&"word ".repeat(40));
-        assert_eq!(label.chars().count(), 65, "64 characters and an ellipsis");
-        assert!(label.starts_with("word word") && label.ends_with("word…"));
-    }
-
-    #[test]
-    fn a_selection_is_cited_once_and_whole() {
-        let mut quotes = vec![];
-        assert!(cite(&mut quotes, "  the clamp helper\n\nand its test  "));
-        assert!(cite(&mut quotes, "the clamp helper\n\nand its test"), "there already: nothing to add, and it still counts");
-        assert_eq!(quotes, ["the clamp helper\n\nand its test"]);
-        assert!(!cite(&mut quotes, "  \n "));
-        assert!(!cite(&mut quotes, &"x".repeat(CITE_MAX + 1)));
-        assert!(cite(&mut quotes, &"x".repeat(CITE_MAX)));
-        assert_eq!(quotes.len(), 2);
-    }
-
-    #[test]
-    fn a_reply_is_quoted_once() {
-        let mut quotes = vec![];
-        assert!(quote_reply(&mut quotes, "  Use a mutex.\n"));
-        assert!(!quote_reply(&mut quotes, "Use a mutex."), "the same words again");
-        assert!(!quote_reply(&mut quotes, "  "), "nothing to quote");
-        assert!(quote_reply(&mut quotes, "Or a channel."));
-        assert_eq!(quotes, ["Use a mutex.", "Or a channel."]);
     }
 
     #[test]

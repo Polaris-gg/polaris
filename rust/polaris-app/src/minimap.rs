@@ -106,7 +106,7 @@ fn preview(messages: &[Message], at: usize) -> (String, Option<String>) {
     let asked = match messages.get(at) {
         Some(Message::User { text, .. }) => {
             let (quotes, words) = polaris_core::context::split_quotes(text);
-            Some(flat(words)).filter(|w| !w.is_empty()).or_else(|| quotes.first().map(|q| flat(q)))
+            Some(flat(words)).filter(|w| !w.is_empty()).or_else(|| quotes.first().map(|q| flat(q.label())))
         }
         _ => None,
     };

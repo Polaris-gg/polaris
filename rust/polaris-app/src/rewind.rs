@@ -9,6 +9,7 @@ use crate::uifont::{self, text};
 use crate::view::{El, solid};
 use iced::widget::{column, container, mouse_area, opaque, row, space, stack, text_editor};
 use iced::{Background, Border, Color, Length, Task};
+use polaris_core::context::Quote;
 use polaris_core::model::Message;
 use polaris_core::rewind;
 use polaris_core::store::Rewound;
@@ -40,7 +41,7 @@ pub enum RewindMsg {
 
 /// What a prompt gives back to the composer: its quotes, the words that were typed, its files.
 /// A plan handed over to be carried out was not typed (`recall::recallable`).
-fn given_back(back: &Rewound) -> (Vec<String>, &str) {
+fn given_back(back: &Rewound) -> (Vec<Quote>, &str) {
     let (quotes, words) = polaris_core::context::split_quotes(&back.text);
     (quotes, polaris_core::recall::recallable(words))
 }
@@ -180,7 +181,7 @@ impl App {
     }
 
     /// Adds to a thread's composer what is not in it yet: words go after those typed there.
-    pub(crate) fn fill_composer(&mut self, thread_id: &str, quotes: Vec<String>, files: Vec<polaris_core::attachment::Attachment>, words: &str) -> Task<Msg> {
+    pub(crate) fn fill_composer(&mut self, thread_id: &str, quotes: Vec<Quote>, files: Vec<polaris_core::attachment::Attachment>, words: &str) -> Task<Msg> {
         let on_screen = self.active_thread.as_deref() == Some(thread_id);
         let (held_quotes, held_files) = if on_screen {
             (&mut self.quotes, &mut self.attachments)
@@ -272,7 +273,7 @@ mod tests {
         let back = |text: &str| Rewound { text: text.into(), attachments: vec![], at: None, sent: vec![] };
         // Its quotes come back as quotes, its words as words.
         let quoted = back("> Assistant quote:\n> the plan\n\nwhat about step two?");
-        assert_eq!(given_back(&quoted), (vec!["the plan".to_owned()], "what about step two?"));
+        assert_eq!(given_back(&quoted), (vec!["the plan".into()], "what about step two?"));
         // A plan that was handed over to be carried out was not typed.
         let handed = back(&polaris_core::plan::implementation_prompt("# Plan"));
         assert_eq!(given_back(&handed), (vec![], ""));

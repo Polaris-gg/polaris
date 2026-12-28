@@ -6,6 +6,9 @@
 //! that lies between the two, and hands that part over when it is copied. A text does not have
 //! to know its neighbours for that, and scrolling does not move the selection.
 //!
+//! The same texts mark a quote in the reply it was taken from ([`go_to`], [`hold`]): the area
+//! asks a reply's texts for their words, finds the quote in them and has the list go there.
+//!
 //! [`Rich`] is adapted from `iced_widget` 0.14.2, `src/text/rich.rs` (MIT, Copyright 2019 Héctor
 //! Ramón, Iced contributors; the license is in `assets/iced-NOTICE.md`).
 
@@ -16,7 +19,9 @@ use iced::advanced::text::{self, LineHeight, Paragraph as _, Renderer as _, Shap
 use iced::advanced::widget::{Operation, Tree, tree};
 use iced::advanced::{Clipboard, Renderer as _, Shell, Widget, clipboard, overlay, renderer};
 use iced::{Color, Element, Event, Font, Length, Pixels, Point, Rectangle, Size, Vector, keyboard, mouse, window};
+use crate::anim::{TRACK, Track};
 use std::cell::RefCell;
+use std::time::{Duration, Instant};
 
 // ------------------------------------------------------------------ the selection
 
@@ -84,6 +89,170 @@ pub fn clear() {
         s.ends = None;
         s.dragging = false;
     });
+}
+
+// ------------------------------------------------------------------ a quote in its reply
+
+/// How long the list may take to show a reply before the way to its quote is given up.
+const PATIENCE: Duration = Duration::from_millis(1500);
+/// The mark on a quote that was gone to (`AssistantCitationSource.tsx`): two pulses of this many
+/// seconds, the second of which stays at its height, then it fades.
+const PULSE: f32 = 0.65;
+const HOLD: f32 = 1.575;
+const FADE: f32 = 0.45;
+const PEAK: f32 = 0.45;
+/// A quote gone to stands this far below the list's top, or a third of the way down in a low one.
+const BELOW_TOP: f32 = 120.0;
+
+/// What the mark on a quote is doing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Stage {
+    /// On the way there since then, and whether the list was told where to.
+    Going(Instant, bool),
+    /// In sight since then: it pulses, and goes by itself.
+    There(Instant),
+    /// It stays until [`unmark`].
+    Held,
+}
+
+/// A quote that is marked in the reply it was taken from.
+struct Spot {
+    key: u64,
+    /// The reply ([`Rich::source`]).
+    source: u64,
+    quote: String,
+    stage: Stage,
+    /// Motion is not wanted: no pulses.
+    still: bool,
+    /// The reply's texts are asked for their words and places.
+    asking: bool,
+    heard: Vec<Heard>,
+    /// The marked bytes of the text at each place in the list.
+    found: Vec<(Rectangle, usize, usize)>,
+}
+
+struct Heard {
+    bounds: Rectangle,
+    text: String,
+    /// Where its marked words begin, if it has any.
+    top: Option<f32>,
+}
+
+thread_local! {
+    static SPOT: RefCell<Option<Spot>> = const { RefCell::new(None) };
+}
+
+fn spot(key: u64, source: u64, quote: &str, stage: Stage, still: bool) {
+    let new = Spot { key, source, quote: quote.to_owned(), stage, still, asking: false, heard: vec![], found: vec![] };
+    SPOT.with(|s| *s.borrow_mut() = Some(new));
+}
+
+/// Brings the quote in the reply `source` of the list `key` in sight and marks it for a moment.
+pub fn go_to(key: u64, source: u64, quote: &str, still: bool) {
+    spot(key, source, quote, Stage::Going(Instant::now(), false), still);
+}
+
+/// Marks a quote where it stands, until [`unmark`].
+pub fn hold(key: u64, source: u64, quote: &str) {
+    spot(key, source, quote, Stage::Held, true);
+}
+
+pub fn unmark() {
+    SPOT.with(|s| *s.borrow_mut() = None);
+}
+
+/// How strong the mark on a quote is after `secs`; `None` once it is over.
+fn strength(secs: f32, still: bool) -> Option<f32> {
+    let all = 1.5 * PULSE + HOLD + FADE;
+    if secs >= all {
+        return None;
+    }
+    // The whole of it runs on one curve, the pulses too.
+    let at = crate::anim::ease_in_out_css(secs / all) * all;
+    let pulse = |s: f32| if still { PEAK } else { PEAK * (1.0 - (s / PULSE * 2.0 - 1.0).abs()) };
+    Some(match at {
+        s if s < 1.5 * PULSE => pulse(s % PULSE),
+        s if s < all - FADE => PEAK,
+        s => PEAK * (all - s) / FADE,
+    })
+}
+
+/// The bytes that a quote covers in each of a reply's texts, which come in the order they are
+/// read in. A selection has their letters exactly; a quote of the reply's Markdown only what is
+/// seen of it ([`polaris_core::context::bare`]).
+fn covered(texts: &[&str], quote: &str) -> Vec<Option<(usize, usize)>> {
+    let exact: String = quote.chars().filter(|c| !c.is_whitespace()).collect();
+    let ends = find(texts, &exact, |c| !c.is_whitespace()).or_else(|| find(texts, &polaris_core::context::bare(quote), char::is_alphanumeric));
+    let Some(((first, from), (last, to))) = ends else { return vec![None; texts.len()] };
+    let part = |k: usize, text: &str| ((first..=last).contains(&k)).then(|| (if k == first { from } else { 0 }, if k == last { to } else { text.len() })).filter(|(a, b)| a < b);
+    texts.iter().enumerate().map(|(k, text)| part(k, text)).collect()
+}
+
+/// Where `needle` begins and ends in the texts when only the characters that `counts` counts are
+/// compared: the text and the byte in it. Whole words go before a part of a longer one.
+fn find(texts: &[&str], needle: &str, counts: fn(char) -> bool) -> Option<((usize, usize), (usize, usize))> {
+    if needle.is_empty() {
+        return None;
+    }
+    let mut hay = String::new();
+    // For each character that counts: where it is in `hay`, its text, and its bytes there.
+    let mut at: Vec<(usize, usize, usize, usize)> = vec![];
+    for (k, text) in texts.iter().enumerate() {
+        for (i, c) in text.char_indices().filter(|(_, c)| counts(*c)) {
+            at.push((hay.len(), k, i, i + c.len_utf8()));
+            hay.push(c);
+        }
+    }
+    let place = |start: usize| {
+        let first = at.partition_point(|(h, ..)| *h < start);
+        let last = at.partition_point(|(h, ..)| *h < start + needle.len()) - 1;
+        ((at[first].1, at[first].2), (at[last].1, at[last].3))
+    };
+    let letter = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
+    let whole = |&((k, from), (l, to)): &((usize, usize), (usize, usize))| {
+        let (before, after) = (texts[k][..from].chars().next_back(), texts[l][to..].chars().next());
+        !(letter(before) && letter(needle.chars().next()) || letter(after) && letter(needle.chars().next_back()))
+    };
+    let mut all = hay.match_indices(needle).map(|(start, _)| place(start));
+    let one = all.next()?;
+    Some(if whole(&one) { one } else { all.find(whole).unwrap_or(one) })
+}
+
+impl Spot {
+    /// The reply's texts have answered: finds the quote in them and brings it in sight. `false`
+    /// once the mark is over. The list has to be drawn again unless the mark is held and stands
+    /// where it did.
+    fn step(&mut self, track: Track, go: impl FnOnce(f32)) -> (bool, bool) {
+        self.asking = false;
+        let heard = std::mem::take(&mut self.heard);
+        let texts: Vec<&str> = heard.iter().map(|h| h.text.as_str()).collect();
+        let found: Vec<_> = covered(&texts, &self.quote).into_iter().zip(&heard).filter_map(|(part, h)| part.map(|(a, b)| (h.bounds, a, b))).collect();
+        let moved = found != self.found;
+        self.found = found;
+        match self.stage {
+            Stage::Held => (true, moved),
+            Stage::There(since) => (strength(since.elapsed().as_secs_f32(), self.still).is_some(), true),
+            Stage::Going(since, told) => {
+                // Its first line; or where the reply begins, when none of it is found there.
+                let top = match self.found.is_empty() {
+                    true => heard.first().map(|h| h.bounds.y),
+                    false => heard.iter().filter_map(|h| h.top).reduce(f32::min).filter(|_| !moved),
+                };
+                match top {
+                    Some(top) if !told && track.key == self.key => {
+                        go(top - track.top - BELOW_TOP.min(track.view / 3.0));
+                        self.stage = Stage::Going(since, true);
+                    }
+                    Some(_) if told && (track.offset - track.to).abs() < 1.0 => {
+                        self.stage = Stage::There(Instant::now());
+                        return (!self.found.is_empty(), true);
+                    }
+                    _ => {}
+                }
+                (since.elapsed() < PATIENCE, true)
+            }
+        }
+    }
 }
 
 // ------------------------------------------------------------------ where a point falls
@@ -368,6 +537,22 @@ impl<'a, Link: Clone + 'static, Message> Rich<'a, Link, Message> {
         self
     }
 
+    /// The bytes of this text that a quote covers, for the place it is laid out at, and how
+    /// strongly they are marked.
+    fn quoted(&self, bounds: Rectangle) -> Option<(usize, usize, f32)> {
+        SPOT.with(|s| {
+            let s = s.borrow();
+            let spot = s.as_ref().filter(|s| self.source == Some(s.source))?;
+            let (_, start, end) = *spot.found.iter().find(|(at, ..)| at.position() == bounds.position())?;
+            let level = match spot.stage {
+                Stage::Going(..) => 0.0,
+                Stage::There(since) => strength(since.elapsed().as_secs_f32(), spot.still).unwrap_or(0.0),
+                Stage::Held => PEAK,
+            };
+            Some((start, end, level))
+        })
+    }
+
     /// The bytes of this text that are selected, for the place it is laid out at.
     fn selected(&self, state: &State<Link>, bounds: Rectangle) -> Option<(usize, usize)> {
         let (a, b, grain) = SEL.with(|s| {
@@ -490,7 +675,12 @@ where
             }
         }
 
-        // The selection: over the chips of inline code, under the letters.
+        // A quote's mark, then the selection: over the chips of inline code, under the letters.
+        if let Some((start, end, level)) = self.quoted(bounds).filter(|q| q.2 > 0.0 && q.1 <= state.text.len()) {
+            for mark in marks(state.paragraph.buffer(), &state.starts, start, end) {
+                renderer.fill_quad(renderer::Quad { bounds: mark + translation, ..Default::default() }, Color { a: level, ..self.mark });
+            }
+        }
         if let Some((start, end)) = self.selected(state, bounds) {
             for mark in marks(state.paragraph.buffer(), &state.starts, start, end) {
                 renderer.fill_quad(renderer::Quad { bounds: mark + translation, ..Default::default() }, self.mark);
@@ -511,6 +701,18 @@ where
         shell: &mut Shell<'_, Message>,
         _viewport: &Rectangle,
     ) {
+        // Asked for its words, to find a quote in them: with where its part of the quote begins.
+        if self.source.is_some() && SPOT.with(|s| s.borrow().as_ref().is_some_and(|s| s.asking && self.source == Some(s.source))) {
+            let state = tree.state.downcast_ref::<State<Link>>();
+            let bounds = layout.bounds();
+            let top = self.quoted(bounds).filter(|q| q.1 <= state.text.len()).and_then(|(start, end, _)| marks(state.paragraph.buffer(), &state.starts, start, end).first().map(|m| bounds.y + m.y));
+            let heard = Heard { bounds, text: state.text.clone(), top };
+            SPOT.with(|s| {
+                if let Some(spot) = s.borrow_mut().as_mut() {
+                    spot.heard.push(heard);
+                }
+            });
+        }
         // Asked for the selected part: hand it over, in the order the texts are drawn in.
         if SEL.with(|s| s.borrow().gathering) {
             let state = tree.state.downcast_ref::<State<Link>>();
@@ -605,6 +807,33 @@ impl<'a, Message: 'a> From<Area<'a, Message>> for Element<'a, Message> {
     }
 }
 
+impl<Message> Area<'_, Message> {
+    /// Before the texts see an event: whether they are asked for their words, to mark a quote in
+    /// them. Escape takes a mark away that would go by itself; moving the list, or a click, ends
+    /// the way to one.
+    fn mark_quote(&self, event: &Event, over: bool, shell: &mut Shell<'_, Message>) -> bool {
+        SPOT.with(|s| {
+            let mut s = s.borrow_mut();
+            let Some(spot) = s.as_mut() else { return false };
+            let going = matches!(spot.stage, Stage::Going(..));
+            let end = match event {
+                _ if spot.key != self.key => true,
+                Event::Keyboard(keyboard::Event::KeyPressed { key: keyboard::Key::Named(keyboard::key::Named::Escape), .. }) => spot.stage != Stage::Held,
+                Event::Mouse(mouse::Event::WheelScrolled { .. }) => going && over,
+                Event::Mouse(mouse::Event::ButtonPressed(_)) => going,
+                _ => false,
+            };
+            if end {
+                *s = None;
+                shell.request_redraw();
+                return false;
+            }
+            spot.asking = matches!(event, Event::Window(window::Event::RedrawRequested(_)));
+            spot.asking
+        })
+    }
+}
+
 #[derive(Default)]
 struct AreaState {
     click: Option<Click>,
@@ -691,7 +920,22 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Area<'_, Message>
                 s.pieces.clear();
             });
         }
+        let marking = self.mark_quote(event, cursor.is_over(bounds), shell);
         self.content.as_widget_mut().update(&mut tree.children[0], event, layout, cursor, renderer, clipboard, shell, viewport);
+        if marking {
+            let track = TRACK.get();
+            let again = SPOT.with(|s| {
+                let mut s = s.borrow_mut();
+                let (on, again) = s.as_mut().map_or((false, false), |spot| spot.step(track, |goal| TRACK.set(Track { goal: Some(goal.max(0.0)), ..track })));
+                if !on {
+                    *s = None;
+                }
+                again
+            });
+            if again {
+                shell.request_redraw();
+            }
+        }
         let state = tree.state.downcast_mut::<AreaState>();
         if copying || dropped {
             let pieces = SEL.with(|s| {
@@ -892,6 +1136,78 @@ mod tests {
         assert_eq!(range(text, at(0), at(0), Grain::Block, false), None, "the block above stays out");
         // Dragged on over the next block: all of this one, from where it started.
         assert_eq!(range(text, at(0), at(13), Grain::Block, false), Some((0, 13)));
+    }
+
+    #[test]
+    fn a_quote_is_found_in_the_texts_of_its_reply() {
+        let texts = ["Two ways", "Use a mutex, see the docs.", "Or a channel.", "let a = 1;", "let b = 2;"];
+        let parts = |quote: &str| covered(&texts, quote).into_iter().zip(texts).map(|(part, text)| part.map(|(a, b)| &text[a..b])).collect::<Vec<_>>();
+        assert_eq!(parts("a mutex"), [None, Some("a mutex"), None, None, None]);
+        // Over several texts, however they were joined when they were copied.
+        assert_eq!(parts("the docs.\nOr a channel.\n\nlet a"), [None, Some("the docs."), Some("Or a channel."), Some("let a"), None]);
+        // What "Reply" quotes is the Markdown.
+        assert_eq!(parts("## Two ways\n\n1. Use a **mutex**, see [the docs](https://example.com).\n2. Or…"), [Some("Two ways"), Some("Use a mutex, see the docs."), Some("Or"), None, None]);
+        // The word itself before the same letters in a longer one, wherever that stands.
+        let texts = ["the latest", "a test"];
+        assert_eq!(covered(&texts, "test"), [None, Some((2, 6))]);
+        assert_eq!(covered(&texts, "lat"), [Some((4, 7)), None], "a part of a word when there is nothing else");
+        assert_eq!(covered(&texts, "tests"), [None, None]);
+        assert_eq!(covered(&["a => b"], "=>"), [Some((2, 4))], "signs");
+        assert_eq!(covered(&["caf\u{e9} \u{a0}au\u{a0} lait"], "caf\u{e9} au"), [Some((0, 10))], "the blanks that pad code are not in a selection");
+        assert!(covered(&[], "a").is_empty() && covered(&["a"], " ") == [None]);
+    }
+
+    #[test]
+    fn a_quote_that_was_gone_to_pulses_twice_and_fades() {
+        let at = |s: f32| strength(s, false).unwrap();
+        assert_eq!(at(0.0), 0.0);
+        let all = 1.5 * PULSE + HOLD + FADE;
+        assert!((all - 3.0).abs() < 0.001);
+        // Up, down, up again, and there it stays until it fades.
+        let (up, down) = (at(0.62), at(0.92));
+        assert!(up > 0.3 && down < 0.1, "{up} {down}");
+        assert!((at(1.5) - PEAK).abs() < 0.001 && (at(2.0) - PEAK).abs() < 0.001);
+        assert!(at(2.8) < PEAK && at(2.99) < 0.05);
+        assert_eq!(strength(all, false), None);
+        // Without motion it is there at once.
+        assert_eq!(strength(0.0, true), Some(PEAK));
+        assert_eq!(strength(1.0, true), Some(PEAK));
+    }
+
+    #[test]
+    fn the_list_goes_to_a_quote_once_its_reply_is_laid_out() {
+        let area = |y: f32| Rectangle { x: 0.0, y, width: 100.0, height: 20.0 };
+        let heard = |spot: &mut Spot, top: Option<f32>| spot.heard = vec![Heard { bounds: area(900.0), text: "Use a mutex".into(), top }];
+        let mut spot = Spot { key: 7, source: 3, quote: "mutex".into(), stage: Stage::Going(Instant::now(), false), still: false, asking: true, heard: vec![], found: vec![] };
+        let track = Track { key: 7, top: 40.0, offset: 0.0, view: 600.0, to: 0.0, goal: None };
+        // Nothing is laid out yet: it waits.
+        assert_eq!(spot.step(track, |_| panic!()), (true, true));
+        // Found, but where its line is comes with the next answer.
+        heard(&mut spot, None);
+        assert_eq!(spot.step(track, |_| panic!()), (true, true));
+        assert_eq!(spot.found, [(area(900.0), 6, 11)]);
+        let mut goal = 0.0;
+        heard(&mut spot, Some(904.0));
+        assert_eq!(spot.step(track, |g| goal = g), (true, true));
+        assert_eq!(goal, 904.0 - 40.0 - 120.0, "120 px below the top of the list");
+        // On its way, then there.
+        heard(&mut spot, Some(904.0));
+        spot.step(Track { offset: 300.0, to: 744.0, ..track }, |_| panic!());
+        assert!(matches!(spot.stage, Stage::Going(_, true)));
+        heard(&mut spot, Some(904.0));
+        assert_eq!(spot.step(Track { offset: 744.0, to: 744.0, ..track }, |_| panic!()), (true, true));
+        assert!(matches!(spot.stage, Stage::There(_)));
+        // A held mark asks for another drawing only when it moved.
+        spot.stage = Stage::Held;
+        heard(&mut spot, None);
+        assert_eq!(spot.step(track, |_| panic!()), (true, false));
+        // A reply that shows other words is gone to, and nothing is marked.
+        let mut other = Spot { quote: "semaphore".into(), stage: Stage::Going(Instant::now(), false), found: vec![], ..spot };
+        heard(&mut other, None);
+        other.step(track, |g| goal = g);
+        assert_eq!(goal, 900.0 - 40.0 - 120.0);
+        heard(&mut other, None);
+        assert_eq!(other.step(track, |_| panic!()), (false, true));
     }
 
     #[test]
