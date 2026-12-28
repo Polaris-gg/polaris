@@ -9,17 +9,29 @@ mkdir -p build/results
 
 xcode() { xcodebuild -project Polaris.xcodeproj -scheme Polaris -derivedDataPath build/derived "$@"; }
 
-# The newest simulator of a kind that this Xcode can use.
+# The newest simulator of a kind that this Xcode can use. A machine that was just started may list
+# none at first, so it is asked again.
 simulator() {
-    xcode -showdestinations | python3 -c '
+    for _ in 1 2 3 4 5 6 7 8; do
+        xcode -showdestinations > build/destinations.txt 2>&1 || true
+        python3 -c '
 import re, sys
 found = []
-for line in sys.stdin:
+for line in open(sys.argv[2]):
     about = dict(re.findall(r"(\w+):([^,}]+?)\s*(?:,|\})", line))
     if about.get("platform") == "iOS Simulator" and about.get("name", "").startswith(sys.argv[1]) and "OS" in about and "error" not in about:
         found.append(([-int(n) for n in about["OS"].split(".")], about["name"], about["id"]))
-print(min(found)[2])' "$1"
+if not found:
+    sys.exit(1)
+print(min(found)[2])' "$1" build/destinations.txt && return
+        sleep 15
+    done
+    echo "no simulator called $1:" >&2
+    cat build/destinations.txt >&2
+    xcrun simctl list devices available >&2
+    return 1
 }
+xcrun simctl list devices available > /dev/null || true
 phone=$(simulator iPhone)
 tablet=$(simulator "iPad Pro")
 echo "simulators: $phone $tablet"
