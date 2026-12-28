@@ -1004,37 +1004,54 @@ impl App {
         list.into()
     }
 
-    /// The thinking line for the message at `idx`, with the turn's earlier thoughts under it.
-    /// `alone`: it is a row of the timeline, not of an opened list.
+    /// The thought at `idx`, folded to one line; a click opens its full text and the turn's older
+    /// thoughts (the web's reasoning entry). `alone`: it is a row of the timeline, not of an opened
+    /// list.
     fn thought<'a>(&'a self, t: Tokens, thread: &'a Thread, idx: usize, alone: bool) -> El<'a> {
         let words = |k: usize| if let Message::Thinking { text } = &thread.messages[k] { text.as_str() } else { "" };
-        let older = turn_thoughts(&thread.messages, idx).into_iter().filter(|k| *k < idx).map(words).collect();
-        self.thinking_line(t, &thread.id, idx, words(idx), older, alone)
-    }
-
-    /// The model's latest thinking, folded to one line; a click opens its full text and the turn's
-    /// older thoughts (the web's reasoning entry).
-    fn thinking_line<'a>(&'a self, t: Tokens, thread_id: &str, idx: usize, s: &'a str, older: Vec<&'a str>, alone: bool) -> El<'a> {
-        let key = (thread_id.to_owned(), THINK_KEY + idx);
-        let open = self.expanded.contains(&key);
-        let label = if open { "Thought".to_owned() } else { clip_chars(&crate::timeline::thought_label(s, "Thought"), 240) };
+        let older: Vec<usize> = turn_thoughts(&thread.messages, idx).into_iter().filter(|k| *k < idx).collect();
+        let open = self.expanded.contains(&(thread.id.clone(), THINK_KEY + idx));
+        let label = if open { "Thought".to_owned() } else { clip_chars(&crate::timeline::thought_label(words(idx), "Thought"), 240) };
         let mut line = log_line(t, icon("brain", t.s(16.0), t.muted_foreground), log_words(t, label, t.muted_foreground));
         if !older.is_empty() && !open {
             line = line.push(container(text(format!("+{}", older.len())).size(t.s(12.0)).color(fade(t.muted_foreground, 0.7))).center_y(t.s(24.0)));
         }
         line = line.push(chevron(t, open));
-        let head: El<'a> = quiet(container(line).padding([if alone { 2 } else { 0 }, 2]).width(Length::Fill), Msg::ToggleWork(thread_id.to_owned(), THINK_KEY + idx), Color::TRANSPARENT, 6.0).into();
+        let head: El<'a> = quiet(container(line).padding([if alone { 2 } else { 0 }, 2]).width(Length::Fill), Msg::ToggleWork(thread.id.clone(), THINK_KEY + idx), Color::TRANSPARENT, 6.0).into();
         if !open {
             return head;
         }
+        let read = self.md.get(&thread.id);
+        let whole = |k: usize, ink: Color| -> El<'a> {
+            match read.and_then(|all| all.get(k)?.as_ref()) {
+                Some(md) => {
+                    let body = markdown::view_with(md.content.items(), md_settings(t), &CopyViewer::new(t, self.copied.as_deref()));
+                    container(body).style(move |_| container::Style { text_color: Some(ink), ..Default::default() }).into()
+                }
+                None => prose(t, words(k).trim()).size(t.s(BODY)).line_height(BODY_LINE).color(ink).into(),
+            }
+        };
         // `WorkLogDetails`: under the label, 28 px in.
         let mut col = Column::new().spacing(12).padding(Padding { top: 4.0, bottom: 4.0, left: 30.0, right: 2.0 });
-        for o in older {
-            col = col.push(prose(t, o.trim()).size(t.s(BODY)).line_height(BODY_LINE).color(fade(t.muted_foreground, 0.75)));
-            col = col.push(hairline(t.border));
+        for k in older {
+            col = col.push(whole(k, fade(t.muted_foreground, 0.75))).push(hairline(t.border));
         }
-        col = col.push(prose(t, s.trim()).size(t.s(BODY)).line_height(BODY_LINE).color(t.muted_foreground));
-        column![head, col].into()
+        column![head, col.push(whole(idx, t.muted_foreground))].into()
+    }
+
+    /// A row of the timeline is opened. If it is a thought, its Markdown is read now, and that of
+    /// the ones it lists: most of them are never looked at.
+    pub fn read_thoughts(&mut self, thread_id: &str, key: usize) {
+        if !(THINK_KEY..crate::panel::STEP_KEY).contains(&key) {
+            return;
+        }
+        let Some(thread) = self.store.state.threads.iter().find(|t| t.id == thread_id) else { return };
+        let Some(read) = self.md.get_mut(thread_id).filter(|_| key - THINK_KEY < thread.messages.len()) else { return };
+        for k in turn_thoughts(&thread.messages, key - THINK_KEY) {
+            if let (Message::Thinking { text }, Some(md)) = (&thread.messages[k], read.get_mut(k)) {
+                md.get_or_insert_with(|| Reply::parse(text));
+            }
+        }
     }
 
     // ------------------------------------------------------------ one message

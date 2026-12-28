@@ -301,7 +301,7 @@ When the thread's limit is at 0 % or its last turn ended on a limit error, a bar
 
 - Click `inline code` in a reply to copy just that text (a toast says so); code blocks keep their Copy button.
 - Long commands and thinking previews wrap onto the next lines instead of running under the step's status.
-- A turn's thoughts do not stack: the step list shows only its latest one ("+N earlier"); a click opens it with the turn's older thoughts above it.
+- A turn's thoughts do not stack: the step list shows only its latest one ("+N earlier"), as plain words on one line; a click opens it as Markdown with the turn's older thoughts above it.
 - A prompt whose turn ended in an error before any answer gets a **Copy** button under it. If a send is refused before it starts (no worktree, an unreachable host), the text and attachments stay in the composer.
 - Clone in Add project lists the last 8 clone URLs that worked (`State::recent_clones`); a click puts one in the box.
 - Turns fold (`timeline.rs`, the rules of the Electron app's `deriveMessagesTimelineRows`): a finished one shows "Worked for …", a hairline and only its last answer; a click on "Worked for" opens every in-between message and step group (one line each, "Ran 5 commands and read 1 file", which a click lists; a single step is its own line). The files it changed and errors always show, and a turn you stopped does not fold.
