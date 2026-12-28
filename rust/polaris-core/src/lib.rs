@@ -55,6 +55,7 @@ pub mod stash;
 pub mod store;
 pub mod streaming;
 pub mod subagent;
+pub mod table;
 pub mod team;
 pub mod themes;
 pub mod thread_usage;

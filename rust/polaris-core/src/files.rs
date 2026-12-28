@@ -145,10 +145,10 @@ impl From<std::io::Error> for Unread {
     }
 }
 
-/// Reads a file to show it. What has a name in `root` has to be in there once all links are
-/// followed; a file elsewhere, such as a report that an agent wrote to a temporary folder, is read
-/// as it is.
-pub fn read(path: &Path, root: &Path) -> Result<Content, Unread> {
+/// At most the first `most` bytes of a file, and how large it is. What has a name in `root` has to
+/// be in there once all links are followed; a file elsewhere, such as a report that an agent wrote
+/// to a temporary folder, is read as it is.
+pub fn bytes(path: &Path, root: &Path, most: usize) -> Result<(Vec<u8>, u64), Unread> {
     if path.starts_with(root) && !path.canonicalize()?.starts_with(root.canonicalize()?) {
         return Err(Unread::Outside);
     }
@@ -158,17 +158,24 @@ pub fn read(path: &Path, root: &Path) -> Result<Content, Unread> {
         return Err(Unread::NotAFile);
     }
     let mut held = vec![];
-    std::io::Read::read_to_end(&mut std::io::Read::take(std::fs::File::open(path)?, SHOWN as u64 + 1), &mut held)?;
+    std::io::Read::read_to_end(&mut std::io::Read::take(std::fs::File::open(path)?, most as u64), &mut held)?;
+    let size = about.len().max(held.len() as u64);
+    Ok((held, size))
+}
+
+/// Reads the text of a file to show it ([`bytes`]).
+pub fn read(path: &Path, root: &Path) -> Result<Content, Unread> {
+    let (mut held, bytes) = self::bytes(path, root, SHOWN + 1)?;
     let cut = held.len() > SHOWN;
     held.truncate(SHOWN);
     if cut {
         held.truncate(whole(&held));
     }
     if held.contains(&0) {
-        return Err(Unread::Binary(about.len()));
+        return Err(Unread::Binary(bytes));
     }
     let text = String::from_utf8_lossy(&held);
-    Ok(Content { text: text.strip_prefix('\u{feff}').unwrap_or(&text).to_owned(), bytes: about.len().max(held.len() as u64), cut })
+    Ok(Content { text: text.strip_prefix('\u{feff}').unwrap_or(&text).to_owned(), bytes, cut })
 }
 
 /// Where the last letter that is all there ends.
@@ -231,6 +238,7 @@ mod tests {
         assert!(!read_of("just", &vec![b'a'; SHOWN]).unwrap().cut);
         assert_eq!(read(&project.join("src"), &project), Err(Unread::NotAFile));
         assert_eq!(read(&project.join("not-there"), &project), Err(Unread::Gone));
+        assert_eq!(bytes(&project.join("image"), &project, 4), Ok((b"\x89PNG".to_vec(), 5)), "a picture, as far as wanted");
         // Elsewhere, by its own name.
         std::fs::write(dir.join("report"), "done").unwrap();
         assert_eq!(read(&dir.join("report"), &project), text("done", 4, false));
