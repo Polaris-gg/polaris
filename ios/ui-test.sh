@@ -72,10 +72,13 @@ out = sys.argv[1]
 with open(os.path.join(out, "manifest.json")) as f:
     tests = json.load(f)
 for attachment in (a for t in tests for a in t["attachments"]):
-    # "list_0_<uuid>.png" becomes "list.png".
+    # "list_0_<uuid>.png" becomes "list.png". What a failed test left besides is in the results.
     name = attachment["suggestedHumanReadableName"]
-    end = os.path.splitext(name)[1]
-    os.replace(os.path.join(out, attachment["exportedFileName"]), os.path.join(out, name.rsplit("_", 2)[0] + end))
+    file = os.path.join(out, attachment["exportedFileName"])
+    if name.endswith(".png"):
+        os.replace(file, os.path.join(out, name.rsplit("_", 2)[0].replace('"', "") + ".png"))
+    else:
+        os.remove(file)
 os.remove(os.path.join(out, "manifest.json"))
 PY
 done
