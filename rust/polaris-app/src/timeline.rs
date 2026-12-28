@@ -113,7 +113,7 @@ pub fn card_in(msgs: &[Message], at: usize) -> Option<usize> {
     for (k, m) in turn.enumerate() {
         match m {
             Message::Assistant { .. } => return None,
-            Message::Changes { .. } if card.is_none() => card = Some(at + 1 + k),
+            Message::Changes { files } if card.is_none() && !files.is_empty() => card = Some(at + 1 + k),
             _ => {}
         }
     }
@@ -142,7 +142,7 @@ pub fn folded_away(msgs: &[Message], lo: usize, hi: usize) -> Vec<Range<usize>> 
                 j += 1;
             }
         }
-        if !matches!(msgs[i], Message::Worked { .. }) {
+        if !matches!(msgs[i], Message::Worked { .. }) && !msgs[i].is_blank() {
             units.push(i..j);
         }
         i = j;
@@ -300,7 +300,7 @@ pub fn rows_with(msgs: &[Message], start: usize, live: bool, open: &dyn Fn(usize
                 busy |= active;
                 out.push(Row::Compaction { at: i, active });
             }
-            Message::Changes { .. } if carded(i) => {}
+            Message::Changes { .. } if m.is_blank() || carded(i) => {}
             Message::Assistant { .. } => {
                 let last = msgs[i + 1..].iter().take_while(|m| !m.starts_turn()).all(|m| !matches!(m, Message::Assistant { .. }));
                 out.push(Row::Message { at: i, settled: last && !in_turn(i) });
@@ -503,9 +503,14 @@ pub fn live_label(m: &Message) -> String {
     }
 }
 
-/// A thought on one line: its own words, or `fallback` ("Thinking", "Thought") when it has none.
+/// A thought on one line: its own words without the marks of Markdown (`remarkThoughtPreview`), or
+/// `fallback` ("Thinking", "Thought") when it has none.
 pub fn thought_label(thought: &str, fallback: &str) -> String {
-    let line = thought.split_whitespace().collect::<Vec<_>>().join(" ");
+    /// More has no room on a line, in bytes.
+    const READ: usize = 600;
+    let start = &thought[..thought.floor_char_boundary(READ)];
+    let words = crate::mdtable::plain(iced::widget::markdown::Content::parse(start).items());
+    let line = words.split_whitespace().collect::<Vec<_>>().join(" ");
     if line.is_empty() { fallback.to_owned() } else { line }
 }
 
@@ -565,6 +570,9 @@ mod tests {
     }
     fn say(s: &str) -> Message {
         Message::Assistant { text: s.into(), at: None }
+    }
+    fn files() -> Message {
+        Message::Changes { files: vec![polaris_core::model::FileChange { path: "a.rs".into(), added: 1, removed: 0 }] }
     }
 
     #[test]
@@ -811,7 +819,7 @@ mod tests {
         // Stopped before anything had come.
         assert_eq!(shut(&[user(), stopped(0)], false), vec![msg(0), Row::Stopped { at: 1, early: true }]);
         // The files it had changed by then are on the card of what it had said.
-        let mut msgs = vec![user(), say("so far"), stopped(3), Message::Changes { files: vec![] }];
+        let mut msgs = vec![user(), say("so far"), stopped(3), files()];
         assert_eq!(shut(&msgs, false), vec![msg(0), msg(1), Row::Stopped { at: 2, early: false }]);
         assert_eq!(card_in(&msgs, 1), Some(3));
         msgs.remove(1);
@@ -820,7 +828,6 @@ mod tests {
 
     #[test]
     fn a_turns_files_are_on_the_card_of_its_last_answer() {
-        let files = || Message::Changes { files: vec![] };
         let msgs = vec![user(), say("a"), done("Edit"), say("done"), Message::Worked { secs: 4, stopped: false }, files(), user(), say("b")];
         assert_eq!((card_in(&msgs, 1), card_in(&msgs, 3), card_in(&msgs, 7)), (None, Some(5), None));
         assert_eq!(shut(&msgs, false), vec![msg(0), Row::Fold { at: 1, secs: 4, open: false }, msg(3), msg(6), msg(7)]);
@@ -829,6 +836,11 @@ mod tests {
         // So they do in a turn without an answer.
         let msgs = vec![user(), done("Edit"), files()];
         assert_eq!(shut(&msgs, false), vec![msg(0), Row::Step { at: 1 }, msg(2)]);
+        // A place that was kept free for them and is not needed is nothing at all.
+        let worked = || Message::Worked { secs: 4, stopped: false };
+        let msgs = vec![user(), say("a"), worked(), Message::Changes { files: vec![] }, user(), done("Edit"), worked(), Message::Changes { files: vec![] }];
+        assert_eq!(card_in(&msgs, 1), None);
+        assert_eq!(shut(&msgs, false), vec![msg(0), msg(1), msg(4), Row::Fold { at: 5, secs: 4, open: false }, Row::Step { at: 5 }]);
     }
 
     #[test]
@@ -937,5 +949,9 @@ mod tests {
     fn a_thought_shows_its_own_words() {
         assert_eq!(thought_label("  The queue\n drains twice. ", "Thought"), "The queue drains twice.");
         assert_eq!(thought_label(" \n", "Thinking"), "Thinking");
+        // Codex puts a title in bold over each of its thoughts.
+        let thought = "**Planning the _first_ step**\n\nI look at `a_b.rs` and 2 * 3 * 4.\n\n- one\n- two\n\n> three";
+        assert_eq!(thought_label(thought, "Thought"), "Planning the first step I look at a_b.rs and 2 * 3 * 4. one two three");
+        assert!(thought_label(&"\u{e9}".repeat(5000), "Thought").len() <= 600);
     }
 }

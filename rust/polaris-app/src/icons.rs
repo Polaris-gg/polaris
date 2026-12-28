@@ -23,6 +23,12 @@ pub fn known(name: &str) -> bool {
 
 fn drawing(name: &str) -> Option<&'static str> {
     Some(match name {
+        "square-plus" => r#"<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M8 12h8"/><path d="M12 8v8"/>"#,
+        "square-minus" => r#"<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M8 12h8"/>"#,
+        "square-dot" => r#"<rect width="18" height="18" x="3" y="3" rx="2"/><circle cx="12" cy="12" r="1"/>"#,
+        "square-arrow-right" => r#"<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M8 12h8"/><path d="m12 16 4-4-4-4"/>"#,
+        "columns-2" => r#"<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M12 3v18"/>"#,
+        "pilcrow" => r#"<path d="M13 4v16"/><path d="M17 4v16"/><path d="M19 4H9.5a4.5 4.5 0 0 0 0 9H13"/>"#,
         "rows-3" => r#"<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M21 9H3"/><path d="M21 15H3"/>"#,
         "git-pull-request-draft" => r#"<circle cx="18" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><path d="M18 6V5"/><path d="M18 11v-1"/><line x1="6" x2="6" y1="9" y2="21"/>"#,
         "git-pull-request-closed" => r#"<circle cx="6" cy="6" r="3"/><path d="M6 9v12"/><path d="m21 3-6 6"/><path d="m21 9-6-6"/><path d="M18 11.5V15"/><circle cx="18" cy="18" r="3"/>"#,
@@ -420,7 +426,13 @@ impl<M, T> Widget<M, T, iced::Renderer> for Vector {
     }
 
     fn draw(&self, _: &Tree, renderer: &mut iced::Renderer, _: &T, _: &renderer::Style, layout: Layout<'_>, _: mouse::Cursor, viewport: &Rectangle) {
-        let b = layout.bounds();
+        self.paint(renderer, layout.bounds(), viewport);
+    }
+}
+
+impl Vector {
+    /// Draws it in `b`, for a widget that draws its icons itself.
+    pub fn paint(&self, renderer: &mut iced::Renderer, b: Rectangle, viewport: &Rectangle) {
         if !b.intersects(viewport) {
             return;
         }

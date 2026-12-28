@@ -20,8 +20,8 @@ type Paths = BTreeSet<Vec<u8>>;
 const PREFIX: &str = "refs/polaris/checkpoints";
 
 /// The ref for a thread's checkpoint `name`: `turn/<n>` is the folder as a turn began (`n` is when
-/// its prompt was sent, see `rewind::checkpoint_of`), `manual` the one saved by hand, `safety` the
-/// state just before the last restore.
+/// its prompt was sent, see `rewind::checkpoint_of`), `end/<n>` as it ended, `manual` the one saved
+/// by hand, `safety` the state just before the last restore.
 pub fn ref_for(thread_id: &str, name: &str) -> String {
     let safe: String = thread_id.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
     format!("{PREFIX}/{safe}/{name}")
@@ -76,11 +76,6 @@ fn update_index<'a>(dir: &Path, flag: &str, paths: impl Iterator<Item = &'a [u8]
     Ok(sent?)
 }
 
-/// Whether `dir` is inside a git working tree.
-pub fn is_repo(dir: &Path) -> bool {
-    git(dir, &["rev-parse", "--is-inside-work-tree"], None).is_ok_and(|o| o.status.success())
-}
-
 /// A copy of the real index to work in, or an empty one when there is none yet.
 pub(crate) struct TempIndex(pub(crate) PathBuf);
 
@@ -121,17 +116,31 @@ impl Drop for TempIndex {
 
 /// Records the folder as it is now under `checkpoint`, replacing what was there.
 pub fn capture(dir: &Path, checkpoint: &str) -> Result<()> {
-    record(dir, checkpoint, &Paths::new()).map(drop)
+    let index = filled(dir)?;
+    keep(dir, checkpoint, &index)
+}
+
+/// Another name for a checkpoint.
+pub fn copy(dir: &Path, checkpoint: &str, name: &str) -> Result<()> {
+    ok(dir, &["update-ref", name, checkpoint], None).map(drop)
 }
 
 /// Records the folder under `checkpoint`: every file but the ignored ones, and of those the ones
 /// that putting the files of `target` in the folder would replace. Returns the files that holds,
 /// with the index they are in.
 fn record(dir: &Path, checkpoint: &str, target: &Paths) -> Result<(TempIndex, Paths)> {
-    if !is_repo(dir) {
-        bail!("This folder is not a git repository.");
-    }
-    let index = TempIndex::new(dir)?;
+    let index = filled(dir)?;
+    let mut held = paths(dir, &["ls-files", "-z", "--", "."], Some(&index.0))?;
+    let ignored = in_the_way(dir, target, &held)?;
+    update_index(dir, "--add", ignored.iter().map(Vec::as_slice), &index.0)?;
+    held.extend(ignored);
+    keep(dir, checkpoint, &index)?;
+    Ok((index, held))
+}
+
+/// An index with every file of the folder but the ignored ones.
+fn filled(dir: &Path) -> Result<TempIndex> {
+    let index = TempIndex::new(dir).context("This folder is not a git repository.")?;
     let env = Some(index.0.as_path());
     // `git add` also passes over files marked "assume unchanged" (a lowercase tag here) or "skip
     // worktree" (an S, which most often means that the file is not there).
@@ -143,11 +152,12 @@ fn record(dir: &Path, checkpoint: &str, target: &Paths) -> Result<(TempIndex, Pa
     // A fresh index would miss files git already tracks but a stale copy may have wrong; adding
     // everything over the copy (with removals) makes it match the folder.
     ok(dir, &["add", "-A", "--", "."], env)?;
-    let mut held = paths(dir, &["ls-files", "-z", "--", "."], env)?;
-    let ignored = in_the_way(dir, target, &held)?;
-    update_index(dir, "--add", ignored.iter().map(Vec::as_slice), &index.0)?;
-    held.extend(ignored);
-    let tree = ok(dir, &["write-tree"], env)?;
+    Ok(index)
+}
+
+/// Puts what an index holds under `checkpoint`.
+fn keep(dir: &Path, checkpoint: &str, index: &TempIndex) -> Result<()> {
+    let tree = ok(dir, &["write-tree"], Some(&index.0))?;
     if tree.is_empty() {
         bail!("git write-tree returned nothing");
     }
@@ -167,8 +177,7 @@ fn record(dir: &Path, checkpoint: &str, target: &Paths) -> Result<(TempIndex, Pa
         }
         String::from_utf8_lossy(&out.stdout).trim().to_owned()
     };
-    ok(dir, &["update-ref", checkpoint, &commit], None)?;
-    Ok((index, held))
+    ok(dir, &["update-ref", checkpoint, &commit], None).map(drop)
 }
 
 /// The files outside `held` that git would replace to put those of `target` in the folder. Refuses
@@ -273,21 +282,34 @@ fn remove_in_sandbox(dir: &Path, files: &[PathBuf]) -> Result<()> {
 
 /// Removes checkpoints (those missing are fine).
 pub fn delete(dir: &Path, checkpoints: &[String]) {
-    for c in checkpoints {
-        let _ = git(dir, &["update-ref", "-d", c], None);
+    // All at once, as a long thread has hundreds.
+    let all = || -> Result<bool> {
+        let mut c = crate::git::command(dir)?;
+        let mut child = c.args(["update-ref", "--stdin"]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
+        let lines: String = checkpoints.iter().map(|c| format!("delete {c}\n")).collect();
+        let sent = std::io::Write::write_all(&mut child.stdin.take().unwrap(), lines.as_bytes());
+        Ok(child.wait()?.success() && sent.is_ok())
+    };
+    if !checkpoints.is_empty() && !all().unwrap_or(false) {
+        for c in checkpoints {
+            let _ = git(dir, &["update-ref", "-d", c], None);
+        }
     }
 }
 
-/// Every checkpoint of a thread, oldest turn first.
+/// The checkpoints of a thread's turns, oldest first: as they began, then as they ended.
 pub fn list(dir: &Path, thread_id: &str) -> Vec<String> {
-    let prefix = ref_for(thread_id, "turn/");
-    let mut refs: Vec<(usize, String)> = ok(dir, &["for-each-ref", "--format=%(refname)", &prefix], None)
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|r| r.strip_prefix(&prefix).and_then(|n| n.parse().ok()).map(|n| (n, r.to_owned())))
-        .collect();
-    refs.sort();
-    refs.into_iter().map(|(_, r)| r).collect()
+    let of = |kind: &str| {
+        let prefix = ref_for(thread_id, kind);
+        let mut refs: Vec<(usize, String)> = ok(dir, &["for-each-ref", "--format=%(refname)", &prefix], None)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|r| r.strip_prefix(&prefix).and_then(|n| n.parse().ok()).map(|n| (n, r.to_owned())))
+            .collect();
+        refs.sort();
+        refs.into_iter().map(|(_, r)| r)
+    };
+    of("turn/").chain(of("end/")).collect()
 }
 
 #[cfg(test)]
@@ -344,6 +366,12 @@ mod tests {
         fs::write(dir.join("sub/deep.txt"), "y\n").unwrap();
         let after = turn_ref("thread-1", 1);
         capture(&dir, &after).unwrap();
+        assert_eq!(list(&dir, "thread-1"), [before.clone(), after.clone()]);
+        // A second name for one, and all of them gone at once, one that is not there among them.
+        let end = ref_for("thread-1", "end/0");
+        copy(&dir, &before, &end).unwrap();
+        assert_eq!(list(&dir, "thread-1"), [before.clone(), after.clone(), end.clone()]);
+        delete(&dir, &[turn_ref("thread-1", 99), end]);
         assert_eq!(list(&dir, "thread-1"), [before.clone(), after.clone()]);
 
         // Restoring to before the turn undoes all of it.

@@ -15,7 +15,7 @@
 //! while they are at a turn ([`left`]): a turn that goes on in a session waits for the agent of
 //! the turn before, and an app that closes waits for them all.
 
-use super::{AgentEvent, Answer, Ask, AskKind, Choice, Decision, Offer, Question, SubState, TurnRequest, next_answer, short};
+use super::{AgentEvent, Answer, Ask, AskKind, Choice, Decision, Offer, Question, SubState, TurnRequest, doing, next_answer, short};
 use crate::catalog::Access;
 use crate::compaction::Compaction;
 use crate::model::SubStatus;
@@ -909,20 +909,6 @@ impl Subs {
     fn wrote(&mut self, session: &str) -> Option<AgentEvent> {
         let (_, thought, words) = self.writing.remove(session)?;
         Some(if thought { AgentEvent::Thinking(words) } else { AgentEvent::Text(words) })
-    }
-}
-
-/// What a sub-agent is at, from the step it began: "Reading README.md".
-fn doing(tool: &str, summary: &str) -> String {
-    let file = || summary.rsplit(['/', '\\']).next().unwrap_or(summary);
-    match tool {
-        "Read" => format!("Reading {}", file()),
-        "Edit" => format!("Editing {}", file()),
-        "Bash" => format!("Running {summary}"),
-        "Grep" | "Glob" => format!("Searching for {summary}"),
-        "WebFetch" => format!("Fetching {summary}"),
-        _ if summary.is_empty() => tool.to_owned(),
-        _ => summary.to_owned(),
     }
 }
 
