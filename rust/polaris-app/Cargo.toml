@@ -16,6 +16,8 @@ glam = "0.25"
 # The text engine iced uses (patched in vendor/), for its font smoothing switch.
 cosmic-text = { version = "0.15", default-features = false }
 iced = { version = "0.14", features = ["tokio", "markdown", "advanced", "svg", "canvas", "lazy", "image"] }
+# iced's own parts, for running the app without a window (headless.rs).
+iced_runtime = "0.14"
 image = { version = "0.25", default-features = false, features = ["webp", "png", "jpeg", "gif"] }
 # The rasterizer iced draws vector pictures with, for the ones with gradients (icons.rs).
 resvg = { version = "0.45", default-features = false }
