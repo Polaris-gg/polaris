@@ -113,6 +113,81 @@ pub fn find(dir: &Path, query: &str, limit: usize, budget: usize) -> Vec<Hit> {
     out.into_iter().map(|(_, hit)| hit).collect()
 }
 
+/// As much of a file as is read to be shown.
+pub const SHOWN: usize = 1 << 20;
+
+/// The text of a file, as far as it is shown.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Content {
+    pub text: String,
+    /// How large the whole file is.
+    pub bytes: u64,
+    /// There is more in it than [`SHOWN`].
+    pub cut: bool,
+}
+
+/// Why the text of a file is not shown.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Unread {
+    Gone,
+    /// A folder, a pipe, a device.
+    NotAFile,
+    /// It is in a folder by its name, but leads out of it.
+    Outside,
+    /// It has no text in it. How large it is.
+    Binary(u64),
+    Failed(String),
+}
+
+impl From<std::io::Error> for Unread {
+    fn from(e: std::io::Error) -> Unread {
+        if e.kind() == std::io::ErrorKind::NotFound { Unread::Gone } else { Unread::Failed(e.to_string()) }
+    }
+}
+
+/// Reads a file to show it. What has a name in `root` has to be in there once all links are
+/// followed; a file elsewhere, such as a report that an agent wrote to a temporary folder, is read
+/// as it is.
+pub fn read(path: &Path, root: &Path) -> Result<Content, Unread> {
+    if path.starts_with(root) && !path.canonicalize()?.starts_with(root.canonicalize()?) {
+        return Err(Unread::Outside);
+    }
+    // Asked before it is opened: that would wait for somebody to write into a pipe.
+    let about = std::fs::metadata(path)?;
+    if !about.is_file() {
+        return Err(Unread::NotAFile);
+    }
+    let mut held = vec![];
+    std::io::Read::read_to_end(&mut std::io::Read::take(std::fs::File::open(path)?, SHOWN as u64 + 1), &mut held)?;
+    let cut = held.len() > SHOWN;
+    held.truncate(SHOWN);
+    if cut {
+        held.truncate(whole(&held));
+    }
+    if held.contains(&0) {
+        return Err(Unread::Binary(about.len()));
+    }
+    let text = String::from_utf8_lossy(&held);
+    Ok(Content { text: text.strip_prefix('\u{feff}').unwrap_or(&text).to_owned(), bytes: about.len().max(held.len() as u64), cut })
+}
+
+/// Where the last letter that is all there ends.
+fn whole(text: &[u8]) -> usize {
+    let len = text.len();
+    for back in 1..=len.min(3) {
+        let letter = match text[len - back] {
+            // In the middle of one.
+            0x80..=0xbf => continue,
+            0xc0..=0xdf => 2,
+            0xe0..=0xef => 3,
+            0xf0..=0xff => 4,
+            _ => 1,
+        };
+        return if letter > back { len - back } else { len };
+    }
+    len
+}
+
 /// Files that would start a program when opened with the default app:
 /// desktop launchers, Windows programs and scripts, and anything executable.
 pub fn launches_something(path: &Path) -> bool {
@@ -133,6 +208,53 @@ pub fn launches_something(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_is_read_as_far_as_it_is_shown() {
+        let dir = std::env::temp_dir().join(format!("polaris-read-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("project/src")).unwrap();
+        let project = dir.join("project");
+        let read_of = |name: &str, bytes: &[u8]| {
+            std::fs::write(project.join(name), bytes).unwrap();
+            read(&project.join(name), &project)
+        };
+        let text = |text: &str, bytes: u64, cut: bool| Ok(Content { text: text.into(), bytes, cut });
+        assert_eq!(read_of("empty", b""), text("", 0, false));
+        assert_eq!(read_of("a.txt", "\u{feff}caf\u{e9}\r\n".as_bytes()), text("caf\u{e9}\r\n", 10, false), "without the mark in front");
+        assert_eq!(read_of("latin", b"caf\xe9 ol\xe9"), text("caf\u{fffd} ol\u{fffd}", 8, false), "what is no letter is shown as one that is not known");
+        assert_eq!(read_of("image", b"\x89PNG\x00"), Err(Unread::Binary(5)));
+        // A letter that the end of the first part cuts in two is left out.
+        let long = "a".repeat(SHOWN - 1) + "\u{e9} and so on";
+        let shown = read_of("long", long.as_bytes()).unwrap();
+        assert_eq!((shown.text.len(), shown.bytes, shown.cut), (SHOWN - 1, long.len() as u64, true));
+        assert!(!read_of("just", &vec![b'a'; SHOWN]).unwrap().cut);
+        assert_eq!(read(&project.join("src"), &project), Err(Unread::NotAFile));
+        assert_eq!(read(&project.join("not-there"), &project), Err(Unread::Gone));
+        // Elsewhere, by its own name.
+        std::fs::write(dir.join("report"), "done").unwrap();
+        assert_eq!(read(&dir.join("report"), &project), text("done", 4, false));
+        assert_eq!(read(&project.join("../report"), &project), Err(Unread::Outside), "but not by a name inside");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.join("report"), project.join("link")).unwrap();
+            assert_eq!(read(&project.join("link"), &project), Err(Unread::Outside));
+            std::os::unix::fs::symlink(project.join("a.txt"), project.join("inside")).unwrap();
+            assert!(read(&project.join("inside"), &project).is_ok());
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_text_is_cut_between_letters() {
+        for (text, end) in [("abc", 3), ("ab\u{e9}", 4), ("a\u{20ac}", 4), ("\u{1f980}", 4), ("", 0)] {
+            assert_eq!(whole(text.as_bytes()), end, "{text}");
+        }
+        assert_eq!(whole("a\u{20ac}".as_bytes().split_at(3).0), 1);
+        assert_eq!(whole("ab\u{1f980}".as_bytes().split_at(5).0), 2);
+        assert_eq!(whole("ab\u{1f980}".as_bytes().split_at(3).0), 2);
+        assert_eq!(whole(&[0x80, 0x80, 0x80, 0x80]), 4, "no letter at all");
+    }
 
     #[test]
     fn folders_first_and_no_git() {
