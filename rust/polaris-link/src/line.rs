@@ -360,16 +360,17 @@ mod tests {
         let (tell, mut heard) = mpsc::unbounded_channel();
         let place = Place { id: String::new(), at: vec![] };
         let mut keeper = Keeper { key: Key::generate(), name: String::new(), place, tell, orders: mpsc::unbounded_channel().1, thread: None, overview: Overview::default(), view: None, awake: true };
-        let update = |fresh, from, append: &str| Update { thread: "t".into(), fresh, info: None, waits: None, from, append: append.into(), messages: vec![Message::Error { text: "!".into() }] };
+        let info = ThreadInfo { id: "t".into(), ..Default::default() };
+        let update = |fresh: bool, from| Update { thread: "t".into(), fresh, info: fresh.then(|| info.clone()), waits: None, from, append: String::new(), messages: vec![Message::Error { text: "!".into() }] };
         // Away and back again, before the computer heard of either.
         keeper.turn_to(Some("t".into()));
-        keeper.take(update(false, 7, "")).unwrap();
+        keeper.take(update(false, 7)).unwrap();
         assert!(heard.try_recv().is_err());
-        keeper.take(update(true, 5, "")).unwrap();
-        keeper.take(update(false, 6, "")).unwrap();
+        keeper.take(update(true, 5)).unwrap();
+        keeper.take(update(false, 6)).unwrap();
         let from = |n| match n { News::Thread(c) => (c.start, c.from, c.messages.len()), other => panic!("{other:?}") };
         assert_eq!([heard.try_recv(), heard.try_recv()].map(|n| from(n.unwrap())), [(5, 5, 1), (5, 6, 1)]);
         // One that leaves a hole does not fit.
-        assert!(keeper.take(update(false, 9, "")).is_err());
+        assert!(keeper.take(update(false, 9)).is_err());
     }
 }
