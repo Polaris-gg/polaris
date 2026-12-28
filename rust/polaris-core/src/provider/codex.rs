@@ -2,13 +2,13 @@
 //! One process per turn; the conversation continues with `thread/resume`.
 //!
 //! Where the user can be asked, Codex asks before it acts as the access mode says: the
-//! app-server then sends requests of its own (`item/commandExecution/requestApproval` and the
-//! like), which wait over the composer until they are answered (the Electron app's
-//! `CodexAdapterV2`).
+//! app-server then sends requests of its own (`codex_asks.rs`), which wait over the composer until
+//! they are answered (the Electron app's `CodexAdapterV2`).
 
 use super::codex_agents::Agents;
+use super::codex_asks::{Pending, ask_of, at_once, ours, reply};
 use super::codex_items::{COMPACTION, tool_item, tool_result};
-use super::{AgentEvent, Answer, Ask, AskKind, Choice, Decision, Question, TurnRequest, next_answer, short};
+use super::{AgentEvent, Answer, Decision, TurnRequest, next_answer, short};
 use crate::catalog::Access;
 use crate::compaction::Compaction;
 use anyhow::{Context, Result, bail};
@@ -65,6 +65,8 @@ pub(super) struct Turn {
     pub(super) files: HashMap<String, Vec<String>>,
     /// The message whose words went out last, while nothing else has since (see [`piece`]).
     writing: Option<String>,
+    /// The plan it writes, as far as it is.
+    plan: String,
     /// The error that was told last. A turn that fails of it names it again.
     error: Option<String>,
     over: bool,
@@ -108,7 +110,9 @@ impl Turn {
                 self.writing = None;
                 out.push(AgentEvent::Thinking(p["delta"].as_str().unwrap_or_default().into()));
             }
-            // The agent's list of steps (its `update_plan` tool), whole each time.
+            "item/plan/delta" => self.plan.push_str(p["delta"].as_str().unwrap_or_default()),
+            // The agent's list of steps (its `update_plan` tool), whole each time. It is no plan
+            // that waits for the user's word.
             "turn/plan/updated" => out.push(AgentEvent::Todo(crate::todo::written(&p["plan"], "step"))),
             "item/started" => {
                 if item["type"] == COMPACTION {
@@ -128,6 +132,14 @@ impl Turn {
                 } else if item["type"] == COMPACTION {
                     // Codex does not say how much room it made.
                     out.push(AgentEvent::Compaction(Compaction::Done { before: None, after: None }));
+                } else if item["type"] == "plan" {
+                    let written = std::mem::take(&mut self.plan);
+                    let markdown = item["text"].as_str().filter(|text| !text.trim().is_empty()).unwrap_or(&written).to_owned();
+                    // It is a step of the turn, which is over then.
+                    if let Some(id) = item["id"].as_str().filter(|_| !markdown.trim().is_empty()) {
+                        out.push(AgentEvent::Plan { id: id.to_owned(), markdown });
+                        out.push(AgentEvent::ToolResult { id: id.to_owned(), output: String::new(), is_error: false });
+                    }
                 } else {
                     out = self.agents.call(item, true).unwrap_or_else(|| tool_result(item));
                 }
@@ -183,6 +195,16 @@ fn hello() -> Value {
         "clientInfo": {"name": "polaris", "title": "Polaris", "version": env!("CARGO_PKG_VERSION")},
         "capabilities": {"experimentalApi": true, "optOutNotificationMethods": ["turn/diff/updated"]},
     }})
+}
+
+/// The mode a turn runs in: one in which Codex only plans, or its usual one. A thread keeps its
+/// mode, so when one goes on, the usual one is named too. `model`: what the thread runs, which a
+/// mode has to name. `None`: nothing has to be said, or without a model nothing can be.
+fn mode(req: &TurnRequest, model: &Value, effort: &Value) -> Option<Value> {
+    let model = model.as_str().or(req.model.as_deref()).filter(|_| req.plan || req.session_id.is_some())?;
+    // Codex has instructions of its own for either.
+    let settings = json!({"model": model, "reasoning_effort": effort, "developer_instructions": null});
+    Some(json!({"mode": if req.plan { "plan" } else { "default" }, "settings": settings}))
 }
 
 pub async fn run(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>) -> Result<()> {
@@ -241,7 +263,11 @@ pub async fn run(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>) -> Result<
         // A request from the server: for leave to act, or with questions. Anything else is
         // refused instead of left hanging.
         if let (Some(method), Some(rpc)) = (msg["method"].as_str(), msg.get("id")) {
-            let Some((ask, kind, rules)) = ask_of(method, &msg["params"], &turn.files) else {
+            if let Some(answer) = at_once(method, &msg["params"]) {
+                send(&mut stdin, json!({"id": rpc, "result": answer})).await?;
+                continue;
+            }
+            let Some((ask, kind, rules)) = ask_of(method, rpc, &msg["params"], &turn.files) else {
                 send(&mut stdin, json!({"id": rpc, "error": {"code": -32601, "message": "not supported"}})).await?;
                 continue;
             };
@@ -314,6 +340,11 @@ pub async fn run(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>) -> Result<
                 if let (_, Some(k)) = crate::catalog::effort_args(req.provider, level) {
                     start["input"][0]["text"] = json!(format!("{k}\n\n{prompt}"));
                 }
+                match mode(req, &msg["result"]["model"], &start["effort"]) {
+                    Some(mode) => start["collaborationMode"] = mode,
+                    None if req.plan => bail!("this version of Codex has no plan mode"),
+                    None => {}
+                }
                 req.ready().await;
                 send(&mut stdin, json!({"id":3,"method":"turn/start","params":start})).await?;
             }
@@ -364,131 +395,6 @@ fn approval(req: &TurnRequest) -> (&'static str, &'static str) {
         // Codex's own reviewer clears what it can, and the user is asked the rest.
         Access::Auto => ("on-request", "auto_review"),
         Access::Full => ("never", "user"),
-    }
-}
-
-/// A request Codex waits on.
-struct Pending {
-    /// The JSON-RPC id the answer goes back under.
-    rpc: Value,
-    kind: Asked,
-    /// What "always allow this session" allows (see [`RULE`]).
-    rules: Vec<String>,
-}
-
-/// The rules that "always allow this session" leaves start with this. Codex forgets what it
-/// was allowed with its process, which lasts one turn here: the app keeps the rules and hands
-/// them to the thread's later turns ([`TurnRequest::allowed`]). A command is allowed by its
-/// exact words and a change by its files; a request that names neither is asked each time.
-pub(crate) const RULE: &str = "codex-";
-
-fn command_rule(command: &str) -> String {
-    format!("{RULE}command:{command}")
-}
-
-fn file_rule(path: &str) -> String {
-    format!("{RULE}file:{path}")
-}
-
-/// The answer to a request that needs no user: what was allowed for the session in an earlier
-/// turn, and what comes where the mode does not ask (allowed under full access, as the
-/// Electron app does it; refused where nobody is there). Questions are put wherever somebody is.
-fn ours(req: &TurnRequest, kind: AskKind, rules: &[String]) -> Option<Decision> {
-    match kind {
-        AskKind::Questions => (!req.two_way()).then_some(Decision::Decline),
-        _ if !rules.is_empty() && rules.iter().all(|rule| req.allowed.contains(rule)) => Some(Decision::Approve),
-        _ if req.can_ask() => None,
-        _ => Some(if req.access == Access::Full { Decision::Approve } else { Decision::Decline }),
-    }
-}
-
-/// How a request wants its answer.
-#[derive(Clone, Debug, PartialEq)]
-enum Asked {
-    /// `item/commandExecution/requestApproval` and `item/fileChange/requestApproval`.
-    Approval,
-    /// `execCommandApproval` and `applyPatchApproval`: the app-server's earlier names.
-    LegacyApproval,
-    /// `item/tool/requestUserInput`: each question's text with the id its answer goes under.
-    Questions(Vec<(String, String)>),
-}
-
-/// A request of the app-server that the user answers: what to show them, and how the answer
-/// is to be worded, and the rules that allow the like of it (see [`RULE`]). `files`: the files
-/// of the changes announced so far, by the item.
-fn ask_of(method: &str, p: &Value, files: &HashMap<String, Vec<String>>) -> Option<(Ask, Asked, Vec<String>)> {
-    let words = |v: &Value| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
-    let leave = |id: String, kind: AskKind, tool: &str, detail: Option<String>| Ask { id, kind, tool: tool.to_owned(), detail: detail.unwrap_or_default(), questions: vec![], offers: vec![] };
-    Some(match method {
-        "item/commandExecution/requestApproval" => {
-            let id = words(&p["approvalId"]).or_else(|| words(&p["itemId"]))?;
-            let command = words(&p["command"]);
-            let rules = command.iter().map(|c| command_rule(c)).collect();
-            (leave(id, AskKind::Command, "Bash", command.or_else(|| words(&p["reason"]))), Asked::Approval, rules)
-        }
-        "item/fileChange/requestApproval" => {
-            let id = words(&p["itemId"])?;
-            let paths = files.get(&id).map(Vec::as_slice).unwrap_or_default();
-            let detail = (!paths.is_empty()).then(|| short(&paths.join(", "), 160)).or_else(|| words(&p["reason"])).or_else(|| words(&p["grantRoot"]));
-            (leave(id, AskKind::FileChange, "Edit", detail), Asked::Approval, paths.iter().map(|path| file_rule(path)).collect())
-        }
-        "execCommandApproval" => {
-            let id = words(&p["approvalId"]).or_else(|| words(&p["callId"]))?;
-            let command = p["command"].as_array().map(|c| c.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" ")).filter(|c| !c.is_empty());
-            let rules = command.iter().map(|c| command_rule(c)).collect();
-            (leave(id, AskKind::Command, "Bash", command.or_else(|| words(&p["reason"]))), Asked::LegacyApproval, rules)
-        }
-        "applyPatchApproval" => {
-            let id = words(&p["callId"])?;
-            let mut paths: Vec<&str> = p["fileChanges"].as_object().into_iter().flat_map(|changes| changes.keys()).map(String::as_str).collect();
-            paths.sort_unstable();
-            let detail = (!paths.is_empty()).then(|| short(&paths.join(", "), 160)).or_else(|| words(&p["reason"]));
-            (leave(id, AskKind::FileChange, "Edit", detail), Asked::LegacyApproval, paths.iter().map(|path| file_rule(path)).collect())
-        }
-        "item/tool/requestUserInput" => {
-            let id = words(&p["itemId"])?;
-            let mut ids = vec![];
-            let mut questions = vec![];
-            for q in p["questions"].as_array().into_iter().flatten() {
-                let (Some(name), Some(question)) = (words(&q["id"]), words(&q["question"])) else { continue };
-                let options = q["options"].as_array().into_iter().flatten();
-                let options = options.filter_map(|o| Some(Choice { label: words(&o["label"])?, description: words(&o["description"]).unwrap_or_default() })).collect();
-                ids.push((question.clone(), name));
-                questions.push(Question { header: words(&q["header"]).unwrap_or_default(), question, options, multi: false, choices_only: false });
-            }
-            if questions.is_empty() {
-                return None;
-            }
-            (Ask { id, kind: AskKind::Questions, tool: "request_user_input".into(), detail: String::new(), questions, offers: vec![] }, Asked::Questions(ids), vec![])
-        }
-        _ => return None,
-    })
-}
-
-/// The result an answered request is settled with.
-fn reply(kind: &Asked, answer: &Answer) -> Value {
-    match kind {
-        Asked::Approval => json!({"decision": match answer.decision {
-            Decision::Approve => "accept",
-            Decision::ApproveForSession => "acceptForSession",
-            Decision::Decline => "decline",
-            Decision::Cancel => "cancel",
-        }}),
-        Asked::LegacyApproval => json!({"decision": match answer.decision {
-            Decision::Approve => json!("approved"),
-            Decision::ApproveForSession => json!("approved_for_session"),
-            Decision::Decline => json!({"denied": {"rejection": "User declined the request."}}),
-            Decision::Cancel => json!("abort"),
-        }}),
-        // Each answer under its question's id; a question that was not answered has none.
-        Asked::Questions(ids) => {
-            let answered = matches!(answer.decision, Decision::Approve | Decision::ApproveForSession);
-            let given = ids.iter().filter(|_| answered).filter_map(|(question, id)| {
-                let (_, said) = answer.answers.iter().find(|(asked, _)| asked == question)?;
-                Some((id.clone(), json!({"answers": [said]})))
-            });
-            json!({"answers": given.collect::<serde_json::Map<String, Value>>()})
-        }
     }
 }
 
@@ -569,10 +475,6 @@ mod tests {
         super::super::test_request(crate::model::ProviderKind::Codex, access, somebody_answers)
     }
 
-    fn answer(decision: Decision) -> Answer {
-        Answer { id: "x".into(), decision, answers: vec![] }
-    }
-
     #[test]
     fn a_turns_tokens_are_what_the_threads_grew_by() {
         let usage = |total: (u64, u64), last: (u64, u64)| json!({"total": {"inputTokens": total.0, "outputTokens": total.1}, "last": {"inputTokens": last.0, "outputTokens": last.1}});
@@ -605,104 +507,6 @@ mod tests {
         assert!(request(Access::Supervised, false).read_only() && !request(Access::Supervised, true).read_only());
     }
 
-    #[test]
-    fn leave_for_a_command_is_put_to_the_user() {
-        let none = HashMap::new();
-        let p = json!({"threadId":"t","turnId":"u","itemId":"call_1","approvalId":null,"command":"npm test -- checkout","cwd":"/p","reason":"Run the tests outside the sandbox?","startedAtMs":1});
-        let (ask, kind, rules) = ask_of("item/commandExecution/requestApproval", &p, &none).unwrap();
-        assert_eq!(ask, Ask { id: "call_1".into(), kind: AskKind::Command, tool: "Bash".into(), detail: "npm test -- checkout".into(), questions: vec![], offers: vec![] });
-        assert_eq!(kind, Asked::Approval);
-        assert_eq!(rules, ["codex-command:npm test -- checkout"]);
-        // A request of its own name is answered under that; without a command the reason says
-        // it, and nothing is allowed for later: the same reason may stand for another command.
-        let p = json!({"itemId":"call_1","approvalId":"appr_7","reason":"Needs the network"});
-        let (ask, _, rules) = ask_of("item/commandExecution/requestApproval", &p, &none).unwrap();
-        assert_eq!((ask.id.as_str(), ask.detail.as_str(), rules.len()), ("appr_7", "Needs the network", 0));
-        // The earlier names of the same.
-        let p = json!({"conversationId":"t","callId":"call_2","command":["git","push"],"cwd":"/p","parsedCmd":[]});
-        let (ask, kind, rules) = ask_of("execCommandApproval", &p, &none).unwrap();
-        assert_eq!((ask.id.as_str(), ask.kind, ask.detail.as_str(), kind), ("call_2", AskKind::Command, "git push", Asked::LegacyApproval));
-        assert_eq!(rules, ["codex-command:git push"]);
-        // What is not a request for the user.
-        assert!(ask_of("item/commandExecution/requestApproval", &json!({}), &none).is_none());
-        assert!(ask_of("mcpServer/elicitation/request", &json!({"itemId":"i"}), &none).is_none());
-    }
-
-    #[test]
-    fn leave_for_a_file_change_names_the_files() {
-        // The request names only the item: the files are those the item was announced with.
-        let files = HashMap::from([("fc_1".to_owned(), vec!["src/a.rs".to_owned(), "src/b.rs".to_owned()])]);
-        let p = json!({"threadId":"t","turnId":"u","itemId":"fc_1","reason":null,"startedAtMs":1});
-        let (ask, kind, rules) = ask_of("item/fileChange/requestApproval", &p, &files).unwrap();
-        assert_eq!(ask, Ask { id: "fc_1".into(), kind: AskKind::FileChange, tool: "Edit".into(), detail: "src/a.rs, src/b.rs".into(), questions: vec![], offers: vec![] });
-        assert_eq!((kind, rules), (Asked::Approval, vec!["codex-file:src/a.rs".to_owned(), "codex-file:src/b.rs".to_owned()]));
-        // A change whose files are not known says why it asks, and is asked each time.
-        let unknown = json!({"itemId":"fc_9","reason":"Write outside the workspace","grantRoot":"/etc"});
-        let (ask, _, rules) = ask_of("item/fileChange/requestApproval", &unknown, &files).unwrap();
-        assert_eq!((ask.detail.as_str(), rules.len()), ("Write outside the workspace", 0));
-        let patch = json!({"conversationId":"t","callId":"call_3","fileChanges":{"src/b.rs":{"type":"update","unified_diff":""},"src/a.rs":{"type":"add","content":""}}});
-        let (ask, kind, rules) = ask_of("applyPatchApproval", &patch, &files).unwrap();
-        assert_eq!((ask.id.as_str(), ask.kind, ask.detail.as_str(), kind), ("call_3", AskKind::FileChange, "src/a.rs, src/b.rs", Asked::LegacyApproval));
-        assert_eq!(rules, ["codex-file:src/a.rs", "codex-file:src/b.rs"]);
-    }
-
-    #[test]
-    fn what_needs_no_user_is_answered_at_once() {
-        let rules = [command_rule("npm test"), file_rule("src/a.rs")];
-        // Somebody is there and the mode asks: the user answers, unless they allowed all of it
-        // for the session in an earlier turn.
-        let mut req = request(Access::Supervised, true);
-        assert_eq!(ours(&req, AskKind::Command, &rules[..1]), None);
-        req.allowed = vec![rules[0].clone(), "Bash(npm test:*)".into()];
-        assert_eq!(ours(&req, AskKind::Command, &rules[..1]), Some(Decision::Approve));
-        assert_eq!(ours(&req, AskKind::FileChange, &rules), None, "one of the two files was not allowed");
-        assert_eq!(ours(&req, AskKind::Command, &[]), None, "a request without a rule is asked each time");
-        // Full access allows what still comes; where nobody is there it is declined.
-        assert_eq!(ours(&request(Access::Full, true), AskKind::FileChange, &[]), Some(Decision::Approve));
-        assert_eq!(ours(&request(Access::Supervised, false), AskKind::Command, &[]), Some(Decision::Decline));
-        // Questions are the user's in every mode, and nobody's where nobody is there.
-        assert_eq!(ours(&request(Access::Full, true), AskKind::Questions, &[]), None);
-        assert_eq!(ours(&request(Access::Full, false), AskKind::Questions, &[]), Some(Decision::Decline));
-    }
-
-    #[test]
-    fn answers_are_worded_as_the_app_server_expects() {
-        let said = |kind: &Asked, decision: Decision| reply(kind, &answer(decision))["decision"].clone();
-        assert_eq!(said(&Asked::Approval, Decision::Approve), "accept");
-        assert_eq!(said(&Asked::Approval, Decision::ApproveForSession), "acceptForSession");
-        assert_eq!(said(&Asked::Approval, Decision::Decline), "decline");
-        assert_eq!(said(&Asked::Approval, Decision::Cancel), "cancel");
-        assert_eq!(said(&Asked::LegacyApproval, Decision::Approve), "approved");
-        assert_eq!(said(&Asked::LegacyApproval, Decision::ApproveForSession), "approved_for_session");
-        assert_eq!(said(&Asked::LegacyApproval, Decision::Decline), json!({"denied": {"rejection": "User declined the request."}}));
-        assert_eq!(said(&Asked::LegacyApproval, Decision::Cancel), "abort");
-    }
-
-    #[test]
-    fn codexs_questions_are_put_to_the_user_and_answered_by_their_ids() {
-        let p = json!({"threadId":"t","turnId":"u","itemId":"q_1","isBlocking":true,"questions":[
-            {"id":"runner","header":"Runner","question":"Which test runner should the script use?","options":[{"label":"vitest","description":"Already a dev dependency"},{"label":"jest","description":""}]},
-            {"id":"name","header":"Name","question":"What should the script be called?","isOther":true},
-            {"id":"","question":"No id"},
-            {"id":"empty","question":"  "}]});
-        let (ask, kind, rules) = ask_of("item/tool/requestUserInput", &p, &HashMap::new()).unwrap();
-        assert_eq!((ask.id.as_str(), ask.kind, ask.questions.len()), ("q_1", AskKind::Questions, 2));
-        assert_eq!(ask.questions[0], Question {
-            header: "Runner".into(),
-            question: "Which test runner should the script use?".into(),
-            options: vec![Choice { label: "vitest".into(), description: "Already a dev dependency".into() }, Choice { label: "jest".into(), description: String::new() }],
-            multi: false,
-            choices_only: false,
-        });
-        assert!(ask.questions[1].options.is_empty() && rules.is_empty());
-        // The answers come under the questions' words and go back under their ids.
-        let given = Answer { id: "q_1".into(), decision: Decision::Approve, answers: vec![("Which test runner should the script use?".into(), "vitest".into()), ("What should the script be called?".into(), "test:quick".into())] };
-        assert_eq!(reply(&kind, &given), json!({"answers": {"runner": {"answers": ["vitest"]}, "name": {"answers": ["test:quick"]}}}));
-        // Declined: no answers.
-        assert_eq!(reply(&kind, &answer(Decision::Decline)), json!({"answers": {}}));
-        assert!(ask_of("item/tool/requestUserInput", &json!({"itemId":"q_2","questions":[]}), &HashMap::new()).is_none());
-    }
-
     /// A notification as the app-server writes it (from a run the Electron app recorded).
     #[test]
     fn a_plan_update_is_the_agents_list_of_steps() {
@@ -713,6 +517,35 @@ mod tests {
             crate::todo::written(&frame["params"]["plan"], "step"),
             Op::Write(vec![step("Inspect package.json", Status::Running), step("Inspect tsconfig.json", Status::Pending), step("Report completion", Status::Completed)])
         );
+    }
+
+    /// `proposed_plan` among the Electron app's recordings.
+    #[test]
+    fn a_plan_is_handed_in_and_ends_the_turn() {
+        let mut turn = Turn::default();
+        turn.own = "t".into();
+        let mut hear = |method: &str, p: Value| turn.told(method, &p);
+        assert!(hear("item/started", json!({"threadId": "t", "turnId": "u", "item": {"type": "plan", "id": "u-plan", "text": ""}})).is_empty());
+        for delta in ["1. **Find", " the boundary.**"] {
+            assert!(hear("item/plan/delta", json!({"threadId": "t", "turnId": "u", "itemId": "u-plan", "delta": delta})).is_empty());
+        }
+        let plan = |markdown: &str| [AgentEvent::Plan { id: "u-plan".into(), markdown: markdown.into() }, AgentEvent::ToolResult { id: "u-plan".into(), output: String::new(), is_error: false }];
+        assert_eq!(hear("item/completed", json!({"threadId": "t", "turnId": "u", "item": {"type": "plan", "id": "u-plan", "text": "1. Find it."}})), plan("1. Find it."));
+        // Should the end not have it, it is what was written.
+        hear("item/plan/delta", json!({"threadId": "t", "turnId": "u", "itemId": "u-plan", "delta": "2. Then."}));
+        assert_eq!(hear("item/completed", json!({"threadId": "t", "turnId": "u", "item": {"type": "plan", "id": "u-plan", "text": ""}})), plan("2. Then."));
+        assert!(hear("item/completed", json!({"threadId": "t", "turnId": "u", "item": {"type": "plan", "id": "u-plan", "text": ""}})).is_empty(), "nothing was written");
+    }
+
+    #[test]
+    fn a_turn_names_its_mode_where_the_thread_may_be_in_the_other() {
+        let mut req = request(Access::Supervised, true);
+        assert_eq!(mode(&req, &json!("gpt"), &json!("high")), None, "a new thread that builds");
+        req.plan = true;
+        assert_eq!(mode(&req, &json!("gpt"), &json!("high")), Some(json!({"mode": "plan", "settings": {"model": "gpt", "reasoning_effort": "high", "developer_instructions": null}})));
+        assert_eq!(mode(&req, &Value::Null, &json!("high")), None, "nobody knows its model");
+        (req.plan, req.session_id) = (false, Some("t".into()));
+        assert_eq!(mode(&req, &json!("gpt"), &json!("high")).unwrap()["mode"], "default");
     }
 
     #[test]

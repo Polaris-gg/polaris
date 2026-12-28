@@ -177,12 +177,14 @@ fn first(messages: usize) -> usize {
     messages.saturating_sub(MESSAGES) / 50 * 50
 }
 
-fn decision(d: Decision) -> wire::Decision {
+/// An answer that a device can give. Leave for good is given at the computer only.
+fn decision(d: Decision) -> Option<wire::Decision> {
     match d {
-        Decision::Approve => wire::Decision::Approve,
-        Decision::ApproveForSession => wire::Decision::ApproveForSession,
-        Decision::Decline => wire::Decision::Decline,
-        Decision::Cancel => wire::Decision::Cancel,
+        Decision::Approve => Some(wire::Decision::Approve),
+        Decision::ApproveForSession => Some(wire::Decision::ApproveForSession),
+        Decision::AlwaysAllow => None,
+        Decision::Decline => Some(wire::Decision::Decline),
+        Decision::Cancel => Some(wire::Decision::Cancel),
     }
 }
 
@@ -193,7 +195,7 @@ fn ask(a: &Ask, answered: bool) -> wire::Ask {
         title: a.kind.label().into(),
         tool: a.tool.clone(),
         detail: some(&a.detail),
-        offers: if questions { vec![] } else { a.offered().into_iter().map(|o| wire::Offer { decision: decision(o.decision), label: o.label, warning: o.warning }).collect() },
+        offers: if questions { vec![] } else { a.offered().into_iter().filter_map(|o| Some(wire::Offer { decision: decision(o.decision)?, label: o.label, warning: o.warning })).collect() },
         questions: a
             .questions
             .iter()
@@ -445,7 +447,7 @@ impl App {
             }
             Command::Answer { thread, ask, decision: given } => {
                 let Some(waits) = self.asks.get(&thread).and_then(|l| l.iter().find(|a| a.id == ask && a.kind != AskKind::Questions)) else { return no(OVER) };
-                let Some(offer) = waits.offered().into_iter().find(|o| decision(o.decision) == given) else { return no("The agent does not take that answer.") };
+                let Some(offer) = waits.offered().into_iter().find(|o| decision(o.decision) == Some(given)) else { return no("The agent does not take that answer.") };
                 if self.answer_ask(&thread, &ask, offer.decision, vec![]) { ok(Task::none()) } else { no(OVER) }
             }
             Command::Questions { thread, ask, answers: given } => {
@@ -692,7 +694,7 @@ mod in_the_app;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use polaris_core::provider::{Choice, Question};
+    use polaris_core::provider::{Choice, Offer, Question};
 
     fn question(text: &str, multi: bool, choices_only: bool) -> Question {
         let options = ["Red", "Blue"].map(|l| Choice { label: l.into(), description: String::new() }).into();
@@ -711,6 +713,13 @@ mod tests {
         assert!(give(&["Green"], &["Red"]).is_err(), "only the options are taken");
         assert!(give(&["Red"], &["Red", "Green"]).is_err());
         assert!(give(&["Red"], &[]).is_err() && answers(&a, &[]).is_err(), "all have to be answered");
+    }
+
+    #[test]
+    fn leave_for_good_is_given_at_the_computer_only() {
+        let offers = [Decision::Decline, Decision::ApproveForSession, Decision::AlwaysAllow, Decision::Approve].map(Offer::of).into();
+        let sent = ask(&Ask { id: "1".into(), kind: AskKind::App, tool: "Safari".into(), detail: "Allow ChatGPT to use Safari?".into(), questions: vec![], offers }, false);
+        assert_eq!(sent.offers.iter().map(|o| o.decision).collect::<Vec<_>>(), [wire::Decision::Decline, wire::Decision::ApproveForSession, wire::Decision::Approve]);
     }
 
     #[test]

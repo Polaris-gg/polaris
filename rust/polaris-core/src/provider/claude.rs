@@ -184,8 +184,8 @@ pub fn allowed_rules(request: &Value) -> Vec<String> {
 /// The line that answers a `can_use_tool` request.
 pub fn permission_response(id: &str, request: &Value, decision: Decision) -> String {
     let result = match decision {
-        Decision::Approve | Decision::ApproveForSession => {
-            let session = decision == Decision::ApproveForSession;
+        Decision::Approve | Decision::ApproveForSession | Decision::AlwaysAllow => {
+            let session = decision != Decision::Approve;
             let mut allow = serde_json::json!({
                 "behavior": "allow",
                 "updatedInput": request["input"],
