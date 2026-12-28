@@ -372,7 +372,7 @@ pub fn delta(before: &HashMap<String, (usize, usize)>, after: &HashMap<String, (
 
 /// The text of a file that git listed. Agents get it too, so it must not be a private one: a link can
 /// lead there, and in an isolated project the agent can make git list any path.
-fn contents(dir: &Path, path: &str) -> Option<String> {
+pub(crate) fn contents(dir: &Path, path: &str) -> Option<String> {
     let file = dir.join(path);
     if !file.symlink_metadata().is_ok_and(|m| m.is_file()) {
         return None;
