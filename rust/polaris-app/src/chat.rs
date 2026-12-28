@@ -204,16 +204,17 @@ fn with_actions<'a>(content: impl Into<El<'a>>, actions: El<'a>, gap: f32, right
     iced::widget::hover(base, shown)
 }
 
+/// The words of a line across the timeline.
+fn small<'a>(t: Tokens, words: impl iced::widget::text::IntoFragment<'a>, ink: Color) -> iced::widget::Text<'a> {
+    text(words).size(t.s(11.0)).line_height(1.5).color(ink)
+}
+
 /// A line across the timeline with a word in its middle (`TimelineSystemDivider.tsx`): what
-/// happened to the conversation at this point. `more` stands after the word, fainter. With
-/// `open`, the word is a button.
-fn divider<'a>(t: Tokens, name: &str, ink: Color, label: &'a str, more: Option<&'a str>, hint: &'a str, open: Option<Msg>) -> El<'a> {
+/// happened to the conversation at this point. `more` stands after the word. With `open`, the
+/// word is a button.
+fn divider<'a>(t: Tokens, name: &str, ink: Color, label: &'a str, more: Option<El<'a>>, hint: &'a str, open: Option<Msg>) -> El<'a> {
     let line = fade(t.border, 0.7);
-    let small = |words: String, ink: Color| text(words).size(t.s(11.0)).line_height(1.5).color(ink);
-    let mut words = row![icon(name, t.s(12.0), ink), small(label.to_owned(), ink).font(uifont::medium())].spacing(6).align_y(Alignment::Center);
-    if let Some(more) = more {
-        words = words.push(small(format!("·\u{a0}{more}"), fade(ink, 0.7)));
-    }
+    let words = row![icon(name, t.s(12.0), ink), small(t, label, ink).font(uifont::medium())].push(more).spacing(6).align_y(Alignment::Center);
     let middle: El<'a> = match open {
         Some(msg) => {
             let pill = container(words).padding([4, 10]).style(move |_| surface(Color::TRANSPARENT, crate::theme::edge(t.background, line), 99.0));
@@ -224,21 +225,20 @@ fn divider<'a>(t: Tokens, name: &str, ink: Color, label: &'a str, more: Option<&
     container(row![ui::rule_of(line), middle, ui::rule_of(line)].spacing(8).align_y(Alignment::Center)).padding([8, 0]).width(Length::Fill).into()
 }
 
-/// The divider for a fork: in the copy, where it left its source; in the source, where a copy
-/// was taken (`V2LifecycleRow.tsx`). A click opens the other conversation.
-fn fork_divider<'a>(t: Tokens, mark: &crate::timeline::ForkMark) -> El<'a> {
-    use crate::timeline::ForkMark;
-    let (label, hint, other) = match mark {
-        ForkMark::From(source) => ("Forked from conversation", "Open source conversation", source.clone()),
-        ForkMark::To(fork) => ("Conversation fork", "Open fork", Some(fork.clone())),
-    };
-    divider(t, "git-fork", t.muted_foreground, label, None, hint, other.map(Msg::SelectThread))
+/// An agent's name in its own colour (`providerTextColorClassName`).
+fn agent_ink(t: Tokens, p: ProviderKind) -> Color {
+    match p {
+        ProviderKind::Claude => crate::pages::CLAUDE,
+        ProviderKind::Antigravity => Color::from_rgb8(0x5b, 0x87, 0xbf),
+        ProviderKind::Acp => t.muted_foreground,
+        _ => t.foreground,
+    }
 }
 
 /// Where the user stopped a turn (`V2LifecycleRow.tsx`). `early`: before anything had come.
 fn stopped_divider<'a>(t: Tokens, early: bool) -> El<'a> {
-    let how = if early { "Run interrupted before provider start" } else { "Run interrupted by user" };
-    divider(t, "x", t.error, "Run interrupted", Some(how), "", None)
+    let how = if early { "·\u{a0}Run interrupted before provider start" } else { "·\u{a0}Run interrupted by user" };
+    divider(t, "x", t.error, "Run interrupted", Some(small(t, how, fade(t.error, 0.7)).into()), "", None)
 }
 
 /// The first words of a quote on one line and without the marks of its markdown, as its chip
@@ -661,7 +661,7 @@ impl App {
         let mut marks = marks.iter().filter(|(at, _)| *at >= start).map(|(at, mark)| (crate::timeline::slot(&lines, *at), mark)).peekable();
         for (k, line) in lines.iter().enumerate() {
             while let Some((_, mark)) = marks.next_if(|(slot, _)| *slot <= k) {
-                msgs = msgs.push(fork_divider(t, mark));
+                msgs = msgs.push(self.mark_divider(t, thread, mark));
             }
             // A reply of which nothing shows yet (`streamed.rs`) is not there: "Thinking" stands
             // for it, as before its first word came.
@@ -710,9 +710,33 @@ impl App {
             });
         }
         for (_, mark) in marks {
-            msgs = msgs.push(fork_divider(t, mark));
+            msgs = msgs.push(self.mark_divider(t, thread, mark));
         }
         msgs
+    }
+
+    /// The divider for a fork: in the copy, where it left its source; in the source, where a copy
+    /// was taken, and where what was said in one was handed back (`V2LifecycleRow.tsx`). A click
+    /// opens the other conversation.
+    fn mark_divider<'a>(&'a self, t: Tokens, thread: &'a Thread, mark: &crate::timeline::ForkMark) -> El<'a> {
+        use crate::timeline::ForkMark;
+        let (label, hint, other) = match mark {
+            ForkMark::From(source) => ("Forked from conversation", "Open source conversation", source.clone()),
+            ForkMark::To(fork) => ("Conversation fork", "Open fork", Some(fork.clone())),
+            ForkMark::Handoff(k) => {
+                let Some(h) = thread.handoffs.get(*k) else { return space().into() };
+                let end = |who: &polaris_core::lineage::Who| -> El<'a> {
+                    let model = self.settings().model_label(who.provider, who.model.as_deref());
+                    let hint = format!("{} · {model}", who.provider.label());
+                    let logo = crate::icons::provider_logo(crate::pages::logo_id(who.provider), t.s(12.0), t);
+                    let name = small(t, model, fade(agent_ink(t, who.provider), 0.7)).font(uifont::medium());
+                    ui::tip(t, row![logo, name].spacing(4).align_y(Alignment::Center), hint, None, Position::Top)
+                };
+                let ends = row![end(&h.by), icon("arrow-right", t.s(12.0), fade(t.muted_foreground, 0.7)), end(&h.to)].spacing(6).align_y(Alignment::Center);
+                return divider(t, "arrow-right-left", t.muted_foreground, "Context handoff", Some(ends.into()), "", None);
+            }
+        };
+        divider(t, "git-fork", t.muted_foreground, label, None, hint, other.map(Msg::SelectThread))
     }
 
     /// A plan the agent proposed (`ProposedPlanCard.tsx`): its title, the menu of what can be
@@ -1701,7 +1725,7 @@ impl App {
         }
         // The thing itself, whole: it scrolls rather than being cut (`max-h-20`).
         let detail = text(ask.detail.as_str()).size(t.s(12.0)).font(uifont::code_font()).color(t.foreground).wrapping(Wrapping::WordOrGlyph);
-        let detail = container(iced::widget::scrollable(detail).height(Length::Shrink)).max_height(t.s(80.0));
+        let detail = container(smooth_fit(t, detail, key_of(&("approval", &ask.id)))).max_height(t.s(80.0));
         let words = column![head, detail].spacing(4).width(Length::Fill);
         let open = self.popup.as_ref().is_some_and(|p| p.kind == PopupKind::Approval);
         // The answers the request can take (`ComposerPendingApprovalActions.tsx`): declining
@@ -1791,7 +1815,7 @@ impl App {
             body = body.push(container(options).padding(Padding { top: 8.0, ..Padding::ZERO }).width(Length::Fill));
             let body = container(body).padding(Padding { top: 0.0, right: 4.0, bottom: 4.0, left: t.s(32.0) }).width(Length::Fill);
             // `max-h-[min(24rem,40dvh)]`: a long list of options scrolls.
-            list = list.push(container(iced::widget::scrollable(body).height(Length::Shrink)).max_height(t.s(384.0).min(self.window.height * 0.4)));
+            list = list.push(container(smooth_fit(t, body, key_of(&("question", &ask.id, at)))).max_height(t.s(384.0).min(self.window.height * 0.4)));
         }
         let bg = Color { a: t.card.a * 0.8, ..t.card };
         let edge = if t.dark { Color { a: 0.07, ..Color::WHITE } } else { t.border };

@@ -17,7 +17,7 @@ use polaris_core::model::*;
 use std::borrow::Cow;
 
 /// Every row of the card is this high.
-const ROW: f32 = 32.0;
+pub(crate) const ROW: f32 = 32.0;
 /// Changed files and commits listed in the Project tab; the Git tab has them all.
 const FILES: usize = 6;
 const COMMITS: usize = 3;
@@ -33,7 +33,7 @@ pub(crate) fn label<'a>(t: Tokens, words: impl Into<Cow<'a, str>>, k: f32) -> El
 }
 
 /// A row's content at the card's measures: 32 px high, 10 px at its sides and between its parts.
-fn face<'a>(t: Tokens, parts: Row<'a, Msg>) -> iced::widget::Container<'a, Msg> {
+pub(crate) fn face<'a>(t: Tokens, parts: Row<'a, Msg>) -> iced::widget::Container<'a, Msg> {
     container(parts.spacing(10).align_y(Alignment::Center)).center_y(t.s(ROW)).padding([0, 10]).width(Length::Fill)
 }
 
@@ -83,6 +83,14 @@ impl App {
             all = all.push(ui::rule_of(hair)).push(container(self.version_control(t, p, g)).padding(SECTION));
         }
 
+        // Lineage: the threads this one belongs with, and the agents it started.
+        if let Some(lineage) = self.active_thread.as_deref().and_then(|id| self.thread(id)).and_then(|th| self.lineage_section(t, th)) {
+            all = all.push(ui::rule_of(hair)).push(container(lineage).padding(SECTION));
+        }
+        // It ends short of the window's foot, and scrolls from there on (`ThreadDetailsCard.tsx`).
+        let tallest = (self.window.height - 104.0).max(200.0);
+        let all = container(smooth_fit(t, all, key_of(&("details", &self.active_thread)))).max_height(tallest);
+
         let bg = fade(t.card, 0.84);
         let card = container(all).padding(1).width(crate::chat::DETAILS).style(move |_| container::Style {
             background: Some(Background::Color(bg)),
@@ -128,7 +136,7 @@ impl App {
                     8.0,
                 ));
             }
-            git = git.push(container(iced::widget::scrollable(list).height(Length::Shrink)).max_height(t.s(172.0)));
+            git = git.push(container(smooth_fit(t, list, key_of(&("branches", &p.id)))).max_height(t.s(172.0)));
         }
         git = git.push(press(
             t,

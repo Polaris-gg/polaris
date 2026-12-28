@@ -95,6 +95,17 @@ pub fn rewound(messages: &[Message], plans: &[Plan], answered: &[Answered], file
     (!messages.is_empty()).then(|| told(intro, messages, plans, answered))
 }
 
+/// What a thread tells its agent of a fork that was merged back into it: `messages`, what was
+/// said there and is not known here. `elsewhere`: the fork worked in this other folder, so what
+/// it changed is not in this thread's.
+pub fn merged(title: &str, messages: &[Message], plans: &[Plan], answered: &[Answered], elsewhere: Option<&std::path::Path>) -> String {
+    let mut intro = format!("A fork of this chat (\"{title}\") was merged back into it. What was said in the fork and is not known here follows, oldest first. It is background; the request after it is new.\n");
+    if let Some(folder) = elsewhere {
+        intro.push_str(&format!("The fork worked in another folder, {}: the changes it made to files are there, not here.\n", folder.display()));
+    }
+    told(intro, messages, plans, answered)
+}
+
 /// Two pieces of carried context as one, the older first, parted the way a piece is parted
 /// from the prompt it goes ahead of.
 pub fn join(older: Option<&str>, newer: Option<String>) -> Option<String> {
@@ -297,6 +308,16 @@ mod tests {
         assert!(s.contains("\nSteps: Read Which library?\n\nAssistant asked, and the user answered:\n- Which library?\n  dayjs\n- Which outputs?\n  CSV, JSON\n\nAssistant: dayjs it is.\n"), "{s}");
         // A question that went without an answer is a step like any other.
         assert!(carry("Export", &msgs, &[], &[]).contains("\nSteps: Read Which library?; AskUserQuestion Which library?\n"));
+    }
+
+    #[test]
+    fn a_thread_is_told_what_was_said_in_a_fork_of_it() {
+        let msgs = [user("Try it with dayjs", false), reply("That works too.")];
+        let s = merged("Export fork", &msgs, &[], &[], None);
+        assert!(s.starts_with("A fork of this chat (\"Export fork\") was merged back into it."), "{s}");
+        assert!(s.contains("\nUser: Try it with dayjs\n\nAssistant: That works too.\n") && !s.contains("folder"), "{s}");
+        // Its files are elsewhere when it had a worktree of its own.
+        assert!(merged("Export fork", &msgs, &[], &[], Some(std::path::Path::new("trees/export"))).contains("\nThe fork worked in another folder, trees/export: "));
     }
 
     #[test]

@@ -28,7 +28,7 @@ pub enum ImportTab {
     Apps,
 }
 
-const CLAUDE: Color = Color::from_rgb(0.851, 0.467, 0.341);
+pub(crate) const CLAUDE: Color = Color::from_rgb(0.851, 0.467, 0.341);
 
 pub fn logo_id(p: ProviderKind) -> &'static str {
     match p {
