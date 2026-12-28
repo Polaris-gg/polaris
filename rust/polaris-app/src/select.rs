@@ -356,7 +356,7 @@ fn floor(text: &str, at: usize) -> usize {
 
 /// What a double click on the character at byte `at` takes: the word it is in, the blanks
 /// between two words, or that one mark.
-fn word(text: &str, at: usize) -> (usize, usize) {
+pub(crate) fn word(text: &str, at: usize) -> (usize, usize) {
     let at = floor(text, at);
     let Some(c) = text[at..].chars().next() else { return (at, at) };
     let kind = class(c);
@@ -847,7 +847,7 @@ struct AreaState {
 }
 
 /// Ctrl+C, or ⌘C on a Mac, on any keyboard layout.
-fn is_copy(event: &Event) -> bool {
+pub(crate) fn is_copy(event: &Event) -> bool {
     matches!(event, Event::Keyboard(keyboard::Event::KeyPressed { key, physical_key, modifiers, .. })
         if modifiers.command() && !modifiers.alt() && key.to_latin(*physical_key) == Some('c'))
 }

@@ -6,6 +6,7 @@
 //! like), which wait over the composer until they are answered (the Electron app's
 //! `CodexAdapterV2`).
 
+use super::codex_agents::Agents;
 use super::{AgentEvent, Answer, Ask, AskKind, Choice, Decision, Question, TurnRequest, next_answer, short};
 use crate::catalog::Access;
 use crate::compaction::Compaction;
@@ -13,13 +14,15 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::process::Stdio;
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc::UnboundedSender;
+use tokio::time::{Instant, sleep_until};
 
 /// What a turn took in and gave out, from what Codex tells after each call of the model
 /// (`provider/CodexTurnTokenUsage.ts` in the Electron app).
 #[derive(Default)]
-struct Tally {
+pub(super) struct Tally {
     /// The whole thread's tokens, in and out, when they were told last.
     before: Option<(u64, u64)>,
     input: u64,
@@ -30,7 +33,7 @@ impl Tally {
     /// `counts`: it was told for the turn that runs. Its totals are the thread's, so what they
     /// grew by is the turn's; the first ones, and ones that shrank, have nothing to be held
     /// against, and there the last call counts.
-    fn told(&mut self, usage: &Value, counts: bool) {
+    pub(super) fn told(&mut self, usage: &Value, counts: bool) {
         let of = |v: &Value| (v["inputTokens"].as_u64().unwrap_or(0), v["outputTokens"].as_u64().unwrap_or(0));
         let now = of(&usage["total"]);
         let (input, output) = match self.before.replace(now) {
@@ -41,6 +44,133 @@ impl Tally {
             self.input += input;
             self.output += output;
         }
+    }
+}
+
+/// How long Codex may still go on by itself when an agent that outlived the turn is done: it
+/// hears of that and may have something to say.
+const GOES_ON: Duration = Duration::from_secs(2);
+
+/// A turn as Codex tells of it, and what the app is told of that.
+#[derive(Default)]
+pub(super) struct Turn {
+    /// Codex's names for this thread and for the turn that runs in it.
+    pub(super) own: String,
+    id: Option<String>,
+    tally: Tally,
+    pub(super) agents: Agents,
+    /// The files of the changes that were announced, by the item: a request for leave names
+    /// only the item.
+    pub(super) files: HashMap<String, Vec<String>>,
+    /// The message whose words went out last, while nothing else has since (see [`piece`]).
+    writing: Option<String>,
+    /// The error that was told last. A turn that fails of it names it again.
+    error: Option<String>,
+    over: bool,
+    failed: bool,
+    /// Agents it started were still at work when it was over.
+    outlived: bool,
+}
+
+impl Turn {
+    pub(super) fn told(&mut self, method: &str, p: &Value) -> Vec<AgentEvent> {
+        let item = &p["item"];
+        if method == "item/started"
+            && item["type"] == "fileChange"
+            && let Some(id) = item["id"].as_str()
+        {
+            let paths: Vec<String> = item["changes"].as_array().into_iter().flatten().filter_map(|c| c["path"].as_str()).map(str::to_owned).collect();
+            if !paths.is_empty() {
+                self.files.insert(id.to_owned(), paths);
+            }
+        }
+        // An agent that this one started has a thread of its own.
+        if let Some(thread) = p["threadId"].as_str().filter(|thread| !self.own.is_empty() && *thread != self.own) {
+            return self.agents.news(thread, method, p);
+        }
+        let mut out = vec![];
+        match method {
+            "turn/started" => {
+                self.id = p["turn"]["id"].as_str().map(str::to_owned);
+                self.over = false;
+            }
+            // After each call of the model, and once for the turns before when a thread is resumed.
+            "thread/tokenUsage/updated" => {
+                let usage = &p["tokenUsage"];
+                self.tally.told(usage, self.id.is_some() && p["turnId"].as_str() == self.id.as_deref());
+                out.push(AgentEvent::Context { used: usage["last"]["totalTokens"].as_u64().filter(|n| *n > 0), window: usage["modelContextWindow"].as_u64() });
+            }
+            "item/agentMessage/delta" => {
+                out.push(AgentEvent::Text(piece(&mut self.writing, p["itemId"].as_str().unwrap_or_default(), p["delta"].as_str().unwrap_or_default())));
+            }
+            "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
+                self.writing = None;
+                out.push(AgentEvent::Thinking(p["delta"].as_str().unwrap_or_default().into()));
+            }
+            // The agent's list of steps (its `update_plan` tool), whole each time.
+            "turn/plan/updated" => out.push(AgentEvent::Todo(crate::todo::written(&p["plan"], "step"))),
+            "item/started" => {
+                if item["type"] == COMPACTION {
+                    out.push(AgentEvent::Compaction(Compaction::Running));
+                } else if let Some(told) = self.agents.call(item, false) {
+                    out = told;
+                } else if let Some((id, name, summary)) = tool_item(item) {
+                    out.push(AgentEvent::ToolUse { id, name, summary });
+                }
+                if !out.is_empty() {
+                    self.writing = None;
+                }
+            }
+            "item/completed" => {
+                if item["type"] == "agentMessage" {
+                    out.push(AgentEvent::Said);
+                } else if item["type"] == COMPACTION {
+                    // Codex does not say how much room it made.
+                    out.push(AgentEvent::Compaction(Compaction::Done { before: None, after: None }));
+                } else {
+                    out = self.agents.call(item, true).unwrap_or_else(|| tool_result(item).into_iter().collect());
+                }
+            }
+            "error" if p["willRetry"] != true => {
+                let why = short(p["error"]["message"].as_str().unwrap_or("codex reported an error"), 400);
+                self.error = Some(why.clone());
+                out.push(AgentEvent::Error(why));
+            }
+            "turn/completed" => {
+                (self.over, self.outlived, self.failed) = (true, self.agents.at_work(), p["turn"]["status"] == "failed");
+                if self.failed {
+                    let why = short(p["turn"]["error"]["message"].as_str().unwrap_or("the turn failed"), 400);
+                    if self.error.as_ref() != Some(&why) {
+                        out.push(AgentEvent::Error(why));
+                    }
+                }
+            }
+            _ => {}
+        }
+        out
+    }
+
+    /// How long to wait for more once the turn is over. `None`: until something comes, as it is
+    /// not, or an agent it started is still at work, who would go with Codex's process.
+    pub(super) fn left(&self) -> Option<Duration> {
+        match self.over {
+            true if self.failed => Some(Duration::ZERO),
+            true if !self.agents.at_work() => Some(if self.outlived { GOES_ON } else { Duration::ZERO }),
+            _ => None,
+        }
+    }
+
+    /// What the turn and its agents took in and gave out, by the model. `model`: the turn's own.
+    pub(super) fn spent(&self, model: &str) -> Vec<(String, u64, u64)> {
+        let mut spent = vec![(model.to_owned(), self.tally.input, self.tally.output)];
+        for (own, tally) in self.agents.spent() {
+            let own = own.unwrap_or(model);
+            match spent.iter_mut().find(|(name, ..)| name == own) {
+                Some((_, input, output)) => (*input, *output) = (*input + tally.input, *output + tally.output),
+                None => spent.push((own.to_owned(), tally.input, tally.output)),
+            }
+        }
+        spent
     }
 }
 
@@ -74,15 +204,10 @@ pub async fn run(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>) -> Result<
     let cwd = req.project_dir.to_string_lossy().into_owned();
     // What Codex asked and still waits for, by the name the app knows the request under.
     let mut asked: HashMap<String, Pending> = HashMap::new();
-    // The files of the changes that were announced, by the item: a request for leave names
-    // only the item.
-    let mut files: HashMap<String, Vec<String>> = HashMap::new();
-    // The message whose words went out last, while nothing else has since (see `piece`).
-    let mut writing: Option<String> = None;
     let mut answering = req.two_way();
-    // Codex's names for this thread and for the turn that runs in it.
-    let (mut own, mut turn_id) = (String::new(), None::<String>);
-    let mut tally = Tally::default();
+    let mut turn = Turn::default();
+    // The turn is over, and nothing comes any more after this.
+    let mut leave: Option<Instant> = None;
 
     loop {
         let line = tokio::select! {
@@ -98,6 +223,7 @@ pub async fn run(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>) -> Result<
                 let _ = tx.send(AgentEvent::AskGone(answer.id));
                 continue;
             }
+            () = sleep_until(leave.unwrap_or_else(Instant::now)), if leave.is_some() => break,
         };
         let Some(line) = line else { break };
         let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
@@ -105,7 +231,7 @@ pub async fn run(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>) -> Result<
         // A request from the server: for leave to act, or with questions. Anything else is
         // refused instead of left hanging.
         if let (Some(method), Some(rpc)) = (msg["method"].as_str(), msg.get("id")) {
-            let Some((ask, kind, rules)) = ask_of(method, &msg["params"], &files) else {
+            let Some((ask, kind, rules)) = ask_of(method, &msg["params"], &turn.files) else {
                 send(&mut stdin, json!({"id": rpc, "error": {"code": -32601, "message": "not supported"}})).await?;
                 continue;
             };
@@ -152,7 +278,7 @@ pub async fn run(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>) -> Result<
             Some(2) => {
                 let id = msg["result"]["thread"]["id"].as_str().context("codex returned no thread id")?;
                 let _ = tx.send(AgentEvent::Session(id.to_owned()));
-                own = id.to_owned();
+                turn.own = id.to_owned();
                 if req.compacts() {
                     // Not a prompt: a request of its own, which runs as a turn does.
                     req.ready().await;
@@ -161,108 +287,51 @@ pub async fn run(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>) -> Result<
                 }
                 // Each attachment is named by path; images also go inline as data URLs.
                 let prompt = crate::attachment::prompt_with_paths(&req.prompt, &req.attachments);
-                let mut turn = json!({
+                let mut start = json!({
                     "threadId": id,
                     "input":[{"type":"text","text":prompt,"text_elements":[]}],
                 });
                 for a in req.attachments.iter().filter(|a| a.inline_image()) {
-                    turn["input"].as_array_mut().unwrap().push(json!({"type":"image","url":a.data_url()?}));
+                    start["input"].as_array_mut().unwrap().push(json!({"type":"image","url":a.data_url()?}));
                 }
                 if let Some(tier) = &req.service_tier {
-                    turn["serviceTier"] = json!(tier);
+                    start["serviceTier"] = json!(tier);
                 }
                 let level = req.effort.as_deref().unwrap_or(crate::catalog::DEFAULT_LEVEL);
                 if let (Some(e), _) = crate::catalog::effort_args(req.provider, level) {
-                    turn["effort"] = json!(e);
+                    start["effort"] = json!(e);
                 }
                 if let (_, Some(k)) = crate::catalog::effort_args(req.provider, level) {
-                    turn["input"][0]["text"] = json!(format!("{k}\n\n{prompt}"));
+                    start["input"][0]["text"] = json!(format!("{k}\n\n{prompt}"));
                 }
                 req.ready().await;
-                send(&mut stdin, json!({"id":3,"method":"turn/start","params":turn})).await?;
+                send(&mut stdin, json!({"id":3,"method":"turn/start","params":start})).await?;
             }
             _ => {}
         }
 
-        let p = &msg["params"];
-        match msg["method"].as_str() {
-            Some("turn/started") if p["threadId"] == own.as_str() => turn_id = p["turn"]["id"].as_str().map(str::to_owned),
-            // After each call of the model, and once for the turns before when a thread is resumed.
-            Some("thread/tokenUsage/updated") if p["threadId"] == own.as_str() => {
-                let usage = &p["tokenUsage"];
-                tally.told(usage, turn_id.is_some() && p["turnId"].as_str() == turn_id.as_deref());
-                let _ = tx.send(AgentEvent::Context { used: usage["last"]["totalTokens"].as_u64().filter(|n| *n > 0), window: usage["modelContextWindow"].as_u64() });
+        let (Some(method), p) = (msg["method"].as_str(), &msg["params"]) else { continue };
+        // A request was settled without us: it timed out, or the turn was stopped.
+        if method == "serverRequest/resolved" {
+            let gone: Vec<String> = asked.iter().filter(|(_, pending)| pending.rpc == p["requestId"]).map(|(id, _)| id.clone()).collect();
+            for id in gone {
+                asked.remove(&id);
+                let _ = tx.send(AgentEvent::AskGone(id));
             }
-            Some("item/agentMessage/delta") => {
-                let words = piece(&mut writing, p["itemId"].as_str().unwrap_or_default(), p["delta"].as_str().unwrap_or_default());
-                let _ = tx.send(AgentEvent::Text(words));
-            }
-            Some("item/reasoning/summaryTextDelta") | Some("item/reasoning/textDelta") => {
-                writing = None;
-                let _ = tx.send(AgentEvent::Thinking(p["delta"].as_str().unwrap_or_default().into()));
-            }
-            // The agent's list of steps (its `update_plan` tool), whole each time.
-            Some("turn/plan/updated") => {
-                let _ = tx.send(AgentEvent::Todo(crate::todo::written(&p["plan"], "step")));
-            }
-            Some("item/started") => {
-                if p["item"]["type"] == COMPACTION {
-                    writing = None;
-                    let _ = tx.send(AgentEvent::Compaction(Compaction::Running));
-                }
-                if let Some((id, name, summary)) = tool_item(&p["item"]) {
-                    let paths: Vec<String> = p["item"]["changes"].as_array().into_iter().flatten().filter_map(|c| c["path"].as_str()).map(str::to_owned).collect();
-                    if p["item"]["type"] == "fileChange" && !paths.is_empty() {
-                        files.insert(id.clone(), paths);
-                    }
-                    writing = None;
-                    let _ = tx.send(AgentEvent::ToolUse { id, name, summary });
-                }
-            }
-            // A request was settled without us: it timed out, or the turn was stopped.
-            Some("serverRequest/resolved") => {
-                let gone: Vec<String> = asked.iter().filter(|(_, pending)| pending.rpc == p["requestId"]).map(|(id, _)| id.clone()).collect();
-                for id in gone {
-                    asked.remove(&id);
-                    let _ = tx.send(AgentEvent::AskGone(id));
-                }
-            }
-            Some("item/completed") => {
-                if p["item"]["type"] == "agentMessage" {
-                    let _ = tx.send(AgentEvent::Said);
-                }
-                // Codex does not say how much room it made.
-                if p["item"]["type"] == COMPACTION {
-                    let _ = tx.send(AgentEvent::Compaction(Compaction::Done { before: None, after: None }));
-                }
-                if let Some((id, _, _)) = tool_item(&p["item"]) {
-                    let item = &p["item"];
-                    let failed = item["status"] == "failed" || item["exitCode"].as_i64().is_some_and(|c| c != 0);
-                    let _ = tx.send(AgentEvent::ToolResult {
-                        id,
-                        output: item["aggregatedOutput"].as_str().unwrap_or_default().to_owned(),
-                        is_error: failed,
-                    });
-                }
-            }
-            Some("turn/completed") => {
-                if p["turn"]["status"] != "failed" {
-                    // Codex reports no price here; the turn is still counted under its model.
-                    let model = req.model.clone().unwrap_or_else(|| "codex".into());
-                    let _ = tx.send(AgentEvent::Cost { model, cost_usd: 0.0, input_tokens: tally.input, output_tokens: tally.output });
-                }
-                if p["turn"]["status"] == "failed" {
-                    let m = p["turn"]["error"]["message"].as_str().unwrap_or("the turn failed");
-                    let _ = tx.send(AgentEvent::Error(m.to_owned()));
-                }
-                break;
-            }
-            Some("error") if p["willRetry"] != true => {
-                let _ = tx.send(AgentEvent::Error(
-                    short(p["error"]["message"].as_str().unwrap_or("codex reported an error"), 400),
-                ));
-            }
-            _ => {}
+        }
+        for event in turn.told(method, p) {
+            let _ = tx.send(event);
+        }
+        match turn.left() {
+            Some(Duration::ZERO) => break,
+            Some(more) => leave = leave.or_else(|| Some(Instant::now() + more)),
+            None => leave = None,
+        }
+    }
+    if turn.over && !turn.failed {
+        // Codex reports no price here; the turn is still counted under its model.
+        for (model, input_tokens, output_tokens) in turn.spent(req.model.as_deref().unwrap_or("codex")) {
+            let _ = tx.send(AgentEvent::Cost { model, cost_usd: 0.0, input_tokens, output_tokens });
         }
     }
     // With the turn over nothing waits for an answer any more.
@@ -487,7 +556,7 @@ fn piece(writing: &mut Option<String>, item: &str, delta: &str) -> String {
 const COMPACTION: &str = "contextCompaction";
 
 /// Items that are tool calls rather than chat text: (id, name, summary).
-fn tool_item(item: &Value) -> Option<(String, String, String)> {
+pub(super) fn tool_item(item: &Value) -> Option<(String, String, String)> {
     let ty = item["type"].as_str()?;
     if matches!(ty, "userMessage" | "agentMessage" | "reasoning" | "plan" | "hookPrompt" | COMPACTION) {
         return None;
@@ -508,6 +577,13 @@ fn tool_item(item: &Value) -> Option<(String, String, String)> {
         other => other.to_owned(),
     };
     Some((id, name, summary))
+}
+
+/// How such a call ended.
+pub(super) fn tool_result(item: &Value) -> Option<AgentEvent> {
+    let (id, ..) = tool_item(item)?;
+    let is_error = item["status"] == "failed" || item["exitCode"].as_i64().is_some_and(|c| c != 0);
+    Some(AgentEvent::ToolResult { id, output: item["aggregatedOutput"].as_str().unwrap_or_default().to_owned(), is_error })
 }
 
 #[cfg(test)]

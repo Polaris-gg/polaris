@@ -5,6 +5,7 @@ pub mod acp_agent;
 pub mod antigravity;
 pub mod claude;
 pub mod codex;
+mod codex_agents;
 pub mod cursor;
 pub mod grok;
 pub mod opencode;
@@ -455,6 +456,20 @@ pub fn locate_name(name: &str) -> Option<PathBuf> {
     }
     let path = crate::platform::join_path(&std::env::var("PATH").unwrap_or_default(), home_bins(&crate::platform::home()));
     crate::sandbox::find_in_path(name, &path)
+}
+
+/// What a sub-agent is at, from the step it began: "Reading README.md".
+fn doing(tool: &str, summary: &str) -> String {
+    let file = || summary.rsplit(['/', '\\']).next().unwrap_or(summary);
+    match tool {
+        "Read" => format!("Reading {}", file()),
+        "Edit" => format!("Editing {}", file()),
+        "Bash" => format!("Running {summary}"),
+        "Grep" | "Glob" => format!("Searching for {summary}"),
+        "WebFetch" => format!("Fetching {summary}"),
+        _ if summary.is_empty() => tool.to_owned(),
+        _ => summary.to_owned(),
+    }
 }
 
 pub(crate) fn short(s: &str, max: usize) -> String {

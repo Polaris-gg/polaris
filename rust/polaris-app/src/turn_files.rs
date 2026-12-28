@@ -1,0 +1,163 @@
+//! The files a turn changed. The folder is recorded as the turn begins and as it ends
+//! (`rewind.rs`), off the window's thread, and what differs goes on a card in the turn's answer
+//! (`CheckpointCaptureService.ts` in the Electron app, which records a stopped turn too).
+
+use crate::app::*;
+use iced::Task;
+use polaris_core::git;
+use polaris_core::model::*;
+use polaris_core::rewind;
+use std::collections::HashMap;
+use std::ops::Range;
+use std::path::PathBuf;
+use std::time::Duration;
+
+/// The lines that are not committed in a folder, by file: added and removed.
+pub type Picture = HashMap<String, (usize, usize)>;
+
+/// How long a turn waits for that.
+const PICTURE_LIMIT: Duration = Duration::from_secs(5);
+
+/// What a turn changed, once somebody looked.
+#[derive(Clone, Debug)]
+pub struct Changed {
+    pub thread: String,
+    /// When its prompt went.
+    pub sent: u64,
+    /// Another agent worked in the folder at the same time.
+    pub shared: bool,
+    pub files: Vec<FileChange>,
+}
+
+/// Records `dir` before the turn of `checkpoint` begins. Where that cannot be done (it is no
+/// repository of its own, or a very big one), this is what is not committed there, to compare with
+/// at the end.
+pub async fn begin(dir: PathBuf, checkpoint: String) -> Option<Picture> {
+    if rewind::capture_before(dir.clone(), checkpoint, rewind::CAPTURE_LIMIT).await {
+        return None;
+    }
+    let look = tokio::task::spawn_blocking(move || git::snapshot(&dir));
+    tokio::time::timeout(PICTURE_LIMIT, look).await.ok()?.ok()
+}
+
+/// When the last turn of a thread began.
+pub fn last_sent(messages: &[Message]) -> Option<u64> {
+    messages.iter().rev().find_map(|m| match m {
+        Message::User { at, steer: false, .. } => Some(*at),
+        _ => None,
+    })?
+}
+
+/// The turn that the prompt of `sent` began, with that prompt.
+pub fn turn_of(messages: &[Message], sent: u64) -> Option<Range<usize>> {
+    let start = messages.iter().rposition(|m| matches!(m, Message::User { at: Some(at), steer: false, .. } if *at == sent))?;
+    let end = messages[start + 1..].iter().position(Message::starts_turn).map_or(messages.len(), |n| start + 1 + n);
+    Some(start..end)
+}
+
+/// Puts the files on their card in the turn of `sent`: on the one that was kept free for them, or
+/// on a new one at the end (`true`). A turn that has left the talk, or has another one behind it
+/// already, gets none.
+fn put(messages: &mut Vec<Message>, sent: u64, files: Vec<FileChange>) -> Option<bool> {
+    let turn = turn_of(messages, sent)?;
+    if let Some(free) = messages[turn.clone()].iter_mut().find(|m| m.is_blank()) {
+        *free = Message::Changes { files };
+        return Some(false);
+    }
+    (turn.end == messages.len()).then(|| messages.push(Message::Changes { files })).map(|()| true)
+}
+
+impl App {
+    /// The thread's turn is over: its folder is recorded once more, and compared
+    /// ([`Msg::TurnChanges`]). `None`: the folder is not on this computer.
+    pub(crate) fn turn_files(&mut self, thread_id: &str) -> Option<Task<Msg>> {
+        let before = self.snapshots.remove(thread_id);
+        let shared = self.shared_turns.remove(thread_id);
+        let dir = self.thread_dir(thread_id)?;
+        let sent = last_sent(&self.thread(thread_id)?.messages)?;
+        let thread = thread_id.to_owned();
+        self.ending.insert((thread.clone(), sent));
+        let look = async move {
+            let files = match before {
+                None => rewind::capture_after(dir, &thread, sent, rewind::CAPTURE_LIMIT).await,
+                Some(before) => tokio::task::spawn_blocking(move || git::delta(&before, &git::snapshot(&dir))).await.ok(),
+            };
+            Changed { thread, sent, shared, files: files.unwrap_or_default() }
+        };
+        Some(Task::perform(look, Msg::TurnChanges))
+    }
+
+    /// A prompt starts a turn while the files of the one before it are still being read: their
+    /// card gets its place now, ahead of the prompt.
+    pub(crate) fn keep_files_place(&mut self, thread_id: &str) {
+        let Some(t) = self.store.thread_mut(thread_id) else { return };
+        if last_sent(&t.messages).is_some_and(|sent| self.ending.contains(&(thread_id.to_owned(), sent))) {
+            t.messages.push(Message::Changes { files: vec![] });
+            self.md.entry(thread_id.to_owned()).or_default().push(None);
+        }
+    }
+
+    pub(crate) fn turn_changed(&mut self, changed: Changed) -> Task<Msg> {
+        let Changed { thread, sent, shared, files } = changed;
+        self.ending.remove(&(thread.clone(), sent));
+        if let Some(t) = self.store.thread_mut(&thread)
+            && let Some(turn) = turn_of(&t.messages, sent)
+        {
+            // With other agents in the folder at the same time, keep the files this turn's own tool calls touched.
+            let summaries: Vec<&str> = t.messages[turn].iter().filter_map(|m| if let Message::Tool { summary, .. } = m { Some(summary.as_str()) } else { None }).collect();
+            let files = polaris_core::team::own_changes(files, &summaries, shared);
+            if !files.is_empty() {
+                if put(&mut t.messages, sent, files) == Some(true) {
+                    self.md.entry(thread.clone()).or_default().push(None);
+                }
+                self.persist();
+            }
+        }
+        // The turn is whole now: what waited behind it goes.
+        self.queue_next(&thread)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn prompt(at: u64, steer: bool) -> Message {
+        Message::User { text: "do it".into(), attachments: vec![], at: Some(at), steer }
+    }
+
+    fn say() -> Message {
+        Message::Assistant { text: "done".into(), at: None }
+    }
+
+    fn files(path: &str) -> Vec<FileChange> {
+        vec![FileChange { path: path.into(), added: 1, removed: 0 }]
+    }
+
+    /// The talk in short: `2` is a prompt sent then, `b` a card with that file, `-` a free one.
+    fn read(talk: &[Message]) -> String {
+        let word = |m: &Message| match m {
+            Message::User { at, .. } => at.unwrap_or_default().to_string(),
+            Message::Changes { files } => files.first().map_or("-".into(), |f| f.path.clone()),
+            _ => ".".into(),
+        };
+        talk.iter().map(word).collect::<Vec<_>>().join(" ")
+    }
+
+    #[test]
+    fn the_files_go_to_their_own_turn() {
+        let mut talk = vec![prompt(1, false), say(), prompt(2, false), prompt(3, true), say()];
+        assert_eq!((last_sent(&talk), turn_of(&talk, 1), turn_of(&talk, 2), turn_of(&talk, 3)), (Some(2), Some(0..2), Some(2..5), None));
+        // The last turn's go to the end.
+        assert_eq!(put(&mut talk, 2, files("b")), Some(true));
+        assert_eq!(read(&talk), "1 . 2 3 . b");
+        // The next prompt went before they were there: it left a place for them.
+        talk.extend([prompt(4, false), say(), Message::Changes { files: vec![] }, prompt(5, false)]);
+        assert_eq!(put(&mut talk, 4, files("c")), Some(false));
+        assert_eq!(read(&talk), "1 . 2 3 . b 4 . c 5");
+        // Without a place, and once the prompt is gone, they are let go of. The others keep theirs.
+        assert_eq!((put(&mut talk, 1, files("d")), put(&mut talk, 9, files("d"))), (None, None));
+        assert_eq!(read(&talk), "1 . 2 3 . b 4 . c 5");
+        assert_eq!((last_sent(&[]), last_sent(&[say()])), (None, None));
+    }
+}

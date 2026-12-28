@@ -496,7 +496,7 @@ impl App {
                 (Ok(Some(id)), task)
             }
             Command::Stop { thread } => {
-                if self.stop_turn(&thread) { ok(Task::none()) } else { no("No turn runs in that thread.") }
+                self.stop_turn(&thread).map_or_else(|| no("No turn runs in that thread."), ok)
             }
             Command::Resume { thread } => {
                 if self.running.contains_key(&thread) || !self.thread(&thread).is_some_and(Thread::queue_waits) {

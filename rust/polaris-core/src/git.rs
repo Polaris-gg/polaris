@@ -372,7 +372,7 @@ pub fn delta(before: &HashMap<String, (usize, usize)>, after: &HashMap<String, (
 
 /// The text of a file that git listed. Agents get it too, so it must not be a private one: a link can
 /// lead there, and in an isolated project the agent can make git list any path.
-fn contents(dir: &Path, path: &str) -> Option<String> {
+pub(crate) fn contents(dir: &Path, path: &str) -> Option<String> {
     let file = dir.join(path);
     if !file.symlink_metadata().is_ok_and(|m| m.is_file()) {
         return None;
@@ -465,14 +465,6 @@ pub fn switch(dir: &Path, branch: &str) -> Result<(), String> {
     check_switch(dir, &format!("refs/heads/{branch}")).map_err(|e| format!("{e:#}"))?;
     let out = command(dir).map_err(|e| format!("{e:#}"))?.args(["switch", "--no-guess", branch]).output().map_err(|e| format!("git: {e}"))?;
     if out.status.success() { Ok(()) } else { Err(String::from_utf8_lossy(&out.stderr).trim().to_owned()) }
-}
-
-/// One commit's message, file list and patch. Only hex hashes are accepted.
-pub fn show(dir: &Path, hash: &str) -> String {
-    if hash.is_empty() || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
-        return String::new();
-    }
-    git(dir, &["show", "--stat", "--patch", "--format=commit %H%nAuthor: %an%nDate:   %ad%n%n    %s%n", hash]).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -682,13 +674,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn show_refuses_anything_but_a_hash() {
-        let dir = std::env::temp_dir();
-        assert_eq!(show(&dir, "--output=/tmp/x"), "");
-        assert_eq!(show(&dir, ""), "");
     }
 
     #[test]
