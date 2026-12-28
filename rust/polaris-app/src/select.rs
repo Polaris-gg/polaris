@@ -1360,10 +1360,10 @@ mod tests {
         assert_eq!(rich.copied(&state, at("eue"), state.text.len()), "src/queue.ts:3 now");
         assert_eq!(rich.copied(&state, 0, at("queue")), "See ");
         assert_eq!(rich.copied(&state, at(" now"), state.text.len()), " now");
-        // And a quote with it is found where it is seen.
+        // And a quote with it is found where it is seen, all of the chip with it.
         let chips = [("src/queue.ts:3".to_owned(), state.spans[1].text.to_string()), ("src/queue.ts".to_owned(), "other.ts".to_owned())];
         let quote = as_shown("See src/queue.ts:3", chips.iter());
-        assert_eq!(covered(&[&state.text], &quote), [Some((0, state.text.find('s').unwrap() + 1))]);
+        assert_eq!(covered(&[&state.text], &quote), [Some((0, at(" now")))]);
     }
 
     #[test]
