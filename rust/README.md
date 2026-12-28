@@ -199,7 +199,7 @@ Settings → Connections adds SSH hosts and projects on them (`polaris-core/src/
 
 ## Polaris Link (your devices)
 
-Another device of yours follows and steers the agents on this computer, over your own network (Wi-Fi, a cable, or a private network such as Tailscale). It is off until you switch it on under **Settings → Connections → Your devices**: before that no port is open and no key is made. **There is no phone app yet**; a program for the terminal stands in for one (below).
+Another device of yours follows and steers the agents on this computer, over your own network (Wi-Fi, a cable, or a private network such as Tailscale). It is off until you switch it on under **Settings → Connections → Your devices**: before that no port is open and no key is made. The device is an iPhone or iPad with the app in [`ios`](../ios/README.md), which you build yourself with Xcode, or a program for the terminal (below).
 
 In the app (`polaris-app/src/link.rs`):
 
@@ -209,7 +209,7 @@ In the app (`polaris-app/src/link.rs`):
 - **What a device asks for is done as a click is**, by the same functions, so the queue, plan mode and all other rules hold. An approval or a question is answered once, by whoever is first, here or on a device; the others hear that it was answered already.
 - A device reaches Polaris while its window is open and the computer is awake. It cannot attach files, and does not see changes, git, terminals or pull requests.
 
-Underneath is a crate of its own, `polaris-link`, which does not know the others, so that a phone app can use it:
+Underneath is a crate of its own, `polaris-link`, which does not know the others, so that the phone app can use it (its feature `phone` makes the Swift side, `phone.rs`):
 
 - **Connections** are QUIC with TLS 1.3 between two keys (`iroh`), set up to talk to no server: no relay, no address lookup, no opening of ports in the router. A host listens on UDP port 47811, for IPv4 and IPv6. If another program still has that port after three seconds it takes any other, and the card says so, as paired devices do not find it then. A device is told where the host is now whenever it connects or the host moves; if the host moves while the device is away, they have to be paired again.
 - **Pairing** (`ticket.rs`, `host.rs`): a link with the host's public key, its addresses and a code that works once, for ten minutes. Somebody at the host then has to allow the device. Meanwhile both sides show the same six digits, which each works out from the secrets of that connection and a random number of each side: a device picks its own name, so the digits are what tells yours from one that got hold of the link. The host is bound to its random number before it hears the device's (`number` in `lib.rs`), so somebody in between cannot try connections until both show the same. Allow a device only if the digits are on the one in your hand: one that used a stolen link shows them too, and yours then says that the link was used already.
@@ -217,14 +217,14 @@ Underneath is a crate of its own, `polaris-link`, which does not know the others
 - **What is sent** (`wire.rs`): JSON messages of types made for it, never Polaris's state. A device gets the last 256 KB of the thread it watches, then only what changes, at most ten times a second, and earlier messages when it asks. No message is longer than 1 MB: long texts are cut (64 KB; a tool's input and output 16 KB), and a request for approval that was cut says so. A command the host does not know is answered with an error. Nothing is sent again by itself after a connection dropped.
 - **Kept on disk** (`book.rs`): the key and the devices, in a folder of their own that only you can read (on Windows, as your profile folder is). A phone can keep its key elsewhere (`Key::from_bytes`).
 
-To try it, switch it on, copy the link, and be the phone in a terminal:
+To try it without a phone, switch it on, copy the link, and be the phone in a terminal:
 
 ```sh
 cargo run -p polaris-link --example remote -- /tmp/phone '<the link>'  # later without the link; then: help
 cargo run -p polaris-link --example host -- /tmp/computer            # a computer with stand-in agents, without Polaris
 ```
 
-Tested in the real window with two such devices on one Windows computer: the code read off the screen, the digits, the levels, a removal, a port that was taken, and an approval both answered at the same moment. `link/in_the_app.rs` goes through the same and more with the real app and real connections, on every system CI builds for. **Not yet tried between two computers.**
+Tested in the real window with two such devices on one Windows computer: the code read off the screen, the digits, the levels, a removal, a port that was taken, and an approval both answered at the same moment. `link/in_the_app.rs` goes through the same and more with the real app and real connections, on every system CI builds for. The iPhone app is tested in the simulator, against the stand-in computer. **Not yet tried between two computers or on a real phone.**
 
 ## Look
 
@@ -324,7 +324,7 @@ When the thread's limit is at 0 % or its last turn ended on a limit error, a bar
 
 ## Not ported yet
 
-Excalidraw boards and rich-text docs, skills studio (editing), voice, video backgrounds, keyword flames shader, liquid-gooey, Calm mode's palette and shorter wording (Calm mode here only stops the decorative motion), T3 Connect (_Polaris Link_ is this app's own way to use other devices, still without a phone app), SnapShot accessibility text, forges other than GitHub, Forgejo and Gitea, customizing the dashboard, embedded terminal, the browser preview beside the chat.
+Excalidraw boards and rich-text docs, skills studio (editing), voice, video backgrounds, keyword flames shader, liquid-gooey, Calm mode's palette and shorter wording (Calm mode here only stops the decorative motion), T3 Connect (_Polaris Link_ is this app's own way to use other devices), SnapShot accessibility text, forges other than GitHub, Forgejo and Gitea, customizing the dashboard, embedded terminal, the browser preview beside the chat.
 
 ## Project actions
 

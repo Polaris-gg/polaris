@@ -26,12 +26,18 @@ echo "simulators: $phone $tablet"
 
 xcode build-for-testing -destination "id=$phone" -quiet
 (cd ../rust && cargo build -p polaris-link --example host --locked)
-for device in "$phone" "$tablet"; do
-    xcrun simctl boot "$device" || true
-    xcrun simctl bootstatus "$device" -b
+
+# One simulator at a time: two are too much for a small machine.
+boot() {
+    xcrun simctl boot "$1" || true
+    xcrun simctl bootstatus "$1" -b > /dev/null
     # A new simulator explains its keyboard first, and swallows what is typed meanwhile.
-    xcrun simctl spawn "$device" defaults write com.apple.keyboard.preferences DidShowContinuousPathIntroduction -bool true
-done
+    xcrun simctl spawn "$1" defaults write com.apple.keyboard.preferences DidShowContinuousPathIntroduction -bool true
+}
+# A test that hangs is ended, so that there are results to look at.
+check() {
+    xcode test-without-building -destination "id=$1" -test-timeouts-enabled YES -default-test-execution-time-allowance 480 -maximum-test-execution-time-allowance 600 "${@:2}"
+}
 
 mkfifo build/orders
 ../rust/target/debug/examples/host build/computer < build/orders > build/host.log &
@@ -50,8 +56,11 @@ done
 done) &
 
 failed=0
-TEST_RUNNER_POLARIS_LINK="$link" xcode test-without-building -destination "id=$phone" -resultBundlePath build/results/phone.xcresult || failed=1
-xcode test-without-building -destination "id=$tablet" -only-testing:PolarisUITests/PictureTests -resultBundlePath build/results/tablet.xcresult || failed=1
+boot "$phone"
+TEST_RUNNER_POLARIS_LINK="$link" check "$phone" -resultBundlePath build/results/phone.xcresult || failed=1
+xcrun simctl shutdown "$phone" || true
+boot "$tablet"
+check "$tablet" -only-testing:PolarisUITests/PictureTests -resultBundlePath build/results/tablet.xcresult || failed=1
 
 for device in phone tablet; do
     out=build/pictures/$device

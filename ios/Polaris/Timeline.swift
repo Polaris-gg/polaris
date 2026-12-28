@@ -264,6 +264,9 @@ private struct Row: Identifiable, Equatable {
                 break
             case let .assistant(text) where text.isEmpty:
                 break
+            case let .changes(files, more) where files.isEmpty && more == 0:
+                // A turn that has just ended: its files are still being counted.
+                break
             default:
                 endSteps()
                 rows.append(Row(id: place, content: .message(message)))
