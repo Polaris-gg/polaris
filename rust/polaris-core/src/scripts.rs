@@ -584,7 +584,9 @@ mod tests {
             assert_eq!(end, Ok(()), "the last statement went well");
             assert!(lines.iter().any(|l| l == "the lock file is old") && lines.iter().any(|l| l == "gr\u{fc}n") && lines.len() == 2, "{lines:?}");
             let (end, lines) = ran(&place, "no-such-program-here").await;
-            assert_eq!((end, lines.len()), (Err("exit code 1".into()), 1), "{lines:?}");
+            assert_eq!(end, Err("exit code 1".into()), "{lines:?}");
+            // PowerShell 5.1 says it in one line, 7 in two. Neither tells where in our wrapper.
+            assert!(lines[0].contains("no-such-program-here") && !lines.iter().any(|l| l.contains("CategoryInfo") || l.contains("scriptblock")), "{lines:?}");
         }
         std::fs::remove_dir_all(place.root.parent().unwrap()).ok();
     }
