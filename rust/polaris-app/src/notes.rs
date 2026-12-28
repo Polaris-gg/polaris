@@ -111,6 +111,11 @@ impl Notes {
         self.next
     }
 
+    /// What the last word said after toast `id` is about.
+    pub fn title_after(&self, id: u64) -> Option<&str> {
+        self.list.iter().rev().filter(|n| n.id > id).find_map(|n| if let What::Word { title, .. } = &n.what { Some(title.as_str()) } else { None })
+    }
+
     /// Takes back the last word said after toast `id`, as one line.
     pub fn take_after(&mut self, id: u64) -> Option<String> {
         let last = self.list.iter().rev().find(|n| n.id > id && matches!(n.what, What::Word { .. }))?.id;

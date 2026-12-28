@@ -658,6 +658,16 @@ pub enum Access {
 impl Access {
     pub const ALL: [Access; 4] = [Access::Supervised, Access::AutoEdits, Access::Auto, Access::Full];
 
+    /// What it is called in the state file, and between devices (Polaris Link).
+    pub fn name(self) -> &'static str {
+        match self {
+            Access::Supervised => "supervised",
+            Access::AutoEdits => "auto_edits",
+            Access::Auto => "auto",
+            Access::Full => "full",
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Access::Supervised => "Supervised",
@@ -733,6 +743,13 @@ impl Default for Access {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_access_mode_has_one_name() {
+        for a in super::Access::ALL {
+            assert_eq!(serde_json::to_value(a).unwrap(), a.name());
+        }
+    }
+
     #[test]
     fn reported_ids_name_the_listed_model() {
         use super::{ProviderKind, model_name};

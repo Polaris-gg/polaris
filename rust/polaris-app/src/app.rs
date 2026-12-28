@@ -333,6 +333,17 @@ pub enum QueueMsg {
     Move(u64, u64, bool),
 }
 
+/// What became of a message that was to be sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Sent {
+    /// It is in the thread.
+    Went,
+    /// It waits in the thread's queue.
+    Waits,
+    /// It is still the sender's.
+    Not,
+}
+
 /// What the user does with an agent's questions over the composer
 /// (`ComposerPendingUserInputPanel.tsx`). All but the last are of the thread on show.
 #[derive(Debug, Clone)]
@@ -530,6 +541,7 @@ pub enum Msg {
     Setup(crate::providers_view::SetupMsg),
     Update(crate::update_view::UpdMsg),
     Conn(crate::connections::ConnMsg),
+    Link(crate::link::LinkMsg),
     Acp(crate::acp_view::AcpMsg),
     /// The model picker: Advanced view on or off; a stop chosen; a key step; Home or End.
     SetOrb(String, String),
@@ -870,7 +882,7 @@ pub struct App {
     /// Where each running turn takes the answers from.
     pub answer_tx: HashMap<String, tokio::sync::mpsc::UnboundedSender<polaris_core::provider::Answer>>,
     /// Requests that were answered and are not gone yet: their buttons rest.
-    pub answered: HashSet<String>,
+    pub answered: HashSet<(String, String)>,
     /// The answers in the making to an agent's questions, by thread.
     pub questions: HashMap<String, QuestionState>,
     /// The menu of a plan's card, and the dialog that saves a plan into the workspace.
@@ -1021,6 +1033,8 @@ pub struct App {
     pub setup: crate::providers_view::Setup,
     pub updater: crate::update_view::Updater,
     pub conn: crate::connections::Connections,
+    /// Other devices of yours that are let in (`link.rs`).
+    pub link: crate::link::Link,
     pub acp: crate::acp_view::AcpUi,
     /// The state Settings shows Frogurt in.
     pub frog_preview: polaris_frog::State,
@@ -1077,7 +1091,7 @@ pub struct App {
 }
 
 impl App {
-    fn new() -> (Self, Task<Msg>) {
+    pub(crate) fn new() -> (Self, Task<Msg>) {
         let (store, unread) = match Store::open_default() {
             Ok(s) => (s, None),
             Err(e) => (Store::open(std::env::temp_dir().join("polaris-rust-state.json")).expect("temp state"), Some(e)),
@@ -1143,6 +1157,7 @@ impl App {
             looks: Default::default(),
             setup: Default::default(),
             conn: Default::default(),
+            link: Default::default(),
             acp: Default::default(),
             frog_preview: polaris_frog::State::Idle,
             frog_probed: false,
@@ -1431,6 +1446,7 @@ impl App {
         let probe = Task::perform(async { tokio::time::sleep(std::time::Duration::from_millis(2500)).await }, |_| Msg::FrogProbe);
         let scale = iced::window::latest().and_then(iced::window::scale_factor).map(|s| { crate::bot::set_scale(s); Msg::Nothing });
         let boot = Task::batch([all_git, scale, size, probe, load_providers(), crate::open_in::look(), usage, iced::system::theme().map(Msg::SystemTheme), started_again()].into_iter().chain(custom).chain(import).chain(crate::shot::boot()));
+        let boot = Task::batch([boot, app.link_boot()]);
         app.mark_read();
         app.note_place();
         (app, boot)
@@ -1705,7 +1721,7 @@ impl App {
 
     /// Every message goes through here: when a dialog opens, the window is
     /// captured first (the dialog hidden for that frame) and blurred behind it.
-    fn update(&mut self, msg: Msg) -> Task<Msg> {
+    pub(crate) fn update(&mut self, msg: Msg) -> Task<Msg> {
         // On the way out nothing is taken in any more: see `closing`.
         if self.closing && !matches!(msg, Msg::Closed) {
             return Task::none();
@@ -1761,7 +1777,7 @@ impl App {
         }
         self.quota_low.step(self.usage_left(), Instant::now());
         // Whatever moved the composer's caret may have opened, changed or closed its list.
-        let task = Task::batch([task, self.refresh_mention()]);
+        let task = Task::batch([task, self.refresh_mention(), self.link_tell()]);
         // The stash's list is a quick pick, not a panel: typing on, or anything else opening, ends it.
         if self.stash_menu.is_some() && (moved_on || self.mention.is_some() || self.popup_held() || self.modal_open()) {
             self.stash_menu = None;
@@ -2212,6 +2228,8 @@ impl App {
                 // The process may take a moment longer than the window.
                 polaris_core::instance::release();
                 self.closing = true;
+                crate::leave::for_certain(LEAVE_LIMIT);
+                self.link.stop();
                 // Turns that run end here. An agent that is told when a turn is stopped (OpenCode
                 // goes on, the next time its service starts, with a turn that just died) is told
                 // now, and the window waits out of sight until it has left.
@@ -2228,7 +2246,10 @@ impl App {
                 let leave = Task::perform(polaris_core::provider::acp::left(LEAVE_LIMIT), |_| Msg::Closed);
                 return Task::batch([hide, leave]);
             }
-            Msg::Closed => return iced::window::latest().and_then(iced::window::close),
+            Msg::Closed => {
+                crate::leave::for_certain(std::time::Duration::ZERO);
+                return iced::window::latest().and_then(iced::window::close);
+            }
             Msg::ResizeEdge(dir) => return iced::window::latest().and_then(move |id| iced::window::drag_resize(id, dir)),
             Msg::ToggleWork(id, idx) => {
                 let key = (id, idx);
@@ -3001,6 +3022,7 @@ impl App {
             Msg::Setup(msg) => return self.setup_update(msg),
             Msg::Update(msg) => return self.update_update(msg),
             Msg::Conn(msg) => return self.conn_update(msg),
+            Msg::Link(msg) => return self.link_update(msg),
             Msg::Acp(msg) => return self.acp_update(msg),
             Msg::SetOrb(state, variant) => {
                 if state == "reset" {
@@ -3162,13 +3184,18 @@ impl App {
                     self.say(Tone::Warn, "An agent is still working", "Wipe when it has finished.");
                     return Task::none();
                 }
+                // Paired devices are wiped too: none may be let in, or noted, after that.
+                self.link.stop();
                 if let Err(e) = self.store.wipe(self.wipe_keep) {
                     self.failed("Could not wipe the data", e);
                     return Task::none();
                 }
                 // Start over in a fresh window: nothing loaded from the old data stays in memory.
                 return match std::env::current_exe().map_err(anyhow::Error::from).and_then(|exe| polaris_core::update::restart(&exe)) {
-                    Ok(()) => iced::exit(),
+                    Ok(()) => {
+                        crate::leave::for_certain(std::time::Duration::ZERO);
+                        iced::exit()
+                    }
                     Err(e) => {
                         self.warn_for_good("Wiped. Restart Polaris to finish", format!("{e:#}"));
                         Task::none()
@@ -3232,11 +3259,7 @@ impl App {
             }
             Msg::Stop => {
                 if let Some(id) = self.active_thread.clone() {
-                    if let Some(h) = self.running.remove(&id) {
-                        h.abort();
-                        self.companion.cancel(&id);
-                        self.turn_stopped(&id);
-                    }
+                    self.stop_turn(&id);
                 }
             }
             Msg::Send => return self.send(polaris_core::queue::mode(self.settings().follow_up, false)),
@@ -3248,10 +3271,7 @@ impl App {
             Msg::ToggleTasks => self.tasks_open = self.active_thread.clone().filter(|id| self.tasks_open.as_ref() != Some(id)),
             Msg::Answer(thread_id, id, decision) => {
                 self.popup = None;
-                let answer = polaris_core::provider::Answer { id: id.clone(), decision, answers: vec![] };
-                if self.answer_tx.get(&thread_id).is_some_and(|tx| tx.send(answer).is_ok()) {
-                    self.answered.insert(id);
-                }
+                self.answer_ask(&thread_id, &id, decision, vec![]);
             }
             Msg::OpenSubagent(thread_id, id) => {
                 self.sub_open = Some((thread_id, id));
@@ -3597,10 +3617,10 @@ impl App {
         if self.rewind.is_some() {
             return Task::none();
         }
-        let typed = self.editor.text().trim().to_owned();
-        let nothing = typed.is_empty() && self.quotes.is_empty() && self.attachments.is_empty();
+        let message = Queued { text: self.editor.text().trim().to_owned(), quotes: self.quotes.clone(), attachments: self.attachments.clone() };
         // A queued message is being rewritten in the composer: sending saves it.
         if self.queue_edit.as_ref().is_some_and(|e| e.thread_id == thread_id) {
+            let nothing = message == Queued::default();
             return if nothing { Task::none() } else { self.queue_end_edit(true) };
         }
         // An agent's questions wait: what is typed is the answer to the one on show, and
@@ -3608,69 +3628,76 @@ impl App {
         if self.question_of(&thread_id).is_some() {
             return self.question_update(QuestionMsg::Advance);
         }
-        // `/plan` or `/default` alone switches the thread's mode and goes to nobody. (The
-        // Electron app looks at this after a waiting plan's answer, so that `/default` typed
-        // under a plan would go to the agent as a refinement.)
-        let offered = self.thread(&thread_id).is_some_and(|t| self.plan_offered(t));
-        if let Some(plan) = polaris_core::plan::standalone(&typed).filter(|_| offered && self.quotes.is_empty() && self.attachments.is_empty()) {
-            self.editor = text_editor::Content::new();
-            return self.plan_update(PlanMsg::Mode(thread_id, plan));
-        }
-        // A plan waits for the user's word: words refine it, and nothing typed has it carried out.
-        let waiting = self.thread(&thread_id).and_then(|t| self.plan_answer(t).zip(self.plan_follow_up(t))).map(|(_, plan)| (plan.id.clone(), plan.markdown.clone()));
-        if let Some((plan_id, markdown)) = waiting {
-            return self.answer_plan(&thread_id, &plan_id, &markdown, &typed);
-        }
-        let running = self.running.contains_key(&thread_id);
-        if nothing {
-            // Nothing to send: the button lets a queue that waits go on (`showResume`).
-            return if running { Task::none() } else { self.queue_resume(&thread_id) };
-        }
-        // Summing the talk up is a turn of its own: it waits for the one that runs, and what is
-        // written while it goes on waits for it.
-        let compacts = compaction::asked(&typed, self.quotes.len() + self.attachments.len());
-        let mode = match self.thread(&thread_id) {
-            Some(t) if running && ((compacts && compaction::offered(t.provider)) || compaction::is_turn(t)) => polaris_core::queue::Mode::Queue,
-            Some(t) if compacts && !running && compaction::offered(t.provider) && !compaction::possible(t) => {
-                self.say(Tone::Info, "There is nothing to compact yet", "");
-                return Task::none();
-            }
-            _ => mode,
-        };
-        let Some(project) = self.thread(&thread_id).and_then(|t| self.project(&t.project_id)) else { return Task::none() };
-        if project.remote.is_some() && !self.attachments.is_empty() {
-            self.say(Tone::Warn, "Attachments cannot be sent to another machine yet", "Remove them to send.");
-            return Task::none();
-        }
-        if (running && mode == polaris_core::queue::Mode::Queue) || self.scripts.holds(&thread_id) {
-            // It waits behind the running turn (`QueuedRunsControl.tsx`), in the thread's queue,
-            // or until the thread's worktree is set up.
-            let message = polaris_core::model::Queued { text: typed, quotes: std::mem::take(&mut self.quotes), attachments: std::mem::take(&mut self.attachments) };
-            if let Some(t) = self.store.thread_mut(&thread_id) {
-                t.queued.push(message);
-            }
-            self.editor = text_editor::Content::new();
-            self.queue_open = true;
-            self.persist();
-            return Task::none();
-        }
-        // The replies quoted in the composer go ahead of what was typed.
-        let prompt = polaris_core::context::with_quotes(&self.quotes, &typed);
-        // The box clears only once the prompt is in the thread: a send that fails keeps the text.
-        let (task, went) = self.send_now(&thread_id, prompt, self.attachments.clone());
-        if went {
+        let (task, sent) = self.send_in(&thread_id, &message, mode);
+        // The box clears only once the message is in the thread: a send that fails keeps it.
+        if sent != Sent::Not {
             self.editor = text_editor::Content::new();
             self.attachments.clear();
             self.quotes.clear();
+            self.queue_open |= sent == Sent::Waits;
         }
         task
+    }
+
+    /// Sends a message in a thread, by the rules of the composer: from there, or from another
+    /// device (`link.rs`). `mode`: what that does while a turn runs.
+    pub(crate) fn send_in(&mut self, thread_id: &str, message: &Queued, mode: polaris_core::queue::Mode) -> (Task<Msg>, Sent) {
+        use polaris_core::queue::Mode;
+        let not = |task| (task, Sent::Not);
+        let Some(thread) = self.thread(thread_id) else { return not(Task::none()) };
+        let words_only = message.quotes.is_empty() && message.attachments.is_empty();
+        let nothing = words_only && message.text.is_empty();
+        // `/plan` or `/default` alone switches the thread's mode and goes to nobody. (The
+        // Electron app looks at this after a waiting plan's answer, so that `/default` typed
+        // under a plan would go to the agent as a refinement.)
+        if let Some(plan) = polaris_core::plan::standalone(&message.text).filter(|_| words_only && self.plan_offered(thread)) {
+            self.plan_mode(thread_id, plan);
+            return (Task::none(), Sent::Went);
+        }
+        // A plan waits for the user's word: words refine it, and nothing typed has it carried
+        // out. What has something attached goes as a message of its own.
+        let answers = message.attachments.is_empty() && crate::send::plan_answer(!message.text.is_empty(), thread.queue_waits()).is_some();
+        if let Some(plan) = self.plan_waiting(thread).filter(|_| answers).cloned() {
+            return self.answer_plan(thread_id, &plan, message);
+        }
+        let running = self.running.contains_key(thread_id);
+        if nothing {
+            // Nothing to send: the button lets a queue that waits go on (`showResume`).
+            return not(if running { Task::none() } else { self.queue_resume(thread_id) });
+        }
+        // Summing the talk up is a turn of its own: it waits for the one that runs, and what is
+        // written while it goes on waits for it.
+        let compacts = compaction::offered(thread.provider) && compaction::asked(&message.text, message.quotes.len() + message.attachments.len());
+        if compacts && !running && !compaction::possible(thread) {
+            self.say(Tone::Info, "There is nothing to compact yet", "");
+            return not(Task::none());
+        }
+        let waits = running && (mode == Mode::Queue || compacts || compaction::is_turn(thread));
+        let Some(project) = self.project(&thread.project_id) else { return not(Task::none()) };
+        if project.remote.is_some() && !message.attachments.is_empty() {
+            self.say(Tone::Warn, "Attachments cannot be sent to another machine yet", "Remove them to send.");
+            return not(Task::none());
+        }
+        if waits || self.scripts.holds(thread_id) {
+            // It waits behind the running turn (`QueuedRunsControl.tsx`), in the thread's queue,
+            // or until the thread's worktree is set up.
+            if let Some(t) = self.store.thread_mut(thread_id) {
+                t.queued.push(message.clone());
+            }
+            self.persist();
+            return (Task::none(), Sent::Waits);
+        }
+        // The replies quoted with it go ahead of the words.
+        let prompt = polaris_core::context::with_quotes(&message.quotes, &message.text);
+        let (task, went) = self.send_now(thread_id, prompt, message.attachments.clone());
+        (task, if went { Sent::Went } else { Sent::Not })
     }
 
     /// Sends `prompt` in the thread now. Sent while a turn runs, it steers it
     /// (`ComposerPrimaryActions.tsx`): the agent is stopped where it is and goes on in the same
     /// session with what was said. The turn stays open, so its clock and the files it has
     /// changed so far carry over. `false`: the prompt did not go.
-    fn send_now(&mut self, thread_id: &str, prompt: String, attachments: Vec<polaris_core::attachment::Attachment>) -> (Task<Msg>, bool) {
+    pub(crate) fn send_now(&mut self, thread_id: &str, prompt: String, attachments: Vec<polaris_core::attachment::Attachment>) -> (Task<Msg>, bool) {
         let steer = match self.running.remove(thread_id) {
             Some(h) => {
                 h.abort();
@@ -3724,26 +3751,36 @@ impl App {
     /// Answers the plan that waits in a thread (`onSubmitPlanFollowUp`). Words go to the agent,
     /// which plans on. Nothing typed asks for the plan to be carried out: the thread goes back
     /// to building, and the plan waits no longer.
-    fn answer_plan(&mut self, thread_id: &str, plan_id: &str, markdown: &str, typed: &str) -> Task<Msg> {
-        let (text, stays) = polaris_core::plan::follow_up(typed, markdown);
+    pub(crate) fn answer_plan(&mut self, thread_id: &str, plan: &polaris_core::model::Plan, message: &Queued) -> (Task<Msg>, Sent) {
+        let (text, stays) = polaris_core::plan::follow_up(&message.text, &plan.markdown);
         if !stays && let Some(t) = self.store.thread_mut(thread_id) {
             t.plan_mode = false;
-            t.carried_out(plan_id);
+            t.carried_out(&plan.id);
         }
-        // The replies quoted in the composer go ahead of the words.
-        let prompt = polaris_core::context::with_quotes(&self.quotes, &text);
+        // The replies quoted with it go ahead of the words.
+        let prompt = polaris_core::context::with_quotes(&message.quotes, &text);
         let (task, went) = self.send_now(thread_id, prompt, vec![]);
         if went {
-            self.editor = text_editor::Content::new();
-            self.quotes.clear();
-        } else if !stays && let Some(t) = self.store.thread_mut(thread_id) {
+            return (task, Sent::Went);
+        }
+        if !stays && let Some(t) = self.store.thread_mut(thread_id) {
             // It did not go: the plan waits as before.
             t.plan_mode = true;
-            if let Some(plan) = t.plans.iter_mut().find(|p| p.id == plan_id) {
-                plan.status = polaris_core::model::PlanStatus::Active;
+            if let Some(waiting) = t.plans.iter_mut().find(|p| p.id == plan.id) {
+                waiting.status = polaris_core::model::PlanStatus::Active;
             }
         }
-        task
+        (task, Sent::Not)
+    }
+
+    /// Has a thread plan first, or build. Where plan mode is not offered it builds
+    /// (`handleInteractionModeChange`).
+    fn plan_mode(&mut self, thread_id: &str, plan: bool) {
+        let offered = self.thread(thread_id).is_some_and(|t| self.plan_offered(t));
+        if let Some(t) = self.store.thread_mut(thread_id).filter(|t| t.plan_mode != plan && (offered || !plan)) {
+            t.plan_mode = plan;
+            self.persist();
+        }
     }
 
     /// "Implement in a new thread" (`onImplementPlanInNewThread`): a thread in the same project
@@ -3783,11 +3820,37 @@ impl App {
 
     /// The turn of this thread is over or gone: so is what it asked.
     fn forget_asks(&mut self, thread_id: &str) {
-        for ask in self.asks.remove(thread_id).unwrap_or_default() {
-            self.answered.remove(&ask.id);
-        }
+        self.asks.remove(thread_id);
+        self.answered.retain(|(thread, _)| thread != thread_id);
         self.answer_tx.remove(thread_id);
         self.sync_questions(thread_id);
+    }
+
+    /// Whether a request was answered already, and its agent has not taken that in yet.
+    pub fn is_answered(&self, thread_id: &str, ask_id: &str) -> bool {
+        self.answered.iter().any(|(thread, ask)| thread == thread_id && ask == ask_id)
+    }
+
+    /// Answers what a thread's agent asks. All answers take this way, those given here and those
+    /// of other devices (`link.rs`), and the first one counts. `false`: it was answered already,
+    /// or nobody waits for it any more.
+    pub(crate) fn answer_ask(&mut self, thread_id: &str, id: &str, decision: provider::Decision, answers: Vec<(String, String)>) -> bool {
+        let Some(ask) = self.asks.get(thread_id).and_then(|asks| asks.iter().find(|a| a.id == id)).filter(|_| !self.is_answered(thread_id, id)).cloned() else { return false };
+        let answer = provider::Answer { id: id.to_owned(), decision, answers: answers.clone() };
+        if !self.answer_tx.get(thread_id).is_some_and(|tx| tx.send(answer).is_ok()) {
+            return false;
+        }
+        self.answered.insert((thread_id.to_owned(), id.to_owned()));
+        if ask.kind == provider::AskKind::Questions {
+            // What was asked and answered stays in the timeline, at the step that asked.
+            if let Some(t) = self.store.thread_mut(thread_id)
+                && polaris_core::questions::note(t, &ask, answers)
+            {
+                self.md.entry(thread_id.to_owned()).or_default().push(None);
+            }
+            self.persist();
+        }
+        true
     }
 
     /// Folds the list of steps over a thread's composer, if it is the unfolded one.
@@ -3873,7 +3936,7 @@ impl App {
         if self.queue_edit.as_ref().is_some_and(|e| e.thread_id == thread_id) {
             return;
         }
-        let Some(at) = self.question_of(&thread_id).filter(|(ask, _)| !self.answered.contains(&ask.id)).map(|(ask, q)| q.draft.at(&ask.questions)) else { return };
+        let Some(at) = self.question_of(&thread_id).filter(|(ask, _)| !self.is_answered(&thread_id, &ask.id)).map(|(ask, q)| q.draft.at(&ask.questions)) else { return };
         // A question that takes only its options takes no words.
         if self.question_of(&thread_id).is_some_and(|(ask, _)| ask.questions.get(at).is_some_and(|q| q.choices_only)) {
             return;
@@ -3911,7 +3974,7 @@ impl App {
         };
         let Some((ask, state)) = self.question_of(&thread_id) else { return Task::none() };
         // The answers went already: nothing changes them.
-        if self.answered.contains(&ask.id) {
+        if self.is_answered(&thread_id, &ask.id) {
             return Task::none();
         }
         let (ask, mut state) = (ask.clone(), state.clone());
@@ -3942,19 +4005,10 @@ impl App {
                     state.folded = None;
                     let next = state.draft.custom(at + 1).to_owned();
                     self.set_draft_text(&thread_id, &next);
-                } else if let Some(answers) = state.draft.answers(&ask.questions) {
-                    let answer = provider::Answer { id: ask.id.clone(), decision: provider::Decision::Approve, answers: answers.clone() };
-                    if self.answer_tx.get(&thread_id).is_some_and(|tx| tx.send(answer).is_ok()) {
-                        self.answered.insert(ask.id.clone());
-                        self.set_draft_text(&thread_id, "");
-                        // What was asked and answered stays in the timeline, at the step that asked.
-                        if let Some(t) = self.store.thread_mut(&thread_id)
-                            && polaris_core::questions::note(t, &ask, answers)
-                        {
-                            self.md.entry(thread_id.clone()).or_default().push(None);
-                        }
-                        self.persist();
-                    }
+                } else if let Some(answers) = state.draft.answers(&ask.questions)
+                    && self.answer_ask(&thread_id, &ask.id, provider::Decision::Approve, answers)
+                {
+                    self.set_draft_text(&thread_id, "");
                 }
             }
             QuestionMsg::Previous => {
@@ -3972,6 +4026,15 @@ impl App {
         }
         self.questions.insert(thread_id, state);
         then
+    }
+
+    /// Stops the turn that runs in a thread. `false`: none does.
+    pub(crate) fn stop_turn(&mut self, thread_id: &str) -> bool {
+        let Some(h) = self.running.remove(thread_id) else { return false };
+        h.abort();
+        self.companion.cancel(thread_id);
+        self.turn_stopped(thread_id);
+        true
     }
 
     /// The turn was stopped by hand: it is over, and what is queued behind it waits for "Resume".
@@ -4014,7 +4077,7 @@ impl App {
     }
 
     /// "Resume": a queue that waits goes on.
-    fn queue_resume(&mut self, thread_id: &str) -> Task<Msg> {
+    pub(crate) fn queue_resume(&mut self, thread_id: &str) -> Task<Msg> {
         match self.store.thread_mut(thread_id) {
             Some(t) if t.queue_waits() => t.queue_held = false,
             _ => return Task::none(),
@@ -4479,12 +4542,7 @@ impl App {
                 self.plan_save = Some(PlanSave { thread_id, plan_id, path: plan::file_name(&markdown), busy: false, error: None });
             }
             PlanMsg::Mode(thread_id, plan) => {
-                // Where plan mode is not offered a thread builds (`handleInteractionModeChange`).
-                let offered = self.thread(&thread_id).is_some_and(|t| self.plan_offered(t));
-                if let Some(t) = self.store.thread_mut(&thread_id).filter(|t| t.plan_mode != plan && (offered || !plan)) {
-                    t.plan_mode = plan;
-                    self.persist();
-                }
+                self.plan_mode(&thread_id, plan);
                 return iced::widget::operation::focus(COMPOSER_ID);
             }
             PlanMsg::ToggleMode => {
@@ -4578,7 +4636,7 @@ impl App {
                 }
             }
             AgentEvent::AskGone(id) => {
-                self.answered.remove(id);
+                self.answered.retain(|(thread, ask)| thread != thread_id || ask != id);
                 if let Some(list) = self.asks.get_mut(thread_id) {
                     list.retain(|a| a.id != *id);
                     if list.is_empty() {

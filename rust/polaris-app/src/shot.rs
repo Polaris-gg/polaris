@@ -331,9 +331,9 @@ struct Puppet<'a> {
 /// `POLARIS_SHOT_ACTS=<script>` (see [`acts`]) moves a pointer of its own over the window and
 /// clicks with it, one act a frame, in place of the real one: a screenshot can then show what a
 /// click opened, a row under the pointer or what dragging selected. A ring marks where it is.
-/// It reaches the widgets of the view, not the lists that iced lays over the window itself.
-/// A key it presses goes to the view as well: the widget with the focus hears it, the app-wide
-/// shortcuts do not, since iced hands those out before the view is asked.
+/// It reaches the widgets of the view, and the lists that iced lays over the window itself (a
+/// drop-down's). A key it presses goes to the view as well: the widget with the focus hears it,
+/// the app-wide shortcuts do not, since iced hands those out before the view is asked.
 pub fn puppet<'a>(content: impl Into<El<'a>>) -> El<'a> {
     static ACTS: std::sync::OnceLock<Vec<Act>> = std::sync::OnceLock::new();
     let acts = ACTS.get_or_init(|| std::env::var("POLARIS_SHOT_ACTS").map(|s| acts(&s)).unwrap_or_default());
@@ -424,7 +424,18 @@ impl Widget<Msg, iced::Theme, iced::Renderer> for Puppet<'_> {
             // was taken does not keep the next from getting there.
             let mut said = Vec::new();
             let mut own = Shell::new(&mut said);
-            self.content.as_widget_mut().update(child, &act, layout, cursor, renderer, clipboard, &mut own, viewport);
+            // What lies over the window comes first, and hides the pointer from what is below it.
+            let mut below = cursor;
+            if let Some(mut list) = self.content.as_widget_mut().overlay(child, layout, renderer, viewport, Vector::ZERO) {
+                let node = list.as_overlay_mut().layout(renderer, viewport.size());
+                list.as_overlay_mut().update(&act, Layout::new(&node), cursor, renderer, clipboard, &mut own);
+                if list.as_overlay().mouse_interaction(Layout::new(&node), cursor, renderer) != mouse::Interaction::None {
+                    below = mouse::Cursor::Unavailable;
+                }
+            }
+            if !own.is_event_captured() {
+                self.content.as_widget_mut().update(child, &act, layout, below, renderer, clipboard, &mut own, viewport);
+            }
             let status = own.event_status();
             shell.merge(own, std::convert::identity);
             // A key goes on to the window's own listeners, with what the widgets made of it.

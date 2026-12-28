@@ -174,7 +174,7 @@ impl Store {
     /// Wipes Polaris's data: the state (every setting, project, thread, doc, task and usage
     /// record) and what Polaris keeps beside it in its data folder (attachments, fonts,
     /// backgrounds and banners, SnapShots, the price list, the update checkout, the agents'
-    /// worktrees, Orbie's preferences). With `keep_projects` the projects and their threads
+    /// worktrees, Orbie's preferences, the paired devices). With `keep_projects` the projects and their threads
     /// stay, with the attachments and worktrees they use. Only those names are removed,
     /// so a data folder shared with other files keeps them; project folders are never
     /// touched, and git forgets the removed worktrees (`git worktree prune`).
@@ -189,7 +189,7 @@ impl Store {
         let mut failed = vec![];
         for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            let ours = matches!(name.as_str(), "attachments" | "fonts" | "model-prices.json" | "source" | "worktrees" | "snapshots" | "star.preferences")
+            let ours = matches!(name.as_str(), "attachments" | "fonts" | "model-prices.json" | "source" | "worktrees" | "snapshots" | "star.preferences" | "link")
                 || name.starts_with("banner-")
                 || name.starts_with("background.")
                 || name.ends_with(".json.tmp");
@@ -766,7 +766,7 @@ mod tests {
         let dir = tmp("wipe");
         let proj = tmp("wipe-proj");
         std::fs::write(proj.join("code.rs"), "x").unwrap();
-        for d in ["attachments", "fonts", "worktrees", "source", "snapshots"] {
+        for d in ["attachments", "fonts", "worktrees", "source", "snapshots", "link"] {
             std::fs::create_dir_all(dir.join(d)).unwrap();
         }
         for f in ["model-prices.json", "banner-1.png", "background.jpg", "star.preferences", "notes.txt"] {
@@ -782,7 +782,7 @@ mod tests {
         let after = Store::open(dir.join("rust-state.json")).unwrap();
         assert_eq!((after.state.projects.len(), after.state.threads.len(), after.state.settings.calm), (1, 1, false));
         assert!(dir.join("attachments").exists() && dir.join("worktrees").exists());
-        for gone in ["fonts", "source", "snapshots", "model-prices.json", "banner-1.png", "background.jpg", "star.preferences"] {
+        for gone in ["fonts", "source", "snapshots", "link", "model-prices.json", "banner-1.png", "background.jpg", "star.preferences"] {
             assert!(!dir.join(gone).exists(), "{gone} stays");
         }
 

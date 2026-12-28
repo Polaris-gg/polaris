@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["polaris-core", "polaris-frog", "polaris-app"]
+members = ["polaris-core", "polaris-frog", "polaris-link", "polaris-app"]
 
 [workspace.package]
 version = "0.1.0"
