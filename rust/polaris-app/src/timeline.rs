@@ -503,9 +503,14 @@ pub fn live_label(m: &Message) -> String {
     }
 }
 
-/// A thought on one line: its own words, or `fallback` ("Thinking", "Thought") when it has none.
+/// A thought on one line: its own words without the marks of Markdown (`remarkThoughtPreview`), or
+/// `fallback` ("Thinking", "Thought") when it has none.
 pub fn thought_label(thought: &str, fallback: &str) -> String {
-    let line = thought.split_whitespace().collect::<Vec<_>>().join(" ");
+    /// More has no room on a line, in bytes.
+    const READ: usize = 600;
+    let start = &thought[..thought.floor_char_boundary(READ)];
+    let words = crate::mdtable::plain(iced::widget::markdown::Content::parse(start).items());
+    let line = words.split_whitespace().collect::<Vec<_>>().join(" ");
     if line.is_empty() { fallback.to_owned() } else { line }
 }
 
@@ -937,5 +942,9 @@ mod tests {
     fn a_thought_shows_its_own_words() {
         assert_eq!(thought_label("  The queue\n drains twice. ", "Thought"), "The queue drains twice.");
         assert_eq!(thought_label(" \n", "Thinking"), "Thinking");
+        // Codex puts a title in bold over each of its thoughts.
+        let thought = "**Planning the _first_ step**\n\nI look at `a_b.rs` and 2 * 3 * 4.\n\n- one\n- two\n\n> three";
+        assert_eq!(thought_label(thought, "Thought"), "Planning the first step I look at a_b.rs and 2 * 3 * 4. one two three");
+        assert!(thought_label(&"\u{e9}".repeat(5000), "Thought").len() <= 600);
     }
 }
