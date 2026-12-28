@@ -7,9 +7,11 @@ use crate::client::Client;
 use crate::line::{Line, News};
 use crate::ticket::{Place, Ticket};
 use crate::wire::{Command, Level};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use tokio::runtime::Runtime;
-use tokio::task::JoinSet;
+use tokio::task::{AbortHandle, JoinHandle};
+
+const GIVEN_UP: &str = "The pairing was given up.";
 
 /// What went wrong, in words for the user.
 #[derive(Debug, uniffi::Error)]
@@ -70,25 +72,49 @@ pub trait Waiting: Send + Sync {
     fn number(&self, digits: String);
 }
 
-/// Pairs this device with the computer that made the link. Takes until somebody there answers;
-/// given up here, it is given up there.
+/// Pairs this device with the computer that made a link. Given up here, by [`Pairing::stop`] or by
+/// letting go of it, it is given up there. (UniFFI does not tell Rust when a Swift task that waits
+/// is cancelled, so this is no plain function. `Pair.swift` makes it one.)
+#[derive(uniffi::Object)]
+pub struct Pairing {
+    work: Mutex<Option<JoinHandle<anyhow::Result<Paired>>>>,
+    stop: AbortHandle,
+}
+
 #[uniffi::export]
-pub async fn pair(key_bytes: Vec<u8>, name: String, link: String, waiting: Box<dyn Waiting>) -> Result<Paired, LinkError> {
-    let (key, ticket) = (Key::from_bytes(&key_bytes)?, link.parse::<Ticket>()?);
-    // A set ends its tasks when it is dropped.
-    let mut work = JoinSet::new();
-    work.spawn_on(
-        async move {
+impl Pairing {
+    #[uniffi::constructor]
+    pub fn new(key_bytes: Vec<u8>, name: String, link: String, waiting: Box<dyn Waiting>) -> Result<Self, LinkError> {
+        let (key, ticket) = (Key::from_bytes(&key_bytes)?, link.parse::<Ticket>()?);
+        let work = runtime().spawn(async move {
             let (client, _news) = Client::pair(&key, &name, &ticket, |digits| waiting.number(digits.to_owned())).await?;
             let paired = Paired { host: client.host.clone(), level: client.level, place: client.place.clone() };
             client.close().await;
-            anyhow::Ok(paired)
-        },
-        runtime().handle(),
-    );
-    match work.join_next().await {
-        Some(Ok(paired)) => Ok(paired?),
-        _ => Err(LinkError::Failed { why: "The pairing was given up.".into() }),
+            Ok(paired)
+        });
+        Ok(Pairing { stop: work.abort_handle(), work: Mutex::new(Some(work)) })
+    }
+
+    /// How it went, to be asked once. Takes until somebody at the computer answers.
+    pub async fn done(&self) -> Result<Paired, LinkError> {
+        let work = self.work.lock().ok().and_then(|mut work| work.take());
+        match work {
+            Some(work) => match work.await {
+                Ok(paired) => Ok(paired?),
+                Err(_) => Err(LinkError::Failed { why: GIVEN_UP.into() }),
+            },
+            None => Err(LinkError::Failed { why: GIVEN_UP.into() }),
+        }
+    }
+
+    pub fn stop(&self) {
+        self.stop.abort();
+    }
+}
+
+impl Drop for Pairing {
+    fn drop(&mut self) {
+        self.stop.abort();
     }
 }
 
@@ -104,7 +130,7 @@ pub struct Computer(Line);
 
 #[uniffi::export]
 impl Computer {
-    /// `place`: from [`pair`], or the last one that came as [`News::Place`].
+    /// `place`: from [`Pairing`], or the last one that came as [`News::Place`].
     #[uniffi::constructor]
     pub fn open(key_bytes: Vec<u8>, name: String, place: Place, screen: Box<dyn Screen>) -> Result<Arc<Self>, LinkError> {
         let key = Key::from_bytes(&key_bytes)?;

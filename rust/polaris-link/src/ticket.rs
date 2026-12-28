@@ -56,6 +56,8 @@ impl std::str::FromStr for Ticket {
 
     fn from_str(s: &str) -> Result<Self> {
         let Some(rest) = s.trim().strip_prefix(START) else { bail!("That is not a Polaris pairing link.") };
+        // iOS writes the brackets of an address as signs of a link when it hands one over.
+        let rest = rest.replace("%5B", "[").replace("%5D", "]");
         let (mut id, mut code, mut at, mut relay, mut token) = (None, None, vec![], None, None);
         for part in rest.split('&') {
             match part.split_once('=') {
@@ -85,6 +87,8 @@ mod tests {
         let mut t = Ticket { place: Place { id: id.clone(), at: vec!["192.168.1.5:47811".parse().unwrap(), "[fd00::1]:9".parse().unwrap()], relay: None }, code: "c0de".into() };
         assert_eq!(t.to_string(), format!("polaris://pair?id={id}&code=c0de&at=192.168.1.5:47811&at=[fd00::1]:9"), "as it was before there were relays");
         assert_eq!(format!(" {t}&new=1\n").parse::<Ticket>().unwrap(), t);
+        let escaped = t.to_string().replace('[', "%5B").replace(']', "%5D");
+        assert_eq!(escaped.parse::<Ticket>().unwrap(), t);
 
         t.place.relay = Some(Relay::new("https://relay.example.com:8443", "a-b._~+/9==").unwrap());
         assert_eq!(format!(" {t}&new=1\n").parse::<Ticket>().unwrap(), t);

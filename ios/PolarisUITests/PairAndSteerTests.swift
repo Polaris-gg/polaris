@@ -1,0 +1,98 @@
+import XCTest
+
+/// With a computer that has stand-in agents: `../ui-test.sh` starts one, passes its pairing link,
+/// and allows this device. An agent there asks for leave when a message has "approve" in it, has a
+/// question at "question", and plans first at "plan".
+@MainActor
+final class PairAndSteerTests: XCTestCase {
+    private let app = XCUIApplication()
+
+    override func setUp() async throws {
+        continueAfterFailure = false
+    }
+
+    func testPairingAndSteering() throws {
+        let given = ProcessInfo.processInfo.environment["POLARIS_LINK"] ?? ""
+        guard let link = URL(string: given), !given.isEmpty else {
+            throw XCTSkip("There is no computer to pair with: run ios/ui-test.sh.")
+        }
+        // Some systems ask whether the app may look for devices in the local network.
+        addUIInterruptionMonitor(withDescription: "Leave") { alert in
+            let allow = alert.buttons["Allow"].firstMatch
+            guard allow.exists else { return false }
+            allow.tap()
+            return true
+        }
+        app.launch()
+        XCTAssert(app.buttons["scan"].waitForExistence(timeout: 30))
+        picture("1 welcome")
+
+        // The link was opened from outside, so the user is asked first.
+        app.open(link)
+        tap(app.buttons["allow-link"])
+        XCTAssert(element("thread-t0").waitForExistence(timeout: 60), "the computer let this device in")
+        picture("2 threads")
+
+        tap(app.buttons["new-thread"])
+        write("Run it, I will approve", into: element("message"))
+        picture("3 new thread")
+        tap(app.buttons["start"])
+        XCTAssert(app.buttons["approve"].waitForExistence(timeout: 30))
+        picture("4 approval")
+        tap(app.buttons["approve"])
+        wait(for: "The answer was: Approve.")
+        XCTAssert(app.buttons["approve"].waitForNonExistence(timeout: 10), "what was answered is asked no more")
+
+        say("hello from the phone")
+        wait(for: "word by word.")
+        picture("5 reply")
+
+        say("I have a question")
+        XCTAssert(app.staticTexts["Which color?"].waitForExistence(timeout: 30))
+        picture("6 question")
+        // A turn that waits can be stopped, too.
+        tap(app.buttons["stop"])
+        XCTAssert(app.staticTexts["Which color?"].waitForNonExistence(timeout: 30))
+
+        say("make a plan first")
+        XCTAssert(app.buttons["Implement"].waitForExistence(timeout: 30))
+        picture("7 plan")
+        tap(app.buttons["Implement"])
+        wait(for: "You said: Do it.")
+    }
+
+    // MARK: Hands and eyes
+
+    private func element(_ id: String) -> XCUIElement {
+        app.descendants(matching: .any)[id].firstMatch
+    }
+
+    private func tap(_ button: XCUIElement, line: UInt = #line) {
+        XCTAssert(button.waitForExistence(timeout: 30), "\(button) is not there", line: line)
+        button.tap()
+    }
+
+    private func write(_ text: String, into field: XCUIElement) {
+        XCTAssert(field.waitForExistence(timeout: 30))
+        field.tap()
+        field.typeText(text)
+    }
+
+    private func say(_ text: String) {
+        write(text, into: element("composer"))
+        tap(app.buttons["send"])
+    }
+
+    /// Replies are made of several texts, so any that has the words will do.
+    private func wait(for words: String, line: UInt = #line) {
+        let found = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", words)).firstMatch
+        XCTAssert(found.waitForExistence(timeout: 60), "\"\(words)\" did not come", line: line)
+    }
+
+    private func picture(_ name: String) {
+        let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        shot.name = name
+        shot.lifetime = .keepAlways
+        add(shot)
+    }
+}

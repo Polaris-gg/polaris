@@ -40,6 +40,8 @@ struct OpenThread: Equatable {
 final class Desk: Identifiable {
     let id: String
     let name: String
+    /// Another one each time a computer is turned to, even if it is the same computer.
+    let visit = UUID()
     private(set) var standing = Standing.connecting
     private(set) var overview = Overview(projects: [], threads: [])
     /// The id of the thread on show, and the thread once it is here.
@@ -49,17 +51,15 @@ final class Desk: Identifiable {
     /// What could not be done, until the user has read it.
     var problem: String?
 
+    @ObservationIgnored private var start: (() throws -> Computer)?
     @ObservationIgnored private var line: Computer?
     @ObservationIgnored private var hearing: Task<Void, Never>?
 
     init(_ computer: Known, as device: String, moved: @escaping @MainActor (String) -> Void) {
         (id, name) = (computer.id, computer.name)
         let ear = Ear()
-        do {
-            line = try Computer.open(keyBytes: Vault.key(), name: device, place: computer.place, screen: ear)
-        } catch {
-            standing = .out(why: words(error))
-        }
+        start = { try Computer.open(keyBytes: Vault.key(), name: device, place: computer.place, screen: ear) }
+        connect()
         hearing = Task { [weak self] in
             // One after the other, in the order the computer told.
             for await news in ear.news {
@@ -77,12 +77,28 @@ final class Desk: Identifiable {
         (id, self.name, self.overview, self.standing) = (name, name, overview, standing)
     }
 
-    func close() {
-        hearing?.cancel()
-        line = nil
+    /// The keychain is closed while the device is locked, and iOS may start the app then: what did
+    /// not work is tried again.
+    private func connect() {
+        guard line == nil, let start else { return }
+        do {
+            line = try start()
+            if let shown { line?.watch(thread: shown) }
+        } catch {
+            standing = .away(why: words(error))
+        }
     }
 
-    func wake() { line?.wake() }
+    func close() {
+        hearing?.cancel()
+        (start, line) = (nil, nil)
+    }
+
+    func wake() {
+        connect()
+        line?.wake()
+    }
+
     func rest() { line?.rest() }
 
     /// Turns to a thread, or away from it.

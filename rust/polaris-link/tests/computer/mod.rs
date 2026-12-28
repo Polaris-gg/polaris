@@ -43,6 +43,8 @@ pub struct Computer {
     on: Option<Arc<Host>>,
     pub app: Arc<Mutex<App>>,
     asks: (UnboundedSender<PairAsk>, UnboundedReceiver<PairAsk>),
+    /// Those that gave up while they waited to be allowed.
+    gave_up: (UnboundedSender<u64>, UnboundedReceiver<u64>),
     /// The agents write a word at each look while this is so.
     pub writing: Arc<Mutex<bool>>,
     relay: Option<Relay>,
@@ -60,7 +62,7 @@ impl Computer {
         let port = std::net::UdpSocket::bind("0.0.0.0:0").unwrap().local_addr().unwrap().port();
         std::fs::create_dir_all(&dir.0).unwrap();
         std::fs::write(dir.0.join("devices.json"), format!(r#"{{"port":{port}}}"#)).unwrap();
-        let mut computer = Computer { on: None, app: Arc::new(Mutex::new(App::new())), asks: unbounded_channel(), writing: Arc::new(Mutex::new(true)), relay, dir };
+        let mut computer = Computer { on: None, app: Arc::new(Mutex::new(App::new())), asks: unbounded_channel(), gave_up: unbounded_channel(), writing: Arc::new(Mutex::new(true)), relay, dir };
         computer.open().await;
         computer
     }
@@ -70,7 +72,8 @@ impl Computer {
         let (host, mut events) = Host::start(&self.dir.0, "Mac mini", self.relay.clone()).await.unwrap();
         let host = Arc::new(host);
         tokio::spawn({
-            let (host, app, writing, ask) = (Arc::downgrade(&host), self.app.clone(), self.writing.clone(), self.asks.0.clone());
+            let (host, app, writing) = (Arc::downgrade(&host), self.app.clone(), self.writing.clone());
+            let (ask, gave_up) = (self.asks.0.clone(), self.gave_up.0.clone());
             async move {
                 loop {
                     let event = tokio::time::timeout(Duration::from_millis(20), events.recv()).await;
@@ -78,11 +81,11 @@ impl Computer {
                     let mut app = app.lock().unwrap();
                     match event {
                         Ok(None) => break,
-                        Ok(Some(e)) => {
-                            if let Some(HostEvent::PairAsk(a)) = app.take(e) {
-                                let _ = ask.send(a);
-                            }
-                        }
+                        Ok(Some(e)) => match app.take(e) {
+                            Some(HostEvent::PairAsk(a)) => drop(ask.send(a)),
+                            Some(HostEvent::PairGone(key)) => drop(gave_up.send(key)),
+                            _ => {}
+                        },
                         Err(_) if *writing.lock().unwrap() => drop(app.work()),
                         Err(_) => {}
                     }
@@ -106,6 +109,10 @@ impl Computer {
 
     pub async fn asked(&mut self) -> PairAsk {
         soon(self.asks.1.recv()).await.unwrap()
+    }
+
+    pub async fn gave_up(&mut self) -> u64 {
+        soon(self.gave_up.1.recv()).await.unwrap()
     }
 
     /// Pairs a new device.

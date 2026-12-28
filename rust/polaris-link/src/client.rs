@@ -51,10 +51,12 @@ impl Client {
 
     async fn open(key: &Key, place: &Place, hello: Hello, waiting: impl FnOnce(&str)) -> Result<(Client, mpsc::Receiver<ToDevice>)> {
         let endpoint = crate::endpoint(key.0.clone(), 0, false, place.relay()).await?;
+        let mut leaving = Leaving(Some(endpoint.clone()));
         let opened = Self::greet(&endpoint, place, hello, waiting).await;
         if opened.is_err() {
             endpoint.close().await;
         }
+        leaving.0 = None;
         opened
     }
 
@@ -123,6 +125,18 @@ impl Drop for Client {
     fn drop(&mut self) {
         // The task that reads would keep it open.
         self.connection.close(0u32.into(), b"bye");
+    }
+}
+
+/// Says goodbye when nobody waits for the connection any more. Without it the computer would go on
+/// asking whether to allow the device, until it has heard nothing for a while.
+struct Leaving(Option<Endpoint>);
+
+impl Drop for Leaving {
+    fn drop(&mut self) {
+        if let (Some(endpoint), Ok(here)) = (self.0.take(), tokio::runtime::Handle::try_current()) {
+            here.spawn(async move { endpoint.close().await });
+        }
     }
 }
 
