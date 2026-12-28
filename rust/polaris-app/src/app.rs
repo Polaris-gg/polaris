@@ -5,8 +5,11 @@ use iced::futures::{SinkExt, future};
 use iced::widget::{markdown, text_editor};
 use iced::{Color, Point, Subscription, Task, event, mouse};
 use crate::add_project::{AddProject, AddSource};
+use crate::notes::Tone;
 use polaris_core::platform::Pick;
 use polaris_core::catalog::{self, Access};
+use polaris_core::compaction;
+use polaris_core::context::Quote;
 use polaris_core::model::*;
 use polaris_core::provider::{self, AgentEvent, TurnRequest};
 use polaris_core::store::Store;
@@ -228,6 +231,8 @@ pub enum Flag {
     Snow,
     Ice,
     UsageAlways,
+    UsageMeter,
+    ContextMeter,
     Discord,
     DiscordProject,
     DiscordNames,
@@ -242,7 +247,10 @@ pub enum Flag {
 pub enum PopupKind {
     DraftProject,
     Access,
+    /// The card of the usage meter.
     Usage,
+    /// The card of the context window's meter.
+    Context,
     /// The model picker.
     Model,
     /// The reasoning menu.
@@ -266,6 +274,9 @@ pub enum PopupKind {
 #[derive(Clone, Debug)]
 pub struct Popup {
     pub kind: PopupKind,
+    /// It is there while the pointer rests on what opened it, and goes with the pointer
+    /// (`meters.rs`).
+    pub hover: bool,
 }
 
 /// The model picker's left rail.
@@ -296,6 +307,8 @@ pub struct ProjectMenu {
 #[derive(Debug, Clone)]
 pub struct CiteAt {
     pub text: String,
+    /// The reply it is of.
+    pub source: u64,
     /// Where the pointer let go, in the window.
     pub at: iced::Point,
     n: u64,
@@ -399,7 +412,7 @@ pub struct QueueEdit {
     pub thread_id: String,
     pub index: usize,
     /// What the composer held before: its text, attachments and quotes come back afterwards.
-    draft: (String, Vec<polaris_core::attachment::Attachment>, Vec<String>),
+    draft: (String, Vec<polaris_core::attachment::Attachment>, Vec<Quote>),
 }
 
 #[derive(Debug, Clone)]
@@ -435,7 +448,10 @@ pub enum Msg {
     FrostShot(iced::window::Screenshot),
     Frosted(Option<iced::widget::image::Handle>),
     /// Hides the toast with this number.
-    ToastDone(u64),
+    /// A piece of code in a reply was clicked, which copies it.
+    CopyCode(String),
+    /// "Copied" was there to be seen for long enough.
+    CopySeen(u64),
     /// Copy a reply or a code block to the clipboard.
     CopyText(String),
     OpenFolder(String),
@@ -548,6 +564,7 @@ pub enum Msg {
     SkillSource(bool),
     OpenPopup(PopupKind),
     ClosePopup,
+    Meter(crate::meters::MeterMsg),
     /// The Escape key: closes the topmost thing that is open over the window.
     Escape,
     ModelQuery(String),
@@ -668,6 +685,8 @@ pub enum Msg {
     CiteReady(u64),
     /// Quotes the selected text of a reply in the composer.
     Cite,
+    /// The quotes in the composer and over sent messages (`citations.rs`).
+    Quote(crate::citations::QuoteMsg),
     /// Sends the other way while a turn runs: steers where sending queues, queues where it steers.
     SendOther,
     /// Sends one way, whatever the setting says (the scripted sends of a screenshot run).
@@ -693,6 +712,11 @@ pub enum Msg {
     Roblox(crate::roblox_view::RobloxMsg),
     Script(crate::scripts::ScriptMsg),
     OpenIn(crate::open_in::OpenInMsg),
+    /// The card of the files a turn changed.
+    Changes(crate::changes::ChangesMsg),
+    /// The menu of a file.
+    File(crate::file_menu::FileMsg),
+    Lineage(crate::lineage::LineageMsg),
     /// Shows what a subagent did in the panel at the right: the thread it is of, and its id.
     OpenSubagent(String, String),
     /// Answers what a running agent asked: the thread, the request's id, the answer.
@@ -830,7 +854,9 @@ pub struct App {
     /// Attachments picked in other threads and not sent yet (kept until the app closes).
     pub(crate) attachments_of: HashMap<String, Vec<polaris_core::attachment::Attachment>>,
     /// Replies quoted in the composer: they go ahead of the next prompt (`context::with_quotes`).
-    pub quotes: Vec<String>,
+    pub quotes: Vec<Quote>,
+    /// What the user is saying about one of them.
+    pub comment: Option<crate::citations::Comment>,
     /// Selected text of a reply that can be cited, and the button for it.
     pub cite: Option<CiteAt>,
     cite_n: u64,
@@ -866,7 +892,7 @@ pub struct App {
     /// What that subagent said, as Markdown: one entry a step, parsed when the steps change.
     pub sub_md: Vec<Option<iced::widget::markdown::Content>>,
     /// Quotes waiting in other threads (kept until the app closes).
-    pub(crate) quotes_of: HashMap<String, Vec<String>>,
+    pub(crate) quotes_of: HashMap<String, Vec<Quote>>,
     /// A draft or the layout changed since the state was last saved (saved on the next tick).
     pub(crate) save_soon: bool,
     /// Empty threads turned into computer threads, and the project each came from.
@@ -919,6 +945,12 @@ pub struct App {
     pub focused: bool,
     pub rail: Rail,
     pub expanded: HashSet<(String, usize)>,
+    /// The folders on a card of changed files that were opened or closed apart from the others:
+    /// by thread and message.
+    pub changed_folders: HashMap<(String, usize), HashSet<String>>,
+    /// The menu of the file that was right-clicked.
+    pub file_menu: Option<crate::file_menu::FileMenu>,
+    pub lineage: crate::lineage::Lineage,
     pub panel: crate::panel::Panel,
     last_save: Instant,
     pub limits: HashMap<String, usize>,
@@ -945,13 +977,12 @@ pub struct App {
     pub providers: ProviderInfo,
     /// The text last copied with a Copy button (that button shows "Copied").
     pub copied: Option<String>,
-    /// A short message at the bottom of the window, and its number (so an older timer does not hide a newer one).
-    pub toast: Option<(String, u64)>,
+    /// How many times something was copied: "Copied" is over once the last of them was seen.
+    copies: u64,
     /// The blurred window behind an open dialog.
     pub frost: Frost,
     pub bwrap: bool,
     pub started: HashMap<String, Instant>,
-    pub notice: Option<String>,
     /// Running turns, so they can be stopped.
     pub running: HashMap<String, iced::task::Handle>,
     /// The window was closed: what was to be kept is saved and nothing more may be
@@ -976,7 +1007,11 @@ pub struct App {
     /// Codex's limits from `codex app-server` (`quota::codex`).
     pub codex_limits: Option<Result<Vec<polaris_core::usage::Window>, String>>,
     pub quota_pending: u8,
-    quota_at: u64,
+    pub(crate) quota_at: u64,
+    /// Counts the pointer's moves onto the composer's meters and off them (`meters.rs`).
+    pub(crate) meter_moves: u64,
+    /// Threads that go on with their full history, with the time of the context that was said of.
+    pub(crate) full_history: HashMap<String, u64>,
     /// What the agent CLIs recorded on this computer (`None` until first read).
     /// The scheduled task being edited.
     pub draft: Option<crate::tasks::Draft>,
@@ -1042,12 +1077,9 @@ pub struct App {
 
 impl App {
     fn new() -> (Self, Task<Msg>) {
-        let (store, notice) = match Store::open_default() {
+        let (store, unread) = match Store::open_default() {
             Ok(s) => (s, None),
-            Err(e) => (
-                Store::open(std::env::temp_dir().join("polaris-rust-state.json")).expect("temp state"),
-                Some(format!("Could not read saved state ({e:#}). Starting empty.")),
-            ),
+            Err(e) => (Store::open(std::env::temp_dir().join("polaris-rust-state.json")).expect("temp state"), Some(e)),
         };
         // A run that was cut off by quitting did not finish.
         let mut store = store;
@@ -1079,6 +1111,7 @@ impl App {
             attachments: vec![],
             attachments_of: HashMap::new(),
             quotes: vec![],
+            comment: None,
             cite: None,
             cite_n: 0,
             queue_open: true,
@@ -1161,9 +1194,12 @@ impl App {
             focused: true,
             rail: Rail::Of(ProviderKind::Claude),
             copied: None,
-            toast: None,
+            copies: 0,
             frost: Frost::None,
             expanded: HashSet::new(),
+            changed_folders: HashMap::new(),
+            file_menu: None,
+            lineage: Default::default(),
             last_save: Instant::now(),
             limits: HashMap::new(),
             diff: None,
@@ -1184,7 +1220,6 @@ impl App {
             providers: vec![],
             bwrap: polaris_core::sandbox::bwrap_available(),
             started: HashMap::new(),
-            notice,
             running: HashMap::new(),
             closing: false,
             turns: Default::default(),
@@ -1199,6 +1234,8 @@ impl App {
             codex_limits: None,
             quota_pending: 0,
             quota_at: 0,
+            meter_moves: 0,
+            full_history: HashMap::new(),
             sources: vec![],
             importing: false,
             fresh_open: false,
@@ -1222,6 +1259,9 @@ impl App {
         let layout = app.store.state.layout.clone();
         app.restore_layout(&layout);
         app.sync_acp_models();
+        if let Some(e) = unread {
+            app.warn_for_good("Could not read the saved state", format!("Polaris started empty and leaves the file as it is. {}. {e:#}", e.root_cause()));
+        }
         // `polaris /path/to/repo` opens that folder as a project.
         if let Some(id) = std::env::args().nth(1).and_then(|arg| app.thread_in(&PathBuf::from(arg))) {
             app.page = Page::Chat;
@@ -1277,7 +1317,7 @@ impl App {
             Ok("general") => app.page = Page::Settings(Section::General),
             Ok("tools") => {
                 app.page = Page::Usage;
-                app.popup = Some(Popup { kind: PopupKind::Tools });
+                app.popup = Some(Popup { kind: PopupKind::Tools, hover: false });
                 app.pill_at.insert(PopupKind::Tools, iced::Rectangle::new(Point::new(326.0, 6.0), iced::Size::new(80.0, 28.0)));
             }
             Ok("setsearch") => {
@@ -1461,10 +1501,17 @@ impl App {
     }
 
     /// Shows a short message at the bottom of the window for a moment.
-    pub fn show_toast(&mut self, text: String) -> Task<Msg> {
-        let n = self.toast.as_ref().map_or(1, |(_, id)| id + 1);
-        self.toast = Some((text, n));
-        Task::perform(tokio::time::sleep(std::time::Duration::from_millis(1800)), move |_| Msg::ToastDone(n))
+    /// Copies `words`. Whatever offers them says "Copied" for a moment (`useCopyToClipboard`).
+    pub fn copy(&mut self, words: String) -> Task<Msg> {
+        self.copies += 1;
+        let n = self.copies;
+        self.copied = Some(words.clone());
+        Task::batch([iced::clipboard::write(words), Task::perform(tokio::time::sleep(std::time::Duration::from_secs(2)), move |_| Msg::CopySeen(n))])
+    }
+
+    /// What only works on this computer was asked for a folder that is not on it.
+    pub(crate) fn elsewhere(&mut self, place: String) {
+        self.say(Tone::Warn, "This folder is on another machine", place);
     }
 
     pub fn settings(&self) -> &Settings {
@@ -1588,6 +1635,7 @@ impl App {
             event::listen_with(hear_keys),
             event::listen_with(hear_rest),
             iced::time::every(std::time::Duration::from_secs(5)).map(|_| Msg::Tick),
+            self.notes.beats(),
             // Only while a reply is being written.
             if self.streams.any() { iced::time::every(crate::streamed::LOOK).map(|_| Msg::Streaming) } else { Subscription::none() },
             if self.settings().snapshots {
@@ -1642,6 +1690,12 @@ impl App {
         self.md.insert(thread_id.to_owned(), cache);
     }
 
+    /// Whether a pop-up takes the keys: not one that is there only while the pointer rests on
+    /// what opened it.
+    pub fn popup_held(&self) -> bool {
+        self.popup.as_ref().is_some_and(|p| !p.hover)
+    }
+
     /// A dialog (new chat, add project, new pull request, diff, palette, saving a plan, going
     /// back to before a prompt) is open.
     pub fn modal_open(&self) -> bool {
@@ -1683,7 +1737,8 @@ impl App {
         // A selection is of the thread it was made in: its button does not follow elsewhere, and
         // neither does a picture shown large.
         if self.page != page_before || self.active_thread != thread_before {
-            (self.cite, self.viewer) = (None, None);
+            (self.cite, self.viewer, self.comment) = (None, None, None);
+            crate::select::unmark();
         }
         // A queued message is rewritten in its own thread's composer: elsewhere what was typed
         // stays behind as that thread's draft, and the message as it was.
@@ -1707,7 +1762,7 @@ impl App {
         // Whatever moved the composer's caret may have opened, changed or closed its list.
         let task = Task::batch([task, self.refresh_mention()]);
         // The stash's list is a quick pick, not a panel: typing on, or anything else opening, ends it.
-        if self.stash_menu.is_some() && (moved_on || self.mention.is_some() || self.popup.is_some() || self.modal_open()) {
+        if self.stash_menu.is_some() && (moved_on || self.mention.is_some() || self.popup_held() || self.modal_open()) {
             self.stash_menu = None;
         }
         if crate::view::TOOLS.iter().any(|x| x.0 == self.page) {
@@ -1755,8 +1810,10 @@ impl App {
             Layer::Filter => self.filter_open,
             // A thread's menu or that of a tab of the panel: a click beside one closes it, so never both.
             Layer::ThreadMenu => self.thread_menu.is_some() || self.panel.tab_menu.is_some(),
+            Layer::FileMenu => self.file_menu.is_some(),
             Layer::ProjectMenu => self.menu.is_some(),
             Layer::KeywordMenu => self.keywords.menu.is_some(),
+            Layer::Comment => self.comment.is_some(),
             Layer::Stash => self.stash_menu.is_some(),
             Layer::KeywordField => self.keywords.adding.is_some() && self.settings().keywords_on && self.page == Page::Chat,
         }
@@ -1794,8 +1851,10 @@ impl App {
             Layer::Filter => Msg::FilterMenu(false),
             Layer::ThreadMenu if self.panel.tab_menu.is_some() => Msg::Panel(crate::panel::PanelMsg::CloseTabMenu),
             Layer::ThreadMenu => Msg::CloseThreadMenu,
+            Layer::FileMenu => Msg::File(crate::file_menu::FileMsg::Close),
             Layer::ProjectMenu => Msg::CloseMenu,
             Layer::KeywordMenu => Msg::Keyword(crate::keywords::KeywordMsg::CloseMenu),
+            Layer::Comment => Msg::Quote(crate::citations::QuoteMsg::Cancel),
             Layer::Stash => Msg::Stash(crate::stash::StashMsg::Close),
             Layer::KeywordField => Msg::Keyword(crate::keywords::KeywordMsg::Adding(None)),
         })
@@ -1976,7 +2035,7 @@ impl App {
         self.save_soon = true;
     }
 
-    fn update_inner(&mut self, msg: Msg) -> Task<Msg> {
+    pub(crate) fn update_inner(&mut self, msg: Msg) -> Task<Msg> {
         match msg {
             Msg::Star(c) => self.companion.control(c),
             Msg::FrostShot(shot) => {
@@ -2015,13 +2074,12 @@ impl App {
             }
             Msg::GoImport => {
                 self.page = Page::Import;
-                self.notice = None;
                 self.sources = polaris_core::import::discover();
                 return scan_sessions();
             }
             Msg::Import(sources) => {
                 if !self.importing {
-                    self.notice = Some("Importing…".into());
+                    self.say_on("import", Tone::Busy, "Importing…", "");
                     return self.import_task(sources);
                 }
             }
@@ -2030,17 +2088,17 @@ impl App {
                 let Some(dir) = dir else { return Task::none() };
                 let found = polaris_core::import::in_folder(&dir);
                 if found.is_empty() {
-                    self.notice = Some(format!("Nothing to import in {}", dir.display()));
+                    self.say(Tone::Info, "Nothing to import", format!("No projects or threads were found in {}.", dir.display()));
                 } else {
                     for s in found {
                         if !self.sources.iter().any(|x| x.path == s.path) {
                             self.sources.insert(0, s);
                         }
                     }
-                    self.notice = None;
                 }
             }
             Msg::GoUsage => {
+                self.popup = None;
                 self.page = Page::Usage;
                 return Task::batch([self.fetch_usage(), self.fetch_quota(false), self.load_history()]);
             }
@@ -2064,7 +2122,7 @@ impl App {
                 self.importing = false;
                 match r.and_then(|found| polaris_core::import::add(&mut self.store, found).map_err(|e| format!("{e:#}"))) {
                     Ok(n) => {
-                        self.notice = Some(n.to_string());
+                        self.say_on("import", Tone::Good, "Import finished", n.to_string());
                         if self.active_thread.is_none() {
                             self.active_thread = self.store.state.threads.iter().max_by_key(|t| t.updated_at).map(|t| t.id.clone());
                         }
@@ -2073,7 +2131,7 @@ impl App {
                         }
                         return self.refresh_git();
                     }
-                    Err(e) => self.notice = Some(format!("Import failed: {e}")),
+                    Err(e) => self.say_on("import", Tone::Error, "Import failed", e),
                 }
             }
             Msg::Asked(folder) => {
@@ -2107,7 +2165,7 @@ impl App {
                     self.doc_editor = text_editor::Content::new();
                     self.active_doc = Some(id);
                 }
-                Err(e) => self.notice = Some(format!("{e:#}")),
+                Err(e) => self.failed("Could not add the document", e),
             },
             Msg::OpenDoc(id) => {
                 let text = self.store.state.docs.iter().find(|d| d.id == id).map(|d| d.text.clone()).unwrap_or_default();
@@ -2215,14 +2273,11 @@ impl App {
                 // The turn is whole now: what waited behind it goes.
                 return self.queue_next(&id);
             }
+            Msg::Meter(m) => return self.meter_update(m),
+            Msg::OpenPopup(kind @ (PopupKind::Usage | PopupKind::Context)) => return self.open_meter(kind, false),
             Msg::OpenPopup(kind) => {
-                self.popup = Some(Popup { kind });
+                self.popup = Some(Popup { kind, hover: false });
                 self.model_menu = None;
-                if kind == PopupKind::Usage {
-                    let stale = self.usage.as_ref().is_none_or(|u| now_secs().saturating_sub(u.fetched_at) > 60);
-                    let claude = if stale { self.fetch_usage() } else { Task::none() };
-                    return Task::batch([claude, self.fetch_quota(false)]);
-                }
                 self.model_query.clear();
                 if kind == PopupKind::Model {
                     if let Some(t) = self.active_thread.as_deref().and_then(|id| self.thread(id)) {
@@ -2254,6 +2309,7 @@ impl App {
                         if t.provider != m.provider {
                             t.provider = m.provider;
                             t.session_id = None; // another provider cannot resume this session
+                            t.context = None;
                             t.fast = false;
                         }
                         t.model = Some(m.id.to_owned());
@@ -2279,7 +2335,7 @@ impl App {
                 }
                 let open = self.page == Page::Chat
                     && self.active_thread.is_some()
-                    && self.popup.is_none()
+                    && !self.popup_held()
                     && self.add.is_none()
                     && self.new_pull.is_none()
                     && self.menu.is_none()
@@ -2441,7 +2497,6 @@ impl App {
                     Ok(id) => {
                         self.page = Page::Chat;
                         self.active_thread = self.latest_thread_of(&id).or_else(|| self.store.add_thread(&id, self.provider).ok());
-                        self.notice = None;
                         if roblox {
                             if let Some(p) = self.store.project_mut(&id) {
                                 p.roblox = true;
@@ -2452,7 +2507,7 @@ impl App {
                         }
                         return self.refresh_git();
                     }
-                    Err(e) => self.notice = Some(format!("Could not add project: {e:#}")),
+                    Err(e) => self.failed("Failed to add project", e),
                 }
             }
             Msg::Search(q) => self.search = q,
@@ -2518,7 +2573,7 @@ impl App {
                 if matches!(flag, Flag::Details) && !self.details_fit() {
                     self.popup = match self.popup.take() {
                         Some(p) if p.kind == PopupKind::Details => None,
-                        _ => Some(Popup { kind: PopupKind::Details }),
+                        _ => Some(Popup { kind: PopupKind::Details, hover: false }),
                     };
                     return Task::none();
                 }
@@ -2538,6 +2593,8 @@ impl App {
                     Flag::Snow => s.snow = !s.snow,
                     Flag::Ice => s.ice = !s.ice,
                     Flag::UsageAlways => s.usage_always_show = !s.usage_always_show,
+                    Flag::UsageMeter => s.usage_meter = !s.usage_meter,
+                    Flag::ContextMeter => s.context_meter = !s.context_meter,
                     Flag::IsolateNew => s.isolate_new_projects = !s.isolate_new_projects,
                     Flag::SidebarArtwork => s.sidebar_artwork = !s.sidebar_artwork,
                     Flag::Discord => s.discord = !s.discord,
@@ -2569,7 +2626,7 @@ impl App {
                 self.page = Page::Chat;
                 match self.store.add_thread(&project_id, self.provider) {
                     Ok(id) => self.active_thread = Some(id),
-                    Err(e) => self.notice = Some(format!("{e:#}")),
+                    Err(e) => self.failed("Could not create thread", e),
                 }
             }
             Msg::NewComputerThread => {
@@ -2577,7 +2634,7 @@ impl App {
                 self.page = Page::Chat;
                 match self.store.computer_project().and_then(|p| self.store.add_thread(&p, self.provider)) {
                     Ok(id) => self.active_thread = Some(id),
-                    Err(e) => self.notice = Some(format!("{e:#}")),
+                    Err(e) => self.failed("Could not create thread", e),
                 }
             }
             Msg::DraftProject(target) => {
@@ -2601,7 +2658,7 @@ impl App {
                     match self.store.computer_project() {
                         Ok(p) => Some(p),
                         Err(e) => {
-                            self.notice = Some(format!("{e:#}"));
+                            self.failed("Could not leave the project", e);
                             None
                         }
                     }
@@ -2627,13 +2684,12 @@ impl App {
                 match self.store.add_project(&path) {
                     Ok(id) => {
                         self.path_input.clear();
-                        self.notice = None;
                         match self.store.add_thread(&id, self.provider) {
                             Ok(t) => self.active_thread = Some(t),
-                            Err(e) => self.notice = Some(format!("{e:#}")),
+                            Err(e) => self.failed("Could not create thread", e),
                         }
                     }
-                    Err(e) => self.notice = Some(format!("Could not add project: {e:#}")),
+                    Err(e) => self.failed("Failed to add project", e),
                 }
             }
             Msg::ToggleHiddenSection => self.show_hidden = !self.show_hidden,
@@ -2723,30 +2779,31 @@ impl App {
                 }
                 let r = self.store.delete_project(&id); self.report(r);
             }
-            Msg::CopyText(s) => {
-                self.copied = Some(s.clone());
-                let shown = crate::view::clip_chars(s.lines().next().unwrap_or(""), 48);
-                return Task::batch([iced::clipboard::write(s), self.show_toast(format!("Copied {shown}"))]);
+            Msg::CopyText(s) => return self.copy(s),
+            Msg::CopyCode(s) => {
+                self.say(Tone::Good, "Copied", crate::view::clip_chars(s.lines().next().unwrap_or(""), 120));
+                return self.copy(s);
             }
-            Msg::ToastDone(n) => {
-                if self.toast.as_ref().is_some_and(|(_, id)| *id == n) {
-                    self.toast = None;
+            Msg::CopySeen(n) => {
+                if self.copies == n {
+                    self.copied = None;
                 }
             }
             Msg::CopyPath(id) => {
                 self.menu = None;
                 if let Some(p) = self.project(&id) {
                     let path = if p.remote.is_some() { self.location(p) } else { self.checkout_path(p).display().to_string() };
-                    return Task::batch([iced::clipboard::write(path), self.show_toast("Path copied".into())]);
+                    self.say(Tone::Good, "Path copied", path.clone());
+                    return iced::clipboard::write(path);
                 }
             }
             Msg::DuplicateProject(id) => {
                 self.menu = None;
                 match self.project(&id) {
-                    Some(p) if p.remote.is_some() || p.computer => self.notice = Some("Only a project folder on this computer can be duplicated.".into()),
+                    Some(p) if p.remote.is_some() || p.computer => self.say(Tone::Warn, "This project cannot be duplicated", "Only a project folder on this computer can be."),
                     Some(p) => {
                         let (src, name, root) = (p.path.clone(), p.name.clone(), self.projects_root());
-                        self.notice = Some(format!("Copying {name}…"));
+                        self.say_on("duplicate", Tone::Busy, format!("Copying {name}…"), "");
                         return Task::perform(async move { polaris_core::clone::duplicate(src, root, name).await.map_err(|e| format!("{e:#}")) }, move |r| Msg::Duplicated(id.clone(), r));
                     }
                     None => {}
@@ -2754,7 +2811,7 @@ impl App {
             }
             Msg::Duplicated(from, Err(e)) => {
                 let name = self.project(&from).map(|p| p.name.clone()).unwrap_or_default();
-                self.notice = Some(format!("Could not duplicate {name}: {e}"));
+                self.say_on("duplicate", Tone::Error, format!("Could not duplicate {name}"), e);
             }
             Msg::Duplicated(from, Ok(path)) => {
                 let (isolated, roblox) = self.project(&from).map_or((false, false), |p| (p.isolated, p.roblox));
@@ -2767,17 +2824,17 @@ impl App {
                         }
                         self.page = Page::Chat;
                         self.active_thread = self.store.add_thread(&id, self.provider).ok();
-                        self.notice = None;
+                        self.hush("duplicate");
                         self.persist();
                         return self.refresh_git();
                     }
-                    Err(e) => self.notice = Some(format!("Could not add the copy: {e:#}")),
+                    Err(e) => self.say_on("duplicate", Tone::Error, "Could not add the copy", format!("{e:#}")),
                 }
             }
             Msg::OpenFolder(id) => {
                 self.menu = None;
                 match self.project(&id) {
-                    Some(p) if p.remote.is_some() => self.notice = Some(format!("This folder is on another machine: {}", self.location(p))),
+                    Some(p) if p.remote.is_some() => self.elsewhere(self.location(p)),
                     Some(p) => return self.open_in_system(self.checkout_path(p).clone()),
                     None => {}
                 }
@@ -2785,10 +2842,10 @@ impl App {
             Msg::OpenTerminal(id) => {
                 self.menu = None;
                 match self.project(&id) {
-                    Some(p) if p.remote.is_some() => self.notice = Some(format!("This folder is on another machine: {}", self.location(p))),
+                    Some(p) if p.remote.is_some() => self.elsewhere(self.location(p)),
                     Some(p) => {
                         if let Err(e) = polaris_core::platform::open_terminal(self.checkout_path(p)) {
-                            self.notice = Some(format!("Could not open a terminal: {e}"));
+                            self.failed("Could not open a terminal", e);
                         }
                     }
                     None => {}
@@ -2802,7 +2859,7 @@ impl App {
                 if ["https://", "http://", "mailto:"].iter().any(|s| lower.starts_with(s)) {
                     polaris_core::platform::open_url(u);
                 } else {
-                    self.notice = Some("Polaris only opens http, https and mailto links.".into());
+                    self.say(Tone::Warn, "This link was not opened", "Polaris only opens http, https and mailto links.");
                 }
             }
             Msg::WindowResized(size) => self.window = size,
@@ -2829,7 +2886,7 @@ impl App {
                 self.thread_menu = None;
                 if let Some(dir) = self.thread_dir(&id) {
                     if let Err(e) = polaris_core::platform::open_terminal(&dir) {
-                        self.notice = Some(e.to_string());
+                        self.failed("Could not open a terminal", e);
                     }
                 }
             }
@@ -2843,13 +2900,12 @@ impl App {
                 let root = polaris_core::store::home_dir().join("worktrees");
                 match polaris_core::worktree::create(&p.path, &root, &th.title, None) {
                     Ok(w) => {
-                        self.notice = None;
-                        let news = self.show_toast(format!("Working on {}", w.branch));
+                        self.say(Tone::Good, "Worktree created", format!("The thread works on {} now.", w.branch));
                         self.store.thread_mut(&id).unwrap().worktree = Some(polaris_core::model::WorktreeRef { path: w.path, branch: w.branch, base });
                         self.persist();
-                        return Task::batch([news, self.refresh_git(), self.set_up_worktree(&id)]);
+                        return Task::batch([self.refresh_git(), self.set_up_worktree(&id)]);
                     }
-                    Err(e) => self.notice = Some(e.to_string()),
+                    Err(e) => self.failed("Could not create a worktree", e),
                 }
             }
             Msg::SaveCheckpoint(ref id) | Msg::RestoreCheckpoint(ref id) => {
@@ -2859,19 +2915,25 @@ impl App {
                 if restore && !menu.is_some_and(|m| m.restoring && m.thread_id == *id) { return Task::none() }
                 let Some(dir) = self.thread_dir(id) else { return Task::none() };
                 if self.running.keys().any(|k| self.thread_dir(k).as_ref() == Some(&dir)) {
-                    self.notice = Some("Wait for agents in this checkout to finish.".into());
+                    self.say(Tone::Warn, "An agent is at work in this checkout", "Wait for it to finish.");
                     return Task::none();
                 }
                 let target = cp::ref_for(id, "manual");
-                self.notice = Some(if !restore {
-                    cp::capture(&dir, &target).map(|_| "Checkpoint saved.".to_string())
+                let backup = cp::ref_for(id, "safety");
+                if !restore {
+                    match cp::capture(&dir, &target) {
+                        Ok(_) => self.say(Tone::Good, "Checkpoint saved", ""),
+                        Err(e) => self.failed("Could not save a checkpoint", e),
+                    }
                 } else if !cp::exists(&dir, &target) {
-                    Ok("Save a checkpoint first.".into())
+                    self.say(Tone::Info, "There is no checkpoint yet", "Save one first.");
                 } else {
-                    let backup = cp::ref_for(id, "safety");
-                    cp::restore(&dir, &target, &backup)
-                        .map(|ok| if ok { format!("Restored. Previous files saved at {backup}") } else { "Checkpoint unavailable.".into() })
-                }.unwrap_or_else(|e| format!("{e:#}")));
+                    match cp::restore(&dir, &target, &backup) {
+                        Ok(true) => self.say(Tone::Good, "Checkpoint restored", format!("The files as they were are saved at {backup}.")),
+                        Ok(false) => self.say(Tone::Error, "The checkpoint is unavailable", ""),
+                        Err(e) => self.failed("Could not restore the checkpoint", e),
+                    }
+                }
                 return self.refresh_git();
             }
             Msg::CloseThreadMenu => self.thread_menu = None,
@@ -3042,11 +3104,11 @@ impl App {
                 let chosen: Vec<_> = self.folders.iter().flatten().filter(|f| self.picked.contains(&f.path)).cloned().collect();
                 match polaris_core::import::import_folders(&mut self.store, chosen) {
                     Ok(report) => {
-                        self.notice = Some(report.to_string());
+                        self.say(Tone::Good, "Import finished", report.to_string());
                         self.picked.clear();
                         return self.refresh_git();
                     }
-                    Err(e) => self.notice = Some(format!("Import failed: {e:#}")),
+                    Err(e) => self.failed("Import failed", e),
                 }
             }
             Msg::SkillOpen(skill) => self.reading = Some(crate::skills_view::Reading::open(skill)),
@@ -3062,6 +3124,9 @@ impl App {
             Msg::Roblox(msg) => return self.roblox_update(msg),
             Msg::Script(msg) => return self.script_update(msg),
             Msg::OpenIn(msg) => return self.open_in_update(msg),
+            Msg::Changes(msg) => return self.changes_update(msg),
+            Msg::File(msg) => return self.file_update(msg),
+            Msg::Lineage(msg) => return self.lineage_update(msg),
             Msg::SetFollowUp(how) => {
                 self.store.state.settings.follow_up = how;
                 let r = self.store.save();
@@ -3093,18 +3158,18 @@ impl App {
             Msg::Wipe => {
                 self.wipe_armed = false;
                 if !self.running.is_empty() {
-                    self.notice = Some("An agent is still working. Wipe when it has finished.".into());
+                    self.say(Tone::Warn, "An agent is still working", "Wipe when it has finished.");
                     return Task::none();
                 }
                 if let Err(e) = self.store.wipe(self.wipe_keep) {
-                    self.notice = Some(format!("{e:#}"));
+                    self.failed("Could not wipe the data", e);
                     return Task::none();
                 }
                 // Start over in a fresh window: nothing loaded from the old data stays in memory.
                 return match std::env::current_exe().map_err(anyhow::Error::from).and_then(|exe| polaris_core::update::restart(&exe)) {
                     Ok(()) => iced::exit(),
                     Err(e) => {
-                        self.notice = Some(format!("Wiped. Restart Polaris to finish: {e:#}"));
+                        self.warn_for_good("Wiped. Restart Polaris to finish", format!("{e:#}"));
                         Task::none()
                     }
                 };
@@ -3128,11 +3193,12 @@ impl App {
                         Err(e) => failed.push(format!("{e:#}")),
                     }
                 }
-                let mut note = if moved.is_empty() { String::new() } else { format!("Moved into {}: {}.", crate::add_project::tilde(&root), moved.join(", ")) };
-                if !failed.is_empty() {
-                    note = format!("{note} Not moved: {}", failed.join("; ")).trim().to_owned();
+                if !moved.is_empty() {
+                    self.say(Tone::Good, format!("Moved into {}", crate::add_project::tilde(&root)), moved.join(", "));
                 }
-                self.notice = (!note.is_empty()).then_some(note);
+                if !failed.is_empty() {
+                    self.say(Tone::Error, "Some projects were not moved", failed.join("; "));
+                }
                 return self.refresh_git();
             }
             Msg::DeleteThread(id) => {
@@ -3198,11 +3264,12 @@ impl App {
             Msg::Isolate(project_id, on) => {
                 if on && self.project(&project_id).is_some_and(|p| p.remote.is_some()) {
                     self.menu = None;
-                    self.notice = Some("Isolation only covers agents running on this computer.".into());
+                    self.say(Tone::Warn, "This project cannot be isolated", "Isolation only covers agents that run on this computer.");
                     return Task::none();
                 }
                 if on && !self.bwrap {
-                    self.notice = Some(if cfg!(target_os = "linux") { "Isolation needs bubblewrap (bwrap). Install it, then try again." } else { "Isolation is only available on Linux." }.into());
+                    let (title, about) = if cfg!(target_os = "linux") { ("Isolation needs bubblewrap", "Install it (bwrap), then try again.") } else { ("This project cannot be isolated", "Isolation is only available on Linux.") };
+                    self.say(Tone::Warn, title, about);
                 } else {
                     let r = self.store.set_sandbox(&project_id, on);
                     self.report(r);
@@ -3229,7 +3296,7 @@ impl App {
             Msg::FreshStart(mode) => return self.fresh_start(mode),
             Msg::PickAttachments => {
                 if !polaris_core::platform::has_dialog() {
-                    self.notice = Some("No file dialog found. Install xdg-desktop-portal, zenity or kdialog, or drop files onto the window.".into());
+                    self.say(Tone::Error, "No file dialog found", "Install xdg-desktop-portal, zenity or kdialog, or drop files onto the window.");
                     return Task::none();
                 }
                 return Task::perform(pick_files(), Msg::AttachPaths);
@@ -3262,7 +3329,7 @@ impl App {
             Msg::Pasted(Ok(polaris_core::attachment::Pasted::Nothing)) => return iced::clipboard::read().map(Msg::PasteText),
             Msg::Pasted(Ok(polaris_core::attachment::Pasted::Text(s))) => return self.update(Msg::PasteText(Some(s))),
             Msg::Pasted(Ok(polaris_core::attachment::Pasted::Files(found))) => self.attachments.extend(found),
-            Msg::Pasted(Err(e)) => self.notice = Some(e),
+            Msg::Pasted(Err(e)) => self.failed("Could not attach what was pasted", e),
             Msg::PasteText(text) => {
                 if let Some(s) = text.filter(|s| !s.is_empty()) {
                     self.editor.perform(text_editor::Action::Edit(text_editor::Edit::Paste(std::sync::Arc::new(s))));
@@ -3288,20 +3355,20 @@ impl App {
                 for r in results {
                     match r {
                         Ok(a) => self.attachments.push(a),
-                        Err(e) => self.notice = Some(e),
+                        Err(e) => self.failed("Could not attach a file", e),
                     }
                 }
             }
             Msg::ForkFrom(id, at) => match self.store.fork_thread(&id, at) {
                 Ok(fork) => return self.update_inner(Msg::SelectThread(fork)),
-                Err(e) => self.notice = Some(format!("{e:#}")),
+                Err(e) => self.failed("Could not fork the thread", e),
             },
             Msg::Reply(id, at) => {
                 if self.active_thread.as_deref() == Some(id.as_str())
                     && let Some(Message::Assistant { text, .. }) = self.thread(&id).and_then(|t| t.messages.get(at))
                 {
                     let reply = text.clone();
-                    crate::chat::quote_reply(&mut self.quotes, &reply);
+                    self.quote_reply(&reply);
                     // Quoted now or there already: what is typed next answers it.
                     return iced::widget::operation::focus(COMPOSER_ID);
                 }
@@ -3314,10 +3381,10 @@ impl App {
             Msg::Selected(selected) => {
                 self.cite = None;
                 // Only a reply can be cited, and only when all that is selected is part of one.
-                if let Some(s) = selected.filter(|s| s.source.is_some() && !s.text.trim().is_empty()) {
+                if let Some((s, source)) = selected.filter(|s| !s.text.trim().is_empty()).and_then(|s| s.source.map(|source| (s, source))) {
                     self.cite_n += 1;
                     let n = self.cite_n;
-                    self.cite = Some(CiteAt { text: s.text, at: s.at, n, shown: false });
+                    self.cite = Some(CiteAt { text: s.text, source, at: s.at, n, shown: false });
                     // `SELECTION_MULTI_CLICK_INTERVAL_MS`
                     return Task::perform(tokio::time::sleep(std::time::Duration::from_millis(500)), move |_| Msg::CiteReady(n));
                 }
@@ -3327,14 +3394,8 @@ impl App {
                     cite.shown = true;
                 }
             }
-            Msg::Cite => {
-                if let Some(cite) = self.cite.take()
-                    && crate::chat::cite(&mut self.quotes, &cite.text)
-                {
-                    crate::select::clear();
-                    return iced::widget::operation::focus(COMPOSER_ID);
-                }
-            }
+            Msg::Cite => return self.cite_selection(),
+            Msg::Quote(m) => return self.quote_update(m),
             Msg::RemoveAttachment(i) => {
                 if i < self.attachments.len() {
                     self.attachments.remove(i);
@@ -3348,11 +3409,10 @@ impl App {
                     crate::uifont::set(Some(&f.family));
                     self.store.state.settings.custom_font = Some(f);
                     self.store.state.settings.font_family = None;
-                    self.notice = None;
                     self.persist();
                     return load.unwrap_or_else(Task::none);
                 }
-                Err(e) => self.notice = Some(format!("{e:#}")),
+                Err(e) => self.failed("Could not add the font", e),
             },
             Msg::SetFont(family) => {
                 // A system family replaces an uploaded font.
@@ -3377,7 +3437,7 @@ impl App {
                 crate::uifont::set(None);
                 self.persist();
             }
-            Msg::FontLoaded(Err(e)) => self.notice = Some(format!("Could not load the font ({e}).")),
+            Msg::FontLoaded(Err(e)) => self.failed("Could not load the font", e),
             Msg::FontLoaded(Ok(())) => crate::uifont::refresh(),
             Msg::FamiliesLoaded(f) => self.font_families = f,
             Msg::Tick => {
@@ -3511,7 +3571,7 @@ impl App {
 
     pub(crate) fn report(&mut self, r: anyhow::Result<()>) {
         if let Err(e) = r {
-            self.notice = Some(format!("{e:#}"));
+            self.failed("Could not save the change", e);
         }
     }
 
@@ -3565,9 +3625,20 @@ impl App {
             // Nothing to send: the button lets a queue that waits go on (`showResume`).
             return if running { Task::none() } else { self.queue_resume(&thread_id) };
         }
+        // Summing the talk up is a turn of its own: it waits for the one that runs, and what is
+        // written while it goes on waits for it.
+        let compacts = compaction::asked(&typed, self.quotes.len() + self.attachments.len());
+        let mode = match self.thread(&thread_id) {
+            Some(t) if running && ((compacts && compaction::offered(t.provider)) || compaction::is_turn(t)) => polaris_core::queue::Mode::Queue,
+            Some(t) if compacts && !running && compaction::offered(t.provider) && !compaction::possible(t) => {
+                self.say(Tone::Info, "There is nothing to compact yet", "");
+                return Task::none();
+            }
+            _ => mode,
+        };
         let Some(project) = self.thread(&thread_id).and_then(|t| self.project(&t.project_id)) else { return Task::none() };
         if project.remote.is_some() && !self.attachments.is_empty() {
-            self.notice = Some("Attachments cannot be sent to a project on another machine yet. Remove them to send.".into());
+            self.say(Tone::Warn, "Attachments cannot be sent to another machine yet", "Remove them to send.");
             return Task::none();
         }
         if (running && mode == polaris_core::queue::Mode::Queue) || self.scripts.holds(&thread_id) {
@@ -3683,20 +3754,20 @@ impl App {
         let id = match self.store.add_thread(&src.project_id, src.provider) {
             Ok(id) => id,
             Err(e) => {
-                self.notice = Some(format!("Could not start implementation thread: {e:#}"));
+                self.failed("Could not start implementation thread", e);
                 return Task::none();
             }
         };
         if let Some(t) = self.store.thread_mut(&id) {
             (t.model, t.effort, t.fast, t.worktree) = (src.model.clone(), src.effort.clone(), src.fast, src.worktree.clone());
         }
-        self.notice = None;
+        let before = self.notes.latest();
         let task = self.start_turn(id.clone(), polaris_core::plan::implementation_prompt(&plan.markdown), vec![]);
         if self.thread(&id).is_none_or(|t| t.messages.is_empty()) {
             // It did not start: no empty thread is left behind, and the plan waits as before.
-            let why = self.notice.take().unwrap_or_else(|| "The agent could not be started.".into());
+            let why = self.notes.take_after(before).unwrap_or_else(|| "The agent could not be started.".into());
             let _ = self.store.delete_thread(&id);
-            self.notice = Some(format!("Could not start implementation thread: {why}"));
+            self.failed("Could not start implementation thread", why);
             return Task::none();
         }
         if let Some(t) = self.store.thread_mut(&id) {
@@ -3815,7 +3886,7 @@ impl App {
     /// A digit typed outside any field picks that option of the question on show. Folded
     /// away, the numbers are not in sight and pick nothing.
     fn question_digit(&self, typed: &str) -> Option<QuestionMsg> {
-        let thread_id = self.active_thread.as_deref().filter(|_| self.page == Page::Chat && self.popup.is_none() && !self.modal_open())?;
+        let thread_id = self.active_thread.as_deref().filter(|_| self.page == Page::Chat && !self.popup_held() && !self.modal_open())?;
         let (ask, q) = self.question_of(thread_id)?;
         let at = q.draft.at(&ask.questions);
         let option = polaris_core::questions::digit(typed, ask.questions.get(at)?.options.len()).filter(|_| q.folded != Some(at))?;
@@ -3871,10 +3942,17 @@ impl App {
                     let next = state.draft.custom(at + 1).to_owned();
                     self.set_draft_text(&thread_id, &next);
                 } else if let Some(answers) = state.draft.answers(&ask.questions) {
-                    let answer = provider::Answer { id: ask.id.clone(), decision: provider::Decision::Approve, answers };
+                    let answer = provider::Answer { id: ask.id.clone(), decision: provider::Decision::Approve, answers: answers.clone() };
                     if self.answer_tx.get(&thread_id).is_some_and(|tx| tx.send(answer).is_ok()) {
                         self.answered.insert(ask.id.clone());
                         self.set_draft_text(&thread_id, "");
+                        // What was asked and answered stays in the timeline, at the step that asked.
+                        if let Some(t) = self.store.thread_mut(&thread_id)
+                            && polaris_core::questions::note(t, &ask, answers)
+                        {
+                            self.md.entry(thread_id.clone()).or_default().push(None);
+                        }
+                        self.persist();
                     }
                 }
             }
@@ -3901,7 +3979,7 @@ impl App {
         if let Some(t) = self.store.thread_mut(thread_id) {
             t.turn_ended(polaris_core::queue::Ended::Stopped);
         }
-        self.finish_turn(thread_id);
+        self.finish_turn(thread_id, true);
     }
 
     /// Sends the thread's next queued message, if its turn is over and nothing holds the queue.
@@ -3980,7 +4058,12 @@ impl App {
                 if !self.running.contains_key(&id) || self.queue_edit.as_ref().is_some_and(|e| e.thread_id == id && e.index == i) {
                     return Task::none();
                 }
-                let Some(q) = self.thread(&id).and_then(|t| t.queued.get(i).cloned()) else { return Task::none() };
+                let Some(t) = self.thread(&id) else { return Task::none() };
+                let Some(q) = t.queued.get(i).cloned() else { return Task::none() };
+                if compaction::is_turn(t) || (compaction::offered(t.provider) && compaction::asked(&q.text, q.quotes.len() + q.attachments.len())) {
+                    self.say(Tone::Warn, "Context compaction must run as a separate turn", "Queue it or wait for the active turn to finish.");
+                    return Task::none();
+                }
                 let (task, went) = self.send_now(&id, polaris_core::context::with_quotes(&q.quotes, &q.text), q.attachments);
                 if went {
                     if let Some(t) = self.store.thread_mut(&id) {
@@ -4037,7 +4120,7 @@ impl App {
         let Some(mut project) = self.project(&thread.project_id).cloned() else { return Task::none() };
         if let Some(w) = &thread.worktree {
             if !w.path.join(".git").is_file() || project.remote.is_some() {
-                self.notice = Some("Thread worktree unavailable.".into());
+                self.say(Tone::Error, "Thread worktree unavailable", "Its folder is gone, or is no Git worktree any more.");
                 return Task::none();
             }
             project.path = w.path.clone();
@@ -4045,23 +4128,25 @@ impl App {
         let remote = match self.remote_of(&project) {
             Ok(r) => r,
             Err(e) => {
-                self.notice = Some(e);
+                self.failed("Could not start the agent on the other machine", e);
                 return Task::none();
             }
         };
 
         self.markdown_for(&thread_id);
+        // "/compact" goes as it is: with anything ahead of it, it would be a prompt like any other.
+        let compacts = compaction::offered(thread.provider) && compaction::asked(&prompt, attachments.len());
         // Other agents in this folder: a briefing goes ahead of the prompt so they keep out of each other's way.
-        let briefing = if self.settings().team_briefing { polaris_core::team::briefing(&self.teammates(&thread)) } else { None };
+        let briefing = if self.settings().team_briefing && !compacts { polaris_core::team::briefing(&self.teammates(&thread)) } else { None };
         for other in self.running_in(&project.id) {
             self.shared_turns.insert(other);
             self.shared_turns.insert(thread_id.clone());
         }
         // What the agent's session does not know of the talk before it (the chat this one took
-        // the place of, the thread it was forked from, what was said before it went back) goes
-        // ahead of the prompt, and again with the next one until the agent answered
-        // (`apply_event`): a turn that fails before that never took it in.
-        let seed = thread.seed.clone();
+        // the place of, the thread it was forked from, what was said before it went back, what a
+        // fork handed back) goes ahead of the prompt, and again with the next one until the agent
+        // answered (`apply_event`): a turn that fails before that never took it in.
+        let seed = if compacts { None } else { polaris_core::context::join(thread.seed.as_deref(), polaris_core::lineage::untold(&thread)) };
         // Steered before the agent said anything, it may not have taken in what was asked: that
         // goes along again (`turns::steered`).
         let (said, files) = if steer { crate::turns::steered(&thread.messages, &prompt, &attachments) } else { (prompt.clone(), attachments.clone()) };
@@ -4087,7 +4172,7 @@ impl App {
         let studio = project.roblox && thread.provider == ProviderKind::Claude && !project.isolated && remote.is_none();
         let mcp = match studio.then(polaris_core::roblox::server).flatten().map(|s| s.waiting().config()) {
             Some(Err(e)) => {
-                self.notice = Some(format!("{e:#}"));
+                self.failed("The agent has to do without Roblox Studio", e);
                 None
             }
             other => other.and_then(Result::ok),
@@ -4231,7 +4316,7 @@ impl App {
         let id = match self.store.add_thread(&old.project_id, old.provider) {
             Ok(id) => id,
             Err(e) => {
-                self.notice = Some(format!("{e:#}"));
+                self.failed("Could not create thread", e);
                 return Task::none();
             }
         };
@@ -4285,7 +4370,8 @@ impl App {
         self.report(r);
     }
 
-    fn finish_turn(&mut self, thread_id: &str) {
+    /// The turn is over. `stopped`: by the user.
+    fn finish_turn(&mut self, thread_id: &str, stopped: bool) {
         self.stream_end(thread_id);
         self.task_turn_ended(thread_id);
         // A turn that ends out of sight is news in the sidebar until its thread is opened.
@@ -4298,17 +4384,19 @@ impl App {
         self.turns.end(thread_id);
         self.live.remove(thread_id);
         self.forget_asks(thread_id);
-        // A subagent still at work went with the turn.
+        // A subagent still at work went with the turn, and so did a compaction.
         if let Some(t) = self.store.thread_mut(thread_id) {
             t.subs_stop(now_secs());
+            let failed = matches!(t.messages.last(), Some(Message::Error { .. }));
+            polaris_core::compaction::settle(t, !stopped && !failed, now_secs());
         }
         if let Some(start) = self.started.remove(thread_id) {
             let secs = start.elapsed().as_secs();
-            if secs >= 1 {
-                if let Some(t) = self.store.thread_mut(thread_id) {
-                    t.messages.push(Message::Worked { secs });
-                    self.md.entry(thread_id.to_owned()).or_default().push(None);
-                }
+            if (secs >= 1 || stopped)
+                && let Some(t) = self.store.thread_mut(thread_id)
+            {
+                t.messages.push(Message::Worked { secs, stopped });
+                self.md.entry(thread_id.to_owned()).or_default().push(None);
             }
         }
         self.persist();
@@ -4371,20 +4459,19 @@ impl App {
             PlanMsg::Copy => {
                 let Some((_, _, markdown)) = self.plan_picked() else { return Task::none() };
                 let words = plan::export(&markdown);
-                self.copied = Some(words.clone());
-                return Task::batch([iced::clipboard::write(words), self.show_toast("Copied the plan".into())]);
+                return self.copy(words);
             }
             PlanMsg::Download => {
                 let Some((_, _, markdown)) = self.plan_picked() else { return Task::none() };
                 return Task::perform(download_plan(plan::file_name(&markdown), plan::export(&markdown)), |r| Msg::Plan(PlanMsg::Downloaded(r)));
             }
             PlanMsg::Downloaded(Ok(None)) => {}
-            PlanMsg::Downloaded(Ok(Some(name))) => return self.show_toast(format!("Saved {name}")),
-            PlanMsg::Downloaded(Err(e)) => self.notice = Some(format!("Could not save plan: {e}")),
+            PlanMsg::Downloaded(Ok(Some(name))) => self.say(Tone::Good, "Plan saved", name),
+            PlanMsg::Downloaded(Err(e)) => self.failed("Could not save plan", e),
             PlanMsg::SaveOpen => {
                 let Some((thread_id, plan_id, markdown)) = self.plan_picked() else { return Task::none() };
                 if self.thread_dir(&thread_id).is_none() {
-                    self.notice = Some("This thread does not have a workspace path to save into.".into());
+                    self.say(Tone::Error, "Workspace path is unavailable", "This thread does not have a workspace path to save into.");
                     return Task::none();
                 }
                 // Its field takes the keys once the dialog is in sight (`dialog_focus`).
@@ -4434,7 +4521,7 @@ impl App {
             }
             PlanMsg::Saved(Ok(path)) => {
                 self.plan_save = None;
-                return self.show_toast(format!("Plan saved to workspace: {path}"));
+                self.say(Tone::Good, "Plan saved to workspace", path);
             }
             PlanMsg::Saved(Err(e)) => {
                 if let Some(save) = &mut self.plan_save {
@@ -4460,8 +4547,10 @@ impl App {
     /// Folds one agent event into the thread's messages and markdown cache.
     fn apply_event(&mut self, thread_id: &str, ev: AgentEvent) {
         // The agent took its prompt in, and with it what that carried of the talk before.
-        if ev.heard() && let Some(t) = self.store.thread_mut(thread_id) {
+        // "/compact" carried nothing.
+        if ev.heard() && let Some(t) = self.store.thread_mut(thread_id).filter(|t| !compaction::is_turn(t)) {
             t.seed = None;
+            polaris_core::lineage::heard(t);
         }
         match &ev {
             // What the agent asks is not part of the conversation: it stands over the composer
@@ -4515,14 +4604,12 @@ impl App {
                 return;
             }
             AgentEvent::OpenCodeContext { used, window, cache_hit } => {
-                self.panel.context.insert(thread_id.to_owned(), (Some(*used), *window));
+                self.note_context(thread_id, Some(*used), *window);
                 self.panel.cache_hit.insert(thread_id.to_owned(), *cache_hit);
                 return;
             }
             AgentEvent::Context { used, window } => {
-                let c = self.panel.context.entry(thread_id.to_owned()).or_default();
-                c.0 = used.or(c.0);
-                c.1 = window.or(c.1);
+                self.note_context(thread_id, *used, *window);
                 return;
             }
             AgentEvent::Cost { model, cost_usd, input_tokens, output_tokens } => {
@@ -4535,6 +4622,7 @@ impl App {
                         cost_usd: *cost_usd,
                         input_tokens: *input_tokens,
                         output_tokens: *output_tokens,
+                        thread: Some(thread_id.to_owned()),
                     });
                     self.persist();
                 }
@@ -4548,7 +4636,7 @@ impl App {
         // The agent thinks, does something, hands in a plan, fails or is done: whatever it was
         // writing is all there. (So is it when it asks or notes a step, above.) What a subagent
         // does, or a call's result, can come while it writes.
-        if matches!(ev, AgentEvent::Said | AgentEvent::Thinking(_) | AgentEvent::ToolUse { .. } | AgentEvent::Plan { .. } | AgentEvent::Error(_) | AgentEvent::Done) {
+        if matches!(ev, AgentEvent::Said | AgentEvent::Thinking(_) | AgentEvent::ToolUse { .. } | AgentEvent::Plan { .. } | AgentEvent::Compaction(_) | AgentEvent::Error(_) | AgentEvent::Done) {
             self.stream_end(thread_id);
         }
         let streaming = self.settings().response_streaming;
@@ -4581,6 +4669,8 @@ impl App {
                     cache.push(None);
                 }
             },
+            // The step made for a question it asked, when it was answered.
+            AgentEvent::ToolUse { id, .. } if polaris_core::questions::made(t, &id) => {}
             AgentEvent::ToolUse { id, name, summary } => {
                 t.messages.push(Message::Tool { id, name, summary, output: None, is_error: false });
                 cache.push(None);
@@ -4623,9 +4713,26 @@ impl App {
                 t.messages.push(Message::Error { text });
                 cache.push(None);
             }
-            AgentEvent::Done => self.finish_turn(thread_id),
+            AgentEvent::Compaction(news) => {
+                if compaction::note(&mut t.messages, news) {
+                    cache.push(None);
+                }
+                t.context = compaction::left(t.context, news, now_secs());
+            }
+            AgentEvent::Done => self.finish_turn(thread_id, false),
             AgentEvent::Model(_) | AgentEvent::Cost { .. } | AgentEvent::Context { .. } | AgentEvent::OpenCodeContext { .. } | AgentEvent::Ask(_) | AgentEvent::AskGone(_) | AgentEvent::Allowed(_) | AgentEvent::Todo(_) => {}
         }
+    }
+
+    /// What an agent said about its context window: how much is in it, or how large it is.
+    fn note_context(&mut self, thread_id: &str, used: Option<u64>, window: Option<u64>) {
+        let Some(t) = self.store.thread_mut(thread_id) else { return };
+        let known = t.context;
+        t.context = match used {
+            Some(used) => Some(ContextUse { used, window: window.or(known.and_then(|c| c.window)), at: now_secs() }),
+            None => known.map(|c| ContextUse { window: window.or(c.window), ..c }),
+        };
+        self.save_soon = true;
     }
 
     /// Notes what a running turn is doing now (read by the Discord card).
@@ -4638,7 +4745,11 @@ impl App {
             AgentEvent::Text(_) if l.tool.as_deref() != Some("Writing") => {
                 *l = Live { thinking: false, tool: Some("Writing".into()), since: now_secs(), model: l.model.clone() };
             }
-            AgentEvent::Thinking(_) | AgentEvent::ToolResult { .. } if !l.thinking => {
+            // The orb goes by the word "compact" (`orb_view::state_of`).
+            AgentEvent::Compaction(polaris_core::compaction::Compaction::Running) => {
+                *l = Live { thinking: false, tool: Some("Compacting context".into()), since: now_secs(), model: l.model.clone() };
+            }
+            AgentEvent::Thinking(_) | AgentEvent::ToolResult { .. } | AgentEvent::Compaction(_) if !l.thinking => {
                 *l = Live { thinking: true, tool: None, since: now_secs(), model: l.model.clone() };
             }
             _ => {}
@@ -4718,10 +4829,10 @@ fn draft_of(text: &str) -> String {
 /// What "Continue" sends after a usage limit cut a turn short.
 pub const CONTINUE_PROMPT: &str = "Continue where you left off.";
 
-/// Whether a Claude limit window counts for `model`: the Opus and Sonnet weeklies only for their own models.
+/// Whether a Claude limit counts for `model`: one that names a model ("Weekly · Opus") only for
+/// the models that go by that name.
 fn limit_applies(label: &str, model: &str) -> bool {
-    let label = label.to_ascii_lowercase();
-    ["opus", "sonnet"].iter().all(|family| !label.contains(family) || model.contains(family))
+    label.split_once(" · ").is_none_or(|(_, of)| model.contains(&of.to_ascii_lowercase().replace([' ', '.'], "-")))
 }
 
 /// An agent's error that means the plan's usage ran out (Claude, Codex and OpenCode word it differently).
@@ -4848,10 +4959,14 @@ enum Layer {
     Add,
     PlanMenu,
     Filter,
+    /// The menu of a file.
+    FileMenu,
     ThreadMenu,
     ProjectMenu,
     /// The menu of a keyword's chip.
     KeywordMenu,
+    /// The field for a comment on a quote.
+    Comment,
     /// The list of stashed prompts over the composer.
     Stash,
     /// Under everything: the keyword strip's own field.
@@ -4862,7 +4977,7 @@ enum Layer {
 /// closes.
 fn topmost(open: impl Fn(Layer) -> bool) -> Option<Layer> {
     use Layer::*;
-    [KeywordListen, ScriptListen, Palette, Viewer, Fresh, Diff, ModelMenu, Popup, Script, Roblox, Rewind, PlanSave, NewPull, Add, PlanMenu, Filter, ThreadMenu, ProjectMenu, KeywordMenu, Stash, KeywordField].into_iter().find(|layer| open(*layer))
+    [KeywordListen, ScriptListen, Palette, Viewer, Fresh, Diff, ModelMenu, Popup, Script, Roblox, Rewind, PlanSave, NewPull, Add, PlanMenu, Filter, FileMenu, ThreadMenu, ProjectMenu, KeywordMenu, Comment, Stash, KeywordField].into_iter().find(|layer| open(*layer))
 }
 
 #[cfg(test)]
@@ -4905,6 +5020,8 @@ mod frost_tests {
         assert_eq!(topmost(|l| matches!(l, Layer::Script | Layer::ThreadMenu)), Some(Layer::Script));
         assert_eq!(topmost(|l| matches!(l, Layer::Viewer | Layer::Popup)), Some(Layer::Viewer));
         assert_eq!(topmost(|l| matches!(l, Layer::Stash | Layer::KeywordField)), Some(Layer::Stash));
+        assert_eq!(topmost(|l| matches!(l, Layer::Comment | Layer::KeywordField)), Some(Layer::Comment));
+        assert_eq!(topmost(|l| matches!(l, Layer::FileMenu | Layer::KeywordField)), Some(Layer::FileMenu));
     }
 
     #[test]
@@ -4945,6 +5062,8 @@ mod frost_tests {
         assert!(limit_applies("Weekly · Sonnet", "claude-sonnet-5-5"));
         assert!(!limit_applies("Weekly · Opus", "claude-sonnet-5-5"));
         assert!(limit_applies("Weekly · Opus", "claude-opus-5-5"));
+        assert!(limit_applies("Weekly · Fable", "claude-fable-5-2") && !limit_applies("Weekly · Fable", "claude-opus-5-5"), "a name this build never heard of");
+        assert!(limit_applies("Weekly · Opus 5.5", "claude-opus-5-5"));
         assert!(is_limit_error("Claude AI usage limit reached|1765000000"));
         assert!(is_limit_error("You've hit your usage limit. Try again later."));
         assert!(!is_limit_error("command not found"));

@@ -116,19 +116,24 @@ pub fn elapsed(secs: u64) -> String {
     }
 }
 
-/// The folded header of a shelf: its name, a hairline, and which way it opens
-/// (`collapsible-section-header.tsx`). The snoozed shelf is the blue one.
-fn shelf<'a>(t: Tokens, label: &'static str, snoozed: bool, open: bool, msg: Msg) -> El<'a> {
-    let (ink, rule) = if snoozed { (t.info_text, ui::fade(t.info_text, 0.15)) } else { (ui::fade(t.sidebar_muted, 0.6), ui::fade(t.sidebar_line, 0.6)) };
+/// The header of a part of a list that folds: its name, a hairline, what there is to say of it
+/// (`accessory`), and which way it opens (`collapsible-section-header.tsx`). `info`: in blue.
+pub(crate) fn section_head<'a>(t: Tokens, label: impl iced::widget::text::IntoFragment<'a>, info: bool, accessory: Option<El<'a>>, open: bool, msg: Msg) -> El<'a> {
+    let (ink, rule) = if info { (t.info_text, ui::fade(t.info_text, 0.15)) } else { (ui::fade(t.sidebar_muted, 0.6), ui::fade(t.sidebar_line, 0.6)) };
     let line = row![
         text(label).size(t.s(12.0)).font(uifont::medium()).color(ink).wrapping(uifont::Wrapping::None),
         container(space().height(1)).width(Length::Fill).style(move |_| surface(rule, Color::TRANSPARENT, 0.0)),
-        icon(if open { "chevron-up" } else { "chevron-down" }, t.s(12.0), ink),
     ]
+    .push(accessory)
+    .push(icon(if open { "chevron-up" } else { "chevron-down" }, t.s(12.0), ink))
     .spacing(8)
     .align_y(Alignment::Center);
-    let face = button(container(line).center_y(t.s(32.0)).padding([0, 8]).width(Length::Fill)).padding(0).width(Length::Fill).on_press(msg).style(|_, _| button::Style::default());
-    container(face).padding([0, 2]).into()
+    button(container(line).center_y(t.s(32.0)).padding([0, 8]).width(Length::Fill)).padding(0).width(Length::Fill).on_press(msg).style(|_, _| button::Style::default()).into()
+}
+
+/// The header of a shelf of the sidebar. The snoozed one is the blue one.
+fn shelf<'a>(t: Tokens, label: &'static str, snoozed: bool, open: bool, msg: Msg) -> El<'a> {
+    container(section_head(t, label, snoozed, None, open, msg)).padding([0, 2]).into()
 }
 
 impl App {
@@ -267,11 +272,6 @@ impl App {
         }
 
         let mut bottom = Column::new();
-        if let Some(n) = &self.notice {
-            // Import progress and results are news, not failures. So are files that went back.
-            let news = ["Found", "Importing", "Files restored.", "Restored.", "Checkpoint saved.", "Stash full"].iter().any(|start| n.starts_with(start));
-            bottom = bottom.push(container(text(n.clone()).size(t.s(12.0)).color(if news { t.sidebar_muted } else { t.error_text }).wrapping(uifont::Wrapping::WordOrGlyph)).padding(Padding { top: 6.0, right: 18.0, bottom: 0.0, left: 18.0 }));
-        }
         let foot = |name: &'static str, hint: &'static str, msg: Msg, on: bool| {
             let ink = if on { t.sidebar_foreground } else { t.sidebar_icon };
             let face = button(container(icon(name, t.s(16.0), ink)).center(t.s(32.0))).padding(0).on_press(msg).style(|_, _| button::Style::default());
@@ -675,13 +675,13 @@ mod tests {
 
     #[test]
     fn a_limit_is_not_a_failure() {
-        let t = thread(vec![Message::Error { text: "You've hit your limit, it resets at 5pm".into() }, Message::Worked { secs: 3 }]);
+        let t = thread(vec![Message::Error { text: "You've hit your limit, it resets at 5pm".into() }, Message::Worked { secs: 3, stopped: false }]);
         assert_eq!(status_of(&t, false, None), Some(Status::Limited));
     }
 
     #[test]
     fn done_shows_only_until_the_thread_is_opened() {
-        let mut t = thread(vec![Message::Assistant { text: "Finished.".into(), at: None }, Message::Worked { secs: 40 }]);
+        let mut t = thread(vec![Message::Assistant { text: "Finished.".into(), at: None }, Message::Worked { secs: 40, stopped: false }]);
         assert_eq!(status_of(&t, false, None), None);
         t.unread = true;
         assert_eq!(status_of(&t, false, None), Some(Status::Done));
@@ -689,7 +689,7 @@ mod tests {
 
     #[test]
     fn a_plan_that_waits_is_told_before_done_and_after_the_rest() {
-        let mut t = thread(vec![Message::Assistant { text: "Here is the plan.".into(), at: None }, Message::Worked { secs: 40 }]);
+        let mut t = thread(vec![Message::Assistant { text: "Here is the plan.".into(), at: None }, Message::Worked { secs: 40, stopped: false }]);
         assert_eq!(status_with_plan(&t, false, None, true), Some(Status::PlanReady));
         assert_eq!(status_with_plan(&t, false, None, false), None);
         t.unread = true;

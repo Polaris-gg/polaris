@@ -17,6 +17,7 @@
 
 use super::{AgentEvent, Answer, Ask, AskKind, Choice, Decision, Offer, Question, SubState, TurnRequest, next_answer, short};
 use crate::catalog::Access;
+use crate::compaction::Compaction;
 use crate::model::SubStatus;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -266,6 +267,11 @@ pub async fn drive(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>, spec: &A
     }
 
     req.ready().await;
+    // Not every agent says so when it sums the talk up, even when that is what it was asked for:
+    // the line begins here, and the end of the turn ends it (`compaction::settle`).
+    if req.compacts() {
+        let _ = tx.send(AgentEvent::Compaction(Compaction::Running));
+    }
     let result = conn.call("session/prompt", json!({"sessionId": session_id, "prompt": prompt_blocks(req)?}), &mut turn).await;
     // Sub-agents it left at work go on, and the turn with them ([`Family`]). Where the user
     // ended the turn, they end too.
@@ -295,22 +301,32 @@ pub async fn drive(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>, spec: &A
 }
 
 async fn hello(conn: &mut Conn, turn: &mut Turn<'_>, spec: &AcpSpec) -> Result<Value> {
+    conn.call_within("initialize", greeting(spec, turn.answering), turn).await.with_context(|| format!("{} did not start", spec.name))
+}
+
+/// What the agent is told of this client. `answering`: somebody is there to answer.
+fn greeting(spec: &AcpSpec, answering: bool) -> Value {
     let mut params = json!({
         "protocolVersion": 1,
-        // No file-system or terminal methods: the agent uses its own tools in the folder.
-        "clientCapabilities": {"fs": {"readTextFile": false, "writeTextFile": false}, "terminal": false},
+        "clientCapabilities": {
+            // No file-system or terminal methods: the agent uses its own tools in the folder.
+            "fs": {"readTextFile": false, "writeTextFile": false},
+            "terminal": false,
+            // An agent reports how it sums the talk up only to a client that says it follows.
+            "session": {"compaction": {}},
+        },
         "clientInfo": {"name": "polaris", "title": "Polaris", "version": env!("CARGO_PKG_VERSION")},
     });
     if !spec.client_meta.is_null() {
         params["clientCapabilities"]["_meta"] = spec.client_meta.clone();
     }
-    if spec.forms && turn.answering {
+    if spec.forms && answering {
         params["clientCapabilities"]["elicitation"] = json!({"form": {}});
     }
     if !spec.init_meta.is_null() {
         params["_meta"] = spec.init_meta.clone();
     }
-    conn.call_within("initialize", params, turn).await.with_context(|| format!("{} did not start", spec.name))
+    params
 }
 
 async fn sign_in(conn: &mut Conn, turn: &mut Turn<'_>, spec: &AcpSpec, init: &Value) -> Result<()> {
@@ -1557,8 +1573,8 @@ fn notification(msg: &Value, turn: &mut Turn<'_>) {
                 }
                 turn.writing = Some(message.to_owned());
             }
-            // A step or a thought stands between two messages.
-            (Some(AgentEvent::ToolUse { .. } | AgentEvent::ToolResult { .. } | AgentEvent::Thinking(_)), _) => turn.writing = None,
+            // A step, a thought or a compaction stands between two messages.
+            (Some(AgentEvent::ToolUse { .. } | AgentEvent::ToolResult { .. } | AgentEvent::Thinking(_) | AgentEvent::Compaction(_)), _) => turn.writing = None,
             _ => {}
         }
         events.extend(turn.subs.call(update, &events));
@@ -1584,6 +1600,13 @@ pub fn map_update(u: &Value, tools: &mut Tools) -> Vec<AgentEvent> {
         // The same under the later names: a plan with an id, which can be taken back.
         Some("plan_update") if u["plan"]["type"] == "items" => vec![AgentEvent::Todo(crate::todo::written(&u["plan"]["entries"], "content"))],
         Some("plan_removed") => vec![AgentEvent::Todo(crate::todo::Op::Write(vec![]))],
+        // The agent sums the talk up. How much room that made it does not say.
+        Some("compaction_update") => vec![AgentEvent::Compaction(match u["status"].as_str() {
+            Some("completed") => Compaction::Done { before: None, after: None },
+            Some("failed") => Compaction::Failed,
+            Some("cancelled") => Compaction::Stopped,
+            _ => Compaction::Running,
+        })],
         _ => vec![],
     }
 }
@@ -1714,6 +1737,28 @@ mod tests {
         assert!(map_update(&running, &mut seen).is_empty());
         let done = json!({"sessionUpdate":"tool_call_update","toolCallId":"t1","status":"completed","content":[{"type":"content","content":{"type":"text","text":"a\nb"}}]});
         assert_eq!(map_update(&done, &mut seen), vec![AgentEvent::ToolResult { id: "t1".into(), output: "a\nb".into(), is_error: false }]);
+    }
+
+    #[test]
+    fn an_agent_hears_what_this_client_follows() {
+        let mut spec = crate::provider::opencode::spec(Access::Full);
+        spec.forms = true;
+        let told = |answering: bool| greeting(&spec, answering)["clientCapabilities"].clone();
+        assert!(told(false)["session"]["compaction"].is_object(), "OpenCode reports a compaction only then");
+        assert_eq!(told(false)["fs"], json!({"readTextFile": false, "writeTextFile": false}));
+        assert!(told(false)["elicitation"].is_null() && told(true)["elicitation"]["form"].is_object(), "a form needs somebody to fill it in");
+    }
+
+    #[test]
+    fn a_compaction_is_told_as_it_goes() {
+        // As OpenCode 2 writes it.
+        let on = |status: &str| map_update(&json!({"sessionUpdate":"compaction_update","compactionId":"m1","status":status,"summary":null}), &mut tools());
+        assert_eq!(on("in_progress"), [AgentEvent::Compaction(Compaction::Running)]);
+        assert_eq!(on("completed"), [AgentEvent::Compaction(Compaction::Done { before: None, after: None })]);
+        assert_eq!(on("cancelled"), [AgentEvent::Compaction(Compaction::Stopped)]);
+        assert_eq!(on("failed"), [AgentEvent::Compaction(Compaction::Failed)]);
+        // The words of the summary as they come are for the agent itself.
+        assert!(map_update(&json!({"sessionUpdate":"compaction_summary_chunk","compactionId":"m1","content":{"type":"text","text":"So far"}}), &mut tools()).is_empty());
     }
 
     #[test]

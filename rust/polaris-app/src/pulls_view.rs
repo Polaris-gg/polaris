@@ -202,7 +202,7 @@ impl App {
                 let id = match self.store.add_thread(&p.project_id, self.settings().default_provider) {
                     Ok(id) => id,
                     Err(e) => {
-                        self.notice = Some(format!("{e:#}"));
+                        self.failed("Could not create thread", e);
                         return Task::none();
                     }
                 };

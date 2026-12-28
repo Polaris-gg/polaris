@@ -152,7 +152,7 @@ impl App {
             TaskMsg::New => {
                 self.draft = self.draft_for(None);
                 if self.draft.is_none() {
-                    self.notice = Some("Add a project first: a task runs in one.".into());
+                    self.say(crate::notes::Tone::Info, "Add a project first", "A task runs in one.");
                 }
             }
             TaskMsg::Open(id) => {

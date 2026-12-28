@@ -16,12 +16,13 @@ pub fn boot() -> Option<Task<Msg>> {
     std::env::var_os("POLARIS_SHOT")?;
     trace();
     let ms = std::env::var("POLARIS_SHOT_DELAY").ok().and_then(|v| v.parse().ok()).unwrap_or(2500);
-    // POLARIS_SHOT_POPUP=model|effort|access|usage|project|fresh|add|pull|pull-ai opens that pop-up or dialog first.
+    // POLARIS_SHOT_POPUP=model|effort|access|usage|context|project|fresh|add|pull|pull-ai opens that pop-up or dialog first.
     let popup = match std::env::var("POLARIS_SHOT_POPUP").as_deref() {
         Ok("model") => Some(crate::app::PopupKind::Model),
         Ok("effort") => Some(crate::app::PopupKind::Tune),
         Ok("access") => Some(crate::app::PopupKind::Access),
         Ok("usage") => Some(crate::app::PopupKind::Usage),
+        Ok("context") => Some(crate::app::PopupKind::Context),
         Ok("project") => Some(crate::app::PopupKind::DraftProject),
         Ok("tune") => Some(crate::app::PopupKind::Tune),
         _ => None,

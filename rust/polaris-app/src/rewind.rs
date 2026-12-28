@@ -3,12 +3,14 @@
 //! has gone back to before a prompt: the prompt returns to the composer.
 
 use crate::app::{App, COMPOSER_ID, Msg};
+use crate::notes::Tone;
 use crate::theme::Tokens;
 use crate::ui;
 use crate::uifont::{self, text};
 use crate::view::{El, solid};
 use iced::widget::{column, container, mouse_area, opaque, row, space, stack, text_editor};
 use iced::{Background, Border, Color, Length, Task};
+use polaris_core::context::Quote;
 use polaris_core::model::Message;
 use polaris_core::rewind;
 use polaris_core::store::Rewound;
@@ -40,7 +42,7 @@ pub enum RewindMsg {
 
 /// What a prompt gives back to the composer: its quotes, the words that were typed, its files.
 /// A plan handed over to be carried out was not typed (`recall::recallable`).
-fn given_back(back: &Rewound) -> (Vec<String>, &str) {
+fn given_back(back: &Rewound) -> (Vec<Quote>, &str) {
     let (quotes, words) = polaris_core::context::split_quotes(&back.text);
     (quotes, polaris_core::recall::recallable(words))
 }
@@ -70,13 +72,13 @@ impl App {
                 }
                 if self.running.contains_key(&thread_id) {
                     // The Electron app's words; its button is disabled then too.
-                    self.notice = Some("Interrupt the current turn before reverting checkpoints.".into());
+                    self.say(Tone::Warn, "Interrupt the current turn before reverting checkpoints", "");
                     return Task::none();
                 }
                 // The composer holds a queued message that is being rewritten: the prompt that
                 // comes back would end up inside it.
                 if self.queue_edit.as_ref().is_some_and(|e| e.thread_id == thread_id) {
-                    self.notice = Some("Finish editing the queued message first.".into());
+                    self.say(Tone::Warn, "Finish editing the queued message first", "");
                     return Task::none();
                 }
                 self.rewind = Some(Rewind { thread_id, at, busy: false, error: None });
@@ -157,6 +159,7 @@ impl App {
         self.markdown_for(thread_id);
         self.todos.remove(thread_id);
         self.expanded.retain(|(id, _)| id != thread_id);
+        self.changed_folders.retain(|(id, _), _| id != thread_id);
         self.recall = None;
         self.refresh_keyword_offers();
         // Their checkpoints are of no use to anyone now.
@@ -165,7 +168,7 @@ impl App {
             std::thread::spawn(move || rewind::forget(&dir, &id, &sent));
         }
         if let Some(backup) = restored {
-            self.notice = Some(format!("Files restored. The folder as it was is saved at {backup}"));
+            self.say(Tone::Good, "Files restored", format!("The folder as it was is saved at {backup}."));
         }
         let focus = self.give_back(thread_id, &back);
         Task::batch([self.refresh_git(), focus])
@@ -179,7 +182,7 @@ impl App {
     }
 
     /// Adds to a thread's composer what is not in it yet: words go after those typed there.
-    pub(crate) fn fill_composer(&mut self, thread_id: &str, quotes: Vec<String>, files: Vec<polaris_core::attachment::Attachment>, words: &str) -> Task<Msg> {
+    pub(crate) fn fill_composer(&mut self, thread_id: &str, quotes: Vec<Quote>, files: Vec<polaris_core::attachment::Attachment>, words: &str) -> Task<Msg> {
         let on_screen = self.active_thread.as_deref() == Some(thread_id);
         let (held_quotes, held_files) = if on_screen {
             (&mut self.quotes, &mut self.attachments)
@@ -271,7 +274,7 @@ mod tests {
         let back = |text: &str| Rewound { text: text.into(), attachments: vec![], at: None, sent: vec![] };
         // Its quotes come back as quotes, its words as words.
         let quoted = back("> Assistant quote:\n> the plan\n\nwhat about step two?");
-        assert_eq!(given_back(&quoted), (vec!["the plan".to_owned()], "what about step two?"));
+        assert_eq!(given_back(&quoted), (vec!["the plan".into()], "what about step two?"));
         // A plan that was handed over to be carried out was not typed.
         let handed = back(&polaris_core::plan::implementation_prompt("# Plan"));
         assert_eq!(given_back(&handed), (vec![], ""));

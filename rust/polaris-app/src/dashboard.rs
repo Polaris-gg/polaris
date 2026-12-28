@@ -466,7 +466,7 @@ mod tests {
     use super::*;
 
     fn rec(at: u64, project: &str, model: &str, cost: f64) -> UsageRecord {
-        UsageRecord { at, project_id: project.into(), provider: ProviderKind::Claude, model: model.into(), cost_usd: cost, input_tokens: 10, output_tokens: 5 }
+        UsageRecord { at, project_id: project.into(), provider: ProviderKind::Claude, model: model.into(), cost_usd: cost, input_tokens: 10, output_tokens: 5, thread: None }
     }
 
     #[test]

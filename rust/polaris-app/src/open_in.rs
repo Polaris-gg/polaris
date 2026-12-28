@@ -60,11 +60,11 @@ pub fn look() -> Task<Msg> {
 }
 
 /// An editor's name here: the file manager goes by the system's word for it.
-fn name(id: &str) -> &'static str {
+pub(crate) fn name(id: &str) -> &'static str {
     editors::by_id(id).map_or("editor", |e| e.label_on(std::env::consts::OS))
 }
 
-fn logo<'a>(t: Tokens, id: &str) -> El<'a> {
+pub(crate) fn logo<'a>(t: Tokens, id: &str) -> El<'a> {
     container(crate::icons::editor_logo(id, t.s(16.0), t)).center_x(t.s(16.0)).into()
 }
 
@@ -88,7 +88,7 @@ impl App {
                 self.open_in.picking = false;
                 let Some(p) = self.project(&project) else { return Task::none() };
                 if p.remote.is_some() {
-                    self.notice = Some(format!("This folder is on another machine: {}", self.location(p)));
+                    self.elsewhere(self.location(p));
                     return Task::none();
                 }
                 let dir = self.checkout_path(p).clone();
@@ -105,7 +105,7 @@ impl App {
                 );
             }
             OpenInMsg::Opened(id, Err(e)) => {
-                self.notice = Some(format!("Could not open {}: {e}", name(id)));
+                self.failed(format!("Could not open {}", name(id)), e);
                 // It may be gone: the list is made again.
                 return look();
             }
@@ -143,7 +143,7 @@ impl App {
                     8.0,
                 ));
             }
-            rows = rows.push(container(iced::widget::scrollable(list).height(Length::Shrink)).max_height(t.s(LINE * LINES as f32 + 4.0)));
+            rows = rows.push(container(smooth_fit(t, list, key_of(&"editors"))).max_height(t.s(LINE * LINES as f32 + 4.0)));
         }
         rows.into()
     }

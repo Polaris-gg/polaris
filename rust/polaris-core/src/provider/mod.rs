@@ -48,6 +48,8 @@ pub enum AgentEvent {
     Plan { id: String, markdown: String },
     /// The agent wrote to its list of steps (`todo.rs`).
     Todo(crate::todo::Op),
+    /// The agent sums the talk up to make room in its context window (`compaction.rs`).
+    Compaction(crate::compaction::Compaction),
     Done,
     Error(String),
 }
@@ -293,6 +295,11 @@ impl TurnRequest {
         if let Some(gate) = &self.hold {
             gate.passed().await;
         }
+    }
+
+    /// The turn only makes room in the agent's context window (`compaction.rs`).
+    pub fn compacts(&self) -> bool {
+        self.session_id.is_some() && crate::compaction::offered(self.provider) && crate::compaction::asked(&self.prompt, self.attachments.len())
     }
 
     /// The agent can turn to the user while it works: for leave to act, or with questions of

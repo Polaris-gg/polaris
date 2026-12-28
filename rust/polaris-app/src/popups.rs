@@ -76,7 +76,7 @@ pub fn check<'a>(t: Tokens, chosen: bool) -> El<'a> {
 /// Whether a pop-up grows in as the Electron app's popovers do (`ui/popover.tsx`). The others
 /// are its menus, selects and comboboxes, which have no transition.
 fn grows(kind: PopupKind) -> bool {
-    matches!(kind, PopupKind::Model | PopupKind::Usage)
+    matches!(kind, PopupKind::Model | PopupKind::Usage | PopupKind::Context)
 }
 
 impl App {
@@ -105,7 +105,8 @@ impl App {
         let (content, w, pad): (El<'a>, f32, f32) = match popup.kind {
             PopupKind::DraftProject => (self.project_popup(t, thread), 320.0, ui::MENU_PAD),
             PopupKind::Access => (self.access_popup(t, thread), 347.0, ui::MENU_PAD),
-            PopupKind::Usage => (self.usage_popup(t, thread), 340.0, 6.0),
+            PopupKind::Usage => (self.usage_card(t, thread), t.s(crate::meters::USAGE_W), crate::meters::CARD_PAD),
+            PopupKind::Context => (self.context_card(t, thread), t.s(crate::meters::CONTEXT_W), crate::meters::CARD_PAD),
             PopupKind::Model => (self.model_popup(t, thread, self.model_list_height()), MODEL_W, 1.0),
             PopupKind::Tune => (self.tune_popup(t, thread), 250.0, ui::MENU_PAD),
             PopupKind::Checkout => (self.checkout_popup(t, thread), 220.0, ui::MENU_PAD),
@@ -119,7 +120,9 @@ impl App {
             PopupKind::Implement => (ui::item("Implement in a new thread").on(Msg::Plan(PlanMsg::ImplementNew)).el(t), 208.0, ui::MENU_PAD),
             PopupKind::Details | PopupKind::Tools => return space().into(),
         };
-        let boxed = crate::anim::keys(solid(crate::winter::frost(container(content).width(w).padding(pad).style(ui::popover(t, ui::MENU_RADIUS)), ui::MENU_RADIUS)));
+        let meter = matches!(popup.kind, PopupKind::Usage | PopupKind::Context);
+        let radius = if meter { crate::meters::CARD_RADIUS } else { ui::MENU_RADIUS };
+        let boxed = crate::anim::keys(solid(crate::winter::frost(container(content).width(w).padding(pad).style(ui::popover(t, radius)), radius)));
         if popup.kind == PopupKind::DraftProject {
             // Under the project's name in the heading, centered on it.
             let r = r.unwrap_or_default();
@@ -132,22 +135,33 @@ impl App {
         let below = matches!(popup.kind, PopupKind::Checkout | PopupKind::Branch | PopupKind::Surfaces) || r.is_some_and(|r| opens_below(r, self.window.height, self.popup_height(popup.kind, thread)));
         // Left edges line up with the button that opened it, except for the buttons at the right,
         // whose pop-ups end where they end.
-        let ends = matches!(popup.kind, PopupKind::Usage | PopupKind::Branch | PopupKind::Approval | PopupKind::Implement);
+        let ends = meter || matches!(popup.kind, PopupKind::Branch | PopupKind::Approval | PopupKind::Implement);
         // The Electron app's menus and selects are there at once; its popovers (the model picker,
         // the usage card) grow from 98 %, away from the corner nearest their button.
-        let boxed: El<'a> = if grows(popup.kind) { crate::anim::reveal(boxed, t.popover, ui::MENU_RADIUS).popover((if ends { 1.0 } else { 0.0 }, if below { 0.0 } else { 1.0 })).into() } else { boxed };
+        let boxed: El<'a> = if grows(popup.kind) { crate::anim::reveal(boxed, t.popover, radius).popover((if ends { 1.0 } else { 0.0 }, if below { 0.0 } else { 1.0 })).into() } else { boxed };
         let left = match r {
             Some(r) if ends => r.x + r.width - w,
             Some(r) => r.x,
             None => 300.0,
         };
         let left = left.clamp(8.0, (self.window.width - w - 8.0).max(8.0));
+        // A meter's card stays open while the pointer is on it, and on the way to it.
+        let (boxed, gap): (El<'a>, f32) = if meter {
+            use crate::meters::MeterMsg;
+            let reach = if below { column![space().width(w).height(GAP), boxed] } else { column![boxed, space().width(w).height(GAP)] };
+            (mouse_area(reach).on_enter(Msg::Meter(MeterMsg::Over(popup.kind))).on_exit(Msg::Meter(MeterMsg::Away(popup.kind))).into(), 0.0)
+        } else {
+            (boxed, GAP)
+        };
         let place = container(boxed).width(Length::Fill).height(Length::Fill);
         let place = match r {
-            Some(r) if below => place.padding(Padding { top: r.y + r.height + GAP, left, right: 0.0, bottom: 0.0 }),
-            Some(r) => place.align_bottom(Length::Fill).padding(Padding { top: 0.0, left, right: 0.0, bottom: (self.window.height - r.y + GAP).max(0.0) }),
+            Some(r) if below => place.padding(Padding { top: r.y + r.height + gap, left, right: 0.0, bottom: 0.0 }),
+            Some(r) => place.align_bottom(Length::Fill).padding(Padding { top: 0.0, left, right: 0.0, bottom: (self.window.height - r.y + gap).max(0.0) }),
             None => place.align_bottom(Length::Fill).padding(Padding { top: 0.0, left, right: 0.0, bottom: 140.0 }),
         };
+        if popup.hover {
+            return place.into();
+        }
         stack![mouse_area(space().width(Length::Fill).height(Length::Fill)).on_press(Msg::ClosePopup).on_right_press(Msg::ClosePopup), place].into()
     }
 
@@ -163,7 +177,7 @@ impl App {
             }
             list = list.push(item.el(t));
         }
-        column![iced::widget::scrollable(list).height(Length::Shrink), ui::menu_rule(t), ui::item("Add project").icon("folder-plus").on(Msg::TogglePathInput).el(t)].into()
+        column![smooth_fit(t, list, key_of(&"pick-project")), ui::menu_rule(t), ui::item("Add project").icon("folder-plus").on(Msg::TogglePathInput).el(t)].into()
     }
 
     /// Where a new thread works: in the project's folder as it is, or in a worktree of its own.
@@ -192,7 +206,7 @@ impl App {
             }
             list = list.push(item.el(t));
         }
-        container(iced::widget::scrollable(list).height(Length::Shrink)).max_height(t.s(232.0)).into()
+        container(smooth_fit(t, list, key_of(&("pick-branch", &thread.project_id)))).max_height(t.s(232.0)).into()
     }
 
     /// The answers that are no buttons of the approval itself (`ComposerPendingApprovalActions`).
@@ -355,21 +369,13 @@ impl App {
         ui::floating(t, self.window, ui::menu(t, 230.0, rows), menu.at, iced::Size::new(t.s(230.0), t.s(height)), Msg::CloseModelMenu)
     }
 
-    /// The usage of the open thread's agent and a refresh button.
-    fn usage_popup<'a>(&'a self, t: Tokens, thread: &'a Thread) -> El<'a> {
-        let top = row![text("Usage").size(t.s(13.0)).font(uifont::medium()), space::horizontal(), self.refresh_button(t)].align_y(Alignment::Center);
-        let body = container(smooth(t, self.usage_sections(t, Some(thread.provider)), 17, false)).height(Length::Fixed((self.window.height - 220.0).clamp(180.0, 440.0)));
-        let updated = if thread.provider == ProviderKind::Claude { self.updated_line() } else { String::new() };
-        column![top, body, text(updated).size(t.s(11.0)).color(t.muted_foreground)].spacing(12).padding([8, 10]).into()
-    }
-
     /// About how tall a pop-up is, to choose the side of its button it opens on.
     fn popup_height(&self, kind: PopupKind, thread: &Thread) -> f32 {
         match kind {
             PopupKind::Model => MODEL_SEARCH_H + MODEL_LIST_H + 2.0,
             PopupKind::Tune => crate::tune::popup_height(thread),
             PopupKind::Access => 256.0,
-            PopupKind::Usage => 300.0,
+            PopupKind::Usage | PopupKind::Context => 260.0,
             // A row for each answer in the menu.
             PopupKind::Approval => {
                 let rows = self.approval_ask(&thread.id).map_or(2, |ask| ask.offered().iter().filter(|offer| crate::chat::in_approval_menu(offer.decision)).count());
@@ -397,48 +403,6 @@ pub fn ago_long(secs: u64) -> String {
         3600..=86_399 => format!("{} h {} min", secs / 3600, secs % 3600 / 60),
         _ => format!("{} d {} h", secs / 86_400, secs % 86_400 / 3600),
     }
-}
-
-/// How full the bar is for `used` percent: green, then amber, then red.
-pub fn usage_color(t: Tokens, used: f32) -> Color {
-    if used >= 95.0 {
-        t.error
-    } else if used >= 80.0 {
-        t.warning
-    } else {
-        t.primary_text
-    }
-}
-
-pub fn usage_bar<'a>(t: Tokens, w: &polaris_core::usage::Window) -> El<'a> {
-    let left = (100.0 - w.used).max(0.0);
-    let color = usage_color(t, w.used);
-    let filled = (w.used.round() as u16).min(100);
-    let track = container(
-        row![
-            container(space()).width(Length::FillPortion(filled.max(1))).height(6).style(move |_| surface(color, Color::TRANSPARENT, 3.0)),
-            space().width(Length::FillPortion(100 - filled.min(99))),
-        ],
-    )
-    .width(Length::Fill)
-    .style(move |_| surface(if t.dark { Color::from_rgba(1.0, 1.0, 1.0, 0.08) } else { t.accent }, Color::TRANSPARENT, 3.0));
-    let reset = match w.resets_at {
-        Some(at) if at > now_secs() => format!("resets in {}", ago_long(at - now_secs())),
-        Some(_) => "reset".to_owned(),
-        None => String::new(),
-    };
-    column![
-        row![
-            text(w.label.clone()).size(t.s(12.0)),
-            space::horizontal(),
-            text(format!("{left:.0}% left")).size(t.s(12.0)).color(color),
-        ],
-        // The bar shows what is used, so it fills up as the limit gets close.
-        crate::anim::reveal(track, popup_bg(t), 3.0).rise(0.0).duration(0.35),
-        text(format!("{:.0}% used{}{}", w.used, if reset.is_empty() { "" } else { " · " }, reset)).size(t.s(11.0)).color(t.muted_foreground),
-    ]
-    .spacing(5)
-    .into()
 }
 
 #[cfg(test)]

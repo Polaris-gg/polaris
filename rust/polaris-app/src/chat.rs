@@ -8,6 +8,7 @@
 use crate::anim::Band;
 use crate::app::*;
 use crate::bot::Mood;
+use crate::citations::Place;
 use crate::fit::fit;
 use crate::fx;
 use crate::icons::icon;
@@ -182,7 +183,7 @@ fn press_mini<'a>(t: Tokens, name: &str, hint: &'a str, on: bool, msg: Msg) -> E
 }
 
 /// A time of day as the timeline shows it: "5:50 PM".
-fn clock(at: u64, offset: i64) -> String {
+pub(crate) fn clock(at: u64, offset: i64) -> String {
     let local = at.saturating_add_signed(offset);
     let (h, m) = (local % 86_400 / 3600, local % 3600 / 60);
     format!("{}:{m:02} {}", if h % 12 == 0 { 12 } else { h % 12 }, if h < 12 { "AM" } else { "PM" })
@@ -204,11 +205,17 @@ fn with_actions<'a>(content: impl Into<El<'a>>, actions: El<'a>, gap: f32, right
     iced::widget::hover(base, shown)
 }
 
+/// The words of a line across the timeline.
+fn small<'a>(t: Tokens, words: impl iced::widget::text::IntoFragment<'a>, ink: Color) -> iced::widget::Text<'a> {
+    text(words).size(t.s(11.0)).line_height(1.5).color(ink)
+}
+
 /// A line across the timeline with a word in its middle (`TimelineSystemDivider.tsx`): what
-/// happened to the conversation at this point. With `open`, the word is a button.
-fn divider<'a>(t: Tokens, name: &str, label: &'a str, hint: &'a str, open: Option<Msg>) -> El<'a> {
+/// happened to the conversation at this point. `more` stands after the word. With `open`, the
+/// word is a button.
+fn divider<'a>(t: Tokens, name: &str, ink: Color, label: &'a str, more: Option<El<'a>>, hint: &'a str, open: Option<Msg>) -> El<'a> {
     let line = fade(t.border, 0.7);
-    let words = row![icon(name, t.s(12.0), t.muted_foreground), text(label).size(t.s(11.0)).line_height(1.5).font(uifont::medium()).color(t.muted_foreground)].spacing(6).align_y(Alignment::Center);
+    let words = row![icon(name, t.s(12.0), ink), small(t, label, ink).font(uifont::medium())].push(more).spacing(6).align_y(Alignment::Center);
     let middle: El<'a> = match open {
         Some(msg) => {
             let pill = container(words).padding([4, 10]).style(move |_| surface(Color::TRANSPARENT, crate::theme::edge(t.background, line), 99.0));
@@ -219,69 +226,20 @@ fn divider<'a>(t: Tokens, name: &str, label: &'a str, hint: &'a str, open: Optio
     container(row![ui::rule_of(line), middle, ui::rule_of(line)].spacing(8).align_y(Alignment::Center)).padding([8, 0]).width(Length::Fill).into()
 }
 
-/// The divider for a fork: in the copy, where it left its source; in the source, where a copy
-/// was taken (`V2LifecycleRow.tsx`). A click opens the other conversation.
-fn fork_divider<'a>(t: Tokens, mark: &crate::timeline::ForkMark) -> El<'a> {
-    use crate::timeline::ForkMark;
-    let (label, hint, other) = match mark {
-        ForkMark::From(source) => ("Forked from conversation", "Open source conversation", source.clone()),
-        ForkMark::To(fork) => ("Conversation fork", "Open fork", Some(fork.clone())),
-    };
-    divider(t, "git-fork", label, hint, other.map(Msg::SelectThread))
-}
-
-/// The first words of a quote on one line and without the marks of its markdown, as its chip
-/// shows them (`AssistantCitationChip.tsx`).
-fn quote_label(quote: &str) -> String {
-    let plain: Vec<&str> = quote.lines().map(|l| l.trim_start().trim_start_matches(['#', '>']).trim_start()).collect();
-    let flat = plain.join(" ").replace(['`', '*'], "").split_whitespace().collect::<Vec<_>>().join(" ");
-    match flat.char_indices().nth(64) {
-        Some((end, _)) => format!("{}…", &flat[..end]),
-        None => flat,
+/// An agent's name in its own colour (`providerTextColorClassName`).
+fn agent_ink(t: Tokens, p: ProviderKind) -> Color {
+    match p {
+        ProviderKind::Claude => crate::pages::CLAUDE,
+        ProviderKind::Antigravity => Color::from_rgb8(0x5b, 0x87, 0xbf),
+        ProviderKind::Acp => t.muted_foreground,
+        _ => t.foreground,
     }
 }
 
-/// Puts a reply's opening words among the composer's quotes, once. `false`: there was nothing
-/// new to quote.
-pub(crate) fn quote_reply(quotes: &mut Vec<String>, reply: &str) -> bool {
-    let quote = polaris_core::context::excerpt(reply);
-    let new = !quote.is_empty() && !quotes.contains(&quote);
-    if new {
-        quotes.push(quote);
-    }
-    new
-}
-
-/// The longest selection that can be cited (`ASSISTANT_CITATION_MAX_TEXT_LENGTH`).
-pub(crate) const CITE_MAX: usize = 8000;
-
-/// Puts selected text of a reply in the composer as a quote. `false`: it is too long, or
-/// nothing but blanks.
-pub(crate) fn cite(quotes: &mut Vec<String>, selected: &str) -> bool {
-    let quote = selected.trim();
-    if quote.is_empty() || quote.chars().count() > CITE_MAX {
-        return false;
-    }
-    if !quotes.iter().any(|q| q == quote) {
-        quotes.push(quote.to_owned());
-    }
-    true
-}
-
-/// A quoted reply as a chip (`ContextChip` of kind "citation"): in a sent message, or in the
-/// composer with a button that drops it. Pointing at it shows more of the quote.
-fn quote_chip<'a>(t: Tokens, quote: &str, remove: Option<usize>) -> El<'a> {
-    let accent = crate::theme::oklch(0.62, 0.16, 259.0);
-    let ink = crate::theme::mix_pub(t.foreground, accent, 0.22);
-    let bg = fade(accent, 0.11);
-    let line = crate::theme::edge(bg, Color { a: 0.34 + 0.66 * t.border.a, ..crate::theme::mix_pub(t.border, accent, 0.34) });
-    let label = container(fit(quote_label(quote), t.s(12.0)).font(uifont::medium()).color(ink).line(t.s(15.0))).max_width(t.s(192.0));
-    let mut r = row![icon("quote", t.s(14.0), ink), label].spacing(4).align_y(Alignment::Center);
-    if let Some(i) = remove {
-        r = r.push(button(icon("x", t.s(11.0), ink)).on_press(Msg::DropQuote(i)).padding(2).flat(None, fade(accent, 0.17), ink, 99.0));
-    }
-    let chip = container(r).padding([1, 6]).style(move |_| surface(bg, line, 6.0));
-    ui::tip(t, chip, clip_chars(quote, 300), None, Position::Top)
+/// Where the user stopped a turn (`V2LifecycleRow.tsx`). `early`: before anything had come.
+fn stopped_divider<'a>(t: Tokens, early: bool) -> El<'a> {
+    let how = if early { "·\u{a0}Run interrupted before provider start" } else { "·\u{a0}Run interrupted by user" };
+    divider(t, "x", t.error, "Run interrupted", Some(small(t, how, fade(t.error, 0.7)).into()), "", None)
 }
 
 /// "Steer" over a message sent to steer the running turn (`UserMessageIntentMarker` in
@@ -327,6 +285,30 @@ fn chevron<'a>(t: Tokens, open: bool) -> El<'a> {
     container(icon(if open { "chevron-down" } else { "chevron-right" }, t.s(12.0), fade(t.muted_foreground, 0.7))).center_x(t.s(16.0)).center_y(t.s(24.0)).into()
 }
 
+/// What the user answered, if this step asked them something.
+fn answers_to<'a>(thread: &'a Thread, m: &Message) -> Option<&'a Answered> {
+    let Message::Tool { id, .. } = m else { return None };
+    thread.answered.iter().find(|a| a.id == *id)
+}
+
+/// The words of a step that asked the user something: what it asked and, brighter, what was
+/// answered, each on its part of one line. Opened, its list says the answers.
+fn answered_words<'a>(t: Tokens, a: &Answered, open: bool) -> El<'a> {
+    let words = |said: String, ink: Color| fit(said, t.s(BODY)).line(t.s(BODY) * LOG_LINE).color(ink);
+    let ink = if open { t.muted_foreground } else { t.foreground };
+    container(crate::fit::pair(words(a.asked(), t.muted_foreground), words(a.given(), ink), 6.0)).padding(LOG_PAD).width(Length::Fill).into()
+}
+
+/// Each question with the answer under it (`QuestionAnswerHistory`).
+fn answered_list<'a>(t: Tokens, a: &'a Answered) -> El<'a> {
+    let words = |said: &'a str| prose(t, said.trim()).size(t.s(BODY)).line_height(BODY_LINE).color(t.muted_foreground);
+    let mut list = Column::new().spacing(8);
+    for (question, answer) in &a.pairs {
+        list = list.push(column![words(question), container(words(answer)).padding(Padding { left: 12.0, ..Padding::ZERO })].spacing(4));
+    }
+    container(list).padding(Padding { top: 8.0, bottom: 4.0, left: 30.0, right: 2.0 }).width(Length::Fill).into()
+}
+
 /// What a tool call was given and what came back (`buildToolCallExpandedBody`), in the code font
 /// under its row: the call, unless the row says it already, then the first of the output.
 fn step_details<'a>(t: Tokens, given: &str, output: Option<&str>, said: &str) -> El<'a> {
@@ -354,30 +336,6 @@ fn step_details<'a>(t: Tokens, given: &str, output: Option<&str>, said: &str) ->
 }
 
 impl App {
-    /// The button at the end of a reply's selected text (`AssistantSelectionToolbar.tsx`): a
-    /// glass pill where the pointer let go, which quotes the selection in the composer.
-    pub(crate) fn cite_layer<'a>(&'a self, t: Tokens) -> Option<El<'a>> {
-        let cite = self.cite.as_ref().filter(|c| c.shown && self.page == Page::Chat)?;
-        let too_long = cite.text.trim().chars().count() > CITE_MAX;
-        let label = if too_long { "Shorten selection" } else { "Cite" };
-        let ink = if too_long { t.muted_foreground } else { t.foreground };
-        let face = row![icon("quote", t.s(14.0), t.muted_foreground), text(label).size(t.s(12.0)).font(uifont::medium()).color(ink).wrapping(Wrapping::None)].spacing(4).align_y(Alignment::Center);
-        let glass = Color { a: 0.92 * t.popover.a, ..t.background };
-        let pill = button(container(face).center_y(t.s(24.0)).padding([0, 7])).padding(0).on_press_maybe((!too_long).then_some(Msg::Cite)).style(move |_, status| {
-            let hot = matches!(status, button::Status::Hovered | button::Status::Pressed);
-            button::Style {
-                background: Some(Background::Color(glass)),
-                border: Border { color: crate::theme::edge(glass, if hot { t.border } else { fade(t.border, 0.6) }), width: 1.0, radius: 99.0.into() },
-                shadow: Shadow { color: Color::from_rgba(0.0, 0.0, 0.0, 0.18), offset: Vector::new(0.0, 1.0), blur_radius: 3.0 },
-                text_color: ink,
-                ..Default::default()
-            }
-        });
-        let size = iced::Size::new(t.s(if too_long { 142.0 } else { 58.0 }), t.s(24.0));
-        let (left, top) = ui::place_in(self.window, cite.at, size);
-        Some(container(pill).padding(Padding { top, left, ..Padding::ZERO }).into())
-    }
-
     // --------------------------------------------------------------- the pane
 
     pub(crate) fn chat_pane<'a>(&'a self, t: Tokens) -> El<'a> {
@@ -602,31 +560,56 @@ impl App {
 
     // ----------------------------------------------------------- the timeline
 
+    /// The first message of a thread that its timeline shows; the ones before it are to be asked for.
+    fn shown_from(&self, thread: &Thread) -> usize {
+        thread.messages.len().saturating_sub(self.limits.get(&thread.id).copied().unwrap_or(60))
+    }
+
+    /// The rows of a thread's timeline from the message at `start` on.
+    fn timeline_rows(&self, thread: &Thread, start: usize) -> Vec<crate::timeline::Row> {
+        // A call that started a subagent is drawn as that agent, not as a step.
+        let sub = |id: &str| thread.subagent(id).map(|s| s.status == SubStatus::Running);
+        crate::timeline::rows_with(&thread.messages, start, self.running.contains_key(&thread.id), &|key| self.expanded.contains(&(thread.id.clone(), key)), &sub, &|id: &str| thread.plan(id).is_some())
+    }
+
+    /// Has the timeline show the message at `at`: the earlier ones as far back as the prompt of
+    /// its turn, and the turn itself when it is folded over it.
+    pub(crate) fn show_message(&mut self, id: &str, at: usize) {
+        use crate::timeline::{Row as Line, TURN_KEY};
+        let Some(thread) = self.thread(id) else { return };
+        let turn = thread.messages[..at].iter().rposition(Message::starts_turn).unwrap_or(0);
+        let start = self.shown_from(thread).min(turn);
+        let (all, lines) = (thread.messages.len(), self.timeline_rows(thread, start));
+        let there = lines.iter().any(|l| matches!(l, Line::Message { at: k, .. } if *k == at));
+        let fold = lines.iter().rev().find_map(|l| if let Line::Fold { at: k, .. } = l { Some(*k).filter(|k| *k <= at) } else { None });
+        if all - start > 60 {
+            self.limits.insert(id.to_owned(), all - start);
+        }
+        if let Some(k) = fold.filter(|_| !there) {
+            self.expanded.insert((id.to_owned(), TURN_KEY + k));
+        }
+    }
+
     /// The message list. `timeline::rows` says which rows it has; this draws them.
     fn timeline<'a>(&'a self, t: Tokens, thread: &'a Thread, width: f32) -> Column<'a, Msg> {
         use crate::timeline::{Row as Line, TURN_KEY};
         let mut msgs = Column::new().width(Length::Fill);
-        let n = thread.messages.len();
-        let limit = self.limits.get(&thread.id).copied().unwrap_or(60);
-        let start = n.saturating_sub(limit);
+        let start = self.shown_from(thread);
         let below = |el: El<'a>, px: f32| -> El<'a> { container(el).width(Length::Fill).padding(Padding { bottom: px, ..Padding::ZERO }).into() };
         if start > 0 {
             let more = ui::btn(format!("Show {} earlier messages", start.min(60))).ghost().small().on(Msg::ShowEarlier(thread.id.clone())).el(t);
             msgs = msgs.push(below(container(more).center_x(Length::Fill).into(), 16.0));
         }
-        let live = self.running.contains_key(&thread.id);
         let toggle = |key: usize| Msg::ToggleWork(thread.id.clone(), key);
         let steps = |range: &std::ops::Range<usize>| self.work_list(t, thread, range.start, &thread.messages[range.clone()]);
-        // A call that started a subagent is drawn as that agent, not as a step.
-        let sub = |id: &str| thread.subagent(id).map(|s| s.status == SubStatus::Running);
-        let lines = crate::timeline::rows_with(&thread.messages, start, live, &|key| self.expanded.contains(&(thread.id.clone(), key)), &sub, &|id: &str| thread.plan(id).is_some());
+        let lines = self.timeline_rows(thread, start);
         // Where the conversation was forked, or came from: a divider ahead of the turn after.
         // One above the messages in sight waits until they are shown.
         let marks = crate::timeline::fork_marks(thread, &self.store.state.threads);
         let mut marks = marks.iter().filter(|(at, _)| *at >= start).map(|(at, mark)| (crate::timeline::slot(&lines, *at), mark)).peekable();
         for (k, line) in lines.iter().enumerate() {
             while let Some((_, mark)) = marks.next_if(|(slot, _)| *slot <= k) {
-                msgs = msgs.push(fork_divider(t, mark));
+                msgs = msgs.push(self.mark_divider(t, thread, mark));
             }
             // A reply of which nothing shows yet (`streamed.rs`) is not there: "Thinking" stands
             // for it, as before its first word came.
@@ -654,13 +637,15 @@ impl App {
                 Line::Thought { at } => below(self.thought(t, thread, *at, true), gap),
                 Line::Step { at } => below(self.step_row(t, thread, *at, true), gap),
                 Line::Plan { at } => below(self.plan_card(t, thread, *at, width), 16.0),
+                Line::Stopped { early, .. } => below(stopped_divider(t, *early), 8.0),
+                Line::Compaction { at, active } => below(self.compaction_line(t, &thread.messages[*at], *active), 16.0),
                 Line::Group { range, open } => {
                     let head = self.work_summary(t, &thread.messages[range.clone()], toggle(range.start));
                     if *open { below(column![head, crate::anim::grow(steps(range))].into(), listed) } else { below(head, gap) }
                 }
                 Line::Subagents { range, open } => below(self.subagent_rows(t, thread, range, *open, toggle(crate::timeline::SUB_KEY + range.start)), if *open { listed } else { gap }),
                 Line::Live { range, show, open } => {
-                    let head = self.work_live(t, &thread.messages[*show], toggle(range.start));
+                    let head = self.work_live(t, thread, *show, toggle(range.start));
                     if *open { below(column![head, steps(range)].into(), listed) } else { below(head, gap) }
                 }
                 Line::Thinking { range, open } => {
@@ -673,9 +658,33 @@ impl App {
             });
         }
         for (_, mark) in marks {
-            msgs = msgs.push(fork_divider(t, mark));
+            msgs = msgs.push(self.mark_divider(t, thread, mark));
         }
         msgs
+    }
+
+    /// The divider for a fork: in the copy, where it left its source; in the source, where a copy
+    /// was taken, and where what was said in one was handed back (`V2LifecycleRow.tsx`). A click
+    /// opens the other conversation.
+    fn mark_divider<'a>(&'a self, t: Tokens, thread: &'a Thread, mark: &crate::timeline::ForkMark) -> El<'a> {
+        use crate::timeline::ForkMark;
+        let (label, hint, other) = match mark {
+            ForkMark::From(source) => ("Forked from conversation", "Open source conversation", source.clone()),
+            ForkMark::To(fork) => ("Conversation fork", "Open fork", Some(fork.clone())),
+            ForkMark::Handoff(k) => {
+                let Some(h) = thread.handoffs.get(*k) else { return space().into() };
+                let end = |who: &polaris_core::lineage::Who| -> El<'a> {
+                    let model = self.settings().model_label(who.provider, who.model.as_deref());
+                    let hint = format!("{} · {model}", who.provider.label());
+                    let logo = crate::icons::provider_logo(crate::pages::logo_id(who.provider), t.s(12.0), t);
+                    let name = small(t, model, fade(agent_ink(t, who.provider), 0.7)).font(uifont::medium());
+                    ui::tip(t, row![logo, name].spacing(4).align_y(Alignment::Center), hint, None, Position::Top)
+                };
+                let ends = row![end(&h.by), icon("arrow-right", t.s(12.0), fade(t.muted_foreground, 0.7)), end(&h.to)].spacing(6).align_y(Alignment::Center);
+                return divider(t, "arrow-right-left", t.muted_foreground, "Context handoff", Some(ends.into()), "", None);
+            }
+        };
+        divider(t, "git-fork", t.muted_foreground, label, None, hint, other.map(Msg::SelectThread))
     }
 
     /// A plan the agent proposed (`ProposedPlanCard.tsx`): its title, the menu of what can be
@@ -725,8 +734,8 @@ impl App {
     pub fn plan_menu_overlay<'a>(&'a self, t: Tokens, menu: &'a PlanMenu) -> El<'a> {
         use polaris_core::plan;
         let words = self.thread(&menu.thread_id).and_then(|th| th.plan(&menu.plan_id)).map(|p| plan::export(&p.markdown));
-        // Just copied (the note about it is still up): the row says so, as the web's does.
-        let copied = self.toast.is_some() && words.is_some() && self.copied == words;
+        // Just copied: the row says so, as the web's does.
+        let copied = words.is_some() && self.copied == words;
         let local = self.thread_dir(&menu.thread_id).is_some();
         let rows = [
             ui::item(if copied { "Copied!" } else { "Copy to clipboard" }).on(Msg::Plan(PlanMsg::Copy)).el(t),
@@ -899,7 +908,12 @@ impl App {
 
     /// The running turn's line for its latest steps (`LiveWorkEntryTimelineRow`): what the one it
     /// shows does, with a band of light crossing the words. A click lists the steps.
-    fn work_live<'a>(&'a self, t: Tokens, m: &'a Message, toggle: Msg) -> El<'a> {
+    fn work_live<'a>(&'a self, t: Tokens, thread: &'a Thread, at: usize, toggle: Msg) -> El<'a> {
+        let m = &thread.messages[at];
+        if let Some(a) = answers_to(thread, m) {
+            let line = log_line(t, icon(crate::timeline::Action::Ask.icon(), t.s(16.0), t.muted_foreground), answered_words(t, a, false));
+            return quiet(container(line).padding([2, 2]).width(Length::Fill), toggle, Color::TRANSPARENT, 6.0).into();
+        }
         let name = match m {
             Message::Tool { name, .. } => crate::timeline::Action::of(name).icon(),
             _ => "brain",
@@ -908,6 +922,21 @@ impl App {
         let label = crate::anim::sweep(log_text(t, words), Band::Shine, t.muted_foreground, t.foreground).still(self.settings().calm);
         let line = log_line(t, icon(name, t.s(16.0), t.muted_foreground), container(label).padding(LOG_PAD));
         quiet(container(line).padding([2, 2]).width(Length::Fill), toggle, Color::TRANSPARENT, 6.0).into()
+    }
+
+    /// Where the agent summed the talk up to make room for more (`ContextCompactionTimelineRow`):
+    /// a line across the timeline, its words crossed by a band of light while it is at it.
+    fn compaction_line<'a>(&'a self, t: Tokens, m: &'a Message, active: bool) -> El<'a> {
+        let ink = t.muted_foreground;
+        let words = text(polaris_core::compaction::label(m, active)).size(t.s(12.0)).line_height(4.0 / 3.0).wrapping(Wrapping::None);
+        let words: El<'a> = if active {
+            crate::anim::sweep(words, Band::Shine, ink, t.foreground).within(t.s(12.0) + 6.0, 0.0).still(self.settings().calm).into()
+        } else {
+            words.color(ink).into()
+        };
+        let line = fade(t.border, 0.7);
+        let middle = row![icon("minimize-2", t.s(12.0), ink), words].spacing(6).align_y(Alignment::Center);
+        container(row![ui::rule_of(line), middle, ui::rule_of(line)].spacing(12).align_y(Alignment::Center)).padding([4, 0]).width(Length::Fill).into()
     }
 
     /// "Thinking", the last row of a running turn with no step to show (`ThinkingTimelineRow`):
@@ -931,6 +960,11 @@ impl App {
         let m = &thread.messages[idx];
         let Message::Tool { name, summary, output, is_error, .. } = m else { return space().into() };
         let open = self.expanded.contains(&(thread.id.clone(), TOOL_KEY + idx));
+        if let Some(a) = answers_to(thread, m) {
+            let line = log_line(t, icon(crate::timeline::Action::Ask.icon(), t.s(16.0), t.muted_foreground), answered_words(t, a, open)).push(chevron(t, open));
+            let head: El<'a> = quiet(container(line).padding([if alone { 2 } else { 0 }, 2]).width(Length::Fill), Msg::ToggleWork(thread.id.clone(), TOOL_KEY + idx), Color::TRANSPARENT, 6.0).into();
+            return if open { column![head, answered_list(t, a)].into() } else { head };
+        }
         // A failed call keeps its place and its words; its icon says so, faintly.
         let ink = if *is_error { fade(t.error, 0.4) } else { t.muted_foreground };
         let said = if alone { crate::timeline::lone_label(m) } else { crate::timeline::label(name, summary) };
@@ -1009,44 +1043,14 @@ impl App {
     fn message<'a>(&'a self, t: Tokens, thread: &'a Thread, idx: usize, width: f32, streaming: bool) -> El<'a> {
         let thread_id = thread.id.as_str();
         match &thread.messages[idx] {
-            // `ChangedFilesCard`
-            Message::Changes { files } => {
-                let (a, r) = files.iter().fold((0, 0), |(a, r), f| (a + f.added, r + f.removed));
-                let stat = |n: usize, sign: char, color: Color, size: f32| text(format!("{sign}{n}")).size(t.s(size)).font(uifont::code_font()).color(color);
-                let open_diff = ui::btn("Open diff").icon("file-diff").ghost().small().ink(t.muted_foreground).on(Msg::ShowDiff(thread_id.to_owned(), files.clone())).el(t);
-                let head = row![
-                    text(format!("{} changed file{}", files.len(), if files.len() == 1 { "" } else { "s" })).size(t.s(12.0)).font(uifont::medium()),
-                    row![stat(a, '+', t.success, 12.0), stat(r, '-', t.error, 12.0)].spacing(4),
-                    space::horizontal(),
-                    open_diff,
-                ]
-                .spacing(12)
-                .align_y(Alignment::Center);
-                let mut list = Column::new();
-                for f in files.iter().take(10) {
-                    let line = row![
-                        icon("file-diff", t.s(14.0), fade(t.muted_foreground, 0.7)),
-                        fit(f.path.as_str(), t.s(12.0)).font(uifont::code_font()).color(fade(t.foreground, 0.85)).width(Length::Fill),
-                        row![stat(f.added, '+', t.success, 11.0), stat(f.removed, '-', t.error, 11.0)].spacing(8),
-                    ]
-                    .spacing(8)
-                    .align_y(Alignment::Center);
-                    list = list.push(quiet(container(line).padding([6, 8]).width(Length::Fill), Msg::ShowDiff(thread_id.to_owned(), files.clone()), fade(t.accent, 0.6), 6.0));
-                }
-                if files.len() > 10 {
-                    list = list.push(container(text(format!("+{} more", files.len() - 10)).size(t.s(11.0)).color(t.muted_foreground)).padding([4, 8]));
-                }
-                let bg = if t.dark { fade(t.input, 0.2) } else { t.muted };
-                let files = container(column![container(head).padding(Padding { top: 6.0, bottom: 6.0, left: 12.0, right: 6.0 }), container(list).padding(8)]).width(Length::Fill).style(move |_| surface(bg, Color::TRANSPARENT, 8.0));
-                crate::winter::frost(files, 8.0).snow(6.0).key(crate::view::key_of(&(thread_id, idx))).el()
-            }
+            Message::Changes { .. } => self.changed_files(t, thread, idx, width),
             Message::User { text: s, attachments, at, steer } => {
                 let failed = !s.is_empty() && send_failed(&thread.messages, idx);
                 // The replies it quotes are chips over its words (`AssistantCitationChip.tsx`).
                 let (quotes, words) = polaris_core::context::split_quotes(s);
                 let mut col = column![].spacing(8).align_x(if quotes.is_empty() { Alignment::End } else { Alignment::Start });
                 if !quotes.is_empty() {
-                    col = col.push(row(quotes.iter().map(|q| quote_chip(t, q, None))).spacing(6).wrap());
+                    col = col.push(row(quotes.iter().map(|q| crate::citations::chip(t, q, Place::Sent(thread_id, idx)))).spacing(6).wrap());
                 }
                 if !words.is_empty() {
                     col = col.push(prose(t, words).size(t.s(BODY)).line_height(BODY_LINE).color(t.foreground));
@@ -1109,6 +1113,12 @@ impl App {
                 };
                 let label = row![bot, text("Orbie").size(t.s(12.0)).font(uifont::medium()).color(t.muted_foreground)].spacing(6).align_y(Alignment::Center).height(t.s(18.0));
                 let mut col = column![label, body].spacing(4);
+                // The files its turn changed: 16 px under the words.
+                if let Some(at) = crate::timeline::card_in(&thread.messages, idx).filter(|_| !streaming) {
+                    let card = self.changed_files(t, thread, at, width - 8.0);
+                    let arrives = crate::anim::reveal(card, t.background, 8.0).rise(10.0).duration(0.26).id(key_of(&("message", thread_id, at)));
+                    col = col.push(container(El::from(arrives)).padding(Padding { top: 12.0, ..Padding::ZERO }));
+                }
                 if !streaming {
                     // Always in sight, 6 px under the text (`AssistantMessageMeta`): fork from
                     // here, copy, quote it in the composer, then when the reply came.
@@ -1136,7 +1146,7 @@ impl App {
             .width(Length::Fill)
             .style(move |_| surface(t.error_surface, fade(t.error, 0.32), 12.0))
             .into(),
-            Message::Worked { secs } => self.turn_fold(t, format!("Worked for {}", duration(*secs)), false, Msg::Nothing),
+            Message::Worked { secs, .. } => self.turn_fold(t, format!("Worked for {}", duration(*secs)), false, Msg::Nothing),
         }
     }
 
@@ -1268,7 +1278,8 @@ impl App {
             Some(crate::send::PlanAnswer::Implement) => 106.0,
             Some(crate::send::PlanAnswer::Refine) => 42.0,
             None => 0.0,
-        } + if plans { 51.0 } else { 0.0 };
+        } + if plans { 51.0 } else { 0.0 }
+            + if self.context_metered(thread) { 36.0 } else { 0.0 };
         let (effort_from, access_from) = if asking.is_some() { (860.0, 860.0) } else { (560.0 + wider, 660.0 + wider) };
         // A narrow column keeps the icons and drops labels from the right, so Send stays in view.
         let model = control(t, crate::popups::model_mark_at(t, thread.provider, thread.model.as_deref(), 16.0), Some(self.settings().model_label(thread.provider, thread.model.as_deref())), open(PopupKind::Model), PopupKind::Model, "Model", keys::hint(Action::ModelPicker));
@@ -1312,21 +1323,12 @@ impl App {
             None => what.label().to_owned(),
         };
         let send = ui::tip(t, crate::send::button(t, what, ready, self.settings().calm), says, (what != crate::send::Primary::Stop && crate::send::other(what).is_none()).then_some("Enter"), Position::Top);
-        // The usage button. Under 20 % left (or always, if the setting says so) it shows the
-        // percent left in place of the bare gauge; amber under 20 %, red under 5 %.
-        let left_pct = self.usage_left();
-        let show_left = left_pct.filter(|l| *l < 20.0 || self.settings().usage_always_show);
-        let usage_ink = show_left.map(|l| crate::popups::usage_color(t, 100.0 - l)).unwrap_or(t.muted_foreground);
-        let usage_face: El<'a> = match show_left {
-            Some(l) => container(row![icon("gauge", t.s(16.0), usage_ink), text(format!("{l:.0}% left")).size(t.s(12.0)).font(uifont::medium()).color(usage_ink)].spacing(6).align_y(Alignment::Center)).center_y(t.s(28.0)).padding([0, 8]).into(),
-            None => container(icon("gauge", t.s(16.0), usage_ink)).center(t.s(28.0)).into(),
-        };
-        let usage = crate::anim::probe(ui::tip(t, quiet(usage_face, Msg::OpenPopup(PopupKind::Usage), t.accent, 8.0).selected(open(PopupKind::Usage), t.accent, None), "Usage", None, Position::Top), |r| Msg::PillAt(PopupKind::Usage, r));
         let mut right = Row::new().spacing(8).align_y(Alignment::Center);
         if self.settings().snapshots {
             right = right.push(IconBtn::new("camera").on(Msg::Snap(crate::snapshots::SnapMsg::Take(polaris_core::snapshot::Mode::Region))).el(t, "Take a snapshot", None, Position::Top));
         }
-        right = right.push(usage).push(IconBtn::new("paperclip").on(Msg::PickAttachments).el(t, "Attach files", None, Position::Top));
+        right = right.push(IconBtn::new("paperclip").on(Msg::PickAttachments).el(t, "Attach files", None, Position::Top));
+        right = right.extend(self.meters(t, thread));
         // An agent's questions wait (`pendingAction` in `ComposerPrimaryActions.tsx`): the
         // button goes on to the next question or hands the answers in, "Previous" goes back,
         // and the turn can still be stopped.
@@ -1362,7 +1364,7 @@ impl App {
 
         let mut body = Column::new();
         if !self.attachments.is_empty() || !self.quotes.is_empty() {
-            let quotes = self.quotes.iter().enumerate().map(|(i, q)| quote_chip(t, q, Some(i)));
+            let quotes = self.quotes.iter().enumerate().map(|(i, q)| crate::citations::chip(t, q, Place::Composer(&thread.id, i, self.comment.as_ref().is_some_and(|c| c.is_on(i)))));
             let chips = row(quotes.chain(attachment_chips(t, &self.attachments, true))).spacing(6).align_y(Alignment::Center).wrap();
             body = body.push(container(chips).padding(Padding { top: 16.0, left: 16.0, right: 16.0, bottom: 0.0 }));
         }
@@ -1425,7 +1427,7 @@ impl App {
         }
         if !running && self.out_of_usage() {
             strips.push(self.limit_bar(t, thread));
-        } else if let Some(banner) = self.put_away_banner(t, thread).filter(|_| !thread.messages.is_empty()) {
+        } else if let Some(banner) = self.put_away_banner(t, thread).filter(|_| !thread.messages.is_empty()).or_else(|| self.resume_banner(t, thread)) {
             strips.push(banner);
         }
         // Snow lies on whatever is topmost: the first strip, or else the composer itself.
@@ -1480,7 +1482,7 @@ impl App {
 
     /// A notice on the composer's top edge (`ComposerBanner.tsx`): icon, what is the matter, a
     /// quieter half sentence, and what to do about it.
-    fn banner<'a>(&self, t: Tokens, name: &str, ink: Color, title: String, note: String, action: Option<El<'a>>) -> El<'a> {
+    pub(crate) fn banner<'a>(&self, t: Tokens, name: &str, ink: Color, title: String, note: String, action: Option<El<'a>>) -> El<'a> {
         let mut words = row![container(icon(name, t.s(12.0), ink)).center_x(t.s(28.0)), text(title).size(t.s(12.0)).font(uifont::medium()).color(t.foreground)].spacing(4).align_y(Alignment::Center);
         if !note.is_empty() {
             words = words.push(text("·").size(t.s(12.0)).color(fade(t.muted_foreground, 0.4))).push(fit(note, t.s(12.0)).color(t.muted_foreground).width(Length::Fill));
@@ -1663,7 +1665,7 @@ impl App {
         }
         // The thing itself, whole: it scrolls rather than being cut (`max-h-20`).
         let detail = text(ask.detail.as_str()).size(t.s(12.0)).font(uifont::code_font()).color(t.foreground).wrapping(Wrapping::WordOrGlyph);
-        let detail = container(iced::widget::scrollable(detail).height(Length::Shrink)).max_height(t.s(80.0));
+        let detail = container(smooth_fit(t, detail, key_of(&("approval", &ask.id)))).max_height(t.s(80.0));
         let words = column![head, detail].spacing(4).width(Length::Fill);
         let open = self.popup.as_ref().is_some_and(|p| p.kind == PopupKind::Approval);
         // The answers the request can take (`ComposerPendingApprovalActions.tsx`): declining
@@ -1753,7 +1755,7 @@ impl App {
             body = body.push(container(options).padding(Padding { top: 8.0, ..Padding::ZERO }).width(Length::Fill));
             let body = container(body).padding(Padding { top: 0.0, right: 4.0, bottom: 4.0, left: t.s(32.0) }).width(Length::Fill);
             // `max-h-[min(24rem,40dvh)]`: a long list of options scrolls.
-            list = list.push(container(iced::widget::scrollable(body).height(Length::Shrink)).max_height(t.s(384.0).min(self.window.height * 0.4)));
+            list = list.push(container(smooth_fit(t, body, key_of(&("question", &ask.id, at)))).max_height(t.s(384.0).min(self.window.height * 0.4)));
         }
         let bg = Color { a: t.card.a * 0.8, ..t.card };
         let edge = if t.dark { Color { a: 0.07, ..Color::WHITE } } else { t.border };
@@ -2253,7 +2255,7 @@ const COPY_LINK: &str = "polaris-copy:";
 impl<'a, 'b: 'a> markdown::Viewer<'a, Msg> for CopyViewer<'b> {
     fn on_link_click(url: markdown::Uri) -> Msg {
         match url.strip_prefix(COPY_LINK) {
-            Some(code) => Msg::CopyText(code.to_owned()),
+            Some(code) => Msg::CopyCode(code.to_owned()),
             None => Msg::LinkClicked(url),
         }
     }
@@ -2532,37 +2534,6 @@ mod tests {
     }
 
     #[test]
-    fn a_quote_chip_reads_on_one_line() {
-        assert_eq!(quote_label("Use  a\n\nmutex"), "Use a mutex");
-        assert_eq!(quote_label("## Done\n\nI added `clamp` next to **sum**."), "Done I added clamp next to sum.");
-        let label = quote_label(&"word ".repeat(40));
-        assert_eq!(label.chars().count(), 65, "64 characters and an ellipsis");
-        assert!(label.starts_with("word word") && label.ends_with("word…"));
-    }
-
-    #[test]
-    fn a_selection_is_cited_once_and_whole() {
-        let mut quotes = vec![];
-        assert!(cite(&mut quotes, "  the clamp helper\n\nand its test  "));
-        assert!(cite(&mut quotes, "the clamp helper\n\nand its test"), "there already: nothing to add, and it still counts");
-        assert_eq!(quotes, ["the clamp helper\n\nand its test"]);
-        assert!(!cite(&mut quotes, "  \n "));
-        assert!(!cite(&mut quotes, &"x".repeat(CITE_MAX + 1)));
-        assert!(cite(&mut quotes, &"x".repeat(CITE_MAX)));
-        assert_eq!(quotes.len(), 2);
-    }
-
-    #[test]
-    fn a_reply_is_quoted_once() {
-        let mut quotes = vec![];
-        assert!(quote_reply(&mut quotes, "  Use a mutex.\n"));
-        assert!(!quote_reply(&mut quotes, "Use a mutex."), "the same words again");
-        assert!(!quote_reply(&mut quotes, "  "), "nothing to quote");
-        assert!(quote_reply(&mut quotes, "Or a channel."));
-        assert_eq!(quotes, ["Use a mutex.", "Or a channel."]);
-    }
-
-    #[test]
     fn durations_read_short() {
         assert_eq!([duration(0), duration(42), duration(192), duration(3840)], ["0s", "42s", "3m 12s", "1h 4m"]);
     }
@@ -2639,6 +2610,6 @@ mod tests {
         assert_eq!(out[1].link.as_deref(), Some("polaris-copy:cargo test"), "the copy is the code alone");
         assert_eq!(out[1].text, "\u{a0}cargo test\u{a0}");
         assert_eq!(out[1].size, Some(iced::Pixels(12.0)));
-        assert!(matches!(<CopyViewer as markdown::Viewer<'_, Msg>>::on_link_click(out[1].link.clone().unwrap()), Msg::CopyText(c) if c == "cargo test"));
+        assert!(matches!(<CopyViewer as markdown::Viewer<'_, Msg>>::on_link_click(out[1].link.clone().unwrap()), Msg::CopyCode(c) if c == "cargo test"));
     }
 }

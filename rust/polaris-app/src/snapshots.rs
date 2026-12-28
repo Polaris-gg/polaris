@@ -2,7 +2,7 @@
 //! `--snapshot` command a desktop shortcut runs, and picking captures up.
 
 use crate::app::*;
-use crate::settings_view::{card, setting_row, small_button, sw};
+use crate::settings_view::{card, copy_button, setting_row, sw};
 use crate::theme::Tokens;
 use crate::uifont::text;
 use crate::view::*;
@@ -106,20 +106,21 @@ impl App {
                 );
             }
             SnapMsg::Taken(Ok(())) => return self.snap_update(SnapMsg::Poll),
-            SnapMsg::Taken(Err(e)) => self.notice = Some(e),
+            SnapMsg::Taken(Err(e)) => self.failed("SnapShot failed", e),
             SnapMsg::Poll => {
                 let found = snapshot::waiting(&home_dir(), KEEP);
                 if found.is_empty() {
                     return Task::none();
                 }
                 if self.page != Page::Chat || self.active_thread.is_none() {
-                    self.notice = Some("A SnapShot is waiting. Open a thread to attach it.".into());
+                    self.remind("snapshot", "A SnapShot is waiting", "Open a thread to attach it.");
                     return Task::none();
                 }
+                self.hush("snapshot");
                 for path in found {
                     match polaris_core::attachment::import(&path) {
                         Ok(a) => self.attachments.push(a),
-                        Err(e) => self.notice = Some(format!("{e:#}")),
+                        Err(e) => self.failed("Could not attach the SnapShot", e),
                     }
                     std::fs::remove_file(path).ok();
                 }
@@ -155,7 +156,7 @@ impl App {
                     Mode::Region => "Part of the screen",
                     Mode::Screen => "Whole screen",
                 };
-                let copy = small_button(t, "Copy", Msg::CopyText(command.clone()), false);
+                let copy = copy_button(t, "Copy", command.clone(), self.copied.as_deref());
                 container(
                     row![column![text(label).size(t.s(13.5)), text(command).size(t.s(11.5)).font(crate::uifont::code_font()).color(t.muted_foreground)].spacing(4).width(Length::Fill), copy]
                         .spacing(12)

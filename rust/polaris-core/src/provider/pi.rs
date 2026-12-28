@@ -5,6 +5,7 @@
 
 use super::{AgentEvent, TurnRequest, short};
 use crate::catalog::{self, Access, Listed};
+use crate::compaction::Compaction;
 use crate::model::ProviderKind;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -18,6 +19,8 @@ use tokio::sync::mpsc::UnboundedSender;
 
 /// How long an answer to a command may take (not the turn itself).
 const LIMIT: Duration = Duration::from_secs(45);
+/// Summing a talk up is a call of the model.
+const COMPACT_LIMIT: Duration = Duration::from_secs(600);
 
 /// The only tools a level gets. `None`: all of Pi's, with those of the user's extensions.
 fn tools(access: Access) -> Option<&'static str> {
@@ -71,7 +74,11 @@ impl Rpc {
     }
 
     /// Sends a command and waits for its answer; events on the way go to `on_event`.
-    async fn call(&mut self, mut command: Value, mut on_event: impl FnMut(&Value)) -> Result<Value> {
+    async fn call(&mut self, command: Value, on_event: impl FnMut(&Value)) -> Result<Value> {
+        self.call_within(LIMIT, command, on_event).await
+    }
+
+    async fn call_within(&mut self, limit: Duration, mut command: Value, mut on_event: impl FnMut(&Value)) -> Result<Value> {
         self.next_id += 1;
         let id = format!("polaris-{}", self.next_id);
         command["id"] = json!(id);
@@ -90,9 +97,9 @@ impl Rpc {
             }
             bail!("Pi closed the connection")
         };
-        match tokio::time::timeout(LIMIT, answer).await {
+        match tokio::time::timeout(limit, answer).await {
             Ok(r) => r,
-            Err(_) => bail!("Pi gave no answer to `{name}` in {} s", LIMIT.as_secs()),
+            Err(_) => bail!("Pi gave no answer to `{name}` in {} s", limit.as_secs()),
         }
     }
 }
@@ -148,6 +155,22 @@ fn map_event(e: &Value, tally: &mut Tally) -> Vec<AgentEvent> {
             tally.model = m["model"].as_str().map(str::to_owned).or(tally.model.take());
             tally.error = (m["stopReason"] == "error").then(|| short(m["errorMessage"].as_str().unwrap_or("the model reported an error"), 400));
             vec![]
+        }
+        Some("compaction_start") => vec![AgentEvent::Compaction(Compaction::Running)],
+        Some("compaction_end") => {
+            let result = &e["result"];
+            let how = if result.is_object() {
+                // The context ran over, which was told as an error of the model: Pi tries again.
+                if e["willRetry"] == true {
+                    tally.error = None;
+                }
+                Compaction::Done { before: result["tokensBefore"].as_u64(), after: result["estimatedTokensAfter"].as_u64() }
+            } else if e["aborted"] == true {
+                Compaction::Stopped
+            } else {
+                Compaction::Failed
+            };
+            vec![AgentEvent::Compaction(how)]
         }
         Some("agent_settled") => {
             tally.settled = true;
@@ -237,11 +260,16 @@ async fn converse(rpc: &mut Rpc, req: &TurnRequest, tx: &UnboundedSender<AgentEv
             let _ = tx.send(ev);
         }
     };
-    let accepted = rpc.call(prompt, |e| report(e, &mut tally)).await?;
-    // "handled": an extension's command answered it, and no run follows.
-    while !tally.settled && accepted["disposition"] != "handled" {
-        let msg = rpc.next().await?.context("Pi closed the connection")?;
-        report(&msg, &mut tally);
+    if req.compacts() {
+        // Not a prompt: Pi has a command for it, whose answer comes when it is done.
+        rpc.call_within(COMPACT_LIMIT, json!({"type": "compact"}), |e| report(e, &mut tally)).await?;
+    } else {
+        let accepted = rpc.call(prompt, |e| report(e, &mut tally)).await?;
+        // "handled": an extension's command answered it, and no run follows.
+        while !tally.settled && accepted["disposition"] != "handled" {
+            let msg = rpc.next().await?.context("Pi closed the connection")?;
+            report(&msg, &mut tally);
+        }
     }
 
     if tally.input + tally.output > 0 {
@@ -336,6 +364,22 @@ mod tests {
         on(json!({"type":"agent_settled","aborted":false}));
         assert!(t.settled && t.error.is_none(), "a retry that worked is no error");
         assert_eq!((t.input, t.output, t.cost, t.model.as_deref()), (12, 5, 0.5, Some("m1")));
+    }
+
+    #[test]
+    fn a_compaction_is_told_as_it_goes() {
+        let mut t = Tally { error: Some("the context is too long".into()), ..Default::default() };
+        let on = |e: Value, t: &mut Tally| map_event(&e, t);
+        assert_eq!(on(json!({"type":"compaction_start","reason":"overflow"}), &mut t), [AgentEvent::Compaction(Compaction::Running)]);
+        let done = json!({"type":"compaction_end","reason":"overflow","result":{"summary":"So far","tokensBefore":155000,"estimatedTokensAfter":22400},"aborted":false,"willRetry":false});
+        assert_eq!(on(done.clone(), &mut t), [AgentEvent::Compaction(Compaction::Done { before: Some(155000), after: Some(22400) })]);
+        assert!(t.error.is_some(), "Pi does not try again: the error stands");
+        let mut again = done;
+        again["willRetry"] = json!(true);
+        on(again, &mut t);
+        assert!(t.error.is_none(), "it tries again with the room it made");
+        assert_eq!(on(json!({"type":"compaction_end","result":null,"aborted":true}), &mut t), [AgentEvent::Compaction(Compaction::Stopped)]);
+        assert_eq!(on(json!({"type":"compaction_end","aborted":false,"errorMessage":"no model"}), &mut t), [AgentEvent::Compaction(Compaction::Failed)]);
     }
 
     #[test]

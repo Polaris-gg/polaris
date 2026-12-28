@@ -14,6 +14,7 @@
 
 use super::{AgentEvent, Ask, AskKind, Choice, Decision, Question, SubState, TurnRequest, next_answer, short};
 use crate::catalog::Access;
+use crate::compaction::Compaction;
 use crate::model::SubStatus;
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -317,7 +318,8 @@ async fn turn(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>) -> Result<()>
 
     // The prompt goes over stdin so it can never be mistaken for a flag. A
     // keyword level (ultrathink, ultracode) is a word at its start.
-    let keyword = req.effort.as_deref().and_then(|l| crate::catalog::effort_args(req.provider, l).1);
+    // In front of a command it would make it a prompt like any other.
+    let keyword = req.effort.as_deref().filter(|_| !req.compacts()).and_then(|l| crate::catalog::effort_args(req.provider, l).1);
     let mut stdin = child.stdin.take().unwrap();
     // Every attachment is named by path (the agent can open it); images also go inline.
     let prompt = crate::attachment::prompt_with_paths(&req.prompt, &req.attachments);
@@ -491,6 +493,20 @@ pub fn parse_value(v: &Value) -> Vec<AgentEvent> {
                     output_tokens: v["usage"]["output_tokens"].as_u64().unwrap_or(0),
                 });
             }
+        }
+        Some("system") if v["subtype"] == "status" => match (v["status"].as_str(), v["compact_result"].as_str()) {
+            (Some("compacting"), _) => out.push(AgentEvent::Compaction(Compaction::Running)),
+            // One that went well is told by its boundary, with the tokens.
+            (_, Some("failed")) => out.push(AgentEvent::Compaction(Compaction::Failed)),
+            _ => {}
+        },
+        Some("system") if v["subtype"] == "compact_boundary" => {
+            let tokens = |key: &str| v["compact_metadata"][key].as_u64().filter(|n| *n > 0);
+            let after = tokens("post_tokens");
+            if after.is_some() {
+                out.push(AgentEvent::Context { used: after, window: None });
+            }
+            out.push(AgentEvent::Compaction(Compaction::Done { before: tokens("pre_tokens"), after }));
         }
         // A subagent's words as they come are not the reply's: its whole messages follow.
         Some("stream_event") if v["parent_tool_use_id"].is_string() => {}
@@ -939,6 +955,22 @@ mod tests {
         assert_eq!(parse_line(sub), vec![]);
         let res = r#"{"type":"result","is_error":false,"modelUsage":{"m":{"inputTokens":1,"outputTokens":2,"costUSD":0.1,"contextWindow":200000}}}"#;
         assert_eq!(parse_line(res)[0], AgentEvent::Context { used: None, window: Some(200000) });
+    }
+
+    #[test]
+    fn a_compaction_is_told_as_it_goes() {
+        let status = |rest: &str| parse_line(&format!(r#"{{"type":"system","subtype":"status",{rest},"session_id":"s","uuid":"u"}}"#));
+        assert_eq!(status(r#""status":"compacting""#), [AgentEvent::Compaction(Compaction::Running)]);
+        // Its boundary says that it went well, and how full the context is now.
+        let boundary = r#"{"type":"system","subtype":"compact_boundary","compact_metadata":{"trigger":"auto","pre_tokens":155000,"post_tokens":22400},"session_id":"s","uuid":"u"}"#;
+        assert_eq!(parse_line(boundary), [AgentEvent::Context { used: Some(22400), window: None }, AgentEvent::Compaction(Compaction::Done { before: Some(155000), after: Some(22400) })]);
+        assert!(status(r#""status":null,"compact_result":"success""#).is_empty());
+        assert_eq!(status(r#""status":null,"compact_result":"failed","compact_error":"Not enough messages to compact.""#), [AgentEvent::Compaction(Compaction::Failed)]);
+        // What else a status says is not about that.
+        assert!(status(r#""status":"requesting""#).is_empty());
+        // An older version does not count what is left.
+        let old = r#"{"type":"system","subtype":"compact_boundary","compact_metadata":{"trigger":"manual","pre_tokens":9000}}"#;
+        assert_eq!(parse_line(old), [AgentEvent::Compaction(Compaction::Done { before: Some(9000), after: None })]);
     }
 
     #[test]

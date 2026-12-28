@@ -199,7 +199,8 @@ impl App {
         if open {
             // The Electron app's words, and that only Claude Code is told to plan so far.
             let plan = setting_row(t, LEGACY[0], "Restore Build/Plan, /plan, /default, and Shift+Tab. Off uses build mode. Claude and OpenCode threads only for now.", sw(t, self.settings().plan_mode, |_| Msg::Toggle(Flag::PlanMode)));
-            all = all.push(card(t, None, vec![plan]));
+            let context = setting_row(t, LEGACY[1], "Shows context window usage as a circular indicator in the composer.", sw(t, self.settings().context_meter, |_| Msg::Toggle(Flag::ContextMeter)));
+            all = all.push(card(t, None, vec![plan, context]));
         }
         all.into()
     }
@@ -356,7 +357,8 @@ impl App {
                     setting_row(t, "Sidebar artwork", "The blueprint artwork behind “Polaris” at the top of the sidebar.", sw(t, st.sidebar_artwork, |_| Msg::Toggle(Flag::SidebarArtwork))),
                     setting_row(t, "Composer beam", "A moving border around the composer while the agent works.", sw(t, st.composer_beam, |_| Msg::Toggle(Flag::ComposerBeam))),
                     setting_row(t, "Idle beam", "A faint beam even when nothing is running.", sw(t, st.idle_beam, |_| Msg::Toggle(Flag::IdleBeam))),
-                    setting_row(t, "Always show usage left", "The composer shows the percent of usage left in place of the usage button once under 20 %. On shows it all the time.", sw(t, st.usage_always_show, |_| Msg::Toggle(Flag::UsageAlways))),
+                    setting_row(t, "Usage meter in the composer", "Show the limits of the thread's agent as small rings beside the send button, with details on hover.", sw(t, st.usage_meter, |_| Msg::Toggle(Flag::UsageMeter))),
+                    setting_row(t, "Always show usage left", "The percent of usage left stands beside the meter once it is down to 20 %. On shows it all the time.", sw(t, st.usage_always_show, |_| Msg::Toggle(Flag::UsageAlways))),
                 ]
             ),
             card(
@@ -609,6 +611,7 @@ const SEARCHABLE: &[(&str, Section)] = &[
     ("Confirm before deleting a project", Section::General),
     ("Version", Section::General),
     (LEGACY[0], Section::General),
+    (LEGACY[1], Section::General),
     ("Calm mode", Section::Appearance),
     ("Snow", Section::Appearance),
     ("Ice", Section::Appearance),
@@ -623,6 +626,7 @@ const SEARCHABLE: &[(&str, Section)] = &[
     ("Sidebar artwork", Section::Appearance),
     ("Composer beam", Section::Appearance),
     ("Idle beam", Section::Appearance),
+    ("Usage meter in the composer", Section::Appearance),
     ("Always show usage left", Section::Appearance),
     ("Text size", Section::Appearance),
     ("Interface font", Section::Appearance),
@@ -652,7 +656,7 @@ const SEARCHABLE: &[(&str, Section)] = &[
 
 /// The settings under "Legacy features" on the General page: found by the search, that part
 /// of the page folds open.
-pub const LEGACY: &[&str] = &["Plan mode (legacy)"];
+pub const LEGACY: &[&str] = &["Plan mode (legacy)", "Context window indicator (legacy)"];
 
 /// The settings whose name or section holds every word of `query`, in the order of the sections.
 pub fn search_settings(query: &str) -> Vec<(&'static str, Section)> {
@@ -672,6 +676,12 @@ pub fn search_settings(query: &str) -> Vec<(&'static str, Section)> {
 pub fn small_button<'a>(t: Tokens, label: &str, msg: Msg, danger: bool) -> El<'a> {
     let face = crate::ui::btn(label.to_owned()).small().on(msg);
     if danger { face.ink(t.error_text).el(t) } else { face.el(t) }
+}
+
+/// A small button that copies `words`, and says so while they are the last thing copied.
+pub fn copy_button<'a>(t: Tokens, label: &str, words: String, copied: Option<&str>) -> El<'a> {
+    let label = if copied == Some(words.as_str()) { "Copied" } else { label };
+    small_button(t, label, Msg::CopyText(words), false)
 }
 
 /// A small mock of the app in a theme's colors.
@@ -732,7 +742,7 @@ mod tests {
         assert!(search_settings("no such thing").is_empty());
         // What is folded away under "Legacy features" is found too.
         assert_eq!(search_settings("plan"), vec![("Plan mode (legacy)", Section::General)]);
-        assert_eq!(search_settings("legacy general"), vec![("Plan mode (legacy)", Section::General)]);
+        assert_eq!(search_settings("legacy general"), vec![("Plan mode (legacy)", Section::General), ("Context window indicator (legacy)", Section::General)]);
         assert!(LEGACY.iter().all(|name| SEARCHABLE.iter().any(|(title, _)| title == name)));
     }
 

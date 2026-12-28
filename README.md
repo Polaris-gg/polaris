@@ -34,7 +34,7 @@ More in the app: a composer beam in the colours of the reasoning level while the
 
 ## Downloads
 
-Every push to `main` updates the rolling [`rust-latest` release](https://github.com/staraepp/polaris/releases/tag/rust-latest), whose title and notes name the commit its files were built from and list what changed since the last numbered release ([`rust/packaging/release-notes.sh`](./rust/packaging/release-notes.sh)), and the _Rust_ workflow under [Actions](https://github.com/staraepp/polaris/actions/workflows/rust.yml); tagged `rust-v*` builds collect into a release there too (the first is [`rust-v0.1.0`](https://github.com/staraepp/polaris/releases/tag/rust-v0.1.0)).
+Every push to `main` updates the rolling [`rust-latest` release](https://github.com/polaris-gg/polaris/releases/tag/rust-latest), whose title and notes name the commit its files were built from and list what changed since the last numbered release ([`rust/packaging/release-notes.sh`](./rust/packaging/release-notes.sh)), and the _Rust_ workflow under [Actions](https://github.com/polaris-gg/polaris/actions/workflows/rust.yml); tagged `rust-v*` builds collect into a release there too (the first is [`rust-v0.1.0`](https://github.com/polaris-gg/polaris/releases/tag/rust-v0.1.0)).
 
 | System                       | File                                               |
 | ---------------------------- | -------------------------------------------------- |
@@ -49,6 +49,8 @@ curl -fsSL https://polaris.sstarvfx.com/install.sh | sh
 ```
 
 Pass `--deb`, `--appimage`, `--dir DIR`, `--version TAG` or `--uninstall` through `sh -s --` (for example `curl -fsSL https://polaris.sstarvfx.com/install.sh | sh -s -- --deb`). The script is [`rust/packaging/install.sh`](./rust/packaging/install.sh) and downloads from the `rust-latest` release.
+
+**Polaris moved** from `staraepp/polaris` to `polaris-gg/polaris` on 28 December 2026, and GitHub does not forward the old address. A copy you installed before that looks for updates in the wrong place: download the newest one here once, and it finds them again. In a clone of your own, run `git remote set-url origin https://github.com/polaris-gg/polaris`.
 
 The Linux builds need glibc 2.35 or later. Make the AppImage executable (`chmod +x`) and run it. Nothing is signed by Apple or Microsoft:
 
@@ -74,7 +76,7 @@ The window is drawn with wgpu (Vulkan, falling back to software rendering) and r
 **2. Build and install**
 
 ```sh
-git clone https://github.com/staraepp/polaris
+git clone https://github.com/polaris-gg/polaris
 cd polaris/rust
 cargo install --path polaris-app --locked   # writes ~/.cargo/bin/polaris
 polaris                                     # or: polaris /path/to/repo

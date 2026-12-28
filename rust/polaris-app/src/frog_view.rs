@@ -293,7 +293,7 @@ fn state_of(last: Option<&polaris_core::model::Message>, running: bool, limit: b
         Some(Message::Thinking { .. }) if running => State::Thinking,
         _ if running => State::Working,
         _ if limit => State::Limit,
-        Some(Message::Worked { .. }) => State::Done,
+        Some(Message::Worked { stopped: false, .. }) => State::Done,
         _ => State::Idle,
     }
 }
@@ -337,8 +337,9 @@ mod tests {
         assert_eq!(state_of(None, false, false), State::Idle);
         assert_eq!(state_of(Some(&Message::Thinking { text: "hm".into() }), true, false), State::Thinking);
         assert_eq!(state_of(Some(&Message::Assistant { text: "ok".into(), at: None }), true, false), State::Working);
-        assert_eq!(state_of(Some(&Message::Worked { secs: 3 }), false, false), State::Done);
-        assert_eq!(state_of(Some(&Message::Worked { secs: 3 }), false, true), State::Limit, "a limit beats done");
+        assert_eq!(state_of(Some(&Message::Worked { secs: 3, stopped: false }), false, false), State::Done);
+        assert_eq!(state_of(Some(&Message::Worked { secs: 3, stopped: false }), false, true), State::Limit, "a limit beats done");
+        assert_eq!(state_of(Some(&Message::Worked { secs: 3, stopped: true }), false, false), State::Idle, "stopped is not done");
         assert_eq!(state_of(Some(&Message::Assistant { text: "ok".into(), at: None }), true, true), State::Working, "still running: not startled yet");
     }
 }

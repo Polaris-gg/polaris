@@ -7,6 +7,7 @@
 //! "Working for …" stands under its prompt, its messages and step groups follow in order, and
 //! its last line says what is going on: the steps it is at, or "Thinking".
 
+use polaris_core::compaction;
 use polaris_core::model::{Message, Thread};
 use std::ops::Range;
 
@@ -47,6 +48,10 @@ pub enum Row {
     Subagents { range: Range<usize>, open: bool },
     /// The plan that the tool call at `at` proposed, on a card of its own.
     Plan { at: usize },
+    /// "Run interrupted", where the user stopped a turn. `early`: before anything had come.
+    Stopped { at: usize, early: bool },
+    /// The agent summed the talk up here, or does so now (`active`): a line across the timeline.
+    Compaction { at: usize, active: bool },
 }
 
 impl Row {
@@ -58,7 +63,7 @@ impl Row {
     /// The first message the row stands for, if it stands for any.
     pub fn first(&self) -> Option<usize> {
         match self {
-            Row::Fold { at, .. } | Row::Message { at, .. } | Row::Thought { at } | Row::Step { at } | Row::Plan { at } => Some(*at),
+            Row::Fold { at, .. } | Row::Message { at, .. } | Row::Thought { at } | Row::Step { at } | Row::Plan { at } | Row::Stopped { at, .. } | Row::Compaction { at, .. } => Some(*at),
             Row::Group { range, .. } | Row::Live { range, .. } | Row::Subagents { range, .. } => Some(range.start),
             Row::Thinking { range, .. } => range.as_ref().map(|r| r.start),
             Row::Working => None,
@@ -66,21 +71,26 @@ impl Row {
     }
 }
 
-/// A divider of the timeline for a fork (`V2LifecycleRow.tsx`).
+/// A divider of the timeline for a fork, or for one that was merged back (`V2LifecycleRow.tsx`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ForkMark {
     /// This thread began as a copy of another: the one to open, unless it is gone.
     From(Option<String>),
     /// Another thread was forked from this one here.
     To(String),
+    /// The agent was handed another one's talk here: the thread's handoff at this place.
+    Handoff(usize),
 }
 
 /// The fork marks of `thread` among `all`, each with the message it stands ahead of, in the
-/// order they show: where the thread came from, then what was forked from it.
+/// order they show: where the thread came from, then what was forked from it, then what was
+/// handed over. That goes with a prompt, so its mark waits for the next one after it came.
 pub fn fork_marks(thread: &Thread, all: &[Thread]) -> Vec<(usize, ForkMark)> {
     let from = thread.fork.as_ref().map(|f| (f.at, ForkMark::From(all.iter().any(|o| o.id == f.from).then(|| f.from.clone()))));
     let to = all.iter().filter_map(|o| o.fork.as_ref().filter(|f| f.from == thread.id && !f.detached).map(|f| (f.at, ForkMark::To(o.id.clone()))));
-    let mut out: Vec<(usize, ForkMark)> = from.into_iter().chain(to).collect();
+    let next = |at: usize| (at..thread.messages.len()).find(|&i| thread.messages[i].starts_turn()).unwrap_or(thread.messages.len());
+    let handed = thread.handoffs.iter().enumerate().map(|(k, h)| (next(h.at), ForkMark::Handoff(k)));
+    let mut out: Vec<(usize, ForkMark)> = from.into_iter().chain(to).chain(handed).collect();
     out.sort_by_key(|(at, _)| *at);
     out
 }
@@ -92,7 +102,22 @@ pub fn slot(rows: &[Row], at: usize) -> usize {
 }
 
 pub fn is_work(m: &Message) -> bool {
-    matches!(m, Message::Tool { .. } | Message::Thinking { .. })
+    matches!(m, Message::Tool { .. } | Message::Thinking { .. }) && !compaction::is(m)
+}
+
+/// The changed files that the answer at `at` shows on a card of its own, over its footer
+/// (`AssistantTimelineRow`): those of its turn, if it is the turn's last answer.
+pub fn card_in(msgs: &[Message], at: usize) -> Option<usize> {
+    let turn = msgs.get(at + 1..)?.iter().take_while(|m| !m.starts_turn());
+    let mut card = None;
+    for (k, m) in turn.enumerate() {
+        match m {
+            Message::Assistant { .. } => return None,
+            Message::Changes { .. } if card.is_none() => card = Some(at + 1 + k),
+            _ => {}
+        }
+    }
+    card
 }
 
 /// A step with something to show: every tool call, and a thought that has words.
@@ -165,6 +190,11 @@ pub fn rows_with(msgs: &[Message], start: usize, live: bool, open: &dyn Fn(usize
         Message::Thinking { .. } => live && k + 1 == n,
         _ => false,
     };
+    // The files on the card at `k` stand in the answer they belong to.
+    let carded = |k: usize| {
+        let answer = (start..k).rev().take_while(|j| !msgs[*j].starts_turn()).find(|j| matches!(msgs[*j], Message::Assistant { .. }));
+        !in_turn(k) && answer.is_some_and(|a| card_in(msgs, a) == Some(k))
+    };
     let mut out = Vec::new();
     let mut hide: Vec<Range<usize>> = Vec::new();
     // A row already says what the turn is doing.
@@ -183,10 +213,12 @@ pub fn rows_with(msgs: &[Message], start: usize, live: bool, open: &dyn Fn(usize
         if !m.starts_turn() && (i == start || msgs[i - 1].starts_turn()) {
             hide.clear();
             let hi = msgs[i..].iter().position(Message::starts_turn).map_or(n, |p| i + p);
-            let secs = msgs[i..hi].iter().find_map(|m| if let Message::Worked { secs } = m { Some(*secs) } else { None });
+            // One that the user stopped stays open (`deriveTurnFolds`): it has no head either.
+            let secs = msgs[i..hi].iter().find_map(|m| if let Message::Worked { secs, stopped: false } = m { Some(*secs) } else { None });
             if let Some(secs) = secs.filter(|_| !in_turn(i)) {
                 let folded = folded_away(msgs, i, hi);
-                if !folded.is_empty() || msgs[i..hi].iter().any(is_work) {
+                // A compaction folds away with other work, and alone it stays.
+                if folded.iter().any(|r| !compaction::is(&msgs[r.start])) || msgs[i..hi].iter().any(is_work) {
                     let is_open = open(TURN_KEY + i);
                     out.push(Row::Fold { at: i, secs, open: is_open });
                     if !is_open {
@@ -261,7 +293,14 @@ pub fn rows_with(msgs: &[Message], start: usize, live: bool, open: &dyn Fn(usize
             continue;
         }
         match m {
+            Message::Worked { stopped: true, .. } => out.push(Row::Stopped { at: i, early: i == 0 || msgs[i - 1].starts_turn() }),
             Message::Worked { .. } => {}
+            Message::Tool { .. } => {
+                let active = in_turn(i) && compaction::runs(m);
+                busy |= active;
+                out.push(Row::Compaction { at: i, active });
+            }
+            Message::Changes { .. } if carded(i) => {}
             Message::Assistant { .. } => {
                 let last = msgs[i + 1..].iter().take_while(|m| !m.starts_turn()).all(|m| !matches!(m, Message::Assistant { .. }));
                 out.push(Row::Message { at: i, settled: last && !in_turn(i) });
@@ -531,7 +570,7 @@ mod tests {
     #[test]
     fn calls_that_start_subagents_get_a_row_of_their_own() {
         let call = |id: &str, done: bool| Message::Tool { id: id.into(), name: if id.starts_with("agent") { "Agent" } else { "Read" }.into(), summary: id.into(), output: done.then(|| "ok".to_owned()), is_error: false };
-        let msgs = [user(), call("a", true), call("agent1", true), call("agent2", true), call("b", true), call("c", true), say("done"), Message::Worked { secs: 9 }];
+        let msgs = [user(), call("a", true), call("agent1", true), call("agent2", true), call("b", true), call("c", true), say("done"), Message::Worked { secs: 9, stopped: false }];
         let sub = |id: &str| id.starts_with("agent").then_some(false);
         // The turn's fold is open: the steps around the agents keep to their own rows.
         let open = |key: usize| key == TURN_KEY + 1;
@@ -565,19 +604,19 @@ mod tests {
         let step = |name: &str, id: &str, done: bool| Message::Tool { id: id.into(), name: name.into(), summary: String::new(), output: done.then(String::new), is_error: false };
         let planned = |id: &str| id == "p1";
         let with = |msgs: &[Message], live: bool, open: &dyn Fn(usize) -> bool| rows_with(msgs, 0, live, open, &|_| None, &planned);
-        let msgs = [user(), step("Read", "r1", true), step("ExitPlanMode", "p1", true), say("The plan is with you."), Message::Worked { secs: 9 }];
+        let msgs = [user(), step("Read", "r1", true), step("ExitPlanMode", "p1", true), say("The plan is with you."), Message::Worked { secs: 9, stopped: false }];
         // Folded, the turn's steps are out of sight and the card is not.
         assert_eq!(with(&msgs, false, &|_| false), [msg(0), Row::Fold { at: 1, secs: 9, open: false }, Row::Plan { at: 2 }, msg(3)]);
         // Unfolded, the card stands under the steps that led to it.
         assert_eq!(with(&msgs, false, &|k| k == TURN_KEY + 1), [msg(0), Row::Fold { at: 1, secs: 9, open: true }, Row::Group { range: 1..3, open: false }, Row::Plan { at: 2 }, msg(3)]);
         // What the agent did after the plan is a list of its own, under the card.
-        let msgs = [user(), step("ExitPlanMode", "p1", true), step("Read", "r1", true), say("done"), Message::Worked { secs: 5 }];
+        let msgs = [user(), step("ExitPlanMode", "p1", true), step("Read", "r1", true), say("done"), Message::Worked { secs: 5, stopped: false }];
         assert_eq!(with(&msgs, false, &|k| k == TURN_KEY + 1), [msg(0), Row::Fold { at: 1, secs: 5, open: true }, Row::Step { at: 1 }, Row::Plan { at: 1 }, Row::Step { at: 2 }, msg(3)]);
         // While the turn runs, the card shows as soon as the plan is in.
         let msgs = [user(), step("Read", "r1", true), step("ExitPlanMode", "p1", false)];
         assert_eq!(with(&msgs, true, &|_| false), [msg(0), Row::Working, Row::Live { range: 1..3, show: 2, open: false }, Row::Plan { at: 2 }]);
         // A turn that ends with its plan keeps the steps that led to it in sight, as its last.
-        let msgs = [user(), step("Read", "r1", true), step("ExitPlanMode", "p1", true), Message::Worked { secs: 3 }];
+        let msgs = [user(), step("Read", "r1", true), step("ExitPlanMode", "p1", true), Message::Worked { secs: 3, stopped: false }];
         assert_eq!(with(&msgs, false, &|_| false), [msg(0), Row::Fold { at: 1, secs: 3, open: false }, Row::Group { range: 1..3, open: false }, Row::Plan { at: 2 }]);
         // The call reads as what it did.
         assert_eq!(label("ExitPlanMode", "anything"), "Proposed a plan");
@@ -616,6 +655,24 @@ mod tests {
         assert_eq!(fork_marks(&all[4], &all), [(6, ForkMark::From(None))], "a source that was deleted cannot be opened");
         assert!(fork_marks(&all[3], &[]).iter().all(|(_, m)| *m == ForkMark::From(None)));
     }
+
+    #[test]
+    fn a_handed_over_talk_is_marked_ahead_of_the_prompt_that_told_of_it() {
+        use polaris_core::{
+            lineage::{Handoff, Who},
+            model::ProviderKind,
+        };
+        let mut t = Thread::new("a".into(), "p".into(), ProviderKind::Claude, "a".into(), 0);
+        let who = Who { provider: ProviderKind::Claude, model: None };
+        let handoff = |at: usize| Handoff { from: Some("b".into()), at, upto: 9, by: who.clone(), to: who.clone(), text: "said".into(), heard: false };
+        t.messages = vec![user(), say("1"), user(), say("2")];
+        // One before the second prompt, one while its turn ran, one after it.
+        t.handoffs = vec![handoff(2), handoff(3), handoff(4)];
+        assert_eq!(fork_marks(&t, &[]), [(2, ForkMark::Handoff(0)), (4, ForkMark::Handoff(1)), (4, ForkMark::Handoff(2))]);
+        t.messages.extend([user(), say("3")]);
+        assert_eq!(fork_marks(&t, &[]), [(2, ForkMark::Handoff(0)), (4, ForkMark::Handoff(1)), (4, ForkMark::Handoff(2))]);
+    }
+
     fn think(s: &str) -> Message {
         Message::Thinking { text: s.into() }
     }
@@ -715,7 +772,7 @@ mod tests {
 
     #[test]
     fn a_finished_turn_folds_to_its_last_answer() {
-        let msgs = vec![user(), done("Bash"), say("a"), done("Read"), say("done"), Message::Worked { secs: 42 }];
+        let msgs = vec![user(), done("Bash"), say("a"), done("Read"), say("done"), Message::Worked { secs: 42, stopped: false }];
         assert_eq!(shut(&msgs, false), vec![msg(0), Row::Fold { at: 1, secs: 42, open: false }, msg(4)]);
         // Opened: every part, and only the last answer is settled.
         assert_eq!(
@@ -731,16 +788,79 @@ mod tests {
     #[test]
     fn folds_keep_steers_changes_errors_and_the_latest_thought_in_sight() {
         let err = Message::Error { text: "boom".into() };
-        let msgs = vec![user(), done("Bash"), say("a"), steer(), err.clone(), think("why"), done("Read"), say("done"), Message::Worked { secs: 3 }];
+        let msgs = vec![user(), done("Bash"), say("a"), steer(), err.clone(), think("why"), done("Read"), say("done"), Message::Worked { secs: 3, stopped: false }];
         assert_eq!(folded_away(&msgs, 1, 9), vec![1..2, 2..3, 5..7]);
         assert_eq!(shut(&msgs, false), vec![msg(0), Row::Fold { at: 1, secs: 3, open: false }, msg(3), msg(4), Row::Thought { at: 5 }, msg(7)]);
         // The steps after the last answer fold away too.
-        let msgs = vec![done("Bash"), say("a"), done("Read"), say("done"), done("Bash"), Message::Worked { secs: 3 }];
+        let msgs = vec![done("Bash"), say("a"), done("Read"), say("done"), done("Bash"), Message::Worked { secs: 3, stopped: false }];
         assert_eq!(folded_away(&msgs, 0, 6), vec![0..1, 1..2, 2..3, 4..5]);
         // No answer: the last steps show.
-        let msgs = vec![done("Bash"), Message::Worked { secs: 3 }];
+        let msgs = vec![done("Bash"), Message::Worked { secs: 3, stopped: false }];
         assert!(folded_away(&msgs, 0, 2).is_empty());
         assert_eq!(shut(&msgs, false), vec![Row::Fold { at: 0, secs: 3, open: false }, Row::Step { at: 0 }]);
+    }
+
+    #[test]
+    fn a_turn_that_was_stopped_stays_open_and_says_so() {
+        let stopped = |secs: u64| Message::Worked { secs, stopped: true };
+        let msgs = vec![user(), done("Bash"), say("a"), done("Read"), say("so far"), stopped(12), user()];
+        assert_eq!(
+            shut(&msgs, false),
+            vec![msg(0), Row::Step { at: 1 }, Row::Message { at: 2, settled: false }, Row::Step { at: 3 }, msg(4), Row::Stopped { at: 5, early: false }, msg(6)]
+        );
+        // Stopped before anything had come.
+        assert_eq!(shut(&[user(), stopped(0)], false), vec![msg(0), Row::Stopped { at: 1, early: true }]);
+        // The files it had changed by then are on the card of what it had said.
+        let mut msgs = vec![user(), say("so far"), stopped(3), Message::Changes { files: vec![] }];
+        assert_eq!(shut(&msgs, false), vec![msg(0), msg(1), Row::Stopped { at: 2, early: false }]);
+        assert_eq!(card_in(&msgs, 1), Some(3));
+        msgs.remove(1);
+        assert_eq!(shut(&msgs, false), vec![msg(0), Row::Stopped { at: 1, early: true }, msg(2)], "it had said nothing: they are on a card of their own");
+    }
+
+    #[test]
+    fn a_turns_files_are_on_the_card_of_its_last_answer() {
+        let files = || Message::Changes { files: vec![] };
+        let msgs = vec![user(), say("a"), done("Edit"), say("done"), Message::Worked { secs: 4, stopped: false }, files(), user(), say("b")];
+        assert_eq!((card_in(&msgs, 1), card_in(&msgs, 3), card_in(&msgs, 7)), (None, Some(5), None));
+        assert_eq!(shut(&msgs, false), vec![msg(0), Row::Fold { at: 1, secs: 4, open: false }, msg(3), msg(6), msg(7)]);
+        // The answer is above what the timeline shows: the files keep a row of their own.
+        assert_eq!(rows(&msgs, 4, false, &|_| false), vec![msg(5), msg(6), msg(7)]);
+        // So they do in a turn without an answer.
+        let msgs = vec![user(), done("Edit"), files()];
+        assert_eq!(shut(&msgs, false), vec![msg(0), Row::Step { at: 1 }, msg(2)]);
+    }
+
+    #[test]
+    fn a_compaction_is_a_line_and_no_step() {
+        use polaris_core::compaction::{Compaction, note};
+        let with = |before: Vec<Message>, news: &[Compaction], after: Vec<Message>| {
+            let mut msgs = before;
+            for n in news {
+                note(&mut msgs, *n);
+            }
+            msgs.extend(after);
+            msgs
+        };
+        let done_well = Compaction::Done { before: None, after: None };
+        // While it runs it is what the turn is doing: nothing stands under it.
+        let msgs = with(vec![user(), done("Bash"), done("Read")], &[Compaction::Running], vec![]);
+        assert_eq!(shut(&msgs, true), vec![msg(0), Row::Working, Row::Group { range: 1..3, open: false }, Row::Compaction { at: 3, active: true }]);
+        // Over, the agent goes on.
+        let msgs = with(vec![user(), done("Bash")], &[Compaction::Running, done_well], vec![]);
+        assert_eq!(shut(&msgs, true), vec![msg(0), Row::Working, Row::Step { at: 1 }, Row::Compaction { at: 2, active: false }, Row::Thinking { range: None, open: false }]);
+        // The steps around it are lists of their own.
+        let msgs = with(vec![user(), done("Bash"), done("Read")], &[done_well], vec![done("Bash"), done("Read"), say("done"), Message::Worked { secs: 9, stopped: false }]);
+        let open = |k: usize| k == TURN_KEY + 1;
+        let whole = vec![msg(0), Row::Fold { at: 1, secs: 9, open: true }, Row::Group { range: 1..3, open: false }, Row::Compaction { at: 3, active: false }, Row::Group { range: 4..6, open: false }, msg(6)];
+        assert_eq!(rows(&msgs, 0, false, &open), whole);
+        assert_eq!(shut(&msgs, false), vec![msg(0), Row::Fold { at: 1, secs: 9, open: false }, msg(6)], "it folds away with them");
+        // With no other work in its turn it stays, and there is nothing to fold.
+        let msgs = with(vec![user()], &[done_well], vec![say("done"), Message::Worked { secs: 9, stopped: false }]);
+        assert_eq!(shut(&msgs, false), vec![msg(0), Row::Compaction { at: 1, active: false }, msg(2)]);
+        // Nor when it was all there was to do.
+        let msgs = with(vec![user()], &[done_well], vec![Message::Worked { secs: 9, stopped: false }]);
+        assert_eq!(shut(&msgs, false), vec![msg(0), Row::Compaction { at: 1, active: false }]);
     }
 
     #[test]

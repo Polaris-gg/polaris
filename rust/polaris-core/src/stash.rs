@@ -19,7 +19,7 @@ pub struct Stashed {
     pub text: String,
     /// The replies quoted ahead of it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub quotes: Vec<String>,
+    pub quotes: Vec<crate::context::Quote>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<Attachment>,
 }

@@ -1,3 +1,4 @@
+use crate::lineage::{Handoff, Who};
 use crate::model::*;
 use anyhow::{Context, Result};
 use std::collections::HashMap;
@@ -345,12 +346,38 @@ impl Store {
         // The plans proposed up to there come along, each at its step. What became of the last
         // one stayed behind: here it waits again.
         t.plans = crate::plan::standing(&t.messages, &src.plans);
+        t.answered = crate::questions::kept(&t.messages, &src.answered);
         // So does the summary the source began with: the fork's agent knows as much as its own.
         t.base = src.base.clone();
-        t.seed = crate::context::join(t.base.as_deref(), Some(crate::context::carry(&src.title, &t.messages, &t.plans)));
+        t.seed = crate::context::join(t.base.as_deref(), Some(crate::context::carry(&src.title, &t.messages, &t.plans, &t.answered)));
+        // And what forks of the source handed back up to there. The fork's agent was told none of it.
+        t.handoffs = src.handoffs.iter().filter(|h| h.at < end).map(|h| Handoff { heard: false, ..h.clone() }).collect();
         t.fork = Some(Fork { from: src.id.clone(), at: end, detached: false });
         let id = t.id.clone();
         self.state.threads.push(t);
+        self.save()?;
+        Ok(id)
+    }
+
+    /// Hands what was said in a fork back to the thread it was made of, whose agent is told of
+    /// it with the next prompt there. `running`: a turn runs in the fork. Returns that thread.
+    pub fn merge_back(&mut self, fork_id: &str, running: bool) -> Result<String> {
+        let all = &self.state.threads;
+        let fork = all.iter().find(|t| t.id == fork_id).context("That thread no longer exists.")?;
+        let source = fork.fork.as_ref().and_then(|f| all.iter().find(|t| t.id == f.from)).context("The conversation it was forked from no longer exists.")?;
+        let new = crate::lineage::unmerged(source, fork, running).map_err(anyhow::Error::msg)?;
+        let folder = |t: &Thread| match &t.worktree {
+            Some(w) => Some(w.path.clone()),
+            None => self.state.projects.iter().find(|p| p.id == t.project_id).map(|p| p.path.clone()),
+        };
+        let elsewhere = folder(fork).filter(|there| folder(source).as_ref() != Some(there));
+        let text = crate::context::merged(&fork.title, &fork.messages[new.clone()], &fork.plans, &fork.answered, elsewhere.as_deref());
+        let handoff = Handoff { from: Some(fork.id.clone()), at: source.messages.len(), upto: new.end, by: Who::of(fork), to: Who::of(source), text, heard: false };
+        let id = source.id.clone();
+        let t = self.thread_mut(&id).context("That thread no longer exists.")?;
+        // One of this fork that was not told yet: this one holds all of it.
+        t.handoffs.retain(|h| h.heard || h.from != handoff.from);
+        t.handoffs.push(handoff);
         self.save()?;
         Ok(id)
     }
@@ -368,18 +395,28 @@ impl Store {
         }
         let gone = t.messages.split_off(at);
         t.plans = crate::plan::standing(&t.messages, &t.plans);
+        t.answered = crate::questions::kept(&t.messages, &t.answered);
         let steps: std::collections::HashSet<&str> = t.messages.iter().filter_map(|m| if let Message::Tool { id, .. } = m { Some(id.as_str()) } else { None }).collect();
         t.subagents.retain(|s| steps.contains(s.id.as_str()));
-        t.session_id = None;
-        t.seed = crate::context::join(t.base.as_deref(), crate::context::rewound(&t.messages, &t.plans, files_kept));
+        (t.session_id, t.context) = (None, None);
+        t.seed = crate::context::join(t.base.as_deref(), crate::context::rewound(&t.messages, &t.plans, &t.answered, files_kept));
+        // What was handed over before that point stays, and the new session is told of it again.
+        t.handoffs.retain(|h| h.at <= at);
+        t.handoffs.iter_mut().for_each(|h| h.heard = false);
         // What came along from another thread ends where this one now ends, at the latest.
         if let Some(fork) = &mut t.fork {
             fork.at = fork.at.min(at);
         }
         (t.unread, t.updated_at) = (false, now_secs());
-        // A fork made from a point that is gone has no place in this thread any more.
-        for fork in self.state.threads.iter_mut().filter_map(|other| other.fork.as_mut()).filter(|f| f.from == thread_id && f.at > at) {
-            fork.detached = true;
+        for other in &mut self.state.threads {
+            // A fork made from a point that is gone has no place in this thread any more.
+            if let Some(fork) = other.fork.as_mut().filter(|f| f.from == thread_id && f.at > at) {
+                fork.detached = true;
+            }
+            // What is said from there on is new to the thread this one was merged into.
+            for h in other.handoffs.iter_mut().filter(|h| h.from.as_deref() == Some(thread_id)) {
+                h.upto = h.upto.min(at);
+            }
         }
         self.save()?;
         let sent = gone.iter().filter_map(|m| if let Message::User { at: Some(at), steer: false, .. } = m { Some(*at) } else { None }).collect();
@@ -476,7 +513,7 @@ mod tests {
             let t = s.thread_mut(&src).unwrap();
             t.title = "Login form".into();
             (t.model, t.effort, t.session_id) = (Some("gpt-5.4".into()), Some("high".into()), Some("sess-1".into()));
-            t.messages = vec![user("fix it"), reply("fixed"), Message::Worked { secs: 3 }, user("and the test"), reply("done")];
+            t.messages = vec![user("fix it"), reply("fixed"), Message::Worked { secs: 3, stopped: false }, user("and the test"), reply("done")];
         }
         let fork = s.fork_thread(&src, 1).unwrap();
         let source = s.state.threads.iter().find(|t| t.id == src).unwrap().clone();
@@ -508,7 +545,7 @@ mod tests {
         let step = |id: &str| Message::Tool { id: id.into(), name: "ExitPlanMode".into(), summary: String::new(), output: Some(String::new()), is_error: false };
         {
             let t = s.thread_mut(&src).unwrap();
-            t.messages = vec![user("plan it"), step("a"), Message::Worked { secs: 2 }, user("again"), step("b")];
+            t.messages = vec![user("plan it"), step("a"), Message::Worked { secs: 2, stopped: false }, user("again"), step("b")];
             t.propose("a", "# First".into());
             t.propose("b", "# Second".into());
         }
@@ -545,7 +582,7 @@ mod tests {
                 step("s1", "Task"),
                 step("p1", "ExitPlanMode"),
                 reply("Here is the plan."),
-                Message::Worked { secs: 3 },
+                Message::Worked { secs: 3, stopped: false },
                 Message::User { text: "carry it out".into(), attachments: vec![file.clone()], at: Some(200), steer: false },
                 step("s2", "Task"),
                 user("and faster", 250, true),
@@ -603,6 +640,70 @@ mod tests {
         assert_eq!(end, 9);
         s.rewind_thread(&late, 5, true).unwrap();
         assert_eq!(fork_of(&s, &late).at, 5);
+    }
+
+    #[test]
+    fn a_fork_is_merged_back_into_the_thread_it_came_from() {
+        let dir = tmp("merge");
+        let proj = tmp("merge-proj");
+        let mut s = Store::open(dir.join("s.json")).unwrap();
+        let p = s.add_project(&proj).unwrap();
+        let src = s.add_thread(&p, ProviderKind::Claude).unwrap();
+        let user = |text: &str, at: u64| Message::User { text: text.into(), attachments: vec![], at: Some(at), steer: false };
+        let reply = |text: &str| Message::Assistant { text: text.into(), at: None };
+        let of = |s: &Store, id: &str| s.state.threads.iter().find(|t| t.id == id).unwrap().clone();
+        s.thread_mut(&src).unwrap().messages = vec![user("fix it", 1), reply("fixed"), user("and the test", 2), reply("done")];
+        s.thread_mut(&src).unwrap().model = Some("claude-opus-5-6".into());
+        let fork = s.fork_thread(&src, 1).unwrap();
+        assert_eq!(s.merge_back(&fork, false).unwrap_err().to_string(), crate::lineage::NO_RUN, "nothing was said in it yet");
+        assert!(s.merge_back(&src, false).is_err(), "it is no fork");
+        s.thread_mut(&fork).unwrap().messages.extend([user("with dayjs", 3), reply("dayjs is in")]);
+        s.thread_mut(&fork).unwrap().model = Some("claude-haiku-5-5".into());
+        assert!(s.merge_back(&fork, true).is_err(), "a turn runs in it");
+
+        assert_eq!(s.merge_back(&fork, false).unwrap(), src);
+        let t = of(&s, &src);
+        assert_eq!((t.messages.len(), t.handoffs.len()), (4, 1), "nothing is added to what was said there");
+        let h = &t.handoffs[0];
+        assert_eq!((h.from.as_deref(), h.at, h.upto, h.heard), (Some(fork.as_str()), 4, 4, false));
+        assert_eq!((h.by.model.as_deref(), h.to.model.as_deref()), (Some("claude-haiku-5-5"), Some("claude-opus-5-6")));
+        assert!(h.text.contains("User: with dayjs") && h.text.contains("Assistant: dayjs is in") && !h.text.contains("fix it") && !h.text.contains("another folder"), "{}", h.text);
+        assert_eq!(s.merge_back(&fork, false).unwrap_err().to_string(), crate::lineage::ALL_MERGED);
+
+        // More of it before the next prompt: one handoff with both. After it, the new part alone.
+        s.thread_mut(&fork).unwrap().messages.extend([user("faster", 4), reply("it is")]);
+        s.merge_back(&fork, false).unwrap();
+        let t = of(&s, &src);
+        assert!(t.handoffs.len() == 1 && t.handoffs[0].text.contains("with dayjs") && t.handoffs[0].text.contains("faster"));
+        s.thread_mut(&src).unwrap().messages.extend([user("take that", 5), reply("taken")]);
+        crate::lineage::heard(s.thread_mut(&src).unwrap());
+        s.thread_mut(&fork).unwrap().messages.extend([user("smaller", 6), reply("that too")]);
+        // It has a checkout of its own by now.
+        s.thread_mut(&fork).unwrap().worktree = Some(WorktreeRef { path: proj.join("tree"), branch: "dayjs".into(), base: None });
+        s.merge_back(&fork, false).unwrap();
+        let t = of(&s, &src);
+        assert_eq!(t.handoffs.iter().map(|h| (h.at, h.upto, h.heard)).collect::<Vec<_>>(), [(4, 6, true), (6, 8, false)]);
+        assert!(t.handoffs[1].text.contains("smaller") && !t.handoffs[1].text.contains("faster") && t.handoffs[1].text.contains("another folder"), "{}", t.handoffs[1].text);
+
+        // A fork made after the merge knows of it. One made before it does not.
+        let (late, early) = (s.fork_thread(&src, 5).unwrap(), s.fork_thread(&src, 1).unwrap());
+        assert_eq!(of(&s, &late).handoffs.iter().map(|h| (h.at, h.heard)).collect::<Vec<_>>(), [(4, false)]);
+        assert!(of(&s, &early).handoffs.is_empty());
+
+        // The fork goes back: what is said in it from there on is new again.
+        s.rewind_thread(&fork, 6, true).unwrap();
+        assert_eq!(of(&s, &src).handoffs.iter().map(|h| h.upto).collect::<Vec<_>>(), [6, 6]);
+        // The thread itself goes back to before the prompt that told of the first merge: that
+        // one is told again, the later one is gone with what it stood after.
+        s.rewind_thread(&src, 4, true).unwrap();
+        assert_eq!(of(&s, &src).handoffs.iter().map(|h| (h.at, h.heard)).collect::<Vec<_>>(), [(4, false)]);
+        s.rewind_thread(&src, 2, true).unwrap();
+        assert!(of(&s, &src).handoffs.is_empty());
+        // Kept across a restart, and a thread without one writes nothing about it.
+        let raw = std::fs::read_to_string(dir.join("s.json")).unwrap();
+        assert_eq!(raw.matches("\"handoffs\"").count(), 1, "only the late fork has the field");
+        s.merge_back(&fork, false).unwrap();
+        assert_eq!(of(&Store::open(dir.join("s.json")).unwrap(), &src).handoffs, of(&s, &src).handoffs);
     }
 
     #[test]

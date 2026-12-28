@@ -17,6 +17,65 @@ pub struct Window {
     pub used: f32,
     /// Unix seconds.
     pub resets_at: Option<u64>,
+    /// How long it is, in minutes, where that is known.
+    pub minutes: Option<u64>,
+}
+
+/// Five hours and a week, in minutes: how long the usual limits are.
+pub const SESSION: u64 = 5 * 60;
+pub const WEEK: u64 = 7 * 24 * 60;
+
+/// How a limit is spent, against the clock (`LimitPace` in the Electron app).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pace {
+    /// Faster than the window goes by: it may run dry first.
+    Ahead,
+    On,
+    Under,
+}
+
+impl Window {
+    /// Whole percent left.
+    pub fn left(&self) -> u32 {
+        (100.0 - self.used.clamp(0.0, 100.0)).round() as u32
+    }
+
+    /// How much of the window has gone by at `now`, 0 to 1; `None` where its length or its
+    /// reset is not known.
+    pub fn elapsed(&self, now: u64) -> Option<f32> {
+        let length = self.minutes.filter(|m| *m > 0)? * 60;
+        let to_go = self.resets_at?.saturating_sub(now).min(length);
+        Some(1.0 - to_go as f32 / length as f32)
+    }
+
+    /// Spent evenly, a limit has as much left as its window has time left; within five points
+    /// of that it is on pace.
+    pub fn pace(&self, now: u64) -> Option<Pace> {
+        let gap = self.used - self.elapsed(now)? * 100.0;
+        Some(if gap > 5.0 {
+            Pace::Ahead
+        } else if gap < -5.0 {
+            Pace::Under
+        } else {
+            Pace::On
+        })
+    }
+
+    /// "resets in 2h 13m"; `None` where no reset is known.
+    pub fn resets_in(&self, now: u64) -> Option<String> {
+        let to_go = self.resets_at?.checked_sub(now).filter(|s| *s > 0);
+        Some(to_go.map_or_else(|| "resets now".to_owned(), |s| format!("resets in {}", duration(s))))
+    }
+}
+
+/// "2h 13m", "3d 4h", "12m" (`formatDuration`).
+fn duration(secs: u64) -> String {
+    let (days, hours, minutes) = (secs / 86_400, secs % 86_400 / 3600, secs % 3600 / 60);
+    match (days, hours) {
+        (0, 0) => format!("{minutes}m"),
+        (0, _) => format!("{hours}h {minutes}m"),
+        _ => format!("{days}d {hours}h"),
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -89,26 +148,42 @@ pub(crate) async fn get_with_token(token: &str, url: &str, headers: &[&str], own
 
 pub fn parse(json: &str, plan: Option<String>) -> Result<Usage> {
     let v: Value = serde_json::from_str(json).context("Unexpected usage response")?;
-    let mut windows = vec![];
-    for (key, label) in [
-        ("five_hour", "Session (5 h)"),
-        ("seven_day", "Weekly"),
-        ("seven_day_sonnet", "Weekly · Sonnet"),
-        ("seven_day_opus", "Weekly · Opus"),
-    ] {
-        let w = &v[key];
-        if let Some(used) = w["utilization"].as_f64() {
-            windows.push(Window {
-                label: label.to_owned(),
-                used: (used as f32).clamp(0.0, 100.0),
-                resets_at: w["resets_at"].as_str().and_then(parse_iso),
-            });
+    let mut windows: Vec<Window> = v["limits"].as_array().into_iter().flatten().filter_map(limit).collect();
+    if windows.is_empty() {
+        // An answer without that list names its windows one by one.
+        for (key, label, minutes) in [
+            ("five_hour", "Session", SESSION),
+            ("seven_day", "Weekly", WEEK),
+            ("seven_day_sonnet", "Weekly · Sonnet", WEEK),
+            ("seven_day_opus", "Weekly · Opus", WEEK),
+        ] {
+            let w = &v[key];
+            if let Some(used) = w["utilization"].as_f64() {
+                windows.push(Window {
+                    label: label.to_owned(),
+                    used: (used as f32).clamp(0.0, 100.0),
+                    resets_at: w["resets_at"].as_str().and_then(parse_iso),
+                    minutes: Some(minutes),
+                });
+            }
         }
     }
     if windows.is_empty() {
         bail!("No usage limits reported for this account");
     }
     Ok(Usage { plan, windows, fetched_at: crate::model::now_secs() })
+}
+
+/// One of the answer's `limits`: the session's, the week's, or the week's of one model.
+fn limit(l: &Value) -> Option<Window> {
+    let (label, minutes) = match l["kind"].as_str()? {
+        "session" => ("Session".to_owned(), SESSION),
+        "weekly_all" => ("Weekly".to_owned(), WEEK),
+        "weekly_scoped" => (format!("Weekly · {}", l["scope"]["model"]["display_name"].as_str()?), WEEK),
+        _ => return None,
+    };
+    let used = (l["percent"].as_f64()? as f32).clamp(0.0, 100.0);
+    Some(Window { label, used, resets_at: l["resets_at"].as_str().and_then(parse_iso), minutes: Some(minutes) })
 }
 
 /// `2026-11-12T21:20:00.489985+00:00` to unix seconds.
@@ -173,5 +248,32 @@ mod tests {
         assert_eq!(u.windows.len(), 2);
         assert_eq!(u.windows[0].used, 87.0);
         assert!(u.windows[0].resets_at.is_some() && u.windows[1].resets_at.is_none());
+    }
+
+    #[test]
+    fn a_list_of_limits_names_the_model_a_week_is_for() {
+        let j = r#"{"five_hour":{"utilization":24.0},"seven_day":{"utilization":12.0},"limits":[
+            {"kind":"session","percent":24,"resets_at":"2026-12-28T07:10:00+00:00","scope":null},
+            {"kind":"weekly_all","percent":12,"resets_at":null,"scope":null},
+            {"kind":"weekly_scoped","percent":10,"resets_at":null,"scope":{"model":{"id":null,"display_name":"Fable"},"surface":null}},
+            {"kind":"weekly_scoped","percent":10,"scope":{"model":null}},
+            {"kind":"something_new","percent":1}]}"#;
+        let all = parse(j, None).unwrap().windows;
+        let told: Vec<_> = all.iter().map(|w| (w.label.as_str(), w.left(), w.minutes)).collect();
+        assert_eq!(told, [("Session", 76, Some(300)), ("Weekly", 88, Some(10_080)), ("Weekly · Fable", 90, Some(10_080))]);
+    }
+
+    #[test]
+    fn a_limit_is_held_against_the_clock() {
+        let w = |used: f32, to_go: Option<u64>, minutes: Option<u64>| Window { label: "Session".into(), used, resets_at: to_go.map(|s| 1_000_000 + s), minutes };
+        let now = 1_000_000;
+        let half = Some(150 * 60);
+        assert_eq!(w(50.0, half, Some(300)).elapsed(now), Some(0.5));
+        assert_eq!([40.0, 46.0, 54.0, 60.0].map(|used| w(used, half, Some(300)).pace(now).unwrap()), [Pace::Under, Pace::On, Pace::On, Pace::Ahead]);
+        assert_eq!((w(5.0, None, Some(300)).pace(now), w(5.0, half, None).pace(now)), (None, None));
+        assert_eq!(w(5.0, Some(9_999_999), Some(300)).elapsed(now), Some(0.0), "a reset further off than the window is long");
+        assert_eq!([12 * 60, 2 * 3600 + 13 * 60, 3 * 86_400 + 4 * 3600 + 59].map(|s| w(0.0, Some(s), None).resets_in(now).unwrap()), ["resets in 12m", "resets in 2h 13m", "resets in 3d 4h"]);
+        assert_eq!(w(0.0, Some(0), None).resets_in(now).as_deref(), Some("resets now"));
+        assert_eq!(w(0.0, None, None).resets_in(now), None);
     }
 }

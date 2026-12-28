@@ -555,8 +555,8 @@ pub struct Snapshot {
 
 /// Polaris's star, awake and asleep (`polaris-app/assets/discord`). Discord
 /// fetches card art by URL, so these are pinned to the commit that added them.
-const WORKING_IMG: &str = "https://raw.githubusercontent.com/staraepp/polaris/11e1ca54b68883f6c9baf95f6595de724eb4d799/rust/polaris-app/assets/discord/working.gif";
-const IDLE_IMG: &str = "https://raw.githubusercontent.com/staraepp/polaris/11e1ca54b68883f6c9baf95f6595de724eb4d799/rust/polaris-app/assets/discord/idle.gif";
+const WORKING_IMG: &str = "https://raw.githubusercontent.com/polaris-gg/polaris/11e1ca54b68883f6c9baf95f6595de724eb4d799/rust/polaris-app/assets/discord/working.gif";
+const IDLE_IMG: &str = "https://raw.githubusercontent.com/polaris-gg/polaris/11e1ca54b68883f6c9baf95f6595de724eb4d799/rust/polaris-app/assets/discord/idle.gif";
 
 pub fn fmt_tokens(n: u64) -> String {
     match n {

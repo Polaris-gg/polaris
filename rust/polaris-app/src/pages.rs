@@ -28,7 +28,7 @@ pub enum ImportTab {
     Apps,
 }
 
-const CLAUDE: Color = Color::from_rgb(0.851, 0.467, 0.341);
+pub(crate) const CLAUDE: Color = Color::from_rgb(0.851, 0.467, 0.341);
 
 pub fn logo_id(p: ProviderKind) -> &'static str {
     match p {
@@ -460,11 +460,7 @@ impl App {
             ImportTab::Sessions => self.import_sessions(t),
             ImportTab::Apps => self.import_apps(t),
         };
-        let notice: El<'_> = match &self.notice {
-            Some(n) => text(n.clone()).size(t.s(13.0)).color(t.muted_foreground).into(),
-            None => space().into(),
-        };
-        page_column(t, 22, column![tabs, body, notice].spacing(22).into(), 680.0)
+        page_column(t, 22, column![tabs, body].spacing(22).into(), 680.0)
     }
 
     fn import_sessions(&self, t: Tokens) -> El<'_> {

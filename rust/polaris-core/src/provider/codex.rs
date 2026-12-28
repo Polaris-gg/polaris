@@ -8,12 +8,41 @@
 
 use super::{AgentEvent, Answer, Ask, AskKind, Choice, Decision, Question, TurnRequest, next_answer, short};
 use crate::catalog::Access;
+use crate::compaction::Compaction;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::process::Stdio;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc::UnboundedSender;
+
+/// What a turn took in and gave out, from what Codex tells after each call of the model
+/// (`provider/CodexTurnTokenUsage.ts` in the Electron app).
+#[derive(Default)]
+struct Tally {
+    /// The whole thread's tokens, in and out, when they were told last.
+    before: Option<(u64, u64)>,
+    input: u64,
+    output: u64,
+}
+
+impl Tally {
+    /// `counts`: it was told for the turn that runs. Its totals are the thread's, so what they
+    /// grew by is the turn's; the first ones, and ones that shrank, have nothing to be held
+    /// against, and there the last call counts.
+    fn told(&mut self, usage: &Value, counts: bool) {
+        let of = |v: &Value| (v["inputTokens"].as_u64().unwrap_or(0), v["outputTokens"].as_u64().unwrap_or(0));
+        let now = of(&usage["total"]);
+        let (input, output) = match self.before.replace(now) {
+            Some(was) if was.0 <= now.0 && was.1 <= now.1 => (now.0 - was.0, now.1 - was.1),
+            _ => of(&usage["last"]),
+        };
+        if counts {
+            self.input += input;
+            self.output += output;
+        }
+    }
+}
 
 pub async fn run(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>) -> Result<()> {
     let program = super::program(req)
@@ -51,6 +80,9 @@ pub async fn run(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>) -> Result<
     // The message whose words went out last, while nothing else has since (see `piece`).
     let mut writing: Option<String> = None;
     let mut answering = req.two_way();
+    // Codex's names for this thread and for the turn that runs in it.
+    let (mut own, mut turn_id) = (String::new(), None::<String>);
+    let mut tally = Tally::default();
 
     loop {
         let line = tokio::select! {
@@ -120,6 +152,13 @@ pub async fn run(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>) -> Result<
             Some(2) => {
                 let id = msg["result"]["thread"]["id"].as_str().context("codex returned no thread id")?;
                 let _ = tx.send(AgentEvent::Session(id.to_owned()));
+                own = id.to_owned();
+                if req.compacts() {
+                    // Not a prompt: a request of its own, which runs as a turn does.
+                    req.ready().await;
+                    send(&mut stdin, json!({"id":3,"method":"thread/compact/start","params":{"threadId":id}})).await?;
+                    continue;
+                }
                 // Each attachment is named by path; images also go inline as data URLs.
                 let prompt = crate::attachment::prompt_with_paths(&req.prompt, &req.attachments);
                 let mut turn = json!({
@@ -147,6 +186,13 @@ pub async fn run(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>) -> Result<
 
         let p = &msg["params"];
         match msg["method"].as_str() {
+            Some("turn/started") if p["threadId"] == own.as_str() => turn_id = p["turn"]["id"].as_str().map(str::to_owned),
+            // After each call of the model, and once for the turns before when a thread is resumed.
+            Some("thread/tokenUsage/updated") if p["threadId"] == own.as_str() => {
+                let usage = &p["tokenUsage"];
+                tally.told(usage, turn_id.is_some() && p["turnId"].as_str() == turn_id.as_deref());
+                let _ = tx.send(AgentEvent::Context { used: usage["last"]["totalTokens"].as_u64().filter(|n| *n > 0), window: usage["modelContextWindow"].as_u64() });
+            }
             Some("item/agentMessage/delta") => {
                 let words = piece(&mut writing, p["itemId"].as_str().unwrap_or_default(), p["delta"].as_str().unwrap_or_default());
                 let _ = tx.send(AgentEvent::Text(words));
@@ -160,6 +206,10 @@ pub async fn run(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>) -> Result<
                 let _ = tx.send(AgentEvent::Todo(crate::todo::written(&p["plan"], "step")));
             }
             Some("item/started") => {
+                if p["item"]["type"] == COMPACTION {
+                    writing = None;
+                    let _ = tx.send(AgentEvent::Compaction(Compaction::Running));
+                }
                 if let Some((id, name, summary)) = tool_item(&p["item"]) {
                     let paths: Vec<String> = p["item"]["changes"].as_array().into_iter().flatten().filter_map(|c| c["path"].as_str()).map(str::to_owned).collect();
                     if p["item"]["type"] == "fileChange" && !paths.is_empty() {
@@ -181,6 +231,10 @@ pub async fn run(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>) -> Result<
                 if p["item"]["type"] == "agentMessage" {
                     let _ = tx.send(AgentEvent::Said);
                 }
+                // Codex does not say how much room it made.
+                if p["item"]["type"] == COMPACTION {
+                    let _ = tx.send(AgentEvent::Compaction(Compaction::Done { before: None, after: None }));
+                }
                 if let Some((id, _, _)) = tool_item(&p["item"]) {
                     let item = &p["item"];
                     let failed = item["status"] == "failed" || item["exitCode"].as_i64().is_some_and(|c| c != 0);
@@ -195,13 +249,7 @@ pub async fn run(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>) -> Result<
                 if p["turn"]["status"] != "failed" {
                     // Codex reports no price here; the turn is still counted under its model.
                     let model = req.model.clone().unwrap_or_else(|| "codex".into());
-                    let tokens = &p["turn"]["usage"];
-                    let _ = tx.send(AgentEvent::Cost {
-                        model,
-                        cost_usd: 0.0,
-                        input_tokens: tokens["inputTokens"].as_u64().unwrap_or(0),
-                        output_tokens: tokens["outputTokens"].as_u64().unwrap_or(0),
-                    });
+                    let _ = tx.send(AgentEvent::Cost { model, cost_usd: 0.0, input_tokens: tally.input, output_tokens: tally.output });
                 }
                 if p["turn"]["status"] == "failed" {
                     let m = p["turn"]["error"]["message"].as_str().unwrap_or("the turn failed");
@@ -435,10 +483,13 @@ fn piece(writing: &mut Option<String>, item: &str, delta: &str) -> String {
     if apart { format!("\n\n{delta}") } else { delta.to_owned() }
 }
 
+/// The item that stands for summing the talk up.
+const COMPACTION: &str = "contextCompaction";
+
 /// Items that are tool calls rather than chat text: (id, name, summary).
 fn tool_item(item: &Value) -> Option<(String, String, String)> {
     let ty = item["type"].as_str()?;
-    if matches!(ty, "userMessage" | "agentMessage" | "reasoning" | "plan" | "hookPrompt") {
+    if matches!(ty, "userMessage" | "agentMessage" | "reasoning" | "plan" | "hookPrompt" | COMPACTION) {
         return None;
     }
     let id = item["id"].as_str()?.to_owned();
@@ -469,6 +520,24 @@ mod tests {
 
     fn answer(decision: Decision) -> Answer {
         Answer { id: "x".into(), decision, answers: vec![] }
+    }
+
+    #[test]
+    fn a_turns_tokens_are_what_the_threads_grew_by() {
+        let usage = |total: (u64, u64), last: (u64, u64)| json!({"total": {"inputTokens": total.0, "outputTokens": total.1}, "last": {"inputTokens": last.0, "outputTokens": last.1}});
+        // A new thread: the first call has nothing before it.
+        let mut new = Tally::default();
+        new.told(&usage((100, 10), (100, 10)), true);
+        new.told(&usage((250, 15), (150, 5)), true);
+        assert_eq!((new.input, new.output), (250, 15));
+        // A thread that goes on: what the turns before took is told first, and is not this one's.
+        let mut on = Tally::default();
+        on.told(&usage((900, 90), (100, 10)), false);
+        on.told(&usage((1000, 95), (100, 5)), true);
+        // Told twice, and a total that starts anew.
+        on.told(&usage((1000, 95), (100, 5)), true);
+        on.told(&usage((40, 4), (40, 4)), true);
+        assert_eq!((on.input, on.output), (140, 9));
     }
 
     #[test]
@@ -612,5 +681,7 @@ mod tests {
         let cmd = json!({"type":"commandExecution","id":"i1","command":"ls"});
         assert_eq!(tool_item(&cmd), Some(("i1".into(), "Bash".into(), "ls".into())));
         assert!(tool_item(&json!({"type":"agentMessage","id":"i2"})).is_none());
+        // Summing the talk up is told as such (`Compaction`), not as a step with raw JSON.
+        assert!(tool_item(&json!({"type":"contextCompaction","id":"i3"})).is_none());
     }
 }

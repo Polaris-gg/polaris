@@ -273,8 +273,6 @@ pub struct Panel {
     pub switching: bool,
     /// A short result line (text, is an error).
     pub note: Option<(String, bool)>,
-    /// Per thread: tokens in the context now, and the window's size.
-    pub context: HashMap<String, (Option<u64>, Option<u64>)>,
     pub cache_hit: HashMap<String, Option<f64>>,
     /// The file search's text, and what it found (`None` while searching).
     pub filter: String,
@@ -381,6 +379,11 @@ fn chain(root: &std::path::Path, dir: &std::path::Path) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = dir.ancestors().take_while(|a| a.starts_with(root) && *a != root).map(|a| a.to_path_buf()).collect();
     out.reverse();
     out
+}
+
+/// A tool call. The line of a compaction is kept as one, and is none.
+fn is_step(m: &Message) -> bool {
+    matches!(m, Message::Tool { .. }) && !polaris_core::compaction::is(m)
 }
 
 /// The icon in front of a file's name, by what kind of file it is.
@@ -1208,7 +1211,8 @@ impl App {
 
     fn context_view<'a>(&'a self, t: Tokens, thread: &'a Thread) -> El<'a> {
         let mut col = Column::new().spacing(10).padding([4, 8]);
-        let (used, window) = self.panel.context.get(&thread.id).copied().unwrap_or_default();
+        let (used, window) = thread.context.map(|c| (c.used, c.window)).unzip();
+        let window = window.flatten();
         match used {
             Some(u) => {
                 let (big, line) = match window {
@@ -1229,10 +1233,11 @@ impl App {
                 }
             }
             None => {
-                let why = if matches!(thread.provider, polaris_core::model::ProviderKind::Claude | polaris_core::model::ProviderKind::OpenCode | polaris_core::model::ProviderKind::Pi) {
-                    "Shown after the agent's next reply in this session."
-                } else {
+                // Every agent but this one says so, or can.
+                let why = if thread.provider == polaris_core::model::ProviderKind::Antigravity {
                     "This agent does not report how full its context is."
+                } else {
+                    "Shown once the agent has said how full it is, with its next reply."
                 };
                 col = col.push(text(why).size(t.s(12.0)).color(t.muted_foreground).wrapping(Wrapping::WordOrGlyph));
             }
@@ -1244,7 +1249,7 @@ impl App {
             col = col.push(fact("Prompt cache hit rate", format!("{rate:.1}%")));
         }
         let users = thread.messages.iter().filter(|m| matches!(m, Message::User { .. })).count();
-        let tools = thread.messages.iter().filter(|m| matches!(m, Message::Tool { .. })).count();
+        let tools = thread.messages.iter().filter(|m| is_step(m)).count();
         let attachments: usize = thread.messages.iter().map(|m| if let Message::User { attachments, .. } = m { attachments.len() } else { 0 }).sum();
         let mut changed: Vec<&str> = thread.messages.iter().flat_map(|m| if let Message::Changes { files } = m { files.iter().map(|f| f.path.as_str()).collect() } else { vec![] }).collect();
         changed.sort_unstable();
@@ -1277,7 +1282,7 @@ impl App {
 
     /// Every command and tool call of the thread, newest first, updating as the agent works.
     fn activity_view<'a>(&'a self, t: Tokens, thread: &'a Thread) -> El<'a> {
-        let steps: Vec<(usize, &Message)> = thread.messages.iter().enumerate().filter(|(_, m)| matches!(m, Message::Tool { .. })).collect();
+        let steps: Vec<(usize, &Message)> = thread.messages.iter().enumerate().filter(|(_, m)| is_step(m)).collect();
         if steps.is_empty() {
             return note(t, "Commands the agent runs show up here as they happen.");
         }

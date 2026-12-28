@@ -1,8 +1,9 @@
 //! The user's answers to an agent's questions while they are being given: which options are
 //! picked, what was typed instead, and which question is on show. After the Electron app's
-//! `pendingUserInput.ts`.
+//! `pendingUserInput.ts`. The answers given stay with the thread ([`note`]).
 
-use crate::provider::Question;
+use crate::model::{Answered, Message, Thread};
+use crate::provider::{Ask, Question};
 
 /// Answers in the making to the questions of one request.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -125,6 +126,71 @@ pub fn carry(draft: &str, displaced: &str) -> String {
     }
 }
 
+/// The tool that puts questions to the user, by the name Claude Code gives it: the steps made
+/// here have it too.
+pub const TOOL: &str = "AskUserQuestion";
+
+/// Keeps what the user answered to `ask` with the step that asked: the one under the request's
+/// own id, or one that put questions and has neither a result nor an answer yet (Claude Code
+/// names a call and the request for its answer differently), the one with this question before
+/// any other. An agent that tells of no step for its questions gets one here. True: a step was
+/// added.
+pub fn note(thread: &mut Thread, ask: &Ask, pairs: Vec<(String, String)>) -> bool {
+    let from = thread.messages.iter().rposition(Message::starts_turn).map_or(0, |at| at + 1);
+    let steps = || thread.messages[from..].iter().rev();
+    let named = steps().find_map(|m| if let Message::Tool { id, .. } = m { (*id == ask.id).then_some(id) } else { None });
+    let open = |m| match m {
+        &Message::Tool { ref id, ref name, ref summary, output: None, .. } => (name == TOOL && !thread.answered.iter().any(|a| a.id == *id)).then_some((id, summary)),
+        _ => None,
+    };
+    // A long question is cut in its step.
+    let first = ask.questions.first().map(|q| q.question.trim()).unwrap_or_default();
+    let same = |summary: &str| !summary.trim().is_empty() && first.starts_with(summary.trim_end_matches('…').trim());
+    let asking = || steps().filter_map(open).find(|(_, summary)| same(summary)).or_else(|| steps().find_map(open)).map(|(id, _)| id);
+    if let Some(id) = named.or_else(asking).cloned() {
+        thread.answered.retain(|a| a.id != id);
+        thread.answered.push(Answered { id, pairs });
+        return false;
+    }
+    // Some agents count their requests anew in every turn.
+    let taken = |id: &str| thread.messages.iter().any(|m| matches!(m, Message::Tool { id: step, .. } if step == id));
+    let id = if taken(&ask.id) { format!("{}-{}", ask.id, thread.messages.len()) } else { ask.id.clone() };
+    let output = pairs.iter().map(|(question, answer)| format!("{question}\n{answer}")).collect::<Vec<_>>().join("\n\n");
+    let summary = pairs.first().map(|(question, _)| question.clone()).unwrap_or_default();
+    thread.messages.push(Message::Tool { id: id.clone(), name: TOOL.to_owned(), summary, output: Some(output), is_error: false });
+    thread.answered.push(Answered { id, pairs });
+    true
+}
+
+/// A step under this id was made here for the questions of the turn that runs: the agent's own
+/// news of it is no second step.
+pub fn made(thread: &Thread, id: &str) -> bool {
+    let turn = thread.messages.iter().rev().take_while(|m| !m.starts_turn());
+    thread.answered.iter().any(|a| a.id == id) && turn.into_iter().any(|m| matches!(m, Message::Tool { id: step, .. } if step == id))
+}
+
+/// Those of `answered` whose step is among `messages`.
+pub fn kept(messages: &[Message], answered: &[Answered]) -> Vec<Answered> {
+    answered.iter().filter(|a| messages.iter().any(|m| matches!(m, Message::Tool { id, .. } if *id == a.id))).cloned().collect()
+}
+
+impl Answered {
+    /// The questions on one line (`getQuestionTextPreview`).
+    pub fn asked(&self) -> String {
+        line(self.pairs.iter().map(|(question, _)| question))
+    }
+
+    /// The answers on one line (`getQuestionAnswerPreview`).
+    pub fn given(&self) -> String {
+        line(self.pairs.iter().map(|(_, answer)| answer))
+    }
+}
+
+/// What is said, each on one line, joined by a dot.
+fn line<'a>(said: impl Iterator<Item = &'a String>) -> String {
+    said.map(|s| s.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -132,6 +198,64 @@ mod tests {
 
     fn question(text: &str, options: &[&str], multi: bool) -> Question {
         Question { header: "Q".into(), question: text.into(), options: options.iter().map(|o| Choice { label: (*o).into(), description: String::new() }).collect(), multi, choices_only: false }
+    }
+
+    fn ask(id: &str, questions: &[&str]) -> Ask {
+        Ask { id: id.into(), kind: crate::provider::AskKind::Questions, tool: "question".into(), detail: String::new(), questions: questions.iter().map(|q| question(q, &[], false)).collect(), offers: vec![] }
+    }
+
+    #[test]
+    fn answers_stay_with_the_step_that_asked() {
+        let mut t = Thread::new("t".into(), "p".into(), crate::model::ProviderKind::Claude, "T".into(), 1);
+        let step = |id: &str, name: &str, done: bool| Message::Tool { id: id.into(), name: name.into(), summary: "Which one?".into(), output: done.then(|| "ok".to_owned()), is_error: false };
+        let user = || Message::User { text: "go".into(), attachments: vec![], at: None, steer: false };
+        let said = |a: &str| vec![("Which one?".to_owned(), a.to_owned())];
+        // Claude Code: the request has a name of its own, the call waits for its result.
+        t.messages = vec![user(), step("old", TOOL, false), user(), step("toolu_1", TOOL, true), step("toolu_2", TOOL, false), step("read", "Read", true)];
+        assert!(!note(&mut t, &ask("req_7", &["Which one?"]), said("the first")));
+        assert_eq!(t.answered, [Answered { id: "toolu_2".into(), pairs: said("the first") }]);
+        // Two calls at once: the one that asked this, and not the one that has its answer.
+        t.messages.truncate(3);
+        t.answered.clear();
+        let other = Message::Tool { id: "toolu_4".into(), name: TOOL.into(), summary: "How many of them, and by wh…".into(), output: None, is_error: false };
+        t.messages.extend([step("toolu_1", TOOL, true), other, step("toolu_2", TOOL, false), step("read", "Read", true)]);
+        assert!(!note(&mut t, &ask("req_8", &["How many of them, and by when?"]), said("two")));
+        assert!(!note(&mut t, &ask("req_7", &["Which one?"]), said("the first")));
+        assert_eq!(t.answered.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), ["toolu_4", "toolu_2"]);
+        t.answered.remove(0);
+        t.messages.remove(4);
+        // An agent whose request has the name of its step, whatever that step is called.
+        t.messages.push(step("call_3", "question", false));
+        assert!(!note(&mut t, &ask("call_3", &["Which one?"]), said("the second")));
+        assert_eq!((t.answered.len(), t.answered[1].id.as_str(), t.messages.len()), (2, "call_3", 7));
+        assert!(made(&t, "call_3") && !made(&t, "read"));
+        // One that tells of no step gets one, which older versions of the app can show too.
+        t.messages.push(user());
+        assert!(!made(&t, "call_3"), "a turn before");
+        assert!(note(&mut t, &ask("form#1", &["Which one?"]), vec![("Which one?".into(), "a".into()), ("And why?".into(), "because".into())]));
+        let Some(Message::Tool { id, name, summary, output, is_error: false }) = t.messages.last() else { panic!("no step") };
+        assert_eq!((id.as_str(), name.as_str(), summary.as_str(), output.as_deref()), ("form#1", TOOL, "Which one?", Some("Which one?\na\n\nAnd why?\nbecause")));
+        assert!(made(&t, "form#1"));
+        // The next turn counts its requests from one again.
+        t.messages.push(user());
+        assert!(note(&mut t, &ask("form#1", &["Which one?"]), said("b")));
+        let ids: Vec<&str> = t.answered.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(ids, ["toolu_2", "call_3", "form#1", "form#1-10"]);
+        // A fork, or a thread that went back, keeps those of the steps it has.
+        assert_eq!(kept(&t.messages[..7], &t.answered).len(), 2);
+        // Older states have none, and one without any does not name them.
+        let none = Thread::new("t".into(), "p".into(), crate::model::ProviderKind::Claude, "T".into(), 1);
+        let json = serde_json::to_string(&none).unwrap();
+        assert!(!json.contains("answered"));
+        assert!(serde_json::from_str::<Thread>(&json).unwrap().answered.is_empty());
+        assert_eq!(serde_json::from_str::<Thread>(&serde_json::to_string(&t).unwrap()).unwrap().answered, t.answered);
+    }
+
+    #[test]
+    fn a_line_has_every_question_and_every_answer() {
+        let pairs = [("Which\n  library? ", "date-fns"), ("Name?", ""), ("Outputs?", "CSV, JSON")].map(|(q, a)| (q.to_owned(), a.to_owned())).to_vec();
+        let a = Answered { id: "x".into(), pairs };
+        assert_eq!((a.asked().as_str(), a.given().as_str()), ("Which library? · Name? · Outputs?", "date-fns · CSV, JSON"));
     }
 
     #[test]
