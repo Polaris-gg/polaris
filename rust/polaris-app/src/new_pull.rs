@@ -280,7 +280,7 @@ impl App {
                 let choices = self.pull_projects();
                 let id = id.or_else(|| self.active_project_id()).filter(|id| choices.iter().any(|c| &c.0 == id)).or_else(|| choices.first().map(|c| c.0.clone()));
                 let Some(id) = id else {
-                    self.notice = Some("Pull requests come from a project folder on this computer: add one first.".into());
+                    self.say(crate::notes::Tone::Info, "Add a project first", "Pull requests come from a project folder on this computer.");
                     return Task::none();
                 };
                 let mut np = NewPull::new(id.clone());
@@ -585,7 +585,8 @@ impl App {
             }
             NewPullMsg::CopyLink => {
                 if let Some(url) = self.new_pull.as_ref().and_then(|np| np.done.clone()) {
-                    return Task::batch([iced::clipboard::write(url), self.show_toast("Copied the link".into())]);
+                    self.say(crate::notes::Tone::Good, "PR link copied", url.clone());
+                    return iced::clipboard::write(url);
                 }
             }
         }

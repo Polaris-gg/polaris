@@ -221,7 +221,7 @@ impl App {
     /// Goes to the reply a quote was taken from, and marks its words there.
     fn open_source(&mut self, id: &str, before: usize, words: &str) -> Task<Msg> {
         let Some(at) = self.thread(id).and_then(|t| context::source_of(&t.messages, before, words)) else {
-            self.notice = Some("The cited response is unavailable. It may have been removed. The selected text is still saved in your citation.".into());
+            self.say(crate::notes::Tone::Error, "Could not open the cited response", "It may have been removed. The selected text is still saved in your citation.");
             return Task::none();
         };
         self.show_message(id, at);

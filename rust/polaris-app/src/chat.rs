@@ -734,8 +734,8 @@ impl App {
     pub fn plan_menu_overlay<'a>(&'a self, t: Tokens, menu: &'a PlanMenu) -> El<'a> {
         use polaris_core::plan;
         let words = self.thread(&menu.thread_id).and_then(|th| th.plan(&menu.plan_id)).map(|p| plan::export(&p.markdown));
-        // Just copied (the note about it is still up): the row says so, as the web's does.
-        let copied = self.toast.is_some() && words.is_some() && self.copied == words;
+        // Just copied: the row says so, as the web's does.
+        let copied = words.is_some() && self.copied == words;
         let local = self.thread_dir(&menu.thread_id).is_some();
         let rows = [
             ui::item(if copied { "Copied!" } else { "Copy to clipboard" }).on(Msg::Plan(PlanMsg::Copy)).el(t),
@@ -2255,7 +2255,7 @@ const COPY_LINK: &str = "polaris-copy:";
 impl<'a, 'b: 'a> markdown::Viewer<'a, Msg> for CopyViewer<'b> {
     fn on_link_click(url: markdown::Uri) -> Msg {
         match url.strip_prefix(COPY_LINK) {
-            Some(code) => Msg::CopyText(code.to_owned()),
+            Some(code) => Msg::CopyCode(code.to_owned()),
             None => Msg::LinkClicked(url),
         }
     }
@@ -2610,6 +2610,6 @@ mod tests {
         assert_eq!(out[1].link.as_deref(), Some("polaris-copy:cargo test"), "the copy is the code alone");
         assert_eq!(out[1].text, "\u{a0}cargo test\u{a0}");
         assert_eq!(out[1].size, Some(iced::Pixels(12.0)));
-        assert!(matches!(<CopyViewer as markdown::Viewer<'_, Msg>>::on_link_click(out[1].link.clone().unwrap()), Msg::CopyText(c) if c == "cargo test"));
+        assert!(matches!(<CopyViewer as markdown::Viewer<'_, Msg>>::on_link_click(out[1].link.clone().unwrap()), Msg::CopyCode(c) if c == "cargo test"));
     }
 }

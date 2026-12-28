@@ -678,6 +678,12 @@ pub fn small_button<'a>(t: Tokens, label: &str, msg: Msg, danger: bool) -> El<'a
     if danger { face.ink(t.error_text).el(t) } else { face.el(t) }
 }
 
+/// A small button that copies `words`, and says so while they are the last thing copied.
+pub fn copy_button<'a>(t: Tokens, label: &str, words: String, copied: Option<&str>) -> El<'a> {
+    let label = if copied == Some(words.as_str()) { "Copied" } else { label };
+    small_button(t, label, Msg::CopyText(words), false)
+}
+
 /// A small mock of the app in a theme's colors.
 fn miniature<'a>(look: Tokens) -> El<'a> {
     let pill = |w: f32, h: f32, c: Color| -> El<'a> { container(space().width(w).height(h)).style(move |_| surface(c, Color::TRANSPARENT, h / 2.0)).into() };

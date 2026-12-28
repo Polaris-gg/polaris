@@ -123,10 +123,14 @@ impl App {
             (false, true) => ", with Quick connect on the same page in Studio or with one of these:",
             (false, false) => ", with Quick connect on the same page in Studio.",
         };
+        let copy = |label: &'static str, words: String| {
+            let done = self.copied.as_deref() == Some(words.as_str());
+            ui::btn(if done { "Copied" } else { label }).icon(if done { "check" } else { "copy" }).small().on(Msg::CopyText(words)).el(t)
+        };
         let copies = match &g.server {
             Some(s) => vec![
-                ui::btn("Copy command for Codex").icon("copy").small().on(Msg::CopyText(s.waiting().codex_command())).el(t),
-                ui::btn("Copy JSON for others").icon("copy").small().on(Msg::CopyText(s.waiting().json())).el(t),
+                copy("Copy command for Codex", s.waiting().codex_command()),
+                copy("Copy JSON for others", s.waiting().json()),
             ],
             None => vec![],
         };

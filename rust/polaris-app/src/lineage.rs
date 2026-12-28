@@ -267,7 +267,7 @@ impl App {
             }
             LineageMsg::Merge(fork) => match self.store.merge_back(&fork, self.running.contains_key(&fork)) {
                 Ok(source) => return self.lineage_update(LineageMsg::Open(source)),
-                Err(e) => self.notice = Some(format!("{e:#}")),
+                Err(e) => self.failed("Could not merge back", e),
             },
             LineageMsg::More(group) => self.lineage.more[group as usize] += PAGE,
             LineageMsg::TogglePrevious => self.lineage.previous = !self.lineage.previous,

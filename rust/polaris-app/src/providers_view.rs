@@ -3,7 +3,7 @@
 
 use crate::app::*;
 use crate::popups::provider_mark;
-use crate::settings_view::{card, setting_row, small_button};
+use crate::settings_view::{card, copy_button, setting_row, small_button};
 use crate::theme::Tokens;
 use crate::uifont::text;
 use crate::view::*;
@@ -210,7 +210,7 @@ impl App {
         let mut body = column![title, text(about).size(t.s(11.5)).color(t.muted_foreground)].spacing(8);
         if let Some((_, note)) = s.note.as_ref().filter(|(k, _)| *k == p) {
             let command = format!("{} {}", p.binary(), setup::login_args(p).join(" ")).trim_end().to_owned();
-            body = body.push(row![text(note.clone()).size(t.s(12.0)).width(Length::Fill), small_button(t, "Copy command", Msg::CopyText(command), false)].spacing(8).align_y(Alignment::Center));
+            body = body.push(row![text(note.clone()).size(t.s(12.0)).width(Length::Fill), copy_button(t, "Copy command", command, self.copied.as_deref())].spacing(8).align_y(Alignment::Center));
         }
         if let Some((_, action)) = s.asking.filter(|(k, _)| *k == p) {
             let warn = match action {
@@ -224,7 +224,7 @@ impl App {
                     code(t, command.clone()),
                     row![
                         small_button(t, &format!("{} now", verb(action)), Msg::Setup(SetupMsg::Run(p, action)), false),
-                        small_button(t, "Copy", Msg::CopyText(command), false),
+                        copy_button(t, "Copy", command, self.copied.as_deref()),
                         small_button(t, "Cancel", Msg::Setup(SetupMsg::Cancel), false),
                     ]
                     .spacing(8)

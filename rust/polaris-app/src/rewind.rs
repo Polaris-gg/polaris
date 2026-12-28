@@ -3,6 +3,7 @@
 //! has gone back to before a prompt: the prompt returns to the composer.
 
 use crate::app::{App, COMPOSER_ID, Msg};
+use crate::notes::Tone;
 use crate::theme::Tokens;
 use crate::ui;
 use crate::uifont::{self, text};
@@ -71,13 +72,13 @@ impl App {
                 }
                 if self.running.contains_key(&thread_id) {
                     // The Electron app's words; its button is disabled then too.
-                    self.notice = Some("Interrupt the current turn before reverting checkpoints.".into());
+                    self.say(Tone::Warn, "Interrupt the current turn before reverting checkpoints", "");
                     return Task::none();
                 }
                 // The composer holds a queued message that is being rewritten: the prompt that
                 // comes back would end up inside it.
                 if self.queue_edit.as_ref().is_some_and(|e| e.thread_id == thread_id) {
-                    self.notice = Some("Finish editing the queued message first.".into());
+                    self.say(Tone::Warn, "Finish editing the queued message first", "");
                     return Task::none();
                 }
                 self.rewind = Some(Rewind { thread_id, at, busy: false, error: None });
@@ -167,7 +168,7 @@ impl App {
             std::thread::spawn(move || rewind::forget(&dir, &id, &sent));
         }
         if let Some(backup) = restored {
-            self.notice = Some(format!("Files restored. The folder as it was is saved at {backup}"));
+            self.say(Tone::Good, "Files restored", format!("The folder as it was is saved at {backup}."));
         }
         let focus = self.give_back(thread_id, &back);
         Task::batch([self.refresh_git(), focus])

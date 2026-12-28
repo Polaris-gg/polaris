@@ -10,7 +10,7 @@ use iced::widget::{
     Column, button, canvas, column, container, mouse_area, pick_list, row, space, stack, text_input,
 };
 use crate::ui::{self, IconBtn, Position};
-use crate::uifont::{Wrapping, text};
+use crate::uifont::text;
 use iced::{Alignment, Background, Border, Color, Element, Length, Padding, Shadow, Vector};
 use polaris_core::model::*;
 
@@ -442,18 +442,6 @@ impl App {
         }
         if let Some(notes) = self.notes_overlay(t) {
             layers = layers.push(notes);
-        }
-        if let Some((note, n)) = &self.toast {
-            let pill = container(row![icon("check", t.s(13.0), t.success), text(note.clone()).size(t.s(12.0)).wrapping(Wrapping::None)].spacing(8).align_y(Alignment::Center))
-                .padding([8, 14])
-                .style(move |_| container::Style {
-                    background: Some(Background::Color(popup_bg(t))),
-                    border: Border { color: crate::theme::edge(popup_bg(t), t.border), width: 1.0, radius: 99.0.into() },
-                    shadow: Shadow { color: Color::from_rgba(0.0, 0.0, 0.0, 0.3), offset: Vector::new(0.0, 6.0), blur_radius: 18.0 },
-                    ..Default::default()
-                });
-            let pill = crate::anim::reveal(pill, popup_bg(t), 99.0).rise(10.0).key(*n);
-            layers = layers.push(container(pill).align_bottom(Length::Fill).center_x(Length::Fill).padding(Padding { bottom: 28.0, ..Padding::ZERO }));
         }
         // For screenshots, a pointer that follows a script (`shot::puppet`).
         crate::shot::puppet(layers.push(resize_edges()))

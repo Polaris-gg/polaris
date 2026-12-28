@@ -165,6 +165,17 @@ Settings → Updates (`polaris-core/src/update.rs`) checks GitHub (`https://gith
 
 _Update_ asks first, then builds that with your `cargo` (output on the card, up to 40 minutes), and moves the new `polaris` over the running one (Windows moves the old one aside first). _Restart now_ saves, starts the new program with the same arguments and quits; it waits while an agent works. The AppImage and the macOS app are not replaced: download those again.
 
+## Toasts
+
+What the app did, could not do or is at shows as a card in the window's top right corner (`notes.rs`, after the Electron app's `ui/toast.tsx`): an icon for how it is meant (done, a hint, a warning, an error, under way), a title that says what it is about, the details below, and a round button on its corner that takes it away. The news of other threads (see "Thread notifications") are toasts too.
+
+- It stays five seconds. The time stands still while the pointer is on a toast and while the window does not have the keyboard. Three show at once, the newest ones, and the same words are not there twice.
+- One that something is under way stays until it is over, and what came of it takes its place (`App::say_on`, by topic). So does one that has to be read, such as a saved state that could not be opened (`App::warn_for_good`).
+- An error has a button that copies its text. A long text is cut on the card, not in the copy.
+- Copying says so on the button itself, which reads "Copied" for two seconds. Where there is no button (a path in a menu, `inline code`), a toast says it.
+
+In the code: `App::say(tone, title, about)`, or `App::failed(title, error)`. A dialog shows its own errors in itself.
+
 ## Pull requests
 
 **Tools → Pull requests** lists GitHub pull requests of your projects through your `gh` sign-in (`polaris-core/src/pulls.rs`): details, diff, comment, approve, merge, close, reopen, check out (refused with uncommitted changes). Actions that change GitHub ask first. _Review in a thread_ fills the composer and does not send.
@@ -316,7 +327,7 @@ As in the Electron app (`ThreadNotificationCoordinator.tsx`), and off until you 
 **Where it goes** (`notify::route`):
 
 - A **sound** plays whenever sounds are on, also for the thread you are looking at: the Electron app's two, one for a turn that is done and one for everything that needs you (`assets/sounds`, see `assets/sounds-NOTICE.md`). Windows plays them from memory; macOS uses `afplay`, Linux `pw-play`, `paplay` or `aplay`, whichever is there, from `sounds/` in Polaris's folder.
-- A **note** shows in the window's top right corner while the window has the keyboard and the thread is not the one on screen (`notes.rs`, after the Electron app's `ui/toast.tsx`): the news with its icon, the thread's title, **Open thread**, and a round button on its corner that takes it away. It stays five seconds, and for as long as the pointer is on it. A thread has one note, its latest news, and three show at once.
+- A **toast** shows in the window's top right corner while the window has the keyboard and the thread is not the one on screen: the news with its icon, the thread's title and **Open thread**. A thread has one, its latest news.
 - While the window does not have the keyboard, _Notifications_ make the **taskbar's button flash** (the dock's icon jump on a Mac), until the window is used again.
 
 Not ported yet: the system's own notification with a click that opens the thread, and the count on the taskbar's or the dock's icon. The mode and the switch are optional fields of the settings, so older builds read the file as before.
