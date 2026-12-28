@@ -326,7 +326,7 @@ pub struct Queued {
     pub text: String,
     /// The replies quoted with it: they go ahead of the text, as in a message sent at once.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub quotes: Vec<String>,
+    pub quotes: Vec<crate::context::Quote>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<crate::attachment::Attachment>,
 }

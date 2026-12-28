@@ -456,12 +456,18 @@ Under a finished reply sit **Fork**, **Copy** and **Reply**, then the time it ca
 > Assistant quote:
 > the quoted lines
 
+Comment: what was said about them, if anything was
+
 what was typed
 ```
 
-A sent message shows its quotes as chips over its words (`context::split_quotes`), styled after the Electron app's citation chip; pointing at one shows more of the quote.
+A sent message shows its quotes as chips over its words (`context::split_quotes`), styled after the Electron app's citation chip (`polaris-app/src/citations.rs`).
 
-**Cite** quotes a part of a reply instead of its start: select text in a reply and a small "Cite" button comes up where the pointer let go (the Electron app's `AssistantSelectionToolbar`). A click puts the selected text in the composer as a chip, whole, and takes the selection away. The button waits half a second, so that a double or triple click can finish first, and it goes away when the list is scrolled with the wheel or the mouse is pressed anywhere else. Only text of one reply can be cited: a selection that reaches into another message, or that lies in a message of your own, in thinking or in tool output, gets no button. Beyond 8000 characters the button reads "Shorten selection" and does nothing (`chat::CITE_MAX`, the Electron app's `ASSISTANT_CITATION_MAX_TEXT_LENGTH`).
+**Back to the source**: a click on a chip, over a sent message or in the composer, goes to the reply it was taken from (`useAssistantCitationTarget`). Earlier messages are brought in and a folded turn is opened if they have to be, the list scrolls until the quoted words stand 120 px under its top, and they light up twice, stay marked for a second and a half and fade (Calm mode only marks them). Escape takes the mark away; turning the wheel or pressing the mouse on the way there ends the way. A message keeps its quotes as text, so the reply is found by its words (`context::source_of`): the latest one ahead of the message that says them, whatever marks, list numbers and link targets its Markdown has. When no reply says them any more, a notice at the foot of the sidebar tells.
+
+**Cite** quotes a part of a reply instead of its start: select text in a reply and a small "Cite" button comes up where the pointer let go (the Electron app's `AssistantSelectionToolbar`). A click puts the selected text in the composer as a chip, whole, and opens the field for a comment on it. The button waits half a second, so that a double or triple click can finish first, and it goes away when the list is scrolled with the wheel or the mouse is pressed anywhere else. Only text of one reply can be cited: a selection that reaches into another message, or that lies in a message of your own, in thinking or in tool output, gets no button. Beyond 8000 characters the button reads "Shorten selection" and does nothing (`citations::CITE_MAX`, the Electron app's `ASSISTANT_CITATION_MAX_TEXT_LENGTH`).
+
+**A comment on a quote** says something about just those words (`AssistantCitationCommentEditor`). Its field opens at the selection after **Cite**, and over a chip in the composer with the chip's pencil; the quoted words stay marked in the chat meanwhile. Enter saves it, Ctrl+Enter (⌘+Enter) also sends the message, Shift+Enter begins a new line, and a click elsewhere keeps what is written. Escape and **Cancel** give it up, and right after **Cite** the quote with it. The chip then shows the comment in place of the quote, and pointing at it the quote. The state file keeps a quote with a comment as the text above (`context::Quote`), so an older version shows both as the quote.
 
 ## Edit from here
 

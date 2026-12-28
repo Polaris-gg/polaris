@@ -14,6 +14,7 @@ mod app;
 mod beam;
 mod changes;
 mod chat;
+mod citations;
 mod code;
 mod details;
 mod keys;

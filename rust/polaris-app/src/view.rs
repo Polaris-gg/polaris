@@ -370,6 +370,9 @@ impl App {
         if let Some(cite) = self.cite_layer(t) {
             layers = layers.push(cite);
         }
+        if let Some(field) = self.comment_layer(t) {
+            layers = layers.push(field);
+        }
         if let Some(menu) = &self.menu {
             layers = layers.push(self.menu_overlay(t, menu));
         }
