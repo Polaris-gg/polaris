@@ -40,6 +40,7 @@ pub mod rewind;
 pub mod roblox;
 pub mod sandbox;
 pub mod screen;
+pub mod scripts;
 pub mod setup;
 pub mod schedule;
 pub mod settle;

@@ -195,7 +195,7 @@ mod tests {
         for d in [&project, &tree, &other_tree] {
             fs::create_dir_all(d).unwrap();
         }
-        let proj = |id: &str, path: &Path, computer: bool| Project { id: id.into(), name: id.into(), path: path.into(), hidden: false, isolated: false, created_at: 0, remote: None, computer, roblox: false };
+        let proj = |id: &str, path: &Path, computer: bool| Project { id: id.into(), name: id.into(), path: path.into(), hidden: false, isolated: false, created_at: 0, remote: None, computer, roblox: false, scripts: vec![], last_script: None };
         let thread = |id: &str, project: &str, tree: Option<&Path>| {
             let mut t = Thread::new(id.into(), project.into(), ProviderKind::Claude, id.into(), 0);
             t.worktree = tree.map(|p| WorktreeRef { path: p.into(), branch: "b".into(), base: None });

@@ -233,7 +233,7 @@ pub fn plain(line: &str) -> String {
 }
 
 /// Progress bars redraw with `\r`: keep what ends up visible.
-async fn forward(from: impl AsyncRead + Unpin, to: UnboundedSender<String>) {
+pub(crate) async fn forward(from: impl AsyncRead + Unpin, to: UnboundedSender<String>) {
     let mut lines = BufReader::new(from).split(b'\n');
     while let Ok(Some(bytes)) = lines.next_segment().await {
         let text = String::from_utf8_lossy(&bytes);

@@ -67,7 +67,7 @@ fn is_redraw(event: &Event) -> bool {
 
 /// A value easing towards a target over a fixed time.
 #[derive(Clone, Copy, Debug)]
-struct Tween {
+pub(crate) struct Tween {
     from: f32,
     to: f32,
     start: Instant,
@@ -75,17 +75,17 @@ struct Tween {
 }
 
 impl Tween {
-    fn at_rest(v: f32) -> Self {
+    pub(crate) fn at_rest(v: f32) -> Self {
         Self { from: v, to: v, start: Instant::now() - Duration::from_secs(5), dur: 0.15 }
     }
-    fn value(&self) -> f32 {
+    pub(crate) fn value(&self) -> f32 {
         let p = self.start.elapsed().as_secs_f32() / self.dur;
         self.from + (self.to - self.from) * ease_out(p)
     }
-    fn running(&self) -> bool {
+    pub(crate) fn running(&self) -> bool {
         self.start.elapsed().as_secs_f32() < self.dur
     }
-    fn set(&mut self, to: f32, dur: f32) {
+    pub(crate) fn set(&mut self, to: f32, dur: f32) {
         if (to - self.to).abs() < f32::EPSILON {
             return;
         }
@@ -100,6 +100,26 @@ const WHEEL_STEP: f32 = 110.0;
 /// How long one notch glides.
 const WHEEL_GLIDE: f32 = 0.2;
 const BAR_W: f32 = 6.0;
+
+/// Where the chat's list (the one that starts at the bottom) is: `minimap.rs` reads it, and tells
+/// it where to go.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Track {
+    pub key: u64,
+    /// Where the list starts in the window.
+    pub top: f32,
+    pub offset: f32,
+    pub view: f32,
+    /// Go there: a place in the list that is to be at its top.
+    pub goal: Option<f32>,
+}
+
+thread_local! {
+    pub static TRACK: std::cell::Cell<Track> = const { std::cell::Cell::new(Track { key: 0, top: 0.0, offset: 0.0, view: 0.0, goal: None }) };
+}
+
+/// How long the list takes to a message picked on the map.
+const GO: f32 = 0.35;
 
 pub struct SmoothScroll<'a, M, T, R> {
     content: Element<'a, M, T, R>,
@@ -381,6 +401,14 @@ impl<M, T, R: iced::advanced::Renderer> Widget<M, T, R> for SmoothScroll<'_, M, 
             );
         }
         let st = tree.state.downcast_mut::<ScrollState>();
+        if self.bottom && is_redraw(event) {
+            let track = TRACK.get();
+            if let Some(to) = track.goal.filter(|_| track.key == self.key) {
+                st.glide_to(to, GO);
+                st.last_scroll = Some(Instant::now());
+            }
+            TRACK.set(Track { key: self.key, top: bounds.y, offset: st.offset(), view: st.view_h, goal: None });
+        }
         match event {
             Event::Mouse(mouse::Event::WheelScrolled { delta }) if cursor.is_over(bounds) && !shell.is_event_captured() => {
                 let by = match delta {

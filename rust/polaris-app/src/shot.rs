@@ -267,7 +267,8 @@ fn strokes(pressed: Pressed, held: keyboard::Modifiers) -> Vec<Event> {
 
 /// A pointer script as acts. Its steps are separated by spaces: `wait:<ms>`, `move:<x>,<y>`,
 /// `click:<x>,<y>`, `double:<x>,<y>`, `triple:<x>,<y>`, `right:<x>,<y>`,
-/// `drag:<x0>,<y0>,<x1>,<y1>`, `wheel:<x>,<y>,<lines>`, `key:<stroke>` (see [`stroke`]) and
+/// `drag:<x0>,<y0>,<x1>,<y1>` (`grab:` the same, not let go), `wheel:<x>,<y>,<lines>`,
+/// `key:<stroke>` (see [`stroke`]) and
 /// `hold:shift` until `hold:`. A step that does not read is left out.
 fn acts(script: &str) -> Vec<Act> {
     use mouse::Button::{Left, Right};
@@ -283,10 +284,13 @@ fn acts(script: &str) -> Vec<Act> {
             ("double", 2) => out.extend([Act::Move(at(0)), Act::Taps(2)]),
             ("triple", 2) => out.extend([Act::Move(at(0)), Act::Taps(3)]),
             ("right", 2) => out.extend([Act::Move(at(0)), Act::Press(Right), Act::Release(Right)]),
-            ("drag", 4) => {
+            // "grab" is a drag that is not let go: how things look meanwhile.
+            ("drag" | "grab", 4) => {
                 out.extend([Act::Move(at(0)), Act::Press(Left)]);
                 out.extend((1..=8).map(|k| Act::Move(Point::new(n[0] + (n[2] - n[0]) * k as f32 / 8.0, n[1] + (n[3] - n[1]) * k as f32 / 8.0))));
-                out.push(Act::Release(Left));
+                if kind == "drag" {
+                    out.push(Act::Release(Left));
+                }
             }
             ("wheel", 3) => out.extend([Act::Move(at(0)), Act::Wheel(n[2])]),
             ("hold", _) => out.push(Act::Hold(if rest == "shift" { keyboard::Modifiers::SHIFT } else { keyboard::Modifiers::empty() })),

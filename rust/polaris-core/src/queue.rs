@@ -81,6 +81,17 @@ impl Thread {
         Some(message)
     }
 
+    /// Puts message `from` in the place of message `to`; those between move up. `false`: there
+    /// is nothing to move.
+    pub fn move_queued(&mut self, from: usize, to: usize) -> bool {
+        if from == to || from.max(to) >= self.queued.len() {
+            return false;
+        }
+        let message = self.queued.remove(from);
+        self.queued.insert(to, message);
+        true
+    }
+
     /// The queue waits for "Resume".
     pub fn queue_waits(&self) -> bool {
         self.queue_held && !self.queued.is_empty()
@@ -96,6 +107,33 @@ pub fn hold_all(threads: &mut [Thread]) -> bool {
         changed = true;
     }
     changed
+}
+
+/// Where message `at` is once message `from` was put in the place of `to`.
+pub fn moved(at: usize, from: usize, to: usize) -> usize {
+    match at {
+        _ if at == from => to,
+        _ if from < at && at <= to => at - 1,
+        _ if to <= at && at < from => at + 1,
+        _ => at,
+    }
+}
+
+/// What each message is known by while the list is on screen, wherever it stands: its content,
+/// and for the same message queued twice, which of the two it is.
+pub fn keys(queued: &[Queued]) -> Vec<u64> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut keys: Vec<u64> = Vec::with_capacity(queued.len());
+    for (i, q) in queued.iter().enumerate() {
+        let twin = queued[..i].iter().filter(|before| *before == q).count();
+        let mut h = DefaultHasher::new();
+        (twin, &q.text, &q.quotes).hash(&mut h);
+        for a in &q.attachments {
+            (&a.name, &a.path).hash(&mut h);
+        }
+        keys.push(h.finish());
+    }
+    keys
 }
 
 /// One line that tells a queued message from the others in the list.
@@ -177,6 +215,40 @@ mod tests {
         t.requeue(first);
         assert!(t.queue_waits());
         assert_eq!(t.queued.iter().map(|q| q.text.as_str()).collect::<Vec<_>>(), ["first", "second"]);
+    }
+
+    #[test]
+    fn a_message_put_elsewhere_in_line_goes_when_its_place_is_due() {
+        let texts = |t: &Thread| t.queued.iter().map(|q| q.text.clone()).collect::<Vec<_>>().join("");
+        for (from, to, after) in [(0, 2, "bcad"), (3, 0, "dabc"), (1, 2, "acbd"), (2, 2, "abcd"), (0, 4, "abcd"), (9, 0, "abcd")] {
+            let mut t = thread();
+            t.queued = ["a", "b", "c", "d"].map(message).to_vec();
+            assert_eq!(t.move_queued(from, to), after != "abcd", "{from} to {to}");
+            assert_eq!(texts(&t), after, "{from} to {to}");
+            // Whoever pointed at a message finds it again.
+            if after != "abcd" {
+                for (i, text) in ["a", "b", "c", "d"].into_iter().enumerate() {
+                    assert_eq!(t.queued[moved(i, from, to)].text, text, "{text}, {from} to {to}");
+                }
+            }
+        }
+        let mut t = thread();
+        t.queued = ["a", "b"].map(message).to_vec();
+        t.move_queued(1, 0);
+        assert_eq!(t.next_queued().unwrap().text, "b");
+    }
+
+    #[test]
+    fn a_message_is_known_wherever_it_stands() {
+        let mut t = thread();
+        t.queued = ["a", "same", "same", "b"].map(message).to_vec();
+        let before = keys(&t.queued);
+        assert_eq!(before.iter().collect::<std::collections::HashSet<_>>().len(), 4, "two of the same are two");
+        t.move_queued(0, 3);
+        assert_eq!(keys(&t.queued), [before[1], before[2], before[3], before[0]]);
+        // A quote makes it another message.
+        let quoting = Queued { text: "a".into(), quotes: vec!["said".into()], ..Default::default() };
+        assert_ne!(keys(&[quoting])[0], before[0]);
     }
 
     #[test]

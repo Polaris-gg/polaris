@@ -168,7 +168,8 @@ impl App {
             }
             KeywordMsg::Pressed(combo) => {
                 let Some(at) = self.keywords.listening else { return Task::none() };
-                match crate::keys::clash(&combo, &self.settings().keywords, at) {
+                let runs = || self.store.state.projects.iter().find_map(|p| crate::scripts::holder(&p.scripts, &combo, None)).map(|s| format!("{} runs “{}”.", combo.label(crate::keys::COMMAND), s.name));
+                match crate::keys::clash(&combo, &self.settings().keywords, at).or_else(runs) {
                     // It goes on listening: the next keys may be free.
                     Some(why) => self.keywords.clash = Some((at, why)),
                     None => {

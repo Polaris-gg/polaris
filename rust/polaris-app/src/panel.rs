@@ -701,7 +701,7 @@ impl App {
             1 => tabs = tabs.push(plus),
             _ => pinned = Some(plus),
         }
-        let line = Line { down: false, grip: f32::INFINITY, inset: Padding::ZERO, radius: 8.0, ink: t.primary };
+        let line = Line { down: false, grip: f32::INFINITY, side: f32::INFINITY, inset: Padding::ZERO, radius: 8.0, ink: t.primary };
         let tabs = reorder(tabs, self.panel.tabs.clone(), line, |s, other, after| Msg::Panel(PanelMsg::Move(s, other, after)));
         let hidden = scrollable::Scrollbar::new().width(0).scroller_width(0);
         let strip = scrollable(container(tabs).center_y(t.s(BAR))).direction(scrollable::Direction::Horizontal(hidden)).width(Length::Fill);
@@ -778,7 +778,7 @@ impl App {
         let room = self.window.height - 2.0 - t.s(BAR) - STACK_GAP;
         let stack = crate::stacked::stacked(cards, room, t.s(STACK_LEAST));
         // A card is held by its title.
-        let line = Line { down: true, grip: t.s(CARD_HEAD), inset: CARD_AROUND, radius: ui::CARD_RADIUS, ink: t.primary };
+        let line = Line { down: true, grip: t.s(CARD_HEAD), side: f32::INFINITY, inset: CARD_AROUND, radius: ui::CARD_RADIUS, ink: t.primary };
         let stack = reorder(stack, shown, line, |s, other, after| Msg::Panel(PanelMsg::Move(s, other, after)));
         let bar = Color { a: 0.5, ..t.muted_foreground };
         container(crate::anim::smooth_scroll_to(stack, key_of(&("panel", "stack", &p.id)), bar, (self.panel.asked, at))).height(Length::Fill).into()

@@ -41,6 +41,8 @@ pub struct Line {
     pub down: bool,
     /// Only this much from the top of a thing can be grabbed.
     pub grip: f32,
+    /// And only this much from its left side.
+    pub side: f32,
     /// What the outline leaves out at the edges.
     pub inset: Padding,
     pub radius: f32,
@@ -73,7 +75,7 @@ impl<K: Copy + PartialEq + 'static> Reorder<'_, K> {
     }
     fn gripped(&self, layout: Layout<'_>, cursor: mouse::Cursor) -> Option<usize> {
         let p = cursor.position_over(layout.bounds())?;
-        self.boxes(layout).iter().position(|b| b.contains(p) && p.y < b.y + self.line.grip)
+        self.boxes(layout).iter().position(|b| b.contains(p) && p.y < b.y + self.line.grip && p.x < b.x + self.line.side)
     }
     fn along(&self, p: Point) -> f32 {
         if self.line.down { p.y } else { p.x }
