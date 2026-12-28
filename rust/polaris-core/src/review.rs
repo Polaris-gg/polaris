@@ -56,7 +56,7 @@ pub fn read(dir: &Path, since: &Since, hide_space: bool, only: Option<&FileDiff>
         }
         Since::Head => ("HEAD".into(), None),
         Since::Checkpoint { from, to } => (from.clone(), to.clone()),
-        Since::Commit(hash) if !hash.is_empty() && hash.bytes().all(|b| b.is_ascii_hexdigit()) => (format!("{hash}^1"), Some(hash.clone())),
+        Since::Commit(hash) if is_hash(hash) => (format!("{hash}^1"), Some(hash.clone())),
         Since::Commit(hash) => bail!("{hash} is not a commit."),
     };
     let commit = |name: &str| git(dir, &["rev-parse", "--verify", "--quiet", &format!("{name}^{{commit}}")]);
@@ -101,10 +101,16 @@ pub fn text(dir: &Path, since: &Since, path: &str) -> Option<String> {
     let at = match since {
         Since::Base(_) | Since::Head | Since::Checkpoint { to: None, .. } => return crate::git::contents(dir, path),
         Since::Checkpoint { to: Some(to), .. } => to,
-        Since::Commit(hash) => hash,
+        Since::Commit(hash) if is_hash(hash) => hash,
+        Since::Commit(_) => return None,
     };
     let out = crate::git::command(dir).ok()?.args(["show", "--no-textconv", &format!("{at}:./{path}")]).output().ok()?;
     out.status.success().then(|| String::from_utf8(out.stdout).ok())?
+}
+
+/// Git could take anything else for an option.
+fn is_hash(name: &str) -> bool {
+    !name.is_empty() && name.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn git(dir: &Path, args: &[&str]) -> Option<String> {
@@ -451,7 +457,9 @@ mod tests {
         assert_eq!(about(&repo.read(Since::Commit(first.clone()))), [("a.txt", Kind::New, 1, 0)], "the first one");
         assert_eq!(repo.read(Since::Commit(second)).len(), 4);
         assert_eq!(text(&repo.0, &Since::Commit(first), "a.txt").as_deref(), Some("one\n"));
-        assert!(read(&repo.0, &Since::Commit("--output=x".into()), false, None).is_err());
+        for no_hash in ["", "--output=x", "HEAD"].map(|name| Since::Commit(name.into())) {
+            assert!(read(&repo.0, &no_hash, false, None).is_err() && text(&repo.0, &no_hash, "a.txt").is_none(), "{no_hash:?}");
+        }
     }
 
     #[test]

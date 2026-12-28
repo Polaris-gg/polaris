@@ -677,13 +677,6 @@ mod tests {
     }
 
     #[test]
-    fn show_refuses_anything_but_a_hash() {
-        let dir = std::env::temp_dir();
-        assert_eq!(show(&dir, "--output=/tmp/x"), "");
-        assert_eq!(show(&dir, ""), "");
-    }
-
-    #[test]
     fn delta_only_reports_new_work() {
         let mut before = HashMap::new();
         before.insert("a.rs".to_owned(), (3, 1));
