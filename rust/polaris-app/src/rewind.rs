@@ -157,6 +157,7 @@ impl App {
         self.markdown_for(thread_id);
         self.todos.remove(thread_id);
         self.expanded.retain(|(id, _)| id != thread_id);
+        self.changed_folders.retain(|(id, _), _| id != thread_id);
         self.recall = None;
         self.refresh_keyword_offers();
         // Their checkpoints are of no use to anyone now.

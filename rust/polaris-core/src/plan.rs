@@ -207,7 +207,7 @@ mod tests {
         let user = |text: &str| Message::User { text: text.into(), attachments: vec![], at: None, steer: false };
         let step = |id: &str| Message::Tool { id: id.into(), name: "ExitPlanMode".into(), summary: String::new(), output: None, is_error: false };
         let plan = |id: &str, status| Plan { id: id.into(), markdown: format!("# {id}"), status };
-        let all = [user("plan it"), step("a"), Message::Worked { secs: 1 }, user("carry it out"), Message::Worked { secs: 5 }, user("plan more"), step("b"), user("no, again"), step("c")];
+        let all = [user("plan it"), step("a"), Message::Worked { secs: 1, stopped: false }, user("carry it out"), Message::Worked { secs: 5, stopped: false }, user("plan more"), step("b"), user("no, again"), step("c")];
         let plans = [plan("a", PlanStatus::Completed), plan("b", PlanStatus::Superseded), plan("c", PlanStatus::Active)];
         let at = |end: usize| standing(&all[..end], &plans).into_iter().map(|p| (p.id, p.status)).collect::<Vec<_>>();
         assert_eq!(at(9), [("a".to_owned(), PlanStatus::Completed), ("b".to_owned(), PlanStatus::Superseded), ("c".to_owned(), PlanStatus::Active)]);

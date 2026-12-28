@@ -17,6 +17,7 @@
 
 use super::{AgentEvent, Answer, Ask, AskKind, Choice, Decision, Offer, Question, SubState, TurnRequest, next_answer, short};
 use crate::catalog::Access;
+use crate::compaction::Compaction;
 use crate::model::SubStatus;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -1557,8 +1558,8 @@ fn notification(msg: &Value, turn: &mut Turn<'_>) {
                 }
                 turn.writing = Some(message.to_owned());
             }
-            // A step or a thought stands between two messages.
-            (Some(AgentEvent::ToolUse { .. } | AgentEvent::ToolResult { .. } | AgentEvent::Thinking(_)), _) => turn.writing = None,
+            // A step, a thought or a compaction stands between two messages.
+            (Some(AgentEvent::ToolUse { .. } | AgentEvent::ToolResult { .. } | AgentEvent::Thinking(_) | AgentEvent::Compaction(_)), _) => turn.writing = None,
             _ => {}
         }
         events.extend(turn.subs.call(update, &events));
@@ -1584,6 +1585,13 @@ pub fn map_update(u: &Value, tools: &mut Tools) -> Vec<AgentEvent> {
         // The same under the later names: a plan with an id, which can be taken back.
         Some("plan_update") if u["plan"]["type"] == "items" => vec![AgentEvent::Todo(crate::todo::written(&u["plan"]["entries"], "content"))],
         Some("plan_removed") => vec![AgentEvent::Todo(crate::todo::Op::Write(vec![]))],
+        // The agent sums the talk up. How much room that made it does not say.
+        Some("compaction_update") => vec![AgentEvent::Compaction(match u["status"].as_str() {
+            Some("completed") => Compaction::Done { before: None, after: None },
+            Some("failed") => Compaction::Failed,
+            Some("cancelled") => Compaction::Stopped,
+            _ => Compaction::Running,
+        })],
         _ => vec![],
     }
 }
@@ -1714,6 +1722,18 @@ mod tests {
         assert!(map_update(&running, &mut seen).is_empty());
         let done = json!({"sessionUpdate":"tool_call_update","toolCallId":"t1","status":"completed","content":[{"type":"content","content":{"type":"text","text":"a\nb"}}]});
         assert_eq!(map_update(&done, &mut seen), vec![AgentEvent::ToolResult { id: "t1".into(), output: "a\nb".into(), is_error: false }]);
+    }
+
+    #[test]
+    fn a_compaction_is_told_as_it_goes() {
+        // As OpenCode 2 writes it.
+        let on = |status: &str| map_update(&json!({"sessionUpdate":"compaction_update","compactionId":"m1","status":status,"summary":null}), &mut tools());
+        assert_eq!(on("in_progress"), [AgentEvent::Compaction(Compaction::Running)]);
+        assert_eq!(on("completed"), [AgentEvent::Compaction(Compaction::Done { before: None, after: None })]);
+        assert_eq!(on("cancelled"), [AgentEvent::Compaction(Compaction::Stopped)]);
+        assert_eq!(on("failed"), [AgentEvent::Compaction(Compaction::Failed)]);
+        // The words of the summary as they come are for the agent itself.
+        assert!(map_update(&json!({"sessionUpdate":"compaction_summary_chunk","compactionId":"m1","content":{"type":"text","text":"So far"}}), &mut tools()).is_empty());
     }
 
     #[test]

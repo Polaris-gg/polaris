@@ -205,10 +205,15 @@ fn with_actions<'a>(content: impl Into<El<'a>>, actions: El<'a>, gap: f32, right
 }
 
 /// A line across the timeline with a word in its middle (`TimelineSystemDivider.tsx`): what
-/// happened to the conversation at this point. With `open`, the word is a button.
-fn divider<'a>(t: Tokens, name: &str, label: &'a str, hint: &'a str, open: Option<Msg>) -> El<'a> {
+/// happened to the conversation at this point. `more` stands after the word, fainter. With
+/// `open`, the word is a button.
+fn divider<'a>(t: Tokens, name: &str, ink: Color, label: &'a str, more: Option<&'a str>, hint: &'a str, open: Option<Msg>) -> El<'a> {
     let line = fade(t.border, 0.7);
-    let words = row![icon(name, t.s(12.0), t.muted_foreground), text(label).size(t.s(11.0)).line_height(1.5).font(uifont::medium()).color(t.muted_foreground)].spacing(6).align_y(Alignment::Center);
+    let small = |words: String, ink: Color| text(words).size(t.s(11.0)).line_height(1.5).color(ink);
+    let mut words = row![icon(name, t.s(12.0), ink), small(label.to_owned(), ink).font(uifont::medium())].spacing(6).align_y(Alignment::Center);
+    if let Some(more) = more {
+        words = words.push(small(format!("·\u{a0}{more}"), fade(ink, 0.7)));
+    }
     let middle: El<'a> = match open {
         Some(msg) => {
             let pill = container(words).padding([4, 10]).style(move |_| surface(Color::TRANSPARENT, crate::theme::edge(t.background, line), 99.0));
@@ -227,7 +232,13 @@ fn fork_divider<'a>(t: Tokens, mark: &crate::timeline::ForkMark) -> El<'a> {
         ForkMark::From(source) => ("Forked from conversation", "Open source conversation", source.clone()),
         ForkMark::To(fork) => ("Conversation fork", "Open fork", Some(fork.clone())),
     };
-    divider(t, "git-fork", label, hint, other.map(Msg::SelectThread))
+    divider(t, "git-fork", t.muted_foreground, label, None, hint, other.map(Msg::SelectThread))
+}
+
+/// Where the user stopped a turn (`V2LifecycleRow.tsx`). `early`: before anything had come.
+fn stopped_divider<'a>(t: Tokens, early: bool) -> El<'a> {
+    let how = if early { "Run interrupted before provider start" } else { "Run interrupted by user" };
+    divider(t, "x", t.error, "Run interrupted", Some(how), "", None)
 }
 
 /// The first words of a quote on one line and without the marks of its markdown, as its chip
@@ -654,6 +665,8 @@ impl App {
                 Line::Thought { at } => below(self.thought(t, thread, *at, true), gap),
                 Line::Step { at } => below(self.step_row(t, thread, *at, true), gap),
                 Line::Plan { at } => below(self.plan_card(t, thread, *at, width), 16.0),
+                Line::Stopped { early, .. } => below(stopped_divider(t, *early), 8.0),
+                Line::Compaction { at, active } => below(self.compaction_line(t, &thread.messages[*at], *active), 16.0),
                 Line::Group { range, open } => {
                     let head = self.work_summary(t, &thread.messages[range.clone()], toggle(range.start));
                     if *open { below(column![head, crate::anim::grow(steps(range))].into(), listed) } else { below(head, gap) }
@@ -910,6 +923,21 @@ impl App {
         quiet(container(line).padding([2, 2]).width(Length::Fill), toggle, Color::TRANSPARENT, 6.0).into()
     }
 
+    /// Where the agent summed the talk up to make room for more (`ContextCompactionTimelineRow`):
+    /// a line across the timeline, its words crossed by a band of light while it is at it.
+    fn compaction_line<'a>(&'a self, t: Tokens, m: &'a Message, active: bool) -> El<'a> {
+        let ink = t.muted_foreground;
+        let words = text(polaris_core::compaction::label(m, active)).size(t.s(12.0)).line_height(4.0 / 3.0).wrapping(Wrapping::None);
+        let words: El<'a> = if active {
+            crate::anim::sweep(words, Band::Shine, ink, t.foreground).within(t.s(12.0) + 6.0, 0.0).still(self.settings().calm).into()
+        } else {
+            words.color(ink).into()
+        };
+        let line = fade(t.border, 0.7);
+        let middle = row![icon("minimize-2", t.s(12.0), ink), words].spacing(6).align_y(Alignment::Center);
+        container(row![ui::rule_of(line), middle, ui::rule_of(line)].spacing(12).align_y(Alignment::Center)).padding([4, 0]).width(Length::Fill).into()
+    }
+
     /// "Thinking", the last row of a running turn with no step to show (`ThinkingTimelineRow`):
     /// the orb (a brain in calm mode) and the word, with a band of light crossing the row. With
     /// `toggle` it stands for steps, which a click lists.
@@ -1009,37 +1037,7 @@ impl App {
     fn message<'a>(&'a self, t: Tokens, thread: &'a Thread, idx: usize, width: f32, streaming: bool) -> El<'a> {
         let thread_id = thread.id.as_str();
         match &thread.messages[idx] {
-            // `ChangedFilesCard`
-            Message::Changes { files } => {
-                let (a, r) = files.iter().fold((0, 0), |(a, r), f| (a + f.added, r + f.removed));
-                let stat = |n: usize, sign: char, color: Color, size: f32| text(format!("{sign}{n}")).size(t.s(size)).font(uifont::code_font()).color(color);
-                let open_diff = ui::btn("Open diff").icon("file-diff").ghost().small().ink(t.muted_foreground).on(Msg::ShowDiff(thread_id.to_owned(), files.clone())).el(t);
-                let head = row![
-                    text(format!("{} changed file{}", files.len(), if files.len() == 1 { "" } else { "s" })).size(t.s(12.0)).font(uifont::medium()),
-                    row![stat(a, '+', t.success, 12.0), stat(r, '-', t.error, 12.0)].spacing(4),
-                    space::horizontal(),
-                    open_diff,
-                ]
-                .spacing(12)
-                .align_y(Alignment::Center);
-                let mut list = Column::new();
-                for f in files.iter().take(10) {
-                    let line = row![
-                        icon("file-diff", t.s(14.0), fade(t.muted_foreground, 0.7)),
-                        fit(f.path.as_str(), t.s(12.0)).font(uifont::code_font()).color(fade(t.foreground, 0.85)).width(Length::Fill),
-                        row![stat(f.added, '+', t.success, 11.0), stat(f.removed, '-', t.error, 11.0)].spacing(8),
-                    ]
-                    .spacing(8)
-                    .align_y(Alignment::Center);
-                    list = list.push(quiet(container(line).padding([6, 8]).width(Length::Fill), Msg::ShowDiff(thread_id.to_owned(), files.clone()), fade(t.accent, 0.6), 6.0));
-                }
-                if files.len() > 10 {
-                    list = list.push(container(text(format!("+{} more", files.len() - 10)).size(t.s(11.0)).color(t.muted_foreground)).padding([4, 8]));
-                }
-                let bg = if t.dark { fade(t.input, 0.2) } else { t.muted };
-                let files = container(column![container(head).padding(Padding { top: 6.0, bottom: 6.0, left: 12.0, right: 6.0 }), container(list).padding(8)]).width(Length::Fill).style(move |_| surface(bg, Color::TRANSPARENT, 8.0));
-                crate::winter::frost(files, 8.0).snow(6.0).key(crate::view::key_of(&(thread_id, idx))).el()
-            }
+            Message::Changes { .. } => self.changed_files(t, thread, idx, width),
             Message::User { text: s, attachments, at, steer } => {
                 let failed = !s.is_empty() && send_failed(&thread.messages, idx);
                 // The replies it quotes are chips over its words (`AssistantCitationChip.tsx`).
@@ -1109,6 +1107,12 @@ impl App {
                 };
                 let label = row![bot, text("Orbie").size(t.s(12.0)).font(uifont::medium()).color(t.muted_foreground)].spacing(6).align_y(Alignment::Center).height(t.s(18.0));
                 let mut col = column![label, body].spacing(4);
+                // The files its turn changed: 16 px under the words.
+                if let Some(at) = crate::timeline::card_in(&thread.messages, idx).filter(|_| !streaming) {
+                    let card = self.changed_files(t, thread, at, width - 8.0);
+                    let arrives = crate::anim::reveal(card, t.background, 8.0).rise(10.0).duration(0.26).id(key_of(&("message", thread_id, at)));
+                    col = col.push(container(El::from(arrives)).padding(Padding { top: 12.0, ..Padding::ZERO }));
+                }
                 if !streaming {
                     // Always in sight, 6 px under the text (`AssistantMessageMeta`): fork from
                     // here, copy, quote it in the composer, then when the reply came.
@@ -1136,7 +1140,7 @@ impl App {
             .width(Length::Fill)
             .style(move |_| surface(t.error_surface, fade(t.error, 0.32), 12.0))
             .into(),
-            Message::Worked { secs } => self.turn_fold(t, format!("Worked for {}", duration(*secs)), false, Msg::Nothing),
+            Message::Worked { secs, .. } => self.turn_fold(t, format!("Worked for {}", duration(*secs)), false, Msg::Nothing),
         }
     }
 

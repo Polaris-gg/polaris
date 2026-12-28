@@ -116,6 +116,9 @@ fn told(intro: String, messages: &[Message], plans: &[Plan]) -> String {
         }
     };
     for m in messages {
+        if crate::compaction::is(m) {
+            continue;
+        }
         if let Message::Tool { id, name, summary, .. } = m {
             match plans.iter().find(|p| p.id == *id) {
                 Some(plan) => {
@@ -225,7 +228,7 @@ mod tests {
 
     #[test]
     fn a_turn_ends_where_the_next_one_begins() {
-        let msgs = [user("one", false), tool("Bash", "ls"), reply("done"), Message::Worked { secs: 4 }, user("two", false), user("no, the other", true), reply("ok")];
+        let msgs = [user("one", false), tool("Bash", "ls"), reply("done"), Message::Worked { secs: 4, stopped: false }, user("two", false), user("no, the other", true), reply("ok")];
         assert_eq!(turn_end(&msgs, 2), 4, "the reply's turn takes its Worked line along");
         assert_eq!(turn_end(&msgs, 0), 4, "from the prompt itself too");
         assert_eq!(turn_end(&msgs, 4), 7, "a steer is part of the turn it steered");
@@ -242,7 +245,7 @@ mod tests {
             tool("Read", "src/login.ts"),
             reply("Both fixed.\n\nThe test passes."),
             Message::Changes { files: vec![FileChange { path: "src/login.ts".into(), added: 3, removed: 1 }] },
-            Message::Worked { secs: 9 },
+            Message::Worked { secs: 9, stopped: false },
         ];
         let s = carry("Login", &msgs, &[]);
         assert!(s.starts_with("This chat was forked from an earlier one (\"Login\")."), "{s}");

@@ -8,6 +8,7 @@
 
 use super::{AgentEvent, Answer, Ask, AskKind, Choice, Decision, Question, TurnRequest, next_answer, short};
 use crate::catalog::Access;
+use crate::compaction::Compaction;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -160,6 +161,10 @@ pub async fn run(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>) -> Result<
                 let _ = tx.send(AgentEvent::Todo(crate::todo::written(&p["plan"], "step")));
             }
             Some("item/started") => {
+                if p["item"]["type"] == COMPACTION {
+                    writing = None;
+                    let _ = tx.send(AgentEvent::Compaction(Compaction::Running));
+                }
                 if let Some((id, name, summary)) = tool_item(&p["item"]) {
                     let paths: Vec<String> = p["item"]["changes"].as_array().into_iter().flatten().filter_map(|c| c["path"].as_str()).map(str::to_owned).collect();
                     if p["item"]["type"] == "fileChange" && !paths.is_empty() {
@@ -180,6 +185,10 @@ pub async fn run(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>) -> Result<
             Some("item/completed") => {
                 if p["item"]["type"] == "agentMessage" {
                     let _ = tx.send(AgentEvent::Said);
+                }
+                // Codex does not say how much room it made.
+                if p["item"]["type"] == COMPACTION {
+                    let _ = tx.send(AgentEvent::Compaction(Compaction::Done { before: None, after: None }));
                 }
                 if let Some((id, _, _)) = tool_item(&p["item"]) {
                     let item = &p["item"];
@@ -435,10 +444,13 @@ fn piece(writing: &mut Option<String>, item: &str, delta: &str) -> String {
     if apart { format!("\n\n{delta}") } else { delta.to_owned() }
 }
 
+/// The item that stands for summing the talk up.
+const COMPACTION: &str = "contextCompaction";
+
 /// Items that are tool calls rather than chat text: (id, name, summary).
 fn tool_item(item: &Value) -> Option<(String, String, String)> {
     let ty = item["type"].as_str()?;
-    if matches!(ty, "userMessage" | "agentMessage" | "reasoning" | "plan" | "hookPrompt") {
+    if matches!(ty, "userMessage" | "agentMessage" | "reasoning" | "plan" | "hookPrompt" | COMPACTION) {
         return None;
     }
     let id = item["id"].as_str()?.to_owned();
@@ -612,5 +624,7 @@ mod tests {
         let cmd = json!({"type":"commandExecution","id":"i1","command":"ls"});
         assert_eq!(tool_item(&cmd), Some(("i1".into(), "Bash".into(), "ls".into())));
         assert!(tool_item(&json!({"type":"agentMessage","id":"i2"})).is_none());
+        // Summing the talk up is told as such (`Compaction`), not as a step with raw JSON.
+        assert!(tool_item(&json!({"type":"contextCompaction","id":"i3"})).is_none());
     }
 }

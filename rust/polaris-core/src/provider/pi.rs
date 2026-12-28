@@ -5,6 +5,7 @@
 
 use super::{AgentEvent, TurnRequest, short};
 use crate::catalog::{self, Access, Listed};
+use crate::compaction::Compaction;
 use crate::model::ProviderKind;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -148,6 +149,22 @@ fn map_event(e: &Value, tally: &mut Tally) -> Vec<AgentEvent> {
             tally.model = m["model"].as_str().map(str::to_owned).or(tally.model.take());
             tally.error = (m["stopReason"] == "error").then(|| short(m["errorMessage"].as_str().unwrap_or("the model reported an error"), 400));
             vec![]
+        }
+        Some("compaction_start") => vec![AgentEvent::Compaction(Compaction::Running)],
+        Some("compaction_end") => {
+            let result = &e["result"];
+            let how = if result.is_object() {
+                // The context ran over, which was told as an error of the model: Pi tries again.
+                if e["willRetry"] == true {
+                    tally.error = None;
+                }
+                Compaction::Done { before: result["tokensBefore"].as_u64(), after: result["estimatedTokensAfter"].as_u64() }
+            } else if e["aborted"] == true {
+                Compaction::Stopped
+            } else {
+                Compaction::Failed
+            };
+            vec![AgentEvent::Compaction(how)]
         }
         Some("agent_settled") => {
             tally.settled = true;
@@ -336,6 +353,22 @@ mod tests {
         on(json!({"type":"agent_settled","aborted":false}));
         assert!(t.settled && t.error.is_none(), "a retry that worked is no error");
         assert_eq!((t.input, t.output, t.cost, t.model.as_deref()), (12, 5, 0.5, Some("m1")));
+    }
+
+    #[test]
+    fn a_compaction_is_told_as_it_goes() {
+        let mut t = Tally { error: Some("the context is too long".into()), ..Default::default() };
+        let on = |e: Value, t: &mut Tally| map_event(&e, t);
+        assert_eq!(on(json!({"type":"compaction_start","reason":"overflow"}), &mut t), [AgentEvent::Compaction(Compaction::Running)]);
+        let done = json!({"type":"compaction_end","reason":"overflow","result":{"summary":"So far","tokensBefore":155000,"estimatedTokensAfter":22400},"aborted":false,"willRetry":false});
+        assert_eq!(on(done.clone(), &mut t), [AgentEvent::Compaction(Compaction::Done { before: Some(155000), after: Some(22400) })]);
+        assert!(t.error.is_some(), "Pi does not try again: the error stands");
+        let mut again = done;
+        again["willRetry"] = json!(true);
+        on(again, &mut t);
+        assert!(t.error.is_none(), "it tries again with the room it made");
+        assert_eq!(on(json!({"type":"compaction_end","result":null,"aborted":true}), &mut t), [AgentEvent::Compaction(Compaction::Stopped)]);
+        assert_eq!(on(json!({"type":"compaction_end","aborted":false,"errorMessage":"no model"}), &mut t), [AgentEvent::Compaction(Compaction::Failed)]);
     }
 
     #[test]
