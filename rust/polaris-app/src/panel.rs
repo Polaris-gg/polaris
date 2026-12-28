@@ -273,8 +273,6 @@ pub struct Panel {
     pub switching: bool,
     /// A short result line (text, is an error).
     pub note: Option<(String, bool)>,
-    /// Per thread: tokens in the context now, and the window's size.
-    pub context: HashMap<String, (Option<u64>, Option<u64>)>,
     pub cache_hit: HashMap<String, Option<f64>>,
     /// The file search's text, and what it found (`None` while searching).
     pub filter: String,
@@ -1213,7 +1211,8 @@ impl App {
 
     fn context_view<'a>(&'a self, t: Tokens, thread: &'a Thread) -> El<'a> {
         let mut col = Column::new().spacing(10).padding([4, 8]);
-        let (used, window) = self.panel.context.get(&thread.id).copied().unwrap_or_default();
+        let (used, window) = thread.context.map(|c| (c.used, c.window)).unzip();
+        let window = window.flatten();
         match used {
             Some(u) => {
                 let (big, line) = match window {
@@ -1234,10 +1233,11 @@ impl App {
                 }
             }
             None => {
-                let why = if matches!(thread.provider, polaris_core::model::ProviderKind::Claude | polaris_core::model::ProviderKind::OpenCode | polaris_core::model::ProviderKind::Pi) {
-                    "Shown after the agent's next reply in this session."
-                } else {
+                // Every agent but this one says so, or can.
+                let why = if thread.provider == polaris_core::model::ProviderKind::Antigravity {
                     "This agent does not report how full its context is."
+                } else {
+                    "Shown once the agent has said how full it is, with its next reply."
                 };
                 col = col.push(text(why).size(t.s(12.0)).color(t.muted_foreground).wrapping(Wrapping::WordOrGlyph));
             }

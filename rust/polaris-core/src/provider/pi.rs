@@ -19,6 +19,8 @@ use tokio::sync::mpsc::UnboundedSender;
 
 /// How long an answer to a command may take (not the turn itself).
 const LIMIT: Duration = Duration::from_secs(45);
+/// Summing a talk up is a call of the model.
+const COMPACT_LIMIT: Duration = Duration::from_secs(600);
 
 /// The only tools a level gets. `None`: all of Pi's, with those of the user's extensions.
 fn tools(access: Access) -> Option<&'static str> {
@@ -72,7 +74,11 @@ impl Rpc {
     }
 
     /// Sends a command and waits for its answer; events on the way go to `on_event`.
-    async fn call(&mut self, mut command: Value, mut on_event: impl FnMut(&Value)) -> Result<Value> {
+    async fn call(&mut self, command: Value, on_event: impl FnMut(&Value)) -> Result<Value> {
+        self.call_within(LIMIT, command, on_event).await
+    }
+
+    async fn call_within(&mut self, limit: Duration, mut command: Value, mut on_event: impl FnMut(&Value)) -> Result<Value> {
         self.next_id += 1;
         let id = format!("polaris-{}", self.next_id);
         command["id"] = json!(id);
@@ -91,9 +97,9 @@ impl Rpc {
             }
             bail!("Pi closed the connection")
         };
-        match tokio::time::timeout(LIMIT, answer).await {
+        match tokio::time::timeout(limit, answer).await {
             Ok(r) => r,
-            Err(_) => bail!("Pi gave no answer to `{name}` in {} s", LIMIT.as_secs()),
+            Err(_) => bail!("Pi gave no answer to `{name}` in {} s", limit.as_secs()),
         }
     }
 }
@@ -254,11 +260,16 @@ async fn converse(rpc: &mut Rpc, req: &TurnRequest, tx: &UnboundedSender<AgentEv
             let _ = tx.send(ev);
         }
     };
-    let accepted = rpc.call(prompt, |e| report(e, &mut tally)).await?;
-    // "handled": an extension's command answered it, and no run follows.
-    while !tally.settled && accepted["disposition"] != "handled" {
-        let msg = rpc.next().await?.context("Pi closed the connection")?;
-        report(&msg, &mut tally);
+    if req.compacts() {
+        // Not a prompt: Pi has a command for it, whose answer comes when it is done.
+        rpc.call_within(COMPACT_LIMIT, json!({"type": "compact"}), |e| report(e, &mut tally)).await?;
+    } else {
+        let accepted = rpc.call(prompt, |e| report(e, &mut tally)).await?;
+        // "handled": an extension's command answered it, and no run follows.
+        while !tally.settled && accepted["disposition"] != "handled" {
+            let msg = rpc.next().await?.context("Pi closed the connection")?;
+            report(&msg, &mut tally);
+        }
     }
 
     if tally.input + tally.output > 0 {

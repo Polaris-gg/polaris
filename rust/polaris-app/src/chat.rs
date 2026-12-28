@@ -183,7 +183,7 @@ fn press_mini<'a>(t: Tokens, name: &str, hint: &'a str, on: bool, msg: Msg) -> E
 }
 
 /// A time of day as the timeline shows it: "5:50 PM".
-fn clock(at: u64, offset: i64) -> String {
+pub(crate) fn clock(at: u64, offset: i64) -> String {
     let local = at.saturating_add_signed(offset);
     let (h, m) = (local % 86_400 / 3600, local % 3600 / 60);
     format!("{}:{m:02} {}", if h % 12 == 0 { 12 } else { h % 12 }, if h < 12 { "AM" } else { "PM" })
@@ -1278,7 +1278,8 @@ impl App {
             Some(crate::send::PlanAnswer::Implement) => 106.0,
             Some(crate::send::PlanAnswer::Refine) => 42.0,
             None => 0.0,
-        } + if plans { 51.0 } else { 0.0 };
+        } + if plans { 51.0 } else { 0.0 }
+            + if self.context_metered(thread) { 36.0 } else { 0.0 };
         let (effort_from, access_from) = if asking.is_some() { (860.0, 860.0) } else { (560.0 + wider, 660.0 + wider) };
         // A narrow column keeps the icons and drops labels from the right, so Send stays in view.
         let model = control(t, crate::popups::model_mark_at(t, thread.provider, thread.model.as_deref(), 16.0), Some(self.settings().model_label(thread.provider, thread.model.as_deref())), open(PopupKind::Model), PopupKind::Model, "Model", keys::hint(Action::ModelPicker));
@@ -1322,21 +1323,12 @@ impl App {
             None => what.label().to_owned(),
         };
         let send = ui::tip(t, crate::send::button(t, what, ready, self.settings().calm), says, (what != crate::send::Primary::Stop && crate::send::other(what).is_none()).then_some("Enter"), Position::Top);
-        // The usage button. Under 20 % left (or always, if the setting says so) it shows the
-        // percent left in place of the bare gauge; amber under 20 %, red under 5 %.
-        let left_pct = self.usage_left();
-        let show_left = left_pct.filter(|l| *l < 20.0 || self.settings().usage_always_show);
-        let usage_ink = show_left.map(|l| crate::popups::usage_color(t, 100.0 - l)).unwrap_or(t.muted_foreground);
-        let usage_face: El<'a> = match show_left {
-            Some(l) => container(row![icon("gauge", t.s(16.0), usage_ink), text(format!("{l:.0}% left")).size(t.s(12.0)).font(uifont::medium()).color(usage_ink)].spacing(6).align_y(Alignment::Center)).center_y(t.s(28.0)).padding([0, 8]).into(),
-            None => container(icon("gauge", t.s(16.0), usage_ink)).center(t.s(28.0)).into(),
-        };
-        let usage = crate::anim::probe(ui::tip(t, quiet(usage_face, Msg::OpenPopup(PopupKind::Usage), t.accent, 8.0).selected(open(PopupKind::Usage), t.accent, None), "Usage", None, Position::Top), |r| Msg::PillAt(PopupKind::Usage, r));
         let mut right = Row::new().spacing(8).align_y(Alignment::Center);
         if self.settings().snapshots {
             right = right.push(IconBtn::new("camera").on(Msg::Snap(crate::snapshots::SnapMsg::Take(polaris_core::snapshot::Mode::Region))).el(t, "Take a snapshot", None, Position::Top));
         }
-        right = right.push(usage).push(IconBtn::new("paperclip").on(Msg::PickAttachments).el(t, "Attach files", None, Position::Top));
+        right = right.push(IconBtn::new("paperclip").on(Msg::PickAttachments).el(t, "Attach files", None, Position::Top));
+        right = right.extend(self.meters(t, thread));
         // An agent's questions wait (`pendingAction` in `ComposerPrimaryActions.tsx`): the
         // button goes on to the next question or hands the answers in, "Previous" goes back,
         // and the turn can still be stopped.
@@ -1435,7 +1427,7 @@ impl App {
         }
         if !running && self.out_of_usage() {
             strips.push(self.limit_bar(t, thread));
-        } else if let Some(banner) = self.put_away_banner(t, thread).filter(|_| !thread.messages.is_empty()) {
+        } else if let Some(banner) = self.put_away_banner(t, thread).filter(|_| !thread.messages.is_empty()).or_else(|| self.resume_banner(t, thread)) {
             strips.push(banner);
         }
         // Snow lies on whatever is topmost: the first strip, or else the composer itself.
@@ -1490,7 +1482,7 @@ impl App {
 
     /// A notice on the composer's top edge (`ComposerBanner.tsx`): icon, what is the matter, a
     /// quieter half sentence, and what to do about it.
-    fn banner<'a>(&self, t: Tokens, name: &str, ink: Color, title: String, note: String, action: Option<El<'a>>) -> El<'a> {
+    pub(crate) fn banner<'a>(&self, t: Tokens, name: &str, ink: Color, title: String, note: String, action: Option<El<'a>>) -> El<'a> {
         let mut words = row![container(icon(name, t.s(12.0), ink)).center_x(t.s(28.0)), text(title).size(t.s(12.0)).font(uifont::medium()).color(t.foreground)].spacing(4).align_y(Alignment::Center);
         if !note.is_empty() {
             words = words.push(text("·").size(t.s(12.0)).color(fade(t.muted_foreground, 0.4))).push(fit(note, t.s(12.0)).color(t.muted_foreground).width(Length::Fill));

@@ -168,6 +168,8 @@ pub enum Pick {
     Model,
     /// `/plan` and `/default`: whether the thread is to plan first.
     Mode(bool),
+    /// `/compact`: a prompt that has the agent sum the talk up.
+    Compact,
     /// A skill, by its name.
     Skill(String),
 }
@@ -212,15 +214,21 @@ const COMMANDS: &[(&str, &str, Pick)] = &[
     ("model", "Switch response model for this thread", Pick::Model),
     ("plan", "Switch this thread into plan mode", Pick::Mode(true)),
     ("default", "Switch this thread back to normal build mode", Pick::Mode(false)),
+    ("compact", "Summarize the conversation and reduce context usage", Pick::Compact),
 ];
 
 /// The commands that answer what was typed after `/`, closest first. `plans`: plan mode is
-/// offered for the thread, so `/plan` and `/default` are among them.
-pub fn commands(query: &str, plans: bool) -> Vec<Item> {
+/// offered for the thread, so `/plan` and `/default` are among them. `compacts`: its agent sums
+/// the talk up when it is asked to.
+pub fn commands(query: &str, plans: bool, compacts: bool) -> Vec<Item> {
     let q = query.trim().trim_start_matches('/').to_lowercase();
     let mut found: Vec<(u32, &(&str, &str, Pick))> = COMMANDS
         .iter()
-        .filter(|c| plans || !matches!(c.2, Pick::Mode(_)))
+        .filter(|c| match c.2 {
+            Pick::Mode(_) => plans,
+            Pick::Compact => compacts,
+            _ => true,
+        })
         .filter_map(|c| {
             if q.is_empty() {
                 return Some((0, c));
@@ -333,6 +341,7 @@ pub fn words_for(pick: &Pick) -> String {
         Pick::Entry { path, .. } if path.contains(char::is_whitespace) => format!("@\"{path}\" "),
         Pick::Entry { path, .. } => format!("@{path} "),
         Pick::Model | Pick::Mode(_) => String::new(),
+        Pick::Compact => format!("{} ", polaris_core::compaction::COMMAND),
         Pick::Skill(name) => format!("${name} "),
     }
 }
@@ -410,7 +419,7 @@ pub enum MentionMsg {
 impl App {
     /// The word at the composer's caret that asks for a list, and the line it is on.
     pub fn mention_word(&self) -> Option<(usize, Trigger)> {
-        if self.page != Page::Chat || self.modal_open() || self.popup.is_some() {
+        if self.page != Page::Chat || self.modal_open() || self.popup_held() {
             return None;
         }
         self.active_thread.as_deref().and_then(|id| self.thread(id))?;
@@ -450,7 +459,7 @@ impl App {
         let mut next = Mention { trigger, line, items: vec![], active: 0, first: 0, loading: false, pool: vec![] };
         let mut task = Task::none();
         match next.trigger.kind {
-            Kind::Command => next.items = commands(&next.trigger.query, plans),
+            Kind::Command => next.items = commands(&next.trigger.query, plans, polaris_core::compaction::offered(provider)),
             Kind::Skill => {
                 // The folders are read once per word, not per letter.
                 next.pool = match (old.as_ref(), &dir) {
@@ -673,25 +682,28 @@ mod tests {
 
     #[test]
     fn commands_answer_by_name_or_by_what_they_do() {
-        let names = |q: &str| commands(q, false).into_iter().map(|i| i.label).collect::<Vec<_>>();
+        let names = |q: &str| commands(q, false, false).into_iter().map(|i| i.label).collect::<Vec<_>>();
         assert_eq!(names(""), ["/model"]);
         assert_eq!(names("mo"), ["/model"]);
         assert_eq!(names("/mdl"), ["/model"], "letters in order");
         assert_eq!(names("switch"), ["/model"], "what it does");
         assert_eq!(names("zzz"), Vec::<String>::new());
-        assert_eq!(commands("", false)[0].pick, Pick::Model);
+        assert_eq!(commands("", false, false)[0].pick, Pick::Model);
         assert_eq!(names("plan"), Vec::<String>::new(), "no plan mode, no command for it");
+        assert_eq!(names("compact"), Vec::<String>::new(), "nor for what the agent does not do");
+        let compact = &commands("comp", false, true)[0];
+        assert_eq!((compact.label.as_str(), words_for(&compact.pick).as_str()), ("/compact", "/compact "));
     }
 
     #[test]
     fn plan_mode_brings_its_two_commands() {
-        let names = |q: &str| commands(q, true).into_iter().map(|i| i.label).collect::<Vec<_>>();
+        let names = |q: &str| commands(q, true, false).into_iter().map(|i| i.label).collect::<Vec<_>>();
         assert_eq!(names(""), ["/model", "/plan", "/default"], "as they are listed");
         assert_eq!(names("pl"), ["/plan"]);
         assert_eq!(names("def"), ["/default"]);
         assert_eq!(names("build"), ["/default"], "what it does");
         assert_eq!(names("switch"), ["/plan", "/model", "/default"], "all three do, the one that says least first");
-        let picks: Vec<Pick> = commands("", true).into_iter().map(|i| i.pick).collect();
+        let picks: Vec<Pick> = commands("", true, false).into_iter().map(|i| i.pick).collect();
         assert_eq!(picks, [Pick::Model, Pick::Mode(true), Pick::Mode(false)]);
         // Taking one leaves no words behind: the mode switches instead.
         assert_eq!(words_for(&Pick::Mode(true)), "");

@@ -275,6 +275,9 @@ pub async fn run(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>) -> Result<
     if v2 && std::env::var_os(RUN_SWITCH).is_none() {
         return converse(req, tx).await;
     }
+    if req.compacts() {
+        anyhow::bail!("OpenCode compacts a session from here from version 2.0 on. Update OpenCode, or start a new chat with fresh context.");
+    }
     // Nobody can be asked through `opencode run`: what needs leave is refused.
     let req = &TurnRequest { answers: None, ..req.clone() };
     // It takes its prompt as an argument: it may not start before the prompt may go.

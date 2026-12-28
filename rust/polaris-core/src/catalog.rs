@@ -461,6 +461,23 @@ pub fn listed_model(p: ProviderKind, id: Option<&str>) -> Option<ModelInfo> {
     }
 }
 
+/// A Claude model that no list here has, named as the listed ones are: `claude-opus-5-6` is
+/// "Claude Opus 5.6".
+fn claude_name(id: &str) -> Option<String> {
+    let mut name = "Claude".to_owned();
+    let mut number = false;
+    for part in base_id(id).strip_prefix("claude-")?.split('-') {
+        let mut chars = part.chars();
+        let first = chars.next()?;
+        let digits = part.bytes().all(|b| b.is_ascii_digit());
+        name.push(if digits && number { '.' } else { ' ' });
+        name.extend(first.to_uppercase());
+        name.push_str(chars.as_str());
+        number = digits;
+    }
+    Some(name)
+}
+
 pub fn model_name(p: ProviderKind, id: Option<&str>) -> String {
     match id {
         // Threads from before OpenCode's models were listed used "default": OpenCode's own choice.
@@ -468,6 +485,7 @@ pub fn model_name(p: ProviderKind, id: Option<&str>) -> String {
         Some(id) => find_model(id)
             .or_else(|| find_model(base_id(id)))
             .map(|m| m.name.to_owned())
+            .or_else(|| claude_name(id).filter(|_| p == ProviderKind::Claude))
             .unwrap_or_else(|| own_id(p, Some(id)).unwrap_or(id).to_owned()),
         None => match p {
             ProviderKind::Claude => "Claude Sonnet 5.5".into(),
@@ -720,7 +738,10 @@ mod tests {
         use super::{ProviderKind, model_name};
         assert_eq!(model_name(ProviderKind::Claude, Some("claude-opus-5-5[1m]")), "Claude Opus 5.5");
         assert_eq!(model_name(ProviderKind::Claude, Some("claude-haiku-5-5-20261001")), "Claude Haiku 5.5");
-        assert_eq!(model_name(ProviderKind::Claude, Some("claude-mystery-9")), "claude-mystery-9");
+        // One that no list has yet is named after its id.
+        let named = |id: &str| model_name(ProviderKind::Claude, Some(id));
+        assert_eq!([named("claude-mystery-9"), named("claude-mystery-9-1[1m]"), named("claude-mystery-9-1-20270101")], ["Claude Mystery 9", "Claude Mystery 9.1", "Claude Mystery 9.1"]);
+        assert_eq!([named("claude-3-9-mystery"), named("claude-"), named("claude-a--b"), named("my-own")], ["Claude 3.9 Mystery", "claude-", "claude-a--b", "my-own"]);
     }
 
     use super::*;

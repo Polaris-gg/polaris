@@ -398,7 +398,7 @@ impl Store {
         t.answered = crate::questions::kept(&t.messages, &t.answered);
         let steps: std::collections::HashSet<&str> = t.messages.iter().filter_map(|m| if let Message::Tool { id, .. } = m { Some(id.as_str()) } else { None }).collect();
         t.subagents.retain(|s| steps.contains(s.id.as_str()));
-        t.session_id = None;
+        (t.session_id, t.context) = (None, None);
         t.seed = crate::context::join(t.base.as_deref(), crate::context::rewound(&t.messages, &t.plans, &t.answered, files_kept));
         // What was handed over before that point stays, and the new session is told of it again.
         t.handoffs.retain(|h| h.at <= at);
