@@ -61,6 +61,7 @@ fn length(of: &impl Serialize) -> usize {
 }
 
 /// What a device may do. Each level has what the ones before it have.
+#[cfg_attr(feature = "phone", derive(uniffi::Enum))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Level {
@@ -114,6 +115,7 @@ pub struct Request {
     pub command: Command,
 }
 
+#[cfg_attr(feature = "phone", derive(uniffi::Enum))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "do", rename_all = "snake_case")]
 pub enum Command {
@@ -178,6 +180,7 @@ impl Command {
 }
 
 /// The answer to one question.
+#[cfg_attr(feature = "phone", derive(uniffi::Record))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Picked {
     /// The question's words ([`Question::question`]).
@@ -186,6 +189,7 @@ pub struct Picked {
     pub answers: Vec<String>,
 }
 
+#[cfg_attr(feature = "phone", derive(uniffi::Enum))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Decision {
@@ -232,6 +236,7 @@ pub enum ToDevice {
     Unknown,
 }
 
+#[cfg_attr(feature = "phone", derive(uniffi::Record))]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Overview {
     pub projects: Vec<Project>,
@@ -299,12 +304,14 @@ impl Overview {
     }
 }
 
+#[cfg_attr(feature = "phone", derive(uniffi::Record))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Project {
     pub id: String,
     pub name: String,
 }
 
+#[cfg_attr(feature = "phone", derive(uniffi::Enum))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Status {
@@ -324,6 +331,7 @@ pub enum Status {
     Unknown,
 }
 
+#[cfg_attr(feature = "phone", derive(uniffi::Record))]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ThreadInfo {
     pub id: String,
@@ -353,13 +361,14 @@ impl ThreadInfo {
 }
 
 /// What waits in a thread: messages for its agent, and requests of its agent.
+#[cfg_attr(feature = "phone", derive(uniffi::Record))]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Waits {
     /// What waits behind the running turn, the first of it.
     pub queued: Vec<String>,
     /// How many more there are.
     #[serde(default)]
-    pub more_queued: usize,
+    pub more_queued: u32,
     /// The queue waits for [`Command::Resume`].
     pub held: bool,
     /// The first ones. More come as these are answered.
@@ -368,7 +377,7 @@ pub struct Waits {
 
 impl Waits {
     fn fit(&mut self) {
-        self.more_queued += self.queued.len().saturating_sub(WAITING);
+        self.more_queued += self.queued.len().saturating_sub(WAITING) as u32;
         self.queued.truncate(WAITING);
         self.queued.iter_mut().for_each(|q| { clip(q, QUEUED); });
         self.asks.truncate(ASKS);
@@ -377,6 +386,7 @@ impl Waits {
 }
 
 /// Something an agent waits for.
+#[cfg_attr(feature = "phone", derive(uniffi::Record))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Ask {
     pub id: String,
@@ -413,6 +423,7 @@ impl Ask {
     }
 }
 
+#[cfg_attr(feature = "phone", derive(uniffi::Record))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Offer {
     pub decision: Decision,
@@ -420,6 +431,7 @@ pub struct Offer {
     pub warning: String,
 }
 
+#[cfg_attr(feature = "phone", derive(uniffi::Record))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Question {
     pub header: String,
@@ -430,6 +442,7 @@ pub struct Question {
     pub choices_only: bool,
 }
 
+#[cfg_attr(feature = "phone", derive(uniffi::Record))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Choice {
     pub label: String,
@@ -438,13 +451,15 @@ pub struct Choice {
 }
 
 /// A file that a turn changed, with the lines added and removed.
+#[cfg_attr(feature = "phone", derive(uniffi::Record))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct File {
     pub path: String,
-    pub added: usize,
-    pub removed: usize,
+    pub added: u32,
+    pub removed: u32,
 }
 
+#[cfg_attr(feature = "phone", derive(uniffi::Enum))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Message {
@@ -461,7 +476,7 @@ pub enum Message {
         files: Vec<File>,
         /// How many more there are.
         #[serde(default)]
-        more: usize,
+        more: u32,
     },
     /// A turn is over. `stopped`: by hand, before the agent was done.
     Worked {
@@ -490,7 +505,7 @@ impl Message {
                 }
             }
             Message::Changes { files, more } => {
-                *more += files.len().saturating_sub(FILES);
+                *more += files.len().saturating_sub(FILES) as u32;
                 files.truncate(FILES);
                 files.iter_mut().for_each(|f| { clip(&mut f.path, 2 * NAME); });
             }

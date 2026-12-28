@@ -1,0 +1,10 @@
+// The app's name for Apple. To run it on a device, put a file `Local.xcconfig` next to this one
+// with your own (it stays out of git):
+//
+//   DEVELOPMENT_TEAM = ABCDE12345
+//   POLARIS_BUNDLE_ID = com.example.polaris
+
+POLARIS_BUNDLE_ID = gg.polaris.link
+DEVELOPMENT_TEAM =
+
+#include? "Local.xcconfig"
