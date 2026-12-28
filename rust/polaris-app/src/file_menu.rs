@@ -28,7 +28,7 @@ pub enum FileMsg {
     /// Opens it in this editor.
     With(&'static str),
     /// It was done, or what could not be done and why.
-    Done(Result<(), String>),
+    Done(Result<(), (String, String)>),
 }
 
 /// "Reveal in File Explorer", by the system's name for it (`fileExplorerLabel.ts`).
@@ -38,17 +38,17 @@ fn reveal_label() -> String {
 
 impl App {
     pub(crate) fn file_update(&mut self, msg: FileMsg) -> Task<Msg> {
-        let done = |what: String| move |r: Result<(), String>| Msg::File(FileMsg::Done(r.map_err(|e| format!("{what}: {e}"))));
+        let done = |what: String| move |r: Result<(), String>| Msg::File(FileMsg::Done(r.map_err(|e| (what, e))));
         match msg {
             FileMsg::Menu(path) => self.file_menu = Some(FileMenu { path, at: self.cursor }),
             FileMsg::Close => self.file_menu = None,
             FileMsg::Done(Ok(())) => {}
-            FileMsg::Done(Err(why)) => self.notice = Some(why),
+            FileMsg::Done(Err((what, why))) => self.failed(what, why),
             FileMsg::Open | FileMsg::Reveal | FileMsg::With(_) => {
                 let Some(FileMenu { path, .. }) = self.file_menu.take() else { return Task::none() };
                 // A file that is gone would open some other folder (Explorer), or say nothing.
                 if !path.exists() {
-                    self.notice = Some(format!("{} is not there any more.", path.display()));
+                    self.say(crate::notes::Tone::Error, "File not found", format!("{} is not there any more.", path.display()));
                     return Task::none();
                 }
                 return match msg {

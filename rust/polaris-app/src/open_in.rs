@@ -88,7 +88,7 @@ impl App {
                 self.open_in.picking = false;
                 let Some(p) = self.project(&project) else { return Task::none() };
                 if p.remote.is_some() {
-                    self.notice = Some(format!("This folder is on another machine: {}", self.location(p)));
+                    self.elsewhere(self.location(p));
                     return Task::none();
                 }
                 let dir = self.checkout_path(p).clone();
@@ -105,7 +105,7 @@ impl App {
                 );
             }
             OpenInMsg::Opened(id, Err(e)) => {
-                self.notice = Some(format!("Could not open {}: {e}", name(id)));
+                self.failed(format!("Could not open {}", name(id)), e);
                 // It may be gone: the list is made again.
                 return look();
             }

@@ -169,7 +169,7 @@ impl App {
             if let Some(t) = self.store.thread_mut(thread_id) {
                 t.draft = draft;
             }
-            self.notice = Some(format!("Could not stash this prompt: {e:#}"));
+            self.failed("Could not stash this prompt", e);
             return Task::none();
         }
         self.editor = text_editor::Content::new();
@@ -178,7 +178,7 @@ impl App {
         self.stash_menu = None;
         self.stash_pulse = Some(id.clone());
         if dropped.is_some() {
-            self.notice = Some(format!("Stash full: it holds {} prompts, so the oldest was dropped.", stash::MOST));
+            self.say(crate::notes::Tone::Info, "Oldest stashed prompt discarded", format!("The stash holds {} prompts.", stash::MOST));
         }
         Task::perform(tokio::time::sleep(PULSE), move |_| Msg::Stash(StashMsg::Settled(id.clone())))
     }
@@ -191,7 +191,7 @@ impl App {
         let (files, gone): (Vec<_>, Vec<_>) = entry.attachments.into_iter().partition(|a| a.path.is_file());
         if !gone.is_empty() {
             let names: Vec<&str> = gone.iter().map(|a| a.name.as_str()).collect();
-            self.notice = Some(format!("No longer there, attach again: {}", names.join(", ")));
+            self.say(crate::notes::Tone::Warn, "Some attachments were not restored", format!("They are no longer there: {}.", names.join(", ")));
         }
         self.fill_composer(&thread_id, entry.quotes, files, &entry.text)
     }

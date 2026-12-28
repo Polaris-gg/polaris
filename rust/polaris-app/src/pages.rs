@@ -460,11 +460,7 @@ impl App {
             ImportTab::Sessions => self.import_sessions(t),
             ImportTab::Apps => self.import_apps(t),
         };
-        let notice: El<'_> = match &self.notice {
-            Some(n) => text(n.clone()).size(t.s(13.0)).color(t.muted_foreground).into(),
-            None => space().into(),
-        };
-        page_column(t, 22, column![tabs, body, notice].spacing(22).into(), 680.0)
+        page_column(t, 22, column![tabs, body].spacing(22).into(), 680.0)
     }
 
     fn import_sessions(&self, t: Tokens) -> El<'_> {

@@ -251,7 +251,7 @@ impl App {
                 }
             }
             ScriptMsg::Page(url, true) => polaris_core::platform::open_url(&url),
-            ScriptMsg::Page(url, false) => self.notice = Some(format!("Nothing answers at {url} yet, so it was not opened.")),
+            ScriptMsg::Page(url, false) => self.say(crate::notes::Tone::Warn, "The page was not opened", format!("Nothing answers at {url} yet.")),
             ScriptMsg::Line(thread, line) => {
                 if let Some(s) = self.scripts.setting_up.get_mut(&thread).filter(|s| s.failed.is_none()) {
                     s.lines.push_back(line);
@@ -350,7 +350,7 @@ impl App {
         let Some(script) = p.scripts.iter().find(|s| s.id == id).cloned() else { return Task::none() };
         let place = self.script_place(p);
         if let Err(e) = rules::open(&place, &script.command) {
-            self.notice = Some(format!("Could not run “{}”: {e}", script.name));
+            self.failed(format!("Could not run “{}”", script.name), e);
             return Task::none();
         }
         if let Some(p) = self.store.state.projects.iter_mut().find(|p| p.id == project)
