@@ -7,6 +7,7 @@
 //! `CodexAdapterV2`).
 
 use super::codex_agents::Agents;
+use super::codex_items::{COMPACTION, tool_item, tool_result};
 use super::{AgentEvent, Answer, Ask, AskKind, Choice, Decision, Question, TurnRequest, next_answer, short};
 use crate::catalog::Access;
 use crate::compaction::Compaction;
@@ -128,7 +129,7 @@ impl Turn {
                     // Codex does not say how much room it made.
                     out.push(AgentEvent::Compaction(Compaction::Done { before: None, after: None }));
                 } else {
-                    out = self.agents.call(item, true).unwrap_or_else(|| tool_result(item).into_iter().collect());
+                    out = self.agents.call(item, true).unwrap_or_else(|| tool_result(item));
                 }
             }
             "error" if p["willRetry"] != true => {
@@ -174,6 +175,16 @@ impl Turn {
     }
 }
 
+/// The first request to an app-server. `experimentalApi` is what makes it take and send what
+/// Codex still calls an experiment; the diff of the whole turn, which it would tell anew with
+/// every change, nobody here reads.
+fn hello() -> Value {
+    json!({"id": 1, "method": "initialize", "params": {
+        "clientInfo": {"name": "polaris", "title": "Polaris", "version": env!("CARGO_PKG_VERSION")},
+        "capabilities": {"experimentalApi": true, "optOutNotificationMethods": ["turn/diff/updated"]},
+    }})
+}
+
 pub async fn run(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>) -> Result<()> {
     let program = super::program(req)
         .context("`codex` was not found on PATH. Install Codex first.")?;
@@ -194,8 +205,7 @@ pub async fn run(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>) -> Result<
         Ok(stdin.flush().await?)
     }
 
-    send(&mut stdin, json!({"id":1,"method":"initialize","params":{
-        "clientInfo":{"name":"polaris","title":"Polaris","version":env!("CARGO_PKG_VERSION")}}})).await?;
+    send(&mut stdin, hello()).await?;
 
     // Codex's own sandbox cannot nest inside ours, so inside bubblewrap it runs
     // unrestricted; outside, it keeps its workspace-write sandbox.
@@ -255,14 +265,13 @@ pub async fn run(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>) -> Result<
         match msg["id"].as_u64() {
             Some(1) => {
                 send(&mut stdin, json!({"method":"initialized"})).await?;
+                // The reviewer is named even where it is the user: a thread that is taken up
+                // again would keep the one it had. The list of steps is a tool that Codex has
+                // had to be asked for since 0.152.
                 let mut params = json!({
-                    "cwd": cwd, "sandbox": sandbox_mode, "approvalPolicy": policy,
+                    "cwd": cwd, "sandbox": sandbox_mode, "approvalPolicy": policy, "approvalsReviewer": reviewer,
+                    "config": {"tools.update_plan.enabled": true},
                 });
-                // Named only where it is not the user: an app-server from before the field
-                // need not know it.
-                if reviewer != "user" {
-                    params["approvalsReviewer"] = json!(reviewer);
-                }
                 if let Some(m) = &req.model {
                     params["model"] = json!(m);
                 }
@@ -287,8 +296,9 @@ pub async fn run(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>) -> Result<
                 }
                 // Each attachment is named by path; images also go inline as data URLs.
                 let prompt = crate::attachment::prompt_with_paths(&req.prompt, &req.attachments);
+                // Every model tells what it thinks only when it is asked to.
                 let mut start = json!({
-                    "threadId": id,
+                    "threadId": id, "summary": "detailed",
                     "input":[{"type":"text","text":prompt,"text_elements":[]}],
                 });
                 for a in req.attachments.iter().filter(|a| a.inline_image()) {
@@ -500,8 +510,7 @@ pub async fn fetch_models(program: &std::path::Path) -> Result<crate::catalog::C
         Ok(stdin.flush().await?)
     }
 
-    send(&mut stdin, json!({"id":1,"method":"initialize","params":{
-        "clientInfo":{"name":"polaris","title":"Polaris","version":env!("CARGO_PKG_VERSION")}}})).await?;
+    send(&mut stdin, hello()).await?;
 
     let mut data: Vec<Value> = vec![];
     let mut want = 2u64;
@@ -550,40 +559,6 @@ fn piece(writing: &mut Option<String>, item: &str, delta: &str) -> String {
     let apart = writing.as_deref().is_some_and(|last| last != item);
     *writing = Some(item.to_owned());
     if apart { format!("\n\n{delta}") } else { delta.to_owned() }
-}
-
-/// The item that stands for summing the talk up.
-const COMPACTION: &str = "contextCompaction";
-
-/// Items that are tool calls rather than chat text: (id, name, summary).
-pub(super) fn tool_item(item: &Value) -> Option<(String, String, String)> {
-    let ty = item["type"].as_str()?;
-    if matches!(ty, "userMessage" | "agentMessage" | "reasoning" | "plan" | "hookPrompt" | COMPACTION) {
-        return None;
-    }
-    let id = item["id"].as_str()?.to_owned();
-    let summary = match ty {
-        "commandExecution" => short(item["command"].as_str().unwrap_or_default(), 160),
-        "fileChange" => item["changes"]
-            .as_array()
-            .map(|c| c.iter().filter_map(|x| x["path"].as_str()).collect::<Vec<_>>().join(", "))
-            .map(|s| short(&s, 160))
-            .unwrap_or_default(),
-        _ => short(&item.to_string(), 120),
-    };
-    let name = match ty {
-        "commandExecution" => "Bash".to_owned(),
-        "fileChange" => "Edit".to_owned(),
-        other => other.to_owned(),
-    };
-    Some((id, name, summary))
-}
-
-/// How such a call ended.
-pub(super) fn tool_result(item: &Value) -> Option<AgentEvent> {
-    let (id, ..) = tool_item(item)?;
-    let is_error = item["status"] == "failed" || item["exitCode"].as_i64().is_some_and(|c| c != 0);
-    Some(AgentEvent::ToolResult { id, output: item["aggregatedOutput"].as_str().unwrap_or_default().to_owned(), is_error })
 }
 
 #[cfg(test)]
@@ -750,14 +725,5 @@ mod tests {
         // After a thought or a step the app begins a new reply by itself.
         writing = None;
         assert_eq!(piece(&mut writing, "m3", "Done."), "Done.");
-    }
-
-    #[test]
-    fn classifies_items() {
-        let cmd = json!({"type":"commandExecution","id":"i1","command":"ls"});
-        assert_eq!(tool_item(&cmd), Some(("i1".into(), "Bash".into(), "ls".into())));
-        assert!(tool_item(&json!({"type":"agentMessage","id":"i2"})).is_none());
-        // Summing the talk up is told as such (`Compaction`), not as a step with raw JSON.
-        assert!(tool_item(&json!({"type":"contextCompaction","id":"i3"})).is_none());
     }
 }

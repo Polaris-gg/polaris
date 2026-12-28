@@ -634,7 +634,7 @@ fn str_of(v: &Value) -> String {
     v.as_str().unwrap_or_default().to_owned()
 }
 
-fn content_text(v: &Value) -> String {
+pub(super) fn content_text(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
         Value::Array(items) => items
@@ -646,8 +646,11 @@ fn content_text(v: &Value) -> String {
     }
 }
 
-/// One line describing a tool call: the most telling argument.
-fn tool_summary(input: &Value) -> String {
+/// One line describing a tool call: the most telling argument. Without any it is empty.
+pub(super) fn tool_summary(input: &Value) -> String {
+    if input.is_null() || input.as_object().is_some_and(serde_json::Map::is_empty) {
+        return String::new();
+    }
     for key in ["command", "file_path", "path", "pattern", "url", "description", "query"] {
         if let Some(s) = input[key].as_str() {
             return short(s, 160);

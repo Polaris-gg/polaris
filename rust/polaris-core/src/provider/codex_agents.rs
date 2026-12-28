@@ -3,7 +3,8 @@
 //! (`subagent.rs`), and the end of its turn is not the end of ours (`CodexAdapterV2.ts` in the
 //! Electron app).
 
-use super::codex::{Tally, tool_item, tool_result};
+use super::codex::Tally;
+use super::codex_items::{tool_item, tool_result};
 use super::{AgentEvent, SubState, doing, short};
 use crate::model::SubStatus;
 use serde_json::Value;
@@ -153,7 +154,7 @@ impl Agents {
                 let parts: Vec<&str> = item["summary"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
                 if parts.is_empty() { vec![] } else { vec![under(AgentEvent::Thinking(parts.join("\n\n")))] }
             }
-            _ if done => tool_result(item).map(under).into_iter().collect(),
+            _ if done => tool_result(item).into_iter().map(under).collect(),
             _ => tool_item(item).map(|(_, name, summary)| begins(name, summary).into()).unwrap_or_default(),
         }
     }

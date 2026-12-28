@@ -6,6 +6,7 @@ pub mod antigravity;
 pub mod claude;
 pub mod codex;
 mod codex_agents;
+mod codex_items;
 pub mod cursor;
 pub mod grok;
 pub mod opencode;
@@ -26,6 +27,8 @@ pub enum AgentEvent {
     Said,
     Thinking(String),
     ToolUse { id: String, name: String, summary: String },
+    /// What the step `id` is about, where that was not known when it began.
+    ToolAbout { id: String, summary: String },
     ToolResult { id: String, output: String, is_error: bool },
     /// The model the provider actually runs this turn.
     Model(String),

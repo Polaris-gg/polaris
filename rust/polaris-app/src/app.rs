@@ -4741,17 +4741,16 @@ impl App {
                 t.messages.push(Message::Tool { id, name, summary, output: None, is_error: false });
                 cache.push(None);
             }
+            AgentEvent::ToolAbout { id, summary: words } => {
+                if let Some(Message::Tool { summary, .. }) = polaris_core::subagent::step(&mut t.messages, &id) {
+                    *summary = words;
+                }
+            }
             AgentEvent::ToolResult { id, output, is_error } => {
                 // A plan that was taken in is refused only so that the turn ends there: no failure.
                 let is_error = is_error && t.plan(&id).is_none();
-                for m in t.messages.iter_mut().rev() {
-                    if let Message::Tool { id: tid, output: o, is_error: e, .. } = m {
-                        if *tid == id {
-                            *o = Some(output);
-                            *e = is_error;
-                            break;
-                        }
-                    }
+                if let Some(Message::Tool { output: o, is_error: e, .. }) = polaris_core::subagent::step(&mut t.messages, &id) {
+                    (*o, *e) = (Some(output), is_error);
                 }
                 // The call that started a subagent: with its result a foreground agent is done.
                 t.sub_result(&id, is_error, now_secs());
