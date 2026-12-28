@@ -148,7 +148,7 @@ impl App {
         if !look.tree {
             return list;
         }
-        let width = (room * 0.4).min(256.0).max(160.0);
+        let width = (room * 0.4).clamp(160.0, 256.0);
         let line = container(space().width(1)).height(Length::Fill).style(move |_| surface(fade(t.border, 0.6), Color::TRANSPARENT, 0.0));
         let height = if fits { Length::Shrink } else { Length::Fill };
         row![container(list).width(Length::Fill), row![line, self.diff_tree(t, shown, fits)].width(width)].height(height).into()
