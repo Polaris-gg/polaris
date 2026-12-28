@@ -218,6 +218,13 @@ pub fn spread(natural: &[f32], width: f32) -> Vec<f32> {
     natural.iter().map(|w| w * width / total).collect()
 }
 
+/// How wide the table is with columns of these widths. Those that share out `width` may come to a
+/// hair more than it, and that is nothing to scroll.
+fn across(columns: &[f32], width: f32) -> f32 {
+    let all: f32 = columns.iter().sum();
+    if (all - width).abs() < 0.5 { width } else { all }
+}
+
 /// Cells in rows of `columns`, each column as wide as its widest cell, a line under every row.
 pub struct Grid<'a, M, T, R> {
     cells: Vec<Element<'a, M, T, R>>,
@@ -269,7 +276,7 @@ impl<M, T, R: iced::advanced::Renderer> Widget<M, T, R> for Grid<'_, M, T, R> {
             }
             y += height + 1.0;
         }
-        layout::Node::with_children(Size::new(widths.iter().sum(), y), nodes)
+        layout::Node::with_children(Size::new(across(&widths, self.width), y), nodes)
     }
     fn operate(&mut self, tree: &mut Tree, layout: Layout<'_>, renderer: &R, op: &mut dyn Operation) {
         op.container(None, layout.bounds());
@@ -360,5 +367,10 @@ mod tests {
         // Too wide: every column keeps what it asked for, and the table scrolls.
         assert_eq!(spread(&[500.0, 500.0], 800.0), [500.0, 500.0]);
         assert_eq!(spread(&[0.0, 0.0], 100.0), [50.0, 50.0]);
+        // As wide as the reply, not a hair wider.
+        for third in 0..200 {
+            assert_eq!(across(&spread(&[64.3, 120.7, third as f32 * 1.37], 728.0), 728.0), 728.0);
+        }
+        assert_eq!(across(&[500.0, 500.0], 800.0), 1000.0);
     }
 }
