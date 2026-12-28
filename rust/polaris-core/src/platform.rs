@@ -296,6 +296,52 @@ pub async fn open_path_checked(path: PathBuf) -> Result<(), String> {
     Err(last)
 }
 
+/// What shows a file in the system's file manager, picked out in its folder: the program and
+/// its arguments. On Linux that is the D-Bus service the file managers share.
+fn revealer(os: &str, path: &Path) -> (&'static str, Vec<std::ffi::OsString>) {
+    match os {
+        // One argument that Explorer takes apart itself: only the path in it is quoted.
+        "windows" => ("explorer", vec![format!("/select,\"{}\"", path.to_string_lossy().replace('/', "\\")).into()]),
+        "macos" => ("open", vec!["-R".into(), path.as_os_str().to_owned()]),
+        _ => {
+            let call = ["call", "--session", "--dest", "org.freedesktop.FileManager1", "--object-path", "/org/freedesktop/FileManager1", "--method", "org.freedesktop.FileManager1.ShowItems"];
+            ("gdbus", call.into_iter().map(Into::into).chain(opener_args("gdbus", path)).collect())
+        }
+    }
+}
+
+/// Shows a file in the system's file manager. Where none can pick it out, its folder opens.
+pub async fn reveal(path: PathBuf) -> Result<(), String> {
+    if !path.exists() {
+        return Err("it is not there any more".to_owned());
+    }
+    let (program, args) = revealer(std::env::consts::OS, &path);
+    let mut c = cmd(program);
+    #[cfg(windows)]
+    for a in &args {
+        std::os::windows::process::CommandExt::raw_arg(&mut c, a);
+    }
+    #[cfg(not(windows))]
+    c.args(&args);
+    let mut c = tokio::process::Command::from(c);
+    c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    if let Ok(mut child) = c.spawn() {
+        match tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await {
+            Err(_) => {
+                tokio::spawn(async move { child.wait().await });
+                return Ok(());
+            }
+            // Explorer exits 1 even when it showed the file.
+            Ok(Ok(status)) if status.success() || cfg!(windows) => return Ok(()),
+            Ok(_) => {}
+        }
+    }
+    match path.parent() {
+        Some(folder) => open_path_checked(folder.to_owned()).await,
+        None => Err("it is in no folder".to_owned()),
+    }
+}
+
 /// Opens a link. Callers check the scheme first.
 pub fn open_url(url: &str) {
     if cfg!(windows) {
@@ -742,6 +788,20 @@ mod tests {
         assert_eq!(file, ["gio", "xdg-open"]);
         assert_eq!(openers("macos", true)[0].0, "open");
         assert_eq!(openers("windows", true)[0].0, "explorer");
+    }
+
+    #[test]
+    fn a_file_is_picked_out_in_its_folder() {
+        let on = |os: &str, path: &str| {
+            let (program, args) = revealer(os, Path::new(path));
+            (program, args.iter().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>())
+        };
+        // Paths come from git with `/`, which Explorer does not take.
+        assert_eq!(on("windows", "C:\\my work\\app/src/main.rs"), ("explorer", vec!["/select,\"C:\\my work\\app\\src\\main.rs\"".to_owned()]));
+        assert_eq!(on("macos", "/work/my app/a.rs"), ("open", vec!["-R".to_owned(), "/work/my app/a.rs".to_owned()]));
+        let (program, args) = on("linux", "/work/it's/a b.rs");
+        assert_eq!(program, "gdbus");
+        assert_eq!(args[args.len() - 3..], ["org.freedesktop.FileManager1.ShowItems", "['file:///work/it%27s/a%20b.rs']", ""]);
     }
 
     #[test]

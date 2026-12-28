@@ -141,6 +141,9 @@ pub enum Message {
     /// "Worked for 1m 23s" marker written when a turn ends.
     Worked {
         secs: u64,
+        /// The user stopped the turn.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        stopped: bool,
     },
 }
 

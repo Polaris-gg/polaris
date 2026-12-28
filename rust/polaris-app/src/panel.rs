@@ -383,6 +383,11 @@ fn chain(root: &std::path::Path, dir: &std::path::Path) -> Vec<PathBuf> {
     out
 }
 
+/// A tool call. The line of a compaction is kept as one, and is none.
+fn is_step(m: &Message) -> bool {
+    matches!(m, Message::Tool { .. }) && !polaris_core::compaction::is(m)
+}
+
 /// The icon in front of a file's name, by what kind of file it is.
 pub(crate) fn file_icon(name: &str) -> &'static str {
     let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
@@ -1244,7 +1249,7 @@ impl App {
             col = col.push(fact("Prompt cache hit rate", format!("{rate:.1}%")));
         }
         let users = thread.messages.iter().filter(|m| matches!(m, Message::User { .. })).count();
-        let tools = thread.messages.iter().filter(|m| matches!(m, Message::Tool { .. })).count();
+        let tools = thread.messages.iter().filter(|m| is_step(m)).count();
         let attachments: usize = thread.messages.iter().map(|m| if let Message::User { attachments, .. } = m { attachments.len() } else { 0 }).sum();
         let mut changed: Vec<&str> = thread.messages.iter().flat_map(|m| if let Message::Changes { files } = m { files.iter().map(|f| f.path.as_str()).collect() } else { vec![] }).collect();
         changed.sort_unstable();
@@ -1277,7 +1282,7 @@ impl App {
 
     /// Every command and tool call of the thread, newest first, updating as the agent works.
     fn activity_view<'a>(&'a self, t: Tokens, thread: &'a Thread) -> El<'a> {
-        let steps: Vec<(usize, &Message)> = thread.messages.iter().enumerate().filter(|(_, m)| matches!(m, Message::Tool { .. })).collect();
+        let steps: Vec<(usize, &Message)> = thread.messages.iter().enumerate().filter(|(_, m)| is_step(m)).collect();
         if steps.is_empty() {
             return note(t, "Commands the agent runs show up here as they happen.");
         }

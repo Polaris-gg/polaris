@@ -1,7 +1,8 @@
 //! One line of text that ends in "…" when it does not fit (CSS `text-overflow: ellipsis`).
 //!
 //! iced only clips, which cuts a letter in half. This widget measures the line in its own font,
-//! so titles, paths and branch names use all the room they have.
+//! so titles, paths and branch names use all the room they have. A name that says as much at
+//! its end can keep that and lose its middle (the Electron app's `MiddleTruncate`).
 
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::text::{self, Hit, LineHeight, Paragraph as _, Shaping, Wrapping, paragraph::Plain};
@@ -19,6 +20,8 @@ pub struct Fit<'a> {
     color: Option<Color>,
     width: Length,
     line_height: LineHeight,
+    /// How many bytes of the end stay where the line is cut.
+    tail: usize,
 }
 
 /// One line of `content` in the interface font.
@@ -29,7 +32,7 @@ pub fn fit<'a>(content: impl Into<Cow<'a, str>>, size: f32) -> Fit<'a> {
         Some(end) => Cow::Owned(content[..end].to_owned()),
         None => content,
     };
-    Fit { content, size, font: crate::uifont::current(), color: None, width: Length::Shrink, line_height: LineHeight::Relative(1.3) }
+    Fit { content, size, font: crate::uifont::current(), color: None, width: Length::Shrink, line_height: LineHeight::Relative(1.3), tail: 0 }
 }
 
 impl Fit<'_> {
@@ -51,6 +54,12 @@ impl Fit<'_> {
     /// The line's height in pixels.
     pub fn line(mut self, px: f32) -> Self {
         self.line_height = LineHeight::Absolute(Pixels(px));
+        self
+    }
+
+    /// Cut in its middle: "a-long-na….test.rs".
+    pub fn keep_end(mut self) -> Self {
+        self.tail = tail(&self.content);
         self
     }
 
@@ -76,6 +85,16 @@ struct State {
     cut: Line,
     /// The width the line was cut for, when it did not fit.
     cut_for: Option<f32>,
+}
+
+/// How many bytes of the end of `s` stay where its middle is cut (`splitForMiddleTruncate`): the
+/// last part of a path when that is short, else ten characters; none where hardly more than
+/// that would be left.
+fn tail(s: &str) -> usize {
+    let all = s.chars().count();
+    let last = s.rfind('/').filter(|at| *at > 0 && at + 1 < s.len()).map(|at| s[at + 1..].chars().count());
+    let keep = last.filter(|n| *n <= 16).unwrap_or(10);
+    if all <= keep + 4 { 0 } else { s.chars().rev().take(keep).map(char::len_utf8).sum() }
 }
 
 /// `s` up to byte `at`, moved back to a whole character, without the spaces before the dots.
@@ -111,7 +130,8 @@ impl<M> Widget<M, iced::Theme, iced::Renderer> for Fit<'_> {
                 return whole;
             }
             if changed || state.cut_for != Some(room) {
-                state.dots.update(self.text("…"));
+                let (start, end_kept) = self.content.split_at(self.content.len() - self.tail);
+                state.dots.update(self.text(&format!("…{end_kept}")));
                 let at = Point::new((room - state.dots.min_width()).max(0.0), whole.height / 2.0);
                 let mut end = match state.full.raw().hit_test(at) {
                     Some(Hit::CharOffset(i)) => i,
@@ -119,8 +139,8 @@ impl<M> Widget<M, iced::Theme, iced::Renderer> for Fit<'_> {
                 };
                 // The nearest letter boundary may lie just past the edge.
                 loop {
-                    let shown = head(&self.content, end);
-                    state.cut.update(self.text(&format!("{shown}…")));
+                    let shown = head(start, end);
+                    state.cut.update(self.text(&format!("{shown}…{end_kept}")));
                     if state.cut.min_width() <= room || shown.is_empty() {
                         break;
                     }
@@ -163,6 +183,19 @@ mod tests {
         // "é" is two bytes: a cut inside it keeps what is before.
         assert_eq!(head("caf\u{e9} au lait", 4), "caf");
         assert_eq!(head("abc", 99), "abc");
+    }
+
+    #[test]
+    fn a_name_can_keep_its_end() {
+        // The Electron app's rule: ten characters, or the last part of a path up to sixteen.
+        let kept = |s: &'static str| &s[s.len() - tail(s)..];
+        assert_eq!(kept("DiffPanelToolbar.logic.test.ts"), "ic.test.ts");
+        assert_eq!(kept("apps/web/src/components/Row.tsx"), "Row.tsx");
+        assert_eq!(kept("fix/cache-main-20260918-180825"), "918-180825", "the last part is a long one");
+        // Hardly anything would be cut, or there is no name after the last slash.
+        assert_eq!((kept("Cargo.toml"), kept("src/fourteen.rs"), kept("a/very/long/folder/")), ("", "", "ng/folder/"));
+        // Whole characters only.
+        assert_eq!(kept("übersicht-über-äöü"), "t-über-äöü");
     }
 
     #[test]

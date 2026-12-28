@@ -60,11 +60,11 @@ pub fn look() -> Task<Msg> {
 }
 
 /// An editor's name here: the file manager goes by the system's word for it.
-fn name(id: &str) -> &'static str {
+pub(crate) fn name(id: &str) -> &'static str {
     editors::by_id(id).map_or("editor", |e| e.label_on(std::env::consts::OS))
 }
 
-fn logo<'a>(t: Tokens, id: &str) -> El<'a> {
+pub(crate) fn logo<'a>(t: Tokens, id: &str) -> El<'a> {
     container(crate::icons::editor_logo(id, t.s(16.0), t)).center_x(t.s(16.0)).into()
 }
 

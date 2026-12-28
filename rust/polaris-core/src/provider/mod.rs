@@ -48,6 +48,8 @@ pub enum AgentEvent {
     Plan { id: String, markdown: String },
     /// The agent wrote to its list of steps (`todo.rs`).
     Todo(crate::todo::Op),
+    /// The agent sums the talk up to make room in its context window (`compaction.rs`).
+    Compaction(crate::compaction::Compaction),
     Done,
     Error(String),
 }

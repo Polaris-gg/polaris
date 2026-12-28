@@ -675,13 +675,13 @@ mod tests {
 
     #[test]
     fn a_limit_is_not_a_failure() {
-        let t = thread(vec![Message::Error { text: "You've hit your limit, it resets at 5pm".into() }, Message::Worked { secs: 3 }]);
+        let t = thread(vec![Message::Error { text: "You've hit your limit, it resets at 5pm".into() }, Message::Worked { secs: 3, stopped: false }]);
         assert_eq!(status_of(&t, false, None), Some(Status::Limited));
     }
 
     #[test]
     fn done_shows_only_until_the_thread_is_opened() {
-        let mut t = thread(vec![Message::Assistant { text: "Finished.".into(), at: None }, Message::Worked { secs: 40 }]);
+        let mut t = thread(vec![Message::Assistant { text: "Finished.".into(), at: None }, Message::Worked { secs: 40, stopped: false }]);
         assert_eq!(status_of(&t, false, None), None);
         t.unread = true;
         assert_eq!(status_of(&t, false, None), Some(Status::Done));
@@ -689,7 +689,7 @@ mod tests {
 
     #[test]
     fn a_plan_that_waits_is_told_before_done_and_after_the_rest() {
-        let mut t = thread(vec![Message::Assistant { text: "Here is the plan.".into(), at: None }, Message::Worked { secs: 40 }]);
+        let mut t = thread(vec![Message::Assistant { text: "Here is the plan.".into(), at: None }, Message::Worked { secs: 40, stopped: false }]);
         assert_eq!(status_with_plan(&t, false, None, true), Some(Status::PlanReady));
         assert_eq!(status_with_plan(&t, false, None, false), None);
         t.unread = true;

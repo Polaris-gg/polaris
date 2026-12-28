@@ -476,7 +476,7 @@ mod tests {
             let t = s.thread_mut(&src).unwrap();
             t.title = "Login form".into();
             (t.model, t.effort, t.session_id) = (Some("gpt-5.4".into()), Some("high".into()), Some("sess-1".into()));
-            t.messages = vec![user("fix it"), reply("fixed"), Message::Worked { secs: 3 }, user("and the test"), reply("done")];
+            t.messages = vec![user("fix it"), reply("fixed"), Message::Worked { secs: 3, stopped: false }, user("and the test"), reply("done")];
         }
         let fork = s.fork_thread(&src, 1).unwrap();
         let source = s.state.threads.iter().find(|t| t.id == src).unwrap().clone();
@@ -508,7 +508,7 @@ mod tests {
         let step = |id: &str| Message::Tool { id: id.into(), name: "ExitPlanMode".into(), summary: String::new(), output: Some(String::new()), is_error: false };
         {
             let t = s.thread_mut(&src).unwrap();
-            t.messages = vec![user("plan it"), step("a"), Message::Worked { secs: 2 }, user("again"), step("b")];
+            t.messages = vec![user("plan it"), step("a"), Message::Worked { secs: 2, stopped: false }, user("again"), step("b")];
             t.propose("a", "# First".into());
             t.propose("b", "# Second".into());
         }
@@ -545,7 +545,7 @@ mod tests {
                 step("s1", "Task"),
                 step("p1", "ExitPlanMode"),
                 reply("Here is the plan."),
-                Message::Worked { secs: 3 },
+                Message::Worked { secs: 3, stopped: false },
                 Message::User { text: "carry it out".into(), attachments: vec![file.clone()], at: Some(200), steer: false },
                 step("s2", "Task"),
                 user("and faster", 250, true),

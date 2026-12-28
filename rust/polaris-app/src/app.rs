@@ -693,6 +693,10 @@ pub enum Msg {
     Roblox(crate::roblox_view::RobloxMsg),
     Script(crate::scripts::ScriptMsg),
     OpenIn(crate::open_in::OpenInMsg),
+    /// The card of the files a turn changed.
+    Changes(crate::changes::ChangesMsg),
+    /// The menu of a file.
+    File(crate::file_menu::FileMsg),
     /// Shows what a subagent did in the panel at the right: the thread it is of, and its id.
     OpenSubagent(String, String),
     /// Answers what a running agent asked: the thread, the request's id, the answer.
@@ -919,6 +923,11 @@ pub struct App {
     pub focused: bool,
     pub rail: Rail,
     pub expanded: HashSet<(String, usize)>,
+    /// The folders on a card of changed files that were opened or closed apart from the others:
+    /// by thread and message.
+    pub changed_folders: HashMap<(String, usize), HashSet<String>>,
+    /// The menu of the file that was right-clicked.
+    pub file_menu: Option<crate::file_menu::FileMenu>,
     pub panel: crate::panel::Panel,
     last_save: Instant,
     pub limits: HashMap<String, usize>,
@@ -1164,6 +1173,8 @@ impl App {
             toast: None,
             frost: Frost::None,
             expanded: HashSet::new(),
+            changed_folders: HashMap::new(),
+            file_menu: None,
             last_save: Instant::now(),
             limits: HashMap::new(),
             diff: None,
@@ -1755,6 +1766,7 @@ impl App {
             Layer::Filter => self.filter_open,
             // A thread's menu or that of a tab of the panel: a click beside one closes it, so never both.
             Layer::ThreadMenu => self.thread_menu.is_some() || self.panel.tab_menu.is_some(),
+            Layer::FileMenu => self.file_menu.is_some(),
             Layer::ProjectMenu => self.menu.is_some(),
             Layer::KeywordMenu => self.keywords.menu.is_some(),
             Layer::Stash => self.stash_menu.is_some(),
@@ -1794,6 +1806,7 @@ impl App {
             Layer::Filter => Msg::FilterMenu(false),
             Layer::ThreadMenu if self.panel.tab_menu.is_some() => Msg::Panel(crate::panel::PanelMsg::CloseTabMenu),
             Layer::ThreadMenu => Msg::CloseThreadMenu,
+            Layer::FileMenu => Msg::File(crate::file_menu::FileMsg::Close),
             Layer::ProjectMenu => Msg::CloseMenu,
             Layer::KeywordMenu => Msg::Keyword(crate::keywords::KeywordMsg::CloseMenu),
             Layer::Stash => Msg::Stash(crate::stash::StashMsg::Close),
@@ -3062,6 +3075,8 @@ impl App {
             Msg::Roblox(msg) => return self.roblox_update(msg),
             Msg::Script(msg) => return self.script_update(msg),
             Msg::OpenIn(msg) => return self.open_in_update(msg),
+            Msg::Changes(msg) => return self.changes_update(msg),
+            Msg::File(msg) => return self.file_update(msg),
             Msg::SetFollowUp(how) => {
                 self.store.state.settings.follow_up = how;
                 let r = self.store.save();
@@ -3901,7 +3916,7 @@ impl App {
         if let Some(t) = self.store.thread_mut(thread_id) {
             t.turn_ended(polaris_core::queue::Ended::Stopped);
         }
-        self.finish_turn(thread_id);
+        self.finish_turn(thread_id, true);
     }
 
     /// Sends the thread's next queued message, if its turn is over and nothing holds the queue.
@@ -4285,7 +4300,8 @@ impl App {
         self.report(r);
     }
 
-    fn finish_turn(&mut self, thread_id: &str) {
+    /// The turn is over. `stopped`: by the user.
+    fn finish_turn(&mut self, thread_id: &str, stopped: bool) {
         self.stream_end(thread_id);
         self.task_turn_ended(thread_id);
         // A turn that ends out of sight is news in the sidebar until its thread is opened.
@@ -4298,17 +4314,19 @@ impl App {
         self.turns.end(thread_id);
         self.live.remove(thread_id);
         self.forget_asks(thread_id);
-        // A subagent still at work went with the turn.
+        // A subagent still at work went with the turn, and so did a compaction.
         if let Some(t) = self.store.thread_mut(thread_id) {
             t.subs_stop(now_secs());
+            let failed = matches!(t.messages.last(), Some(Message::Error { .. }));
+            polaris_core::compaction::settle(&mut t.messages, !stopped && !failed);
         }
         if let Some(start) = self.started.remove(thread_id) {
             let secs = start.elapsed().as_secs();
-            if secs >= 1 {
-                if let Some(t) = self.store.thread_mut(thread_id) {
-                    t.messages.push(Message::Worked { secs });
-                    self.md.entry(thread_id.to_owned()).or_default().push(None);
-                }
+            if (secs >= 1 || stopped)
+                && let Some(t) = self.store.thread_mut(thread_id)
+            {
+                t.messages.push(Message::Worked { secs, stopped });
+                self.md.entry(thread_id.to_owned()).or_default().push(None);
             }
         }
         self.persist();
@@ -4548,7 +4566,7 @@ impl App {
         // The agent thinks, does something, hands in a plan, fails or is done: whatever it was
         // writing is all there. (So is it when it asks or notes a step, above.) What a subagent
         // does, or a call's result, can come while it writes.
-        if matches!(ev, AgentEvent::Said | AgentEvent::Thinking(_) | AgentEvent::ToolUse { .. } | AgentEvent::Plan { .. } | AgentEvent::Error(_) | AgentEvent::Done) {
+        if matches!(ev, AgentEvent::Said | AgentEvent::Thinking(_) | AgentEvent::ToolUse { .. } | AgentEvent::Plan { .. } | AgentEvent::Compaction(_) | AgentEvent::Error(_) | AgentEvent::Done) {
             self.stream_end(thread_id);
         }
         let streaming = self.settings().response_streaming;
@@ -4623,7 +4641,12 @@ impl App {
                 t.messages.push(Message::Error { text });
                 cache.push(None);
             }
-            AgentEvent::Done => self.finish_turn(thread_id),
+            AgentEvent::Compaction(news) => {
+                if polaris_core::compaction::note(&mut t.messages, news) {
+                    cache.push(None);
+                }
+            }
+            AgentEvent::Done => self.finish_turn(thread_id, false),
             AgentEvent::Model(_) | AgentEvent::Cost { .. } | AgentEvent::Context { .. } | AgentEvent::OpenCodeContext { .. } | AgentEvent::Ask(_) | AgentEvent::AskGone(_) | AgentEvent::Allowed(_) | AgentEvent::Todo(_) => {}
         }
     }
@@ -4638,7 +4661,11 @@ impl App {
             AgentEvent::Text(_) if l.tool.as_deref() != Some("Writing") => {
                 *l = Live { thinking: false, tool: Some("Writing".into()), since: now_secs(), model: l.model.clone() };
             }
-            AgentEvent::Thinking(_) | AgentEvent::ToolResult { .. } if !l.thinking => {
+            // The orb goes by the word "compact" (`orb_view::state_of`).
+            AgentEvent::Compaction(polaris_core::compaction::Compaction::Running) => {
+                *l = Live { thinking: false, tool: Some("Compacting context".into()), since: now_secs(), model: l.model.clone() };
+            }
+            AgentEvent::Thinking(_) | AgentEvent::ToolResult { .. } | AgentEvent::Compaction(_) if !l.thinking => {
                 *l = Live { thinking: true, tool: None, since: now_secs(), model: l.model.clone() };
             }
             _ => {}
@@ -4848,6 +4875,8 @@ enum Layer {
     Add,
     PlanMenu,
     Filter,
+    /// The menu of a file.
+    FileMenu,
     ThreadMenu,
     ProjectMenu,
     /// The menu of a keyword's chip.
@@ -4862,7 +4891,7 @@ enum Layer {
 /// closes.
 fn topmost(open: impl Fn(Layer) -> bool) -> Option<Layer> {
     use Layer::*;
-    [KeywordListen, ScriptListen, Palette, Viewer, Fresh, Diff, ModelMenu, Popup, Script, Roblox, Rewind, PlanSave, NewPull, Add, PlanMenu, Filter, ThreadMenu, ProjectMenu, KeywordMenu, Stash, KeywordField].into_iter().find(|layer| open(*layer))
+    [KeywordListen, ScriptListen, Palette, Viewer, Fresh, Diff, ModelMenu, Popup, Script, Roblox, Rewind, PlanSave, NewPull, Add, PlanMenu, Filter, FileMenu, ThreadMenu, ProjectMenu, KeywordMenu, Stash, KeywordField].into_iter().find(|layer| open(*layer))
 }
 
 #[cfg(test)]
@@ -4905,6 +4934,7 @@ mod frost_tests {
         assert_eq!(topmost(|l| matches!(l, Layer::Script | Layer::ThreadMenu)), Some(Layer::Script));
         assert_eq!(topmost(|l| matches!(l, Layer::Viewer | Layer::Popup)), Some(Layer::Viewer));
         assert_eq!(topmost(|l| matches!(l, Layer::Stash | Layer::KeywordField)), Some(Layer::Stash));
+        assert_eq!(topmost(|l| matches!(l, Layer::FileMenu | Layer::KeywordField)), Some(Layer::FileMenu));
     }
 
     #[test]

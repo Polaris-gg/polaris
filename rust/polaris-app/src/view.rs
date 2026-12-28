@@ -382,6 +382,9 @@ impl App {
         if let Some((s, at)) = self.panel.tab_menu {
             layers = layers.push(self.tab_menu_overlay(t, s, at));
         }
+        if let Some(menu) = &self.file_menu {
+            layers = layers.push(self.file_menu_overlay(t, menu));
+        }
         if self.filter_open {
             layers = layers.push(self.filter_overlay(t));
         }

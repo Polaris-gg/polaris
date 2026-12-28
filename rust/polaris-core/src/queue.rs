@@ -270,8 +270,8 @@ mod tests {
         let said = Message::Assistant { text: "ok".into(), at: None };
         let error = Message::Error { text: "no sign-in".into() };
         assert_eq!(ended(&[]), Ended::Done);
-        assert_eq!(ended(&[user("a"), said.clone(), Message::Worked { secs: 3 }]), Ended::Done);
-        assert_eq!(ended(&[user("a"), error.clone(), Message::Worked { secs: 1 }]), Ended::Failed);
+        assert_eq!(ended(&[user("a"), said.clone(), Message::Worked { secs: 3, stopped: false }]), Ended::Done);
+        assert_eq!(ended(&[user("a"), error.clone(), Message::Worked { secs: 1, stopped: false }]), Ended::Failed);
         // An error of an earlier turn does not count against this one.
         assert_eq!(ended(&[user("a"), error, user("b"), said]), Ended::Done);
     }
