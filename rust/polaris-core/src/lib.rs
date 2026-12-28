@@ -19,6 +19,7 @@ pub mod discord;
 pub mod editors;
 pub mod file_links;
 pub mod files;
+pub mod find_text;
 pub mod font;
 pub mod forgejo;
 pub mod clone;

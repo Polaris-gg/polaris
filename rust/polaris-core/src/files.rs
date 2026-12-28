@@ -74,6 +74,18 @@ pub fn search(dir: &Path, query: &str, limit: usize, budget: usize) -> Vec<Strin
     out
 }
 
+/// The files under `dir`, by their paths from there. Walks and skips like [`search`].
+pub fn under(dir: &Path, budget: usize) -> Vec<PathBuf> {
+    let mut out = vec![];
+    walk(dir, budget, |_, path, is_dir| {
+        if !is_dir {
+            out.extend(path.strip_prefix(dir).map(Path::to_owned));
+        }
+    });
+    out.sort();
+    out
+}
+
 /// The file of this name somewhere under `dir`: the one nearest to it, or the only one whose name
 /// is the same but for the case of its letters. Walks and skips like [`search`].
 pub fn by_name(dir: &Path, name: &str, budget: usize) -> Option<PathBuf> {
