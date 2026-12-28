@@ -1334,7 +1334,7 @@ impl App {
         // and the turn can still be stopped.
         match asking {
             Some((ask, q)) => {
-                let (at, resting) = (q.draft.at(&ask.questions), self.answered.contains(&ask.id));
+                let (at, resting) = (q.draft.at(&ask.questions), self.is_answered(&thread.id, &ask.id));
                 // In a narrow composer the buttons are the short ones (`compact`).
                 let compact = width < polaris_core::questions::COMPACT_UNDER;
                 // Words in the composer answer the question on show, or an option picked for it.
@@ -1657,7 +1657,7 @@ impl App {
         let ask = self.approval_ask(&thread.id)?;
         let waiting = self.asks.get(&thread.id)?.iter().filter(|a| a.kind != AskKind::Questions).count();
         // Answered, and the agent has not gone on yet: the buttons rest.
-        let resting = self.answered.contains(&ask.id);
+        let resting = self.is_answered(&thread.id, &ask.id);
         let say = |decision: Decision| (!resting).then(|| Msg::Answer(thread.id.clone(), ask.id.clone(), decision));
         let mut head = row![text(ask.kind.label()).size(t.s(11.0)).font(uifont::medium()).color(t.warning_text)].align_y(Alignment::Center);
         if waiting > 1 {
@@ -1711,7 +1711,7 @@ impl App {
         let muted = t.muted_foreground;
         let folded = state.folded == Some(at);
         // The answers went, and the agent has not gone on yet: the options rest.
-        let resting = self.answered.contains(&ask.id);
+        let resting = self.is_answered(&thread.id, &ask.id);
         let mut title = row![space().width(t.s(28.0)), text(q.header.as_str()).size(t.s(12.0)).font(uifont::medium()).color(muted).wrapping(Wrapping::None)].spacing(4).align_y(Alignment::Center);
         title = match folded {
             true => title.push(fit(q.question.clone(), t.s(12.0)).color(muted).width(Length::Fill)),

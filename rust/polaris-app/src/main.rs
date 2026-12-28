@@ -20,6 +20,8 @@ mod details;
 mod diff_view;
 mod keys;
 mod keywords;
+mod leave;
+mod link;
 mod notes;
 mod orb;
 mod orb_view;

@@ -98,9 +98,26 @@ pub fn ctrl_c_helper(args: &[String]) -> Option<i32> {
     None
 }
 
-/// The same for tokio.
+/// The same for tokio. The program gets no input unless it is given some: tokio would hand it
+/// Polaris's own, and one that reads it would wait for good, or take what is typed in the terminal
+/// Polaris was started from.
 pub fn acmd(program: impl AsRef<OsStr>) -> tokio::process::Command {
-    tokio::process::Command::from(cmd(program))
+    let mut c = tokio::process::Command::from(cmd(program));
+    c.stdin(std::process::Stdio::null());
+    c
+}
+
+/// What this computer is called, for other devices of the user.
+pub fn computer_name() -> String {
+    let said = |program: &str, args: &[&str]| cmd(program).args(args).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+    let name = if cfg!(target_os = "macos") {
+        said("scutil", &["--get", "ComputerName"])
+    } else if cfg!(windows) {
+        std::env::var("COMPUTERNAME").ok()
+    } else {
+        std::fs::read_to_string("/etc/hostname").ok()
+    };
+    name.map(|n| n.trim().to_owned()).filter(|n| !n.is_empty()).unwrap_or_else(|| "Polaris".into())
 }
 
 /// The file in `dir` at a path as git writes it: `/` between the parts, and any bytes on Unix.
@@ -776,6 +793,35 @@ mod tests {
     fn programs_do_not_start_in_the_folder_polaris_was_started_in() {
         assert_eq!(cmd("git").get_current_dir(), Some(home().as_path()));
         assert_eq!(acmd("git").as_std().get_current_dir(), Some(home().as_path()));
+    }
+
+    #[tokio::test]
+    async fn a_program_does_not_read_polariss_own_input() {
+        // The test starts itself again, with an input that does not end.
+        const ALONE: &str = "POLARIS_INPUT_TEST";
+        if std::env::var_os(ALONE).is_some() {
+            let reads = if cfg!(windows) { "sort" } else { "cat" };
+            let got = tokio::time::timeout(std::time::Duration::from_secs(10), acmd(reads).output()).await;
+            assert!(got.expect("it waits for input").unwrap().stdout.is_empty());
+            return;
+        }
+        let mut alone = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "platform::tests::a_program_does_not_read_polariss_own_input"])
+            .env(ALONE, "1")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let input = alone.stdin.take();
+        let limit = std::time::Instant::now() + std::time::Duration::from_secs(40);
+        while alone.try_wait().unwrap().is_none() && std::time::Instant::now() < limit {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let left = alone.try_wait().unwrap();
+        // What still reads the input ends with it.
+        drop(input);
+        let _ = alone.wait();
+        assert!(left.is_some_and(|code| code.success()), "a started program reads Polaris's own input");
     }
 
     #[test]

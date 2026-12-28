@@ -144,7 +144,12 @@ impl App {
                 }
                 self.persist();
                 return match update::restart(&exe) {
-                    Ok(()) => iced::exit(),
+                    Ok(()) => {
+                        // The new one listens for paired devices, at the same port.
+                        self.link.stop();
+                        crate::leave::for_certain(std::time::Duration::ZERO);
+                        iced::exit()
+                    }
                     Err(e) => {
                         self.updater.done = Some(Err(format!("{e:#}")));
                         Task::none()

@@ -4,7 +4,7 @@ A native rewrite of Polaris in Rust, with no webview and no Node. The earlier Ty
 
 ## Install on Linux
 
-Polaris builds from source into one binary, `polaris`, and needs no Node or webview. Checked on Arch (CachyOS) with Rust 1.99; any Rust new enough for edition 2024 (1.85 or later) works.
+Polaris builds from source into one binary, `polaris`, and needs no Node or webview. Checked on Arch (CachyOS) with Rust 1.99; Rust 1.91 or later works.
 
 **Install a release (no build tools needed)**
 
@@ -86,6 +86,7 @@ State is one JSON file, `$POLARIS_HOME/rust-state.json` (default `~/.polaris`).
 ## Layout
 
 - `polaris-core`: no UI. `model`/`store` (projects, threads, messages), `provider/{claude,codex,opencode,acp,…}` (drivers → `AgentEvent`), `sandbox` (bubblewrap), `remote` (ssh), `history` (usage), `pulls`, `schedule`, `snapshot`, `themes`.
+- `polaris-link`: connections to your other devices (see _Polaris Link_).
 - `polaris-app`: Iced 0.14 UI. `theme.rs` holds the design tokens copied from `apps/web/src/index.css` (oklch converted at startup), `app.rs` state and updates, `view.rs` drawing.
 
 ## Providers
@@ -194,7 +195,36 @@ Off by default (Settings → SnapShots). The composer's camera button captures a
 
 ## Connections (SSH)
 
-Settings → Connections adds SSH hosts and projects on them (`polaris-core/src/remote.rs`). Turns run as `ssh -T -o BatchMode=yes … sh -c …`: keys only, host trust as you set it up, agent forwarding off. The remote machine needs a POSIX `sh` and the agent CLI, signed in there. A watcher in the remote script stops the agent when the connection closes. Remote projects have no git panel, file changes, attachments or isolation. Tested with real Claude and OpenCode turns through a local stand-in for `ssh`, **not yet against a second machine**. Pairing, network access and T3 Connect are not part of this app.
+Settings → Connections adds SSH hosts and projects on them (`polaris-core/src/remote.rs`). Turns run as `ssh -T -o BatchMode=yes … sh -c …`: keys only, host trust as you set it up, agent forwarding off. The remote machine needs a POSIX `sh` and the agent CLI, signed in there. A watcher in the remote script stops the agent when the connection closes. Remote projects have no git panel, file changes, attachments or isolation. Tested with real Claude and OpenCode turns through a local stand-in for `ssh`, **not yet against a second machine**. For other devices of yours see _Polaris Link_ below; T3 Connect is not part of this app.
+
+## Polaris Link (your devices)
+
+Another device of yours follows and steers the agents on this computer, over your own network (Wi-Fi, a cable, or a private network such as Tailscale). It is off until you switch it on under **Settings → Connections → Your devices**: before that no port is open and no key is made. **There is no phone app yet**; a program for the terminal stands in for one (below).
+
+In the app (`polaris-app/src/link.rs`):
+
+- **Pairing**: _Show code_ shows a QR code, and _Copy link_ copies the same as a link. It is good for one device and for ten minutes. The device then shows six digits, and so does Polaris: press _Allow_ only if they are the same. If another page is open, a notice says that a device asks.
+- **What a device may do** you pick there, and change whenever you like. _View only_ reads. _Reply and approve_ also writes, steers, stops, starts threads, answers approvals and questions and has plans carried out. _Full access_ also changes a thread's access. A thread that a device below Full access starts begins as Supervised. **Reply and approve is no sandbox**: what it approves runs on this computer, and a thread with Full access asks nobody.
+- **What a device sees**: the names of your projects, the 200 latest threads, and of the one it opens the messages, the queue, approvals, questions and plans. Hidden projects are not there, nor are settings, environment variables or SSH hosts. What stands in a thread, such as a path in a command, it does see.
+- **What a device asks for is done as a click is**, by the same functions, so the queue, plan mode and all other rules hold. An approval or a question is answered once, by whoever is first, here or on a device; the others hear that it was answered already.
+- A device reaches Polaris while its window is open and the computer is awake. It cannot attach files, and does not see changes, git, terminals or pull requests.
+
+Underneath is a crate of its own, `polaris-link`, which does not know the others, so that a phone app can use it:
+
+- **Connections** are QUIC with TLS 1.3 between two keys (`iroh`), set up to talk to no server: no relay, no address lookup, no opening of ports in the router. A host listens on UDP port 47811, for IPv4 and IPv6. If another program still has that port after three seconds it takes any other, and the card says so, as paired devices do not find it then. A device is told where the host is now whenever it connects or the host moves; if the host moves while the device is away, they have to be paired again.
+- **Pairing** (`ticket.rs`, `host.rs`): a link with the host's public key, its addresses and a code that works once, for ten minutes. Somebody at the host then has to allow the device. Meanwhile both sides show the same six digits, which each works out from the secrets of that connection and a random number of each side: a device picks its own name, so the digits are what tells yours from one that got hold of the link. The host is bound to its random number before it hears the device's (`number` in `lib.rs`), so somebody in between cannot try connections until both show the same. Allow a device only if the digits are on the one in your hand: one that used a stolen link shows them too, and yours then says that the link was used already.
+- **Levels**, checked by the host for every command: _View only_, _Reply and approve_, _Full access_ (`wire::Level`). They take effect at once, and a device that is removed is cut off.
+- **What is sent** (`wire.rs`): JSON messages of types made for it, never Polaris's state. A device gets the last 256 KB of the thread it watches, then only what changes, at most ten times a second, and earlier messages when it asks. No message is longer than 1 MB: long texts are cut (64 KB; a tool's input and output 16 KB), and a request for approval that was cut says so. A command the host does not know is answered with an error. Nothing is sent again by itself after a connection dropped.
+- **Kept on disk** (`book.rs`): the key and the devices, in a folder of their own that only you can read (on Windows, as your profile folder is). A phone can keep its key elsewhere (`Key::from_bytes`).
+
+To try it, switch it on, copy the link, and be the phone in a terminal:
+
+```sh
+cargo run -p polaris-link --example remote -- /tmp/phone '<the link>'  # later without the link; then: help
+cargo run -p polaris-link --example host -- /tmp/computer            # a computer with stand-in agents, without Polaris
+```
+
+Tested in the real window with two such devices on one Windows computer: the code read off the screen, the digits, the levels, a removal, a port that was taken, and an approval both answered at the same moment. `link/in_the_app.rs` goes through the same and more with the real app and real connections, on every system CI builds for. **Not yet tried between two computers.**
 
 ## Look
 
@@ -294,7 +324,7 @@ When the thread's limit is at 0 % or its last turn ended on a limit error, a bar
 
 ## Not ported yet
 
-Excalidraw boards and rich-text docs, skills studio (editing), voice, video backgrounds, keyword flames shader, liquid-gooey, Calm mode's palette and shorter wording (Calm mode here only stops the decorative motion), pairing and T3 Connect, SnapShot accessibility text, forges other than GitHub, Forgejo and Gitea, customizing the dashboard, embedded terminal, the browser preview beside the chat.
+Excalidraw boards and rich-text docs, skills studio (editing), voice, video backgrounds, keyword flames shader, liquid-gooey, Calm mode's palette and shorter wording (Calm mode here only stops the decorative motion), T3 Connect (_Polaris Link_ is this app's own way to use other devices, still without a phone app), SnapShot accessibility text, forges other than GitHub, Forgejo and Gitea, customizing the dashboard, embedded terminal, the browser preview beside the chat.
 
 ## Project actions
 

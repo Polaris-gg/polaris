@@ -6,7 +6,7 @@ Read this file first, then `rust/README.md` (what the app does and where).
 
 ## Commands
 
-Run from `rust/`. Any Rust new enough for edition 2024 (1.85 or later).
+Run from `rust/`. Rust 1.91 or later (`iroh`, which Polaris Link uses, needs it).
 
 | Command                                  | What it does                      |
 | ---------------------------------------- | --------------------------------- |
@@ -20,6 +20,7 @@ CI is `.github/workflows/rust.yml`: check, clippy, test, build and package on Li
 ## Layout
 
 - `rust/polaris-core`: no UI. State, agent drivers, sandbox, SSH, usage, pull requests, schedules, SnapShots, themes, agent setup.
+- `rust/polaris-link`: connections to your other devices. Knows nothing of the other crates, so that a phone app can use it.
 - `rust/polaris-app`: the Iced 0.14 UI.
 - `rust/tools`: offline asset tools.
 

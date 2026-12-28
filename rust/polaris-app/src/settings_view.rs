@@ -649,6 +649,8 @@ const SEARCHABLE: &[(&str, Section)] = &[
     ("Project panel", Section::SourceControl),
     ("Data folder", Section::Storage),
     ("Import projects and threads", Section::Storage),
+    ("Your devices", Section::Connections),
+    ("Pair a device", Section::Connections),
     ("SSH hosts", Section::Connections),
     ("Hidden projects", Section::Archive),
     ("Check for updates", Section::Updates),
