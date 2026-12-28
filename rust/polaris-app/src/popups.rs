@@ -85,8 +85,7 @@ impl App {
             // Under the tool's name in the title bar, their left edges in line.
             let r = self.pill_at.get(&popup.kind).copied().unwrap_or_default();
             let menu = self.tools_popup(t);
-            let close = mouse_area(space().width(Length::Fill).height(Length::Fill)).on_press(Msg::ClosePopup).on_right_press(Msg::ClosePopup);
-            return stack![close, container(menu).padding(Padding { top: r.y + r.height + 4.0, left: r.x.max(8.0), ..Padding::ZERO })].into();
+            return stack![ui::around(Msg::ClosePopup), container(menu).padding(Padding { top: r.y + r.height + 4.0, left: r.x.max(8.0), ..Padding::ZERO })].into();
         }
         let Some(thread) = self.active_thread.as_deref().and_then(|id| self.thread(id)) else {
             return space().into();
@@ -99,7 +98,7 @@ impl App {
             let left = (r.x + r.width - w).clamp(8.0, (self.window.width - w - 8.0).max(8.0));
             // There at once: the Electron app's details popover has no transition.
             let card = self.details_card(t, p);
-            return stack![mouse_area(space().width(Length::Fill).height(Length::Fill)).on_press(Msg::ClosePopup).on_right_press(Msg::ClosePopup), container(card).padding(Padding { top: r.y + r.height + 6.0, left, ..Padding::ZERO })].into();
+            return stack![ui::around(Msg::ClosePopup), container(card).padding(Padding { top: r.y + r.height + 6.0, left, ..Padding::ZERO })].into();
         }
         // What it shows, how wide it is, and the space inside its edge.
         let (content, w, pad): (El<'a>, f32, f32) = match popup.kind {
@@ -132,7 +131,7 @@ impl App {
             let left = (r.x + (r.width - w) / 2.0).clamp(8.0, (self.window.width - w - 8.0).max(8.0));
             let top = r.y + r.height + 6.0;
             let menu = container(boxed).max_height((self.window.height - top - 12.0).clamp(80.0, 320.0));
-            return stack![mouse_area(space().width(Length::Fill).height(Length::Fill)).on_press(Msg::ClosePopup), container(menu).padding(Padding { top, left, ..Padding::ZERO })].into();
+            return stack![ui::around(Msg::ClosePopup), container(menu).padding(Padding { top, left, ..Padding::ZERO })].into();
         }
         // The strip's menus hang under it; the composer's open over it when they fit there.
         let below = matches!(popup.kind, PopupKind::Checkout | PopupKind::Branch | PopupKind::Surfaces | PopupKind::DiffScope | PopupKind::DiffBase | PopupKind::FileEditors(_)) || r.is_some_and(|r| opens_below(r, self.window.height, self.popup_height(popup.kind, thread)));
@@ -165,7 +164,7 @@ impl App {
         if popup.hover {
             return place.into();
         }
-        stack![mouse_area(space().width(Length::Fill).height(Length::Fill)).on_press(Msg::ClosePopup).on_right_press(Msg::ClosePopup), place].into()
+        stack![ui::around(Msg::ClosePopup), place].into()
     }
 
     /// The projects a new thread can go to, and Add project.

@@ -8,7 +8,7 @@ use crate::theme::Tokens;
 use crate::ui;
 use crate::uifont::{self, text};
 use crate::view::{El, solid};
-use iced::widget::{column, container, mouse_area, opaque, row, space, stack, text_editor};
+use iced::widget::{column, container, row, space, stack, text_editor};
 use iced::{Background, Border, Color, Length, Task};
 use polaris_core::context::Quote;
 use polaris_core::model::Message;
@@ -253,10 +253,8 @@ impl App {
         // `max-w-lg`
         let width = t.s(512.0).min(self.window.width - 32.0).max(280.0);
         let card = container(column![head, ui::line(t), foot].width(Length::Fill)).padding(1).width(width).style(ui::dialog_style(t));
-        // An alert stays until it is answered: a click beside it does nothing, and the page under
-        // it does not feel the pointer (no hover, no tooltip of the button that opened it).
-        let backdrop = opaque(mouse_area(container(space()).width(Length::Fill).height(Length::Fill)).on_press(Msg::Nothing));
-        stack![backdrop, container(crate::anim::reveal(solid(card), t.card, ui::DIALOG_RADIUS).pop()).center(Length::Fill)].into()
+        // An alert stays until it is answered: a click beside it does nothing.
+        stack![ui::behind(Msg::Nothing), container(crate::anim::reveal(solid(card), t.card, ui::DIALOG_RADIUS).pop()).center(Length::Fill)].into()
     }
 }
 

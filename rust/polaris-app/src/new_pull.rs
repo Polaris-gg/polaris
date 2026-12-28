@@ -11,7 +11,7 @@ use crate::tasks::Choice;
 use crate::theme::Tokens;
 use crate::uifont::text;
 use crate::view::*;
-use iced::widget::{Column, button, column, container, mouse_area, row, space, stack, text_editor};
+use iced::widget::{Column, button, column, container, row, space, stack, text_editor};
 use iced::futures::{SinkExt, future};
 use iced::{Alignment, Background, Border, Color, Length, Shadow, Task, Vector};
 use polaris_core::provider::{AgentEvent, TurnRequest};
@@ -615,7 +615,7 @@ impl App {
             });
         // Clicks outside the card close it, unless a push is under way.
         let close_msg = if np.busy { Msg::Nothing } else { wrap(NewPullMsg::Close) };
-        let backdrop = mouse_area(container(space()).width(Length::Fill).height(Length::Fill)).on_press(close_msg);
+        let backdrop = crate::ui::behind(close_msg);
         stack![backdrop, container(crate::anim::reveal(solid(card), t.card, 16.0).pop()).center(Length::Fill)].into()
     }
 

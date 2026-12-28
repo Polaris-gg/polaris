@@ -790,7 +790,7 @@ impl App {
         let width = t.s(576.0).min(self.window.width - 32.0).max(280.0);
         let card = container(stack![sheet, container(x).width(Length::Fill).align_x(Alignment::End).padding(8)]).padding(1).width(width).style(ui::dialog_style(t));
         // A click beside the dialog closes it, unless the plan is being written.
-        let backdrop = iced::widget::mouse_area(container(space()).width(Length::Fill).height(Length::Fill)).on_press(close.unwrap_or(Msg::Nothing));
+        let backdrop = ui::behind(close.unwrap_or(Msg::Nothing));
         stack![backdrop, container(crate::anim::reveal(solid(card), t.card, ui::DIALOG_RADIUS).pop()).center(Length::Fill)].into()
     }
 

@@ -578,7 +578,7 @@ impl App {
             ..Default::default()
         });
         stack![
-            mouse_area(container(space()).width(Length::Fill).height(Length::Fill)).on_press(Msg::FreshClose),
+            ui::behind(Msg::FreshClose),
             container(crate::anim::reveal(solid(card), popup_bg(t), 16.0).pop()).center(Length::Fill)
         ]
         .into()

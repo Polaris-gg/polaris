@@ -10,7 +10,7 @@ use crate::icons::icon;
 use crate::theme::{Tokens, edge, mix_pub};
 use crate::uifont::{self, Wrapping, text};
 use crate::view::El;
-use iced::widget::{Column, button, column, container, mouse_area, pick_list, row, space, stack, text_input, tooltip};
+use iced::widget::{Column, button, column, container, mouse_area, opaque, pick_list, row, space, stack, text_input, tooltip};
 use iced::{Alignment, Background, Border, Color, Length, Padding, Shadow, Vector};
 use std::borrow::Cow;
 use std::time::Duration;
@@ -348,7 +348,18 @@ pub fn menu<'a>(t: Tokens, width: f32, rows: impl IntoIterator<Item = El<'a>>) -
 pub fn floating<'a>(_t: Tokens, window: iced::Size, menu: El<'a>, at: iced::Point, size: iced::Size, close: Msg) -> El<'a> {
     let (left, top) = place_in(window, at, size);
     let placed = container(menu).padding(Padding { top, left, right: 0.0, bottom: 0.0 });
-    stack![mouse_area(space().width(Length::Fill).height(Length::Fill)).on_press(close.clone()).on_right_press(close), placed].into()
+    stack![around(close), placed].into()
+}
+
+/// What lies around a menu: a click there closes it. Nothing under it hears of the pointer
+/// meanwhile: no row lights up, and the button that opened the menu keeps no tip.
+pub fn around<'a>(close: Msg) -> El<'a> {
+    opaque(mouse_area(space().width(Length::Fill).height(Length::Fill)).on_press(close.clone()).on_right_press(close))
+}
+
+/// The same around a dialog, which only a left click beside it closes.
+pub fn behind<'a>(close: Msg) -> El<'a> {
+    opaque(mouse_area(space().width(Length::Fill).height(Length::Fill)).on_press(close))
 }
 
 /// Where a box of `size` opened at `at` goes so that it stays inside the window, 8 px from its edges.

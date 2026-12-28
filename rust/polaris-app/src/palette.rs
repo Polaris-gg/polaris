@@ -9,7 +9,7 @@ use crate::theme::Tokens;
 use crate::ui::{self, fade};
 use crate::uifont::{self, text};
 use crate::view::*;
-use iced::widget::{Column, Row, button, column, container, mouse_area, opaque, row, space, stack};
+use iced::widget::{Column, Row, button, column, container, mouse_area, row, stack};
 use iced::{Alignment, Background, Border, Length, Padding, Task};
 
 pub const INPUT_ID: &str = "palette";
@@ -349,8 +349,7 @@ impl App {
 
         let card = container(column![field, body, foot]).padding(1).width(t.s(WIDTH)).style(move |_| surface(t.card, t.input, 16.0));
         stack![
-            // Nothing under it hears of the pointer: the button that opened this keeps no hint.
-            opaque(mouse_area(container(space()).width(Length::Fill).height(Length::Fill)).on_press(Msg::Palette(PaletteMsg::Close))),
+            crate::ui::behind(Msg::Palette(PaletteMsg::Close)),
             container(crate::anim::reveal(crate::view::solid(card), t.card, 16.0).pop()).center_x(Length::Fill).padding(Padding { top: self.top_gap(), right: 16.0, bottom: 0.0, left: 16.0 })
         ]
         .into()
