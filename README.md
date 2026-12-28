@@ -12,7 +12,7 @@ Polaris is an open-source hard fork of [T3 Code](https://github.com/pingdotgg/t3
 > - **Agents:** Claude Code, Codex, Antigravity, OpenCode, Grok Build, Cursor, Pi and configurable ACP agents. You pick an access level per thread, and where it says so the agent asks before a tool call; Pi and OpenCode 1.x cannot ask.
 > - **Workspace:** plain-text documents only. No Excalidraw whiteboards, rich-text docs or skill editing.
 > - **Coding tools:** system terminal, _Open in_ your editor (VS Code, Cursor, Zed, JetBrains and more), Git worktrees, _Edit from here_ on a prompt (the files go back only in a thread's own worktree) and manual checkpoint restore. Pull requests work on GitHub and on Forgejo servers ([setup](docs/forgejo.md)); Forgejo support is new and lightly tested.
-> - **Remote:** SSH projects only, with no git panel or attachments. No device pairing, network access, T3 Connect or mobile app.
+> - **Remote:** SSH projects, with no git panel or attachments. Other devices of yours can be paired to follow and steer threads over your own network (off by default), but there is no phone app yet, and no T3 Connect.
 > - **Look and extras:** no voice input, video backgrounds, keyword flames, gooey effects or dashboard customizing. Calm mode stops the decorative motion, but not the Electron app's warm palette and shorter wording. SnapShots carry no app text.
 >
 > Some newer parts are lightly tested: SSH against a real second machine, a full Codex turn under isolation, the agent installers, the pull request actions that change GitHub, and approvals with the real Claude Code, Codex, Grok Build, Cursor and Antigravity (they ran against stand-in agents; OpenCode's ran with the real one).
@@ -114,6 +114,7 @@ cargo test
 - State is one file, `~/.polaris/rust-state.json` (override with `POLARIS_HOME`), readable only by you.
 - Polaris itself goes online for: your Claude and OpenCode Go usage limits (token over stdin, never on a command line), a public model price list, GitHub through your `gh` sign-in, the SSH hosts you add, and an agent installer or updater when you ask for it. Your agents talk to their own providers.
 - Prompts go to the agent over stdin or a protocol, except OpenCode 1.x, which takes them as an argument.
+- **Your devices** (Settings → Connections) is off by default. Switched on, Polaris listens on one UDP port, 47811. Only devices you allowed get in, each by a key of its own; connections are encrypted from end to end and go directly from device to device, through no server. A device with _Reply and approve_ can approve commands that then run on this computer.
 - Links in agent output open only if they are `http`, `https` or `mailto`.
 - Cloning refuses option-like input and blocks command-running git transports.
 - Discord Rich Presence talks only to the Discord app on your computer, but anyone who can see your profile sees the card. It shows the model; project and thread names stay off it until you turn them on (Settings → Integrations).
