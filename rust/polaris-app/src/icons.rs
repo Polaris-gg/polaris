@@ -534,7 +534,7 @@ fn raster(doc: &[u8], px: u32) -> Option<Vec<u8>> {
 }
 
 /// Gives a pixel its own colour back: the rasterizer keeps colours multiplied by their opacity.
-fn straight(pixel: &mut [u8]) {
+pub(crate) fn straight(pixel: &mut [u8]) {
     let opacity = u32::from(pixel[3]);
     if opacity > 0 && opacity < 255 {
         for colour in &mut pixel[..3] {

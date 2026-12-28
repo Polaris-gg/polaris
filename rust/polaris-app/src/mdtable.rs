@@ -31,6 +31,7 @@ pub struct Raw {
 }
 
 /// A table of a reply, its cells parsed.
+#[derive(Debug)]
 pub struct Table {
     pub align: Vec<Align>,
     pub head: Vec<markdown::Content>,

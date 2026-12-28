@@ -19,6 +19,7 @@ use iced::advanced::renderer::{self, Quad};
 use iced::advanced::widget::{Operation, Tree, tree};
 use iced::advanced::{Clipboard, Shell, Widget, overlay};
 use iced::{Border, Color, Element, Event, Length, Point, Rectangle, Size, Vector, keyboard, mouse};
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 pub fn ease_out(t: f32) -> f32 {
@@ -123,6 +124,9 @@ pub struct Track {
 }
 
 thread_local! {
+    /// Where the lists that keep their place were when they went out of sight, by their keys: how
+    /// far they were scrolled, and the last request that was answered.
+    static PLACES: std::cell::RefCell<HashMap<u64, (f32, u64)>> = std::cell::RefCell::default();
     pub static TRACK: std::cell::Cell<Track> = const { std::cell::Cell::new(Track { key: 0, top: 0.0, offset: 0.0, view: 0.0, to: 0.0, goal: None }) };
 }
 
@@ -139,6 +143,8 @@ pub struct SmoothScroll<'a, M, T, R> {
     /// Only as tall as the content, up to the room there is.
     fit: bool,
     show: Option<Show>,
+    /// Back in sight, it is where it was.
+    keeps: bool,
 }
 
 /// One of the boxes that the content lays out is to come into sight.
@@ -184,6 +190,7 @@ struct ScrollState {
     top: f32,
     /// The last request to bring a box into sight that was answered.
     asked: u64,
+    keeps: bool,
 }
 
 impl Default for ScrollState {
@@ -200,7 +207,14 @@ impl Default for ScrollState {
             bar_hover: false,
             top: 0.0,
             asked: 0,
+            keeps: false,
         }
+    }
+}
+
+impl Drop for ScrollState {
+    fn drop(&mut self) {
+        self.leave();
     }
 }
 
@@ -223,6 +237,18 @@ fn nearest(offset: f32, view: f32, at: f32, height: f32) -> Option<f32> {
 }
 
 impl ScrollState {
+    /// The list goes out of sight.
+    fn leave(&self) {
+        if self.keeps {
+            let _ = PLACES.try_with(|places| {
+                let mut places = places.borrow_mut();
+                if places.len() >= 500 {
+                    places.clear();
+                }
+                places.insert(self.key, (self.target, self.asked));
+            });
+        }
+    }
     fn max(&self) -> f32 {
         (self.content_h - self.view_h).max(0.0)
     }
@@ -271,30 +297,31 @@ pub fn smooth_scroll<'a, M: 'a, T: 'a, R: iced::advanced::Renderer + 'a>(
     bottom: bool,
     bar: Color,
 ) -> Element<'a, M, T, R> {
-    Element::new(SmoothScroll { content: content.into(), key, bottom, bar, fit: false, show: None })
+    Element::new(SmoothScroll { content: content.into(), key, bottom, bar, fit: false, show: None, keeps: false })
 }
 
 /// [`smooth_scroll`] that is only as tall as its content and scrolls once it runs out of room.
 pub fn smooth_scroll_fit<'a, M: 'a, T: 'a, R: iced::advanced::Renderer + 'a>(content: impl Into<Element<'a, M, T, R>>, key: u64, bar: Color) -> Element<'a, M, T, R> {
-    Element::new(SmoothScroll { content: content.into(), key, bottom: false, bar, fit: true, show: None })
+    Element::new(SmoothScroll { content: content.into(), key, bottom: false, bar, fit: true, show: None, keeps: false })
 }
 
 /// [`smooth_scroll`] over boxes laid out by `content` itself (`stacked.rs`): a new number in
 /// `show` glides to the box at that place.
 pub fn smooth_scroll_to<'a, M: 'a, T: 'a, R: iced::advanced::Renderer + 'a>(content: impl Into<Element<'a, M, T, R>>, key: u64, bar: Color, show: (u64, usize)) -> Element<'a, M, T, R> {
-    Element::new(SmoothScroll { content: content.into(), key, bottom: false, bar, fit: false, show: Some(Show::sight(show)) })
+    Element::new(SmoothScroll { content: content.into(), key, bottom: false, bar, fit: false, show: Some(Show::sight(show)), keeps: false })
 }
 
-/// [`smooth_scroll`] over a list that is laid out as several, which goes to one of them. It starts
-/// there when it comes into sight. `fit`: it is only as tall as its content.
+/// [`smooth_scroll`] over a list that is laid out as several boxes, which goes to one of them. It
+/// starts there when it comes into sight, and is where it was when it does so once more. `fit`: it
+/// is only as tall as its content.
 pub fn smooth_scroll_show<'a, M: 'a, T: 'a, R: iced::advanced::Renderer + 'a>(content: impl Into<Element<'a, M, T, R>>, key: u64, bar: Color, show: Option<Show>, fit: bool) -> Element<'a, M, T, R> {
-    Element::new(SmoothScroll { content: content.into(), key, bottom: false, bar, fit, show })
+    Element::new(SmoothScroll { content: content.into(), key, bottom: false, bar, fit, show, keeps: true })
 }
 
 /// [`smooth_scroll_fit`] over a list of rows: a new number in `show` brings the row at that place
 /// into sight.
 pub fn smooth_scroll_fit_to<'a, M: 'a, T: 'a, R: iced::advanced::Renderer + 'a>(content: impl Into<Element<'a, M, T, R>>, key: u64, bar: Color, show: (u64, usize)) -> Element<'a, M, T, R> {
-    Element::new(SmoothScroll { content: content.into(), key, bottom: false, bar, fit: true, show: Some(Show::sight(show)) })
+    Element::new(SmoothScroll { content: content.into(), key, bottom: false, bar, fit: true, show: Some(Show::sight(show)), keeps: false })
 }
 
 fn shift(cursor: mouse::Cursor, bounds: Rectangle, offset: f32) -> mouse::Cursor {
@@ -337,12 +364,14 @@ impl<M, T, R: iced::advanced::Renderer> Widget<M, T, R> for SmoothScroll<'_, M, 
         st.view_h = size.height;
         let new_max = st.max();
         if !st.init || st.key != self.key {
+            st.leave();
             st.init = true;
-            st.key = self.key;
+            (st.key, st.keeps) = (self.key, self.keeps);
             st.drag = None;
-            st.jump(if self.bottom { new_max } else { 0.0 });
+            let kept = PLACES.with_borrow(|places| places.get(&self.key).copied()).filter(|_| self.keeps);
+            st.jump(kept.map_or(if self.bottom { new_max } else { 0.0 }, |(at, _)| at));
             st.asked = self.show.map_or(0, |show| show.n);
-            if let Some(show) = self.show.filter(|show| show.to != To::Sight)
+            if let Some(show) = self.show.filter(|show| show.to != To::Sight && kept.is_none_or(|(_, asked)| asked != show.n))
                 && let Some(to) = child.children().get(show.at).and_then(|c| st.way(show.to, c.bounds()))
             {
                 st.jump(to);
@@ -1849,7 +1878,8 @@ mod menu_tests {
         assert_eq!(nearest(0.0, 100.0, 28.0, 28.0), None, "in sight already");
         assert_eq!(nearest(0.0, 100.0, 84.0, 28.0), Some(12.0), "cut off below: just far enough");
         assert_eq!(nearest(50.0, 100.0, 28.0, 28.0), Some(28.0), "above: to its top");
-        let mut scroll = ScrollState { content_h: 280.0, view_h: 100.0, top: 40.0, ..Default::default() };
+        let mut scroll = ScrollState::default();
+        (scroll.content_h, scroll.view_h, scroll.top) = (280.0, 100.0, 40.0);
         scroll.show(40.0 + 196.0, 28.0);
         assert_eq!(scroll.offset(), 124.0, "a row laid out at 236 in a list that starts at 40");
         // Rows in a scrolling list know which list it is.
@@ -1878,6 +1908,47 @@ mod menu_tests {
         assert!((corner.x - 300.0).abs() < 1e-3 && (corner.y - 500.0).abs() < 1e-3, "{corner:?}");
         let far = Point::new(b.x + b.width, b.y) * grow;
         assert!((far.x - 496.0).abs() < 1e-3 && (far.y - 402.0).abs() < 1e-3, "2 % in from the far corner: {far:?}");
+    }
+}
+
+#[cfg(test)]
+mod place_tests {
+    use super::*;
+    use iced::widget::{Column, space};
+
+    /// Lays out a list of `rows`, each 10 high, with 100 of it in sight. Says where it is.
+    fn laid(tree: &mut Tree, key: u64, rows: usize, show: Option<Show>) -> f32 {
+        let rows: Column<'_, (), iced::Theme, ()> = Column::with_children((0..rows).map(|_| space().height(10).into()));
+        let mut list = smooth_scroll_show(rows, key, Color::BLACK, show, false);
+        tree.diff(list.as_widget());
+        list.as_widget_mut().layout(tree, &(), &layout::Limits::new(Size::ZERO, Size::new(50.0, 100.0)));
+        tree.state.downcast_ref::<ScrollState>().target
+    }
+
+    fn middle(n: u64, at: usize) -> Option<Show> {
+        Some(Show { n, at, to: To::Middle, at_once: true })
+    }
+
+    #[test]
+    fn a_list_is_back_where_it_was() {
+        let mut tree = Tree::empty();
+        assert_eq!(laid(&mut tree, 1, 100, middle(1, 50)), 455.0, "the row is in the middle");
+        tree.state.downcast_mut::<ScrollState>().jump(120.0);
+        assert_eq!(laid(&mut tree, 1, 100, middle(1, 50)), 120.0, "it was scrolled by hand after that");
+        // Another list is in its place for a while.
+        assert_eq!(laid(&mut tree, 2, 100, None), 0.0);
+        assert_eq!(laid(&mut tree, 1, 100, middle(1, 50)), 120.0);
+        // And nothing at all.
+        drop(tree);
+        let mut tree = Tree::empty();
+        assert_eq!(laid(&mut tree, 1, 100, middle(1, 50)), 120.0);
+        drop(tree);
+        // A row that was asked for in the meantime comes first.
+        let mut tree = Tree::empty();
+        assert_eq!(laid(&mut tree, 1, 100, middle(2, 10)), 55.0);
+        tree.state.downcast_mut::<ScrollState>().jump(700.0);
+        assert_eq!(laid(&mut tree, 2, 100, None), 0.0);
+        assert_eq!(laid(&mut tree, 1, 20, middle(2, 10)), 100.0, "it became shorter");
     }
 }
 

@@ -798,28 +798,28 @@ pub fn color_of(kind: Kind, dark: bool) -> Color {
 // ------------------------------------------------------------------ drawing
 
 /// Draws within a rectangle.
-struct Pen<'r> {
-    renderer: &'r mut iced::Renderer,
-    clip: Rectangle,
+pub(crate) struct Pen<'r> {
+    pub renderer: &'r mut iced::Renderer,
+    pub clip: Rectangle,
 }
 
 impl Pen<'_> {
-    fn within(&mut self, clip: Rectangle) -> Option<Pen<'_>> {
+    pub fn within(&mut self, clip: Rectangle) -> Option<Pen<'_>> {
         let clip = self.clip.intersection(&clip)?;
         Some(Pen { renderer: self.renderer, clip })
     }
 
-    fn fill(&mut self, room: Rectangle, color: Color) {
+    pub fn fill(&mut self, room: Rectangle, color: Color) {
         self.round(room, 0.0, color);
     }
 
-    fn round(&mut self, room: Rectangle, radius: f32, color: Color) {
+    pub fn round(&mut self, room: Rectangle, radius: f32, color: Color) {
         if let Some(bounds) = room.intersection(&self.clip).filter(|_| color.a > 0.0) {
             self.renderer.fill_quad(Quad { bounds, border: Border { radius: radius.into(), ..Border::default() }, ..Quad::default() }, color);
         }
     }
 
-    fn words(&mut self, words: &Paragraph, at: Point, color: Color) {
+    pub fn words(&mut self, words: &Paragraph, at: Point, color: Color) {
         if Rectangle::new(at, words.min_bounds()).intersects(&self.clip) {
             self.renderer.fill_paragraph(words, at, color, self.clip);
         }

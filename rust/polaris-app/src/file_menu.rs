@@ -9,7 +9,7 @@ use crate::ui;
 use crate::view::*;
 use iced::{Point, Size, Task};
 use polaris_core::{editors, platform};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub struct FileMenu {
     path: PathBuf,
@@ -32,13 +32,17 @@ pub enum FileMsg {
 }
 
 /// "Reveal in File Explorer", by the system's name for it (`fileExplorerLabel.ts`).
-fn reveal_label() -> String {
+pub(crate) fn reveal_label() -> String {
     format!("Reveal in {}", platform::file_manager(std::env::consts::OS))
+}
+
+/// Says how it went; `what`: the title for when it did not.
+fn done(what: String) -> impl Fn(Result<(), String>) -> Msg + Send + 'static {
+    move |r| Msg::File(FileMsg::Done(r.map_err(|e| (what.clone(), e))))
 }
 
 impl App {
     pub(crate) fn file_update(&mut self, msg: FileMsg) -> Task<Msg> {
-        let done = |what: String| move |r: Result<(), String>| Msg::File(FileMsg::Done(r.map_err(|e| (what, e))));
         match msg {
             FileMsg::Menu(path) => self.file_menu = Some(FileMenu { path, at: self.cursor }),
             FileMsg::Close => self.file_menu = None,
@@ -46,22 +50,41 @@ impl App {
             FileMsg::Done(Err((what, why))) => self.failed(what, why),
             FileMsg::Open | FileMsg::Reveal | FileMsg::With(_) => {
                 let Some(FileMenu { path, .. }) = self.file_menu.take() else { return Task::none() };
-                // A file that is gone would open some other folder (Explorer), or say nothing.
-                if !path.exists() {
-                    self.say(crate::notes::Tone::Error, "File not found", format!("{} is not there any more.", path.display()));
-                    return Task::none();
-                }
                 return match msg {
-                    FileMsg::Reveal => Task::perform(platform::reveal(path), done("Unable to reveal file".to_owned())),
-                    FileMsg::With(id) => Task::perform(
-                        async move { tokio::task::spawn_blocking(move || editors::open(id, &path).map_err(|e| format!("{e:#}"))).await.unwrap_or_else(|e| Err(e.to_string())) },
-                        done(format!("Could not open in {}", name(id))),
-                    ),
-                    _ => Task::perform(platform::open_path_checked(path), done("Could not open file".to_owned())),
+                    FileMsg::Reveal => self.reveal_file(path),
+                    FileMsg::With(id) => self.open_file_with(path, id),
+                    _ => self.open_file_outside(path),
                 };
             }
         }
         Task::none()
+    }
+
+    /// A file that is gone would open some other folder (Explorer), or say nothing.
+    fn there(&mut self, path: &Path) -> bool {
+        if !path.exists() {
+            self.say(crate::notes::Tone::Error, "File not found", format!("{} is not there any more.", path.display()));
+        }
+        path.exists()
+    }
+
+    /// Shows a file in the system's file manager.
+    pub(crate) fn reveal_file(&mut self, path: PathBuf) -> Task<Msg> {
+        if self.there(&path) { Task::perform(platform::reveal(path), done("Unable to reveal file".to_owned())) } else { Task::none() }
+    }
+
+    /// Opens a file with the system's program for it.
+    pub(crate) fn open_file_outside(&mut self, path: PathBuf) -> Task<Msg> {
+        if self.there(&path) { Task::perform(platform::open_path_checked(path), done("Could not open file".to_owned())) } else { Task::none() }
+    }
+
+    /// Opens a file in this editor.
+    pub(crate) fn open_file_with(&mut self, path: PathBuf, id: &'static str) -> Task<Msg> {
+        if !self.there(&path) {
+            return Task::none();
+        }
+        let open = async move { tokio::task::spawn_blocking(move || editors::open(id, &path).map_err(|e| format!("{e:#}"))).await.unwrap_or_else(|e| Err(e.to_string())) };
+        Task::perform(open, done(format!("Could not open in {}", name(id))))
     }
 
     pub(crate) fn file_menu_overlay<'a>(&'a self, t: Tokens, menu: &'a FileMenu) -> El<'a> {

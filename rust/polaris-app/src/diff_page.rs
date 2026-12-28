@@ -4,7 +4,7 @@
 
 use crate::anim::{Show, To};
 use crate::app::*;
-use crate::chat::{EDGE, quiet};
+use crate::chat::quiet;
 use crate::diff_tab::{DiffMsg, Scope, Shown, Why};
 use crate::diff_view::{color_of, diff_view};
 use crate::fit::fit;
@@ -70,10 +70,7 @@ impl App {
         }
         let scope = self.diff_scope(thread);
         let shown = self.diffs.shown.as_ref().filter(|s| s.want.thread == thread.id && s.want.scope == scope);
-        // As wide as the panel is without its own line and the strip along the window's edge; a card
-        // of several has room around it.
-        let whole = if self.panel.maximized { self.main_row() } else { self.panel_width() } - EDGE - 2.0;
-        let room = if self.panel.stacked() { whole - 18.0 } else { whole };
+        let room = self.surface_room();
         let body = match shown {
             // Most lists are there before anybody could read this.
             None => middle(t, if self.diffs.slow() { "Loading changes…".into() } else { String::new() }, quiet_ink, None, fits),

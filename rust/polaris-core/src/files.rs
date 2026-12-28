@@ -1,5 +1,6 @@
-//! Folder listings for the project panel's file tree.
+//! The files of a project: what is in a folder, a search by name, and what is in a file.
 
+use crate::attachment::percent_decode;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -195,6 +196,33 @@ fn whole(text: &[u8]) -> usize {
     len
 }
 
+/// The file on this computer that a link in a text leads to: by a file URL, by its path, or by its
+/// path from `folder` on.
+pub fn linked(link: &str, folder: Option<&Path>) -> Option<PathBuf> {
+    let url = link.strip_prefix("file://").map(|rest| rest.strip_prefix("localhost").unwrap_or(rest));
+    // A single letter is a drive of Windows.
+    let elsewhere = |(scheme, _): (&str, &str)| scheme.len() > 1 && scheme.bytes().all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(&b));
+    if url.is_none() && link.split_once(':').is_some_and(elsewhere) {
+        return None;
+    }
+    let named = url.unwrap_or(link);
+    let bare = named.split(['?', '#']).next().unwrap_or(named);
+    [named.to_owned(), percent_decode(named), percent_decode(bare)].into_iter().find_map(|name| {
+        // In a URL the drive is behind a slash: "/C:/pictures/a.png".
+        let name = name.strip_prefix('/').filter(|rest| rest.as_bytes().get(1) == Some(&b':')).unwrap_or(&name);
+        let path = folder.map_or_else(|| PathBuf::from(name), |folder| folder.join(name));
+        (path.is_absolute() && here(&path, folder) && path.is_file()).then_some(path)
+    })
+}
+
+/// Whether a path stays on this computer, or on the one that `folder` is on. Only to ask whether
+/// there is a file at `\\server\share` would sign in to that server.
+fn here(path: &Path, folder: Option<&Path>) -> bool {
+    use std::path::{Component, Prefix};
+    let drive = |path: &Path| path.components().next().filter(|c| matches!(c, Component::Prefix(p) if !matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))).map(|c| c.as_os_str().to_owned());
+    drive(path).is_none_or(|server| folder.and_then(drive) == Some(server))
+}
+
 /// Files that would start a program when opened with the default app:
 /// desktop launchers, Windows programs and scripts, and anything executable.
 pub fn launches_something(path: &Path) -> bool {
@@ -215,6 +243,43 @@ pub fn launches_something(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_link_leads_to_a_file_on_this_computer() {
+        let dir = std::env::temp_dir().join(format!("polaris-linked-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("docs/img")).unwrap();
+        let (map, odd) = (dir.join("docs/img/a map.png"), dir.join("docs/100%25.png"));
+        std::fs::write(&map, "").unwrap();
+        std::fs::write(&odd, "").unwrap();
+        let docs = dir.join("docs");
+        let from_docs = |link: &str| linked(link, Some(&docs)).map(|path| path.canonicalize().unwrap());
+        let is = |path: &Path| Some(path.canonicalize().unwrap());
+        for link in ["img/a map.png", "img/a%20map.png", "./img/a%20map.png?raw=true#top", "../docs/img/a map.png"] {
+            assert_eq!(from_docs(link), is(&map), "{link}");
+        }
+        assert_eq!(from_docs("100%25.png"), is(&odd), "it is called that");
+        // By the whole path a folder is not needed.
+        let whole = map.to_string_lossy();
+        assert_eq!(linked(&whole, None), Some(map.clone()));
+        assert_eq!(linked(&crate::platform::file_uri(&map).replace("%5C", "/").replace("%3A", ":").replace("file://C", "file:///C"), None).map(|p| p.canonicalize().unwrap()), is(&map));
+        assert_eq!(linked("img/a map.png", None), None);
+        for link in ["https://example.com/img/a.png", "data:image/png;base64,AAAA", "mailto:a@b.c", "img", "img/none.png", "file://img/a map.png/x"] {
+            assert_eq!(from_docs(link), None, "{link}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn no_other_computer_is_asked_for_a_file() {
+        let share = Path::new(r"\\server\share\project");
+        for path in [r"\\server\share\a.png", "//server/share/a.png", r"\\?\UNC\server\share\a.png", r"\\?\GLOBALROOT\Device\Mup\server\share\a.png", r"\\.\pipe\a"] {
+            assert!(!here(Path::new(path), None) && !here(Path::new(path), Some(Path::new(r"C:\project"))), "{path}");
+        }
+        assert!([r"C:\a.png", r"\\?\C:\a.png", r"\a.png", "a.png"].iter().all(|path| here(Path::new(path), None)));
+        // The project is there itself.
+        assert!(here(&share.join("a.png"), Some(share)) && !here(Path::new(r"\\other\share\a.png"), Some(share)));
+    }
 
     #[test]
     fn a_file_is_read_as_far_as_it_is_shown() {

@@ -120,6 +120,7 @@ impl App {
             PopupKind::Implement => (ui::item("Implement in a new thread").on(Msg::Plan(PlanMsg::ImplementNew)).el(t), 208.0, ui::MENU_PAD),
             PopupKind::DiffScope => (self.diff_scope_popup(t, thread), crate::diff_page::SCOPE_W, ui::MENU_PAD),
             PopupKind::DiffBase => (self.diff_base_popup(t), crate::diff_page::BASE_W, ui::MENU_PAD),
+            PopupKind::FileEditors(id) => (self.file_editors_popup(t, id), t.s(200.0), ui::MENU_PAD),
             PopupKind::Details | PopupKind::Tools => return space().into(),
         };
         let meter = matches!(popup.kind, PopupKind::Usage | PopupKind::Context);
@@ -134,10 +135,10 @@ impl App {
             return stack![mouse_area(space().width(Length::Fill).height(Length::Fill)).on_press(Msg::ClosePopup), container(menu).padding(Padding { top, left, ..Padding::ZERO })].into();
         }
         // The strip's menus hang under it; the composer's open over it when they fit there.
-        let below = matches!(popup.kind, PopupKind::Checkout | PopupKind::Branch | PopupKind::Surfaces | PopupKind::DiffScope | PopupKind::DiffBase) || r.is_some_and(|r| opens_below(r, self.window.height, self.popup_height(popup.kind, thread)));
+        let below = matches!(popup.kind, PopupKind::Checkout | PopupKind::Branch | PopupKind::Surfaces | PopupKind::DiffScope | PopupKind::DiffBase | PopupKind::FileEditors(_)) || r.is_some_and(|r| opens_below(r, self.window.height, self.popup_height(popup.kind, thread)));
         // Left edges line up with the button that opened it, except for the buttons at the right,
         // whose pop-ups end where they end.
-        let ends = meter || matches!(popup.kind, PopupKind::Branch | PopupKind::Approval | PopupKind::Implement);
+        let ends = meter || matches!(popup.kind, PopupKind::Branch | PopupKind::Approval | PopupKind::Implement | PopupKind::FileEditors(_));
         // The Electron app's menus and selects are there at once; its popovers (the model picker,
         // the usage card) grow from 98 %, away from the corner nearest their button.
         let boxed: El<'a> = if grows(popup.kind) { crate::anim::reveal(boxed, t.popover, radius).popover((if ends { 1.0 } else { 0.0 }, if below { 0.0 } else { 1.0 })).into() } else { boxed };
@@ -384,7 +385,7 @@ impl App {
                 2.0 * ui::MENU_PAD + 28.0 * rows as f32
             }
             PopupKind::Implement => 2.0 * ui::MENU_PAD + 28.0,
-            PopupKind::DraftProject | PopupKind::Checkout | PopupKind::Branch | PopupKind::Surfaces | PopupKind::Details | PopupKind::Tools | PopupKind::DiffScope | PopupKind::DiffBase => 0.0,
+            PopupKind::DraftProject | PopupKind::Checkout | PopupKind::Branch | PopupKind::Surfaces | PopupKind::Details | PopupKind::Tools | PopupKind::DiffScope | PopupKind::DiffBase | PopupKind::FileEditors(_) => 0.0,
         }
     }
 }

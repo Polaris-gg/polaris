@@ -2079,6 +2079,7 @@ pub(crate) fn block_key(text: &str) -> u64 {
 }
 
 /// A reply's Markdown, parsed once: iced's items, and its tables read again for our own layout.
+#[derive(Debug)]
 pub struct Reply {
     pub content: markdown::Content,
     pub tables: Vec<crate::mdtable::Table>,
@@ -2179,11 +2180,13 @@ pub(crate) struct CopyViewer<'b> {
     cell: Cell<Option<(bool, bool, bool)>>,
     /// The reply the text is part of (its place in the thread), for citing a selection.
     source: Option<u64>,
+    /// The folder of the file that is shown: its pictures are named from there.
+    folder: Option<&'b std::path::Path>,
 }
 
 impl<'b> CopyViewer<'b> {
     pub(crate) fn new(t: Tokens, copied: Option<&'b str>) -> Self {
-        Self { t, copied, blocks: None, tables: &[], drawn: Cell::new(0), width: LANE - 8.0, indent: Cell::new(0.0), depth: Cell::new((0, 0)), cell: Cell::new(None), source: None }
+        Self { t, copied, blocks: None, tables: &[], drawn: Cell::new(0), width: LANE - 8.0, indent: Cell::new(0.0), depth: Cell::new((0, 0)), cell: Cell::new(None), source: None, folder: None }
     }
 
     /// For a reply in the chat: its blocks can be switched, its tables are laid out to `width`.
@@ -2201,6 +2204,12 @@ impl<'b> CopyViewer<'b> {
         self.blocks = Some(blocks);
         self.tables = tables;
         self.width = width;
+        self
+    }
+
+    /// For a file with this path.
+    pub(crate) fn beside(mut self, file: &'b std::path::Path) -> Self {
+        self.folder = file.parent();
         self
     }
 
@@ -2322,7 +2331,7 @@ impl<'a, 'b: 'a> markdown::Viewer<'a, Msg> for CopyViewer<'b> {
     /// Pictures on this machine are shown; anything remote stays a link, so
     /// reading a reply never fetches from the network.
     fn image(&self, settings: markdown::Settings, url: &'a markdown::Uri, _title: &'a str, alt: &markdown::Text) -> El<'a> {
-        if let Some(picture) = crate::viewer::Picture::of_url(url, &crate::viewer::words(alt)) {
+        if let Some(picture) = crate::viewer::Picture::of_url(url, &crate::viewer::words(alt), self.folder) {
             let shown = container(iced::widget::image(iced::widget::image::Handle::from_path(&picture.path)).border_radius(10.0)).max_height(420).max_width(640);
             return iced::widget::mouse_area(shown).on_press(Msg::Viewer(crate::viewer::ViewerMsg::OpenIn(picture, self.source))).interaction(iced::mouse::Interaction::ZoomIn).into();
         }

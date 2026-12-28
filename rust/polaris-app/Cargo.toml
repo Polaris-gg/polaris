@@ -21,10 +21,11 @@ unicode-width = "0.2"
 iced = { version = "0.14", features = ["tokio", "markdown", "advanced", "svg", "canvas", "lazy", "image"] }
 # iced's own parts, for running the app without a window (headless.rs).
 iced_runtime = "0.14"
-image = { version = "0.25", default-features = false, features = ["webp", "png", "jpeg", "gif"] }
+image = { version = "0.25", default-features = false, features = ["webp", "png", "jpeg", "gif", "ico"] }
 # The pairing code of Polaris Link. Only the squares: `link.rs` draws them.
 qrcode = { version = "0.14", default-features = false }
-# The rasterizer iced draws vector pictures with, for the ones with gradients (icons.rs).
-resvg = { version = "0.45", default-features = false }
+# The rasterizer iced draws vector pictures with, for the ones with gradients (icons.rs) and those
+# in files (file_picture.rs).
+resvg = { version = "0.45", default-features = false, features = ["text", "system-fonts", "raster-images"] }
 tokio.workspace = true
 anyhow.workspace = true
