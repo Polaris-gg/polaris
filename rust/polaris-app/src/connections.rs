@@ -1,4 +1,5 @@
-//! Settings → Connections: SSH hosts, and projects that live on them.
+//! Settings → Connections: your other devices (`link.rs`), SSH hosts, and projects that live on
+//! those.
 
 use crate::app::*;
 use crate::settings_view::{card, setting_row, small_button};
@@ -166,7 +167,7 @@ impl App {
         if let Some(e) = &self.conn.error {
             intro = intro.push(text(e.clone()).size(t.s(12.0)).color(t.error));
         }
-        let mut page = column![card(t, Some("SSH hosts"), vec![container(intro).padding(16).into()])];
+        let mut page = column![self.s_devices(t), card(t, Some("SSH hosts"), vec![container(intro).padding(16).into()])];
         for h in &self.store.state.hosts {
             let address = match h.port {
                 Some(p) => format!("{}, port {p}", h.target),
@@ -193,7 +194,7 @@ impl App {
             rows.push(container(foot).padding([14, 16]).into());
             page = page.push(card(t, None, rows));
         }
-        let limits = "Remote projects have no git panel, file changes, attachments or isolation. Pairing other devices, network access and T3 Connect need the Electron app's server and are not part of this app.";
+        let limits = "Remote projects have no git panel, file changes, attachments or isolation. Your devices reach Polaris on the same network only, and while its window is open.";
         page.push(card(t, Some("Limits"), vec![container(text(limits).size(t.s(12.0)).color(t.muted_foreground)).padding([14, 16]).into()]))
     }
 }
