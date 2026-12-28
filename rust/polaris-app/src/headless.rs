@@ -47,6 +47,17 @@ impl Clipboard for Copied {
     }
 }
 
+/// What the window would show now.
+fn picture<P: Program>(program: &P, state: &P::State, id: window::Id, ui: &mut UserInterface<'_, P::Message, P::Theme, P::Renderer>, renderer: &mut P::Renderer, size: Size) -> window::Screenshot {
+    let look = program.theme(state, id).unwrap_or_else(|| theme::Base::default(theme::Mode::None));
+    let style = program.style(state, &look);
+    let scale = program.scale_factor(state, id);
+    let pixels = Size::new((size.width * scale).round() as u32, (size.height * scale).round() as u32);
+    ui.draw(renderer, &look, &renderer::Style { text_color: style.text_color }, mouse::Cursor::Unavailable);
+    let drawn = renderer::Headless::screenshot(renderer, pixels, scale, style.background_color);
+    window::Screenshot::new(drawn, pixels, scale)
+}
+
 pub fn run<P: Program + 'static>(program: P) -> iced::Result {
     let settings = program.settings();
     let mut size = program.window().unwrap_or_default().size;
@@ -60,6 +71,12 @@ pub fn run<P: Program + 'static>(program: P) -> iced::Result {
 
     let id = window::Id::unique();
     let (mut state, first) = runtime.enter(|| program.boot());
+    // The first picture has the renderer read every font of the system, which takes seconds where
+    // files open slowly. A window is through with that before anyone can click in it; here it comes
+    // before the clocks of the script and of the shot start.
+    let mut ui = UserInterface::build(program.view(&state, id), size, Cache::new(), &mut renderer);
+    picture(&program, &state, id, &mut ui, &mut renderer, size);
+    let mut cache = ui.into_cache();
     if let Some(stream) = task::into_stream(first) {
         runtime.run(stream);
     }
@@ -72,7 +89,6 @@ pub fn run<P: Program + 'static>(program: P) -> iced::Result {
     // Where the pointer is, only the script knows (`shot::puppet`).
     let cursor = mouse::Cursor::Unavailable;
     let mut copied = Copied::default();
-    let mut cache = Cache::new();
     let mut events = vec![Event::Window(window::Event::Opened { position: None, size }), Event::Window(window::Event::Focused)];
     let mut frame = Some(Instant::now());
     let mut leaving = false;
@@ -147,19 +163,12 @@ pub fn run<P: Program + 'static>(program: P) -> iced::Result {
                         let _ = channel.send(window::Mode::Windowed);
                     }
                     Action::Window(asked::Action::Screenshot(_, channel)) => {
-                        let look = program.theme(&state, id).unwrap_or_else(|| theme::Base::default(theme::Mode::None));
-                        let style = program.style(&state, &look);
-                        let scale = program.scale_factor(&state, id);
-                        let pixels = Size::new((size.width * scale).round() as u32, (size.height * scale).round() as u32);
-                        let mut picture = Vec::new();
-                        for pass in 0..PASSES {
-                            if pass > 0 {
-                                std::thread::sleep(PAUSE);
-                            }
-                            ui.draw(&mut renderer, &look, &renderer::Style { text_color: style.text_color }, cursor);
-                            picture = renderer::Headless::screenshot(&mut renderer, pixels, scale, style.background_color);
+                        let mut shot = picture(&program, &state, id, &mut ui, &mut renderer, size);
+                        for _ in 1..PASSES {
+                            std::thread::sleep(PAUSE);
+                            shot = picture(&program, &state, id, &mut ui, &mut renderer, size);
                         }
-                        let _ = channel.send(window::Screenshot::new(picture, pixels, scale));
+                        let _ = channel.send(shot);
                     }
                     Action::Window(asked::Action::RedrawAll | asked::Action::RelayoutAll) => frame = Some(Instant::now()),
                     // The rest moves or marks a window on a screen.

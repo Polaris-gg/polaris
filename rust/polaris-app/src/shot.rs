@@ -12,9 +12,15 @@ use iced::advanced::{Clipboard, Renderer as _, Shell, Widget, overlay, renderer}
 use iced::{Event, Length, Point, Rectangle, Size, Task, Vector, keyboard, mouse};
 use std::time::{Duration, Instant};
 
+/// A pause of `ms` milliseconds. The first of them starts the clock: they count from when the app's
+/// tasks run, which without a window is after its first picture (`headless::run`).
+async fn after(ms: u64) {
+    trace();
+    tokio::time::sleep(Duration::from_millis(ms)).await;
+}
+
 pub fn boot() -> Option<Task<Msg>> {
     std::env::var_os("POLARIS_SHOT")?;
-    trace();
     let ms = std::env::var("POLARIS_SHOT_DELAY").ok().and_then(|v| v.parse().ok()).unwrap_or(2500);
     // POLARIS_SHOT_POPUP=model|effort|access|usage|context|project|fresh|add|pull|pull-ai opens that pop-up or dialog first.
     let popup = match std::env::var("POLARIS_SHOT_POPUP").as_deref() {
@@ -33,29 +39,29 @@ pub fn boot() -> Option<Task<Msg>> {
     let pull = std::env::var("POLARIS_SHOT_POPUP").as_deref() == Ok("pull");
     let pull_ai = std::env::var("POLARIS_SHOT_POPUP").as_deref() == Ok("pull-ai");
     let open = match popup {
-        None if pull => Task::perform(tokio::time::sleep(Duration::from_millis(600)), |_| Msg::NewPull(crate::new_pull::NewPullMsg::Open(None))),
+        None if pull => Task::perform(after(600), |_| Msg::NewPull(crate::new_pull::NewPullMsg::Open(None))),
         // pull-ai: then Write with AI, once the folder is read.
         None if pull_ai => Task::batch([
-            Task::perform(tokio::time::sleep(Duration::from_millis(600)), |_| Msg::NewPull(crate::new_pull::NewPullMsg::Open(None))),
-            Task::perform(tokio::time::sleep(Duration::from_millis(6000)), |_| Msg::NewPull(crate::new_pull::NewPullMsg::Describe)),
+            Task::perform(after(600), |_| Msg::NewPull(crate::new_pull::NewPullMsg::Open(None))),
+            Task::perform(after(6000), |_| Msg::NewPull(crate::new_pull::NewPullMsg::Describe)),
         ]),
-        None if add => Task::perform(tokio::time::sleep(Duration::from_millis(600)), |_| Msg::OpenAdd)
+        None if add => Task::perform(after(600), |_| Msg::OpenAdd)
             .chain(Task::done(Msg::AddPick(Some(crate::add_project::AddSource::New))))
             .chain(Task::done(Msg::AddInput("site".into()))),
-        None if fresh => Task::perform(tokio::time::sleep(Duration::from_millis(600)), |_| Msg::FreshOpen),
-        Some(k) => Task::perform(tokio::time::sleep(Duration::from_millis(600)), move |_| Msg::OpenPopup(k)),
+        None if fresh => Task::perform(after(600), |_| Msg::FreshOpen),
+        Some(k) => Task::perform(after(600), move |_| Msg::OpenPopup(k)),
         None => Task::none(),
     };
     // POLARIS_SHOT_TYPE=<text> puts that text in the composer (`@s` opens the list of files);
     // POLARIS_SHOT_NUDGE=<n> then presses the down arrow n times, and POLARIS_SHOT_TAKE takes the lit row.
     let typed = match std::env::var("POLARIS_SHOT_TYPE") {
-        Ok(words) if !words.is_empty() => Task::perform(tokio::time::sleep(Duration::from_millis(900)), move |_| Msg::PasteText(Some(words.clone()))),
+        Ok(words) if !words.is_empty() => Task::perform(after(900), move |_| Msg::PasteText(Some(words.clone()))),
         _ => Task::none(),
     };
     let nudges = std::env::var("POLARIS_SHOT_NUDGE").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
-    let nudged = Task::batch((0..nudges).map(|i| Task::perform(tokio::time::sleep(Duration::from_millis(2200 + 40 * i)), |_| Msg::Mention(crate::mention::MentionMsg::Nudge(1)))));
+    let nudged = Task::batch((0..nudges).map(|i| Task::perform(after(2200 + 40 * i), |_| Msg::Mention(crate::mention::MentionMsg::Nudge(1)))));
     let taken = match std::env::var_os("POLARIS_SHOT_TAKE") {
-        Some(_) => Task::perform(tokio::time::sleep(Duration::from_millis(3200)), |_| Msg::Mention(crate::mention::MentionMsg::Take(None))),
+        Some(_) => Task::perform(after(3200), |_| Msg::Mention(crate::mention::MentionMsg::Take(None))),
         None => Task::none(),
     };
     // POLARIS_SHOT_SEND=<ms> presses Enter that long after the start, which sends what
@@ -68,13 +74,13 @@ pub fn boot() -> Option<Task<Msg>> {
     };
     let at = |name: &str| std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok());
     let sent = match at("POLARIS_SHOT_SEND") {
-        Some(ms) => Task::perform(tokio::time::sleep(Duration::from_millis(ms)), |_| Msg::Send),
+        Some(ms) => Task::perform(after(ms), |_| Msg::Send),
         None => Task::none(),
     };
     let steered = match (std::env::var("POLARIS_SHOT_STEER"), at("POLARIS_SHOT_STEER_AT")) {
         (Ok(words), Some(ms)) if !words.is_empty() => Task::batch([
-            Task::perform(tokio::time::sleep(Duration::from_millis(ms.saturating_sub(300))), move |_| Msg::PasteText(Some(words.clone()))),
-            Task::perform(tokio::time::sleep(Duration::from_millis(ms)), move |_| Msg::SendAs(follow_up)),
+            Task::perform(after(ms.saturating_sub(300)), move |_| Msg::PasteText(Some(words.clone()))),
+            Task::perform(after(ms), move |_| Msg::SendAs(follow_up)),
         ]),
         _ => Task::none(),
     };
@@ -82,7 +88,7 @@ pub fn boot() -> Option<Task<Msg>> {
     // and sends nothing.
     let pastes = std::env::var("POLARIS_SHOT_PASTES").unwrap_or_default();
     let pasted = Task::batch(pastes.split('|').filter_map(|one| one.split_once(':')).filter_map(|(ms, words)| Some((ms.trim().parse::<u64>().ok()?, words.to_owned()))).map(|(ms, words)| {
-        Task::perform(tokio::time::sleep(Duration::from_millis(ms)), move |_| Msg::PasteText(Some(words.clone())))
+        Task::perform(after(ms), move |_| Msg::PasteText(Some(words.clone())))
     }));
     // POLARIS_SHOT_ATTACH=<path>|<path> attaches these files to what is being written.
     let files: Vec<std::path::PathBuf> = std::env::var("POLARIS_SHOT_ATTACH").unwrap_or_default().split('|').filter(|p| !p.is_empty()).map(Into::into).collect();
@@ -96,7 +102,7 @@ pub fn boot() -> Option<Task<Msg>> {
         sent,
         steered,
         pasted,
-        Task::perform(tokio::time::sleep(Duration::from_millis(ms)), |_| ())
+        Task::perform(after(ms), |_| ())
             .then(|_| iced::window::latest())
             .and_then(iced::window::screenshot)
             .map(Msg::Shot),
@@ -302,8 +308,8 @@ fn acts(script: &str) -> Vec<Act> {
     out
 }
 
-/// `POLARIS_SHOT_TRACE=1`: each act is told on stderr as it runs, with the time since the app
-/// started. The script's clock starts with the first frame, the screenshot's when the app starts.
+/// `POLARIS_SHOT_TRACE=1`: each act is told on stderr as it runs, with the time on the screenshot's
+/// clock (see `after`). The script's own starts with the first frame that comes then.
 fn trace() -> Option<Instant> {
     static BOOT: std::sync::OnceLock<Option<Instant>> = std::sync::OnceLock::new();
     *BOOT.get_or_init(|| std::env::var_os("POLARIS_SHOT_TRACE").map(|_| Instant::now()))
