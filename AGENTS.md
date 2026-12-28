@@ -23,6 +23,7 @@ CI is `.github/workflows/rust.yml`: check, clippy, test, build and package on Li
 - `rust/polaris-link`: connections to your other devices. Knows nothing of the other crates, so that a phone app can use it.
 - `rust/polaris-app`: the Iced 0.14 UI.
 - `rust/tools`: offline asset tools.
+- `relay/`: how to run a relay of your own for Polaris Link.
 
 ## Dev isolation (rule)
 
