@@ -90,7 +90,7 @@ struct Composer: View {
                     .keyboardShortcut(.return, modifiers: .command)
                     .accessibilityLabel("Send")
                     .accessibilityIdentifier("send")
-                    .padding(4)
+                    .padding(6)
                 }
             }
             if running {
@@ -109,12 +109,12 @@ struct Composer: View {
                         .accessibilityHint("Sent now, into the running turn")
                         .accessibilityIdentifier("steer")
                 }
-                .padding(4)
+                .padding(6)
             }
         }
-        .background(Look.raised, in: .rect(cornerRadius: 26))
+        .background(Look.raised, in: .rect(cornerRadius: 28))
         .overlay {
-            RoundedRectangle(cornerRadius: 26).strokeBorder(focused ? Look.green.opacity(0.6) : Look.line)
+            RoundedRectangle(cornerRadius: 28).strokeBorder(focused ? Look.green.opacity(0.6) : Look.line)
         }
     }
 
@@ -128,7 +128,7 @@ struct Composer: View {
         .focused($focused)
         .padding(.leading, 18)
         .padding(.trailing, running ? 18 : 0)
-        .padding(.vertical, 15)
+        .padding(.vertical, 17)
         .contentShape(.rect)
         .onTapGesture { focused = true }
         .accessibilityIdentifier("composer")
@@ -158,7 +158,11 @@ struct Composer: View {
             let done = await Drafts.all.send(key) { message in
                 await desk.ask(.send(thread: thread, text: message, steer: steer)) != nil
             }
-            if done { sent() }
+            guard done else { return }
+            sent()
+            // The keyboard makes room for the reply. An iPad has that room, and often a keyboard
+            // of its own, which would write nowhere.
+            if UIDevice.current.userInterfaceIdiom == .phone { focused = false }
         }
     }
 }
