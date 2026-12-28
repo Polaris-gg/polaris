@@ -114,7 +114,6 @@ impl App {
     /// the system's program for it.
     pub(crate) fn open_file_in_editor(&mut self, path: PathBuf, place: Option<Place>) -> Task<Msg> {
         match self.preferred_editor() {
-            editors::FILE_MANAGER if platform::launches(&path) => self.reveal_file(path),
             editors::FILE_MANAGER => self.open_file_outside(path),
             id => self.open_file_with(path, id, place),
         }
