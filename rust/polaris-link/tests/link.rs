@@ -1,96 +1,19 @@
 //! A host and devices, over real connections on this computer. The app and its agents are a
 //! stand-in.
 
-mod stand_in;
+mod computer;
 
+use computer::{Computer, Dir, soon};
 use polaris_link::book::Key;
 use polaris_link::client::Client;
-use polaris_link::host::{Host, HostEvent, PairAsk};
+use polaris_link::host::{Host, HostEvent};
 use polaris_link::ticket::Ticket;
 use polaris_link::wire::*;
-use stand_in::App;
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::mpsc::{Receiver, UnboundedReceiver, unbounded_channel};
+use tokio::sync::mpsc::Receiver;
 
-struct Dir(PathBuf);
-
-impl Dir {
-    fn new(name: &str) -> Dir {
-        let dir = std::env::temp_dir().join(format!("polaris-link-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        Dir(dir)
-    }
-}
-
-impl Drop for Dir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-/// A computer with a stand-in for Polaris.
-struct Computer {
-    host: Arc<Host>,
-    app: Arc<Mutex<App>>,
-    asks: UnboundedReceiver<PairAsk>,
-    /// The agents write a word at each look while this is so.
-    writing: Arc<Mutex<bool>>,
-    _dir: Dir,
-}
-
-impl Computer {
-    async fn new(name: &str) -> Computer {
-        let dir = Dir::new(name);
-        let (host, mut events) = Host::start(&dir.0, "Mac mini").await.unwrap();
-        let (host, app, writing) = (Arc::new(host), Arc::new(Mutex::new(App::new())), Arc::new(Mutex::new(true)));
-        let (ask, asks) = unbounded_channel();
-        tokio::spawn({
-            let (host, app, writing) = (Arc::downgrade(&host), app.clone(), writing.clone());
-            async move {
-                loop {
-                    let event = tokio::time::timeout(Duration::from_millis(20), events.recv()).await;
-                    let Some(host) = host.upgrade() else { break };
-                    let mut app = app.lock().unwrap();
-                    match event {
-                        Ok(None) => break,
-                        Ok(Some(e)) => {
-                            if let Some(HostEvent::PairAsk(a)) = app.take(e) {
-                                let _ = ask.send(a);
-                            }
-                        }
-                        Err(_) if *writing.lock().unwrap() => drop(app.work()),
-                        Err(_) => {}
-                    }
-                    app.show(&host);
-                }
-            }
-        });
-        Computer { host, app, asks, writing, _dir: dir }
-    }
-
-    async fn asked(&mut self) -> PairAsk {
-        soon(self.asks.recv()).await.unwrap()
-    }
-
-    /// Pairs a new device.
-    async fn pair(&mut self, level: Level) -> (Key, Client, Receiver<ToDevice>) {
-        let (key, ticket, host) = (Key::generate(), self.host.pair(), self.host.clone());
-        let device = Client::pair(&key, "Phone", &ticket, |_| {});
-        let allow = async { host.decide(self.asked().await.key, Some(level)) };
-        let (paired, ()) = soon(async { tokio::join!(device, allow) }).await;
-        let (client, news) = paired.unwrap();
-        (key, client, news)
-    }
-
-    async fn connect(&self, key: &Key) -> anyhow::Result<(Client, Receiver<ToDevice>)> {
-        soon(Client::connect(key, "Phone", &self.host.place())).await
-    }
-}
-
-async fn soon<T>(f: impl Future<Output = T>) -> T {
-    tokio::time::timeout(Duration::from_secs(20), f).await.expect("took too long")
+async fn connect(mac: &Computer, key: &Key) -> anyhow::Result<(Client, Receiver<ToDevice>)> {
+    soon(Client::connect(key, "Phone", &mac.host().place())).await
 }
 
 /// The next message that `pick` takes.
@@ -141,11 +64,11 @@ fn send(text: &str) -> Command {
 #[tokio::test(flavor = "multi_thread")]
 async fn only_devices_that_were_allowed_come_in() {
     let mut mac = Computer::new("admit").await;
-    let host = mac.host.clone();
+    let host = mac.host().clone();
     let thief = Key::generate();
 
     // Neither without a code, nor with a wrong one.
-    assert!(why(mac.connect(&thief).await).contains("not paired"));
+    assert!(why(connect(&mac, &thief).await).contains("not paired"));
     let right = host.pair();
     let wrong = Ticket { code: "0".repeat(32), ..right.clone() };
     assert!(why(soon(Client::pair(&thief, "x", &wrong, |_| {})).await).contains("used already or is too old"));
@@ -171,7 +94,7 @@ async fn only_devices_that_were_allowed_come_in() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_code_works_once_and_a_removed_device_stays_out() {
     let mut mac = Computer::new("once").await;
-    let (host, key, ticket) = (mac.host.clone(), Key::generate(), mac.host.pair());
+    let (host, key, ticket) = (mac.host().clone(), Key::generate(), mac.host().pair());
     let mut shown = String::new();
     let allow = async {
         let ask = mac.asked().await;
@@ -190,19 +113,19 @@ async fn a_code_works_once_and_a_removed_device_stays_out() {
     client.close().await;
 
     assert!(why(soon(Client::pair(&Key::generate(), "x", &ticket, |_| {})).await).contains("used already"));
-    let (client, mut news) = mac.connect(&key).await.unwrap();
+    let (client, mut news) = connect(&mac, &key).await.unwrap();
 
     // Removed, it is cut off and stays out.
     host.remove(&host.devices()[0].id).unwrap();
     soon(async { while news.recv().await.is_some() {} }).await;
     drop(client);
-    assert!(why(mac.connect(&key).await).contains("not paired"));
+    assert!(why(connect(&mac, &key).await).contains("not paired"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn each_pairing_has_a_number_of_its_own() {
     let mut mac = Computer::new("number").await;
-    let (host, key) = (mac.host.clone(), Key::generate());
+    let (host, key) = (mac.host().clone(), Key::generate());
     let mut numbers = std::collections::HashSet::new();
     for _ in 0..4 {
         let ticket = host.pair();
@@ -222,7 +145,7 @@ async fn each_pairing_has_a_number_of_its_own() {
 async fn a_device_does_what_its_level_allows() {
     let mut mac = Computer::new("level").await;
     let (_, mut client, mut news) = mac.pair(Level::View).await;
-    let id = mac.host.devices()[0].id.clone();
+    let id = mac.host().devices()[0].id.clone();
     let t = || "t0".to_owned();
     let of_reply = || {
         [
@@ -237,7 +160,7 @@ async fn a_device_does_what_its_level_allows() {
     let access = || Command::Access { thread: t(), access: "full".into() };
     for (level, reply, full) in [(Level::View, false, false), (Level::Reply, true, false), (Level::Full, true, true), (Level::View, false, false)] {
         if client.level != level {
-            mac.host.set_level(&id, level).unwrap();
+            mac.host().set_level(&id, level).unwrap();
             client.level = heard(&mut news, |m| if let ToDevice::Level { level } = m { Some(level) } else { None }).await;
         }
         assert_eq!(client.level, level);
@@ -269,7 +192,7 @@ async fn a_reply_goes_on_after_a_new_connection_and_nothing_is_sent_twice() {
     drop((client, news));
     let half = words(&view);
 
-    let (mut client, mut news) = mac.connect(&key).await.unwrap();
+    let (mut client, mut news) = connect(&mac, &key).await.unwrap();
     client.ask(watch("t0")).await.unwrap();
     let mut again = View::default();
     see(&mut news, &mut again, |v| v.info.status == Status::Done).await;
@@ -372,7 +295,7 @@ async fn updates_go_out_together() {
     let at = tokio::time::Instant::now();
     for n in 1..=500 {
         let info = view.info.clone();
-        mac.host.show_thread("t0", Some(View { info, messages: vec![Message::Worked { secs: n, stopped: false }], ..View::default() }));
+        mac.host().show_thread("t0", Some(View { info, messages: vec![Message::Worked { secs: n, stopped: false }], ..View::default() }));
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
     let mut came = 0;

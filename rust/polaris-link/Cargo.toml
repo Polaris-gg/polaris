@@ -14,3 +14,15 @@ tokio.workspace = true
 # Encrypted connections between two keys (QUIC, TLS 1.3). Its default features are off: no
 # metrics, and no asking the router to open a port.
 iroh = { version = "1.7", default-features = false, features = ["tls-ring"] }
+# Makes the other language's side of what a phone app uses (`phone.rs`).
+uniffi = { version = "0.33", default-features = false, features = ["macro-scaffolding"], optional = true }
+
+[features]
+# For an app that is not written in Rust. Polaris itself does without it.
+phone = ["dep:uniffi"]
+# The program that writes the Swift side.
+bindings = ["phone", "uniffi/cli"]
+
+[[bin]]
+name = "link-bindings"
+required-features = ["bindings"]
