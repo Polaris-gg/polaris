@@ -1338,7 +1338,7 @@ impl<M, T> Widget<M, T, iced::Renderer> for Spin {
             return;
         }
         let turn = if self.turning { tree.state.downcast_ref::<Instant>().elapsed().as_secs_f32() / 2.4 } else { 0.0 };
-        let picture = iced::advanced::svg::Svg::new(self.handle.clone()).color(self.color).rotation(iced::Radians(turn.fract() * std::f32::consts::TAU));
+        let picture = crate::icons::tinted(&self.handle, Some(self.color)).rotation(iced::Radians(turn.fract() * std::f32::consts::TAU));
         // On whole device pixels, like every icon (`icons::Vector`).
         let Some(room) = crate::icons::fitted(bounds, Size::new(1.0, 1.0), crate::bot::scale()) else { return };
         renderer.draw_svg(picture, room, room.expand(1.0));
