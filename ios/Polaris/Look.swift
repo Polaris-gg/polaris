@@ -46,6 +46,20 @@ extension View {
             .background(Look.raised, in: .rect(cornerRadius: Look.corner))
             .overlay { RoundedRectangle(cornerRadius: Look.corner).strokeBorder(Look.line) }
     }
+
+    /// What scrolls under the title does not show through it, as it would from iOS 26 on.
+    @ViewBuilder
+    func clearOfTitle() -> some View {
+        #if compiler(>=6.2)
+        if #available(iOS 26, *) {
+            scrollEdgeEffectStyle(.hard, for: .top)
+        } else {
+            self
+        }
+        #else
+        self
+        #endif
+    }
 }
 
 /// The one button a screen or card is about.

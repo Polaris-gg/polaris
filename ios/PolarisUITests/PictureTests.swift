@@ -7,25 +7,26 @@ final class PictureTests: XCTestCase {
 
     override func setUp() async throws {
         continueAfterFailure = false
-        app.launchArguments = ["-demo"]
     }
 
     func testDark() {
-        look(.dark, "dark")
+        look("dark")
     }
 
     func testLight() {
-        look(.light, "light")
+        look("light")
     }
 
-    private func look(_ appearance: XCUIDevice.Appearance, _ name: String) {
-        XCUIDevice.shared.appearance = appearance
+    private func look(_ name: String) {
+        // Not XCUIDevice's appearance: the simulators of Xcode 26 stay light.
+        app.launchArguments = ["-demo", "-\(name)"]
         app.launch()
         for thread in ["limits", "totals", "offline", "search", "login", "images"] {
             let row = app.descendants(matching: .any)["thread-\(thread)"].firstMatch
             rest()
-            // A row below the edge is not there before the list is scrolled.
-            for _ in 0..<3 where !(row.waitForExistence(timeout: 5) && row.isHittable) {
+            // A row below the edge is not there before the list is scrolled, and one behind the
+            // search field at the bottom does not get the tap.
+            for _ in 0..<3 where !(row.waitForExistence(timeout: 5) && row.isHittable && row.frame.maxY < app.frame.maxY - 150) {
                 app.collectionViews.firstMatch.swipeUp()
             }
             XCTAssert(row.waitForExistence(timeout: 30), "\(thread) is in the list")

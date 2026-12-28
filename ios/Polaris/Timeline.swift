@@ -38,6 +38,7 @@ struct ThreadTimeline: View {
             }
             .defaultScrollAnchor(.bottom)
             .scrollDismissesKeyboard(.interactively)
+            .clearOfTitle()
             .accessibilityIdentifier("timeline")
             .overlay(alignment: .bottomTrailing) {
                 if !look.following {
