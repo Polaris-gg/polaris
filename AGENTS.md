@@ -20,7 +20,8 @@ CI is `.github/workflows/rust.yml`: check, clippy, test, build and package on Li
 ## Layout
 
 - `rust/polaris-core`: no UI. State, agent drivers, sandbox, SSH, usage, pull requests, schedules, SnapShots, themes, agent setup.
-- `rust/polaris-link`: connections to your other devices. Knows nothing of the other crates, so that a phone app can use it.
+- `rust/polaris-link`: connections to your other devices. Knows nothing of the other crates, so that the phone app can use it.
+- `ios`: the app for iPhone and iPad (SwiftUI), on top of `rust/polaris-link`. Needs a Mac; `.github/workflows/ios.yml` builds and tests it.
 - `rust/polaris-app`: the Iced 0.14 UI.
 - `rust/tools`: offline asset tools.
 - `relay/`: how to run a relay of your own for Polaris Link.

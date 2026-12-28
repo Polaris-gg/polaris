@@ -10,10 +10,6 @@ final class PictureTests: XCTestCase {
         app.launchArguments = ["-demo"]
     }
 
-    override func tearDown() async throws {
-        XCUIDevice.shared.appearance = .unspecified
-    }
-
     func testDark() {
         look(.dark, "dark")
     }
@@ -27,16 +23,22 @@ final class PictureTests: XCTestCase {
         app.launch()
         for thread in ["limits", "totals", "offline", "search", "login", "images"] {
             let row = app.descendants(matching: .any)["thread-\(thread)"].firstMatch
+            rest()
             // A row below the edge is not there before the list is scrolled.
-            if thread != "limits", !row.waitForExistence(timeout: 5) {
+            for _ in 0..<3 where !(row.waitForExistence(timeout: 5) && row.isHittable) {
                 app.collectionViews.firstMatch.swipeUp()
             }
             XCTAssert(row.waitForExistence(timeout: 30), "\(thread) is in the list")
             if thread == "limits" {
                 picture("\(name) list")
             }
+            let timeline = app.descendants(matching: .any)["timeline"].firstMatch
             row.tap()
-            XCTAssert(app.descendants(matching: .any)["timeline"].firstMatch.waitForExistence(timeout: 10))
+            // A tap on a list that still moves only stops it.
+            if !timeline.waitForExistence(timeout: 10), row.isHittable {
+                row.tap()
+            }
+            XCTAssert(timeline.waitForExistence(timeout: 20), "\(thread) opens")
             picture("\(name) \(thread)")
             // On an iPad the list stays.
             let back = app.navigationBars.buttons.firstMatch
@@ -48,9 +50,13 @@ final class PictureTests: XCTestCase {
         picture("\(name) settings")
     }
 
-    private func picture(_ name: String) {
-        // What moves comes to rest first.
+    /// What moves comes to rest.
+    private func rest() {
         Thread.sleep(forTimeInterval: 0.7)
+    }
+
+    private func picture(_ name: String) {
+        rest()
         let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
         shot.name = name
         shot.lifetime = .keepAlways

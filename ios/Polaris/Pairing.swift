@@ -318,8 +318,9 @@ private struct Failed: View {
     }
 }
 
-/// Hears the number on whatever thread it is told, and brings it to the screen.
-private final class NumberEar: Waiting {
+/// Hears the number on whatever thread it is told, and brings it to the screen. `tell` only ever
+/// runs there, which the compiler cannot see.
+private final class NumberEar: Waiting, @unchecked Sendable {
     private let tell: @MainActor (String) -> Void
 
     init(_ tell: @escaping @MainActor (String) -> Void) {

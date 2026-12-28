@@ -53,6 +53,7 @@ jobs:
         run: ios/build-link.sh
 
       - name: Build the app and test it in the simulator
+        timeout-minutes: 50
         run: ios/ui-test.sh
 
       - name: Build for a device, unsigned
