@@ -49,7 +49,7 @@ cat > "$deb/DEBIAN/control" <<CONTROL
 Package: polaris-rust
 Version: $version
 Architecture: $deb_arch
-Maintainer: staraepp (https://github.com/staraepp/polaris)
+Maintainer: staraepp (https://github.com/polaris-gg/polaris)
 Depends: libc6 (>= 2.35), libfontconfig1, libxkbcommon0, libvulkan1
 Recommends: git, curl, libwayland-client0
 Suggests: bubblewrap, gh, openssh-client

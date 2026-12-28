@@ -11,12 +11,14 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::sync::mpsc::UnboundedSender;
 
-pub const REPO: &str = "https://github.com/staraepp/polaris.git";
+/// Polaris moved here from `staraepp/polaris` on 28 December 2026. GitHub forwards nothing from
+/// that address: a repository with a note stands there now.
+pub const REPO: &str = "https://github.com/polaris-gg/polaris.git";
 const BRANCH: &str = "main";
 /// A first release build takes a few minutes; a slow machine gets more.
 const BUILD_LIMIT: Duration = Duration::from_secs(40 * 60);
 
-const PULLS_URL: &str = "https://api.github.com/repos/staraepp/polaris/pulls?state=open&base=main&per_page=100";
+const PULLS_URL: &str = "https://api.github.com/repos/polaris-gg/polaris/pulls?state=open&base=main&per_page=100";
 
 /// What this program was built from.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -121,9 +123,16 @@ async fn fetch() -> Result<PathBuf> {
             bail!("Could not download Polaris: {}", String::from_utf8_lossy(&out.stderr).trim());
         }
     } else {
-        git(&dir, &["fetch", "origin", BRANCH]).await?;
+        refresh(&dir, REPO).await?;
     }
     Ok(dir)
+}
+
+/// Fetches the newest `main` of `repo` into a clone. One made while Polaris was at another
+/// address still asks there, so it is pointed at this one first.
+async fn refresh(dir: &Path, repo: &str) -> Result<()> {
+    git(dir, &["remote", "set-url", "origin", repo]).await?;
+    git(dir, &["fetch", "origin", BRANCH]).await.map(drop)
 }
 
 fn pull_ref(number: u64) -> String {
@@ -498,6 +507,30 @@ mod tests {
         let mine = git(&h.hub, &["rev-parse", "HEAD"]).await.unwrap();
         git(&h.clone, &["fetch", "-q", "origin", "mine"]).await.unwrap();
         assert_eq!(compare(&h.clone, &build(&mine, None), Ok(vec![])).await.unwrap().newer, ["Work of 1"]);
+    }
+
+    #[tokio::test]
+    async fn a_clone_from_the_old_address_follows_the_move() {
+        let h = Hub::new("moved").await;
+        let start = h.latest().await;
+        // What stands at the old address now: another repository, of which this clone took the
+        // newest commit when it looked for updates there.
+        let old = h.root.join("old");
+        std::fs::create_dir_all(&old).unwrap();
+        git(&old, &["init", "-q", "-b", "main"]).await.unwrap();
+        git(&old, &["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "It moved"]).await.unwrap();
+        git(&h.clone, &["remote", "set-url", "origin", old.to_str().unwrap()]).await.unwrap();
+        let build = Build { commit: Some(start.clone()), base: None, pulls: vec![] };
+        assert_ne!(h.latest().await, start);
+        assert_eq!(compare(&h.clone, &build, Ok(vec![])).await.unwrap().newer, ["It moved"], "what a build from before the move is offered");
+
+        let hub = h.hub.to_str().unwrap();
+        refresh(&h.clone, hub).await.unwrap();
+        assert_eq!(git(&h.clone, &["remote", "get-url", "origin"]).await.unwrap(), hub);
+        assert!(compare(&h.clone, &build, Ok(vec![])).await.unwrap().current_with(&set(&[])), "nothing of the old address is left");
+        h.commit("b.txt", "b\n", "New here").await;
+        refresh(&h.clone, hub).await.unwrap();
+        assert_eq!(compare(&h.clone, &build, Ok(vec![])).await.unwrap().newer, ["New here"]);
     }
 
     #[tokio::test]
