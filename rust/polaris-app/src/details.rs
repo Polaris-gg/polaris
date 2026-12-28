@@ -71,6 +71,9 @@ impl App {
             Some(_) => El::from(face(t, row![glyph(t, "link", t.muted_foreground), label(t, format!("Runs on {}", self.location(p)), 1.0)])),
             None => self.open_in_rows(t, p),
         });
+        if p.remote.is_none() {
+            workspace = workspace.push(self.script_rows(t, p));
+        }
         let mut all = column![container(workspace).padding(SECTION)];
 
         // Version control: the branch, a pull request, the uncommitted changes.
@@ -170,6 +173,7 @@ impl App {
         if p.remote.is_none() {
             col = col.push(act("folder-open", format!("Open in {}", polaris_core::platform::file_manager(std::env::consts::OS)).into(), Msg::OpenFolder(p.id.clone())));
             col = col.push(act("terminal", "Open in terminal".into(), Msg::OpenTerminal(p.id.clone())));
+            col = col.push(self.script_rows(t, p));
         }
         col = col.push(act("copy", "Copy path".into(), Msg::CopyPath(p.id.clone())));
         if p.remote.is_none() {

@@ -71,7 +71,7 @@ fn details_fit(room: f32) -> bool {
 }
 
 /// "42s", "3m 12s", "1h 4m": how long a turn took or has been running.
-fn duration(secs: u64) -> String {
+pub(crate) fn duration(secs: u64) -> String {
     match secs {
         0..=59 => format!("{secs}s"),
         60..=3599 => format!("{}m {}s", secs / 60, secs % 60),
@@ -1158,8 +1158,11 @@ impl App {
         // walks forward again (`polaris_core::recall`). Not while the agent waits for an answer,
         // and not into a composer that holds a file, an image or a quote: the old prompt would
         // go out with the new context.
-        // The keys of the user's keywords are theirs: the text takes nothing from them.
-        let keyword_keys: Vec<polaris_core::keywords::Combo> = self.settings().keywords.iter().filter(|_| self.settings().keywords_on).filter_map(|k| k.shortcut.clone()).collect();
+        // The keys of the user's keywords and of the project's actions are theirs: the text
+        // takes nothing from them.
+        let keyword_keys: Vec<polaris_core::keywords::Combo> = self.settings().keywords.iter().filter(|_| self.settings().keywords_on).filter_map(|k| k.shortcut.clone())
+            .chain(self.project(&thread.project_id).into_iter().flat_map(|p| p.scripts.iter().filter_map(|s| s.shortcut.clone())))
+            .collect();
         let walking = self.recall.is_some();
         let recalls = (walking || self.editor.is_empty())
             && self.attachments.is_empty()
@@ -1405,6 +1408,9 @@ impl App {
         // What sits on the composer's top edge: the messages queued behind the running turn,
         // then what the agent waits for, or else its list of steps; then the usage limit, or
         // that the thread is put away.
+        if let Some(setup) = self.setup_banner(t, thread) {
+            strips.push(setup);
+        }
         if let Some(queue) = self.queue_banner(t, thread, running) {
             strips.push(queue);
         }
@@ -1593,8 +1599,10 @@ impl App {
         let editing = self.queue_edit.as_ref().filter(|e| e.thread_id == thread.id).map(|e| e.index);
         let small = |s: &'static str, ink: Color| text(s).size(t.s(12.0)).color(ink);
         let mut title = row![container(icon("list-ordered", t.s(12.0), muted)).center_x(t.s(28.0)), small("Queued", muted)].spacing(4).align_y(Alignment::Center);
-        if thread.queue_held && !running {
-            // Not in the Electron app's list: why nothing goes, and what makes it go on.
+        // Not in the Electron app's list: why nothing goes, and what makes it go on.
+        if self.scripts.holds(&thread.id) {
+            title = title.push(small("·", fade(muted, 0.4))).push(small("Goes when the worktree is set up", muted));
+        } else if thread.queue_held && !running {
             title = title.push(small("·", fade(muted, 0.4))).push(small("Paused: the round button resumes", muted));
         }
         let count = container(text(thread.queued.len().to_string()).size(t.s(12.0)).font(uifont::medium()).color(muted)).center_x(t.s(28.0));
@@ -1637,14 +1645,7 @@ impl App {
             let bar = iced::widget::scrollable::Scrollbar::new().width(4).scroller_width(4);
             list = list.push(container(iced::widget::scrollable(rows).direction(iced::widget::scrollable::Direction::Vertical(bar)).height(Length::Shrink)).max_height(t.s(128.0)));
         }
-        let bg = Color { a: t.card.a * 0.8, ..t.card };
-        let edge = if t.dark { Color { a: 0.07, ..Color::WHITE } } else { t.border };
-        let strip = container(list).padding(Padding { top: 2.0, right: 4.0, bottom: 4.0, left: 4.0 }).width(Length::Fill).style(move |_| container::Style {
-            background: Some(Background::Color(bg)),
-            border: Border { color: crate::theme::edge(t.background, edge), width: 1.0, radius: iced::border::top(16.0) },
-            ..Default::default()
-        });
-        Some(container(strip).padding([0, 22]).into())
+        Some(banner_sheet(t, list.into()))
     }
 
     /// What the agent waits for leave to do (`ComposerPendingApprovalPanel` and its actions):
@@ -1824,6 +1825,18 @@ fn banner_strip<'a>(t: Tokens, words: El<'a>) -> El<'a> {
         ..Default::default()
     });
     container(strip).padding([0, 22]).into()
+}
+
+/// [`banner_strip`] for more than one line.
+pub(crate) fn banner_sheet<'a>(t: Tokens, all: El<'a>) -> El<'a> {
+    let bg = Color { a: t.card.a * 0.8, ..t.card };
+    let edge = if t.dark { Color { a: 0.07, ..Color::WHITE } } else { t.border };
+    let sheet = container(all).padding(Padding { top: 2.0, right: 4.0, bottom: 4.0, left: 4.0 }).width(Length::Fill).style(move |_| container::Style {
+        background: Some(Background::Color(bg)),
+        border: Border { color: crate::theme::edge(t.background, edge), width: 1.0, radius: iced::border::top(16.0) },
+        ..Default::default()
+    });
+    container(sheet).padding([0, 22]).into()
 }
 
 /// One of the composer's worded buttons (`messageActionPillClassName`): the send button's
