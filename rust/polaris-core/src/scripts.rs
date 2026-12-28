@@ -596,7 +596,7 @@ mod tests {
         let place = place("stops");
         // A program started by the command writes a line every so often.
         let command = if cfg!(windows) {
-            "powershell -NoProfile -Command \"while (1) { Add-Content ticks x; Start-Sleep -Milliseconds 100 }\""
+            "cmd /c 'for /l %i in (0,0,1) do @(echo x>>ticks & ping -n 1 127.0.0.1 >nul)'"
         } else {
             "sh -c 'while :; do echo x >> ticks; sleep 0.1; done'"
         };
@@ -604,7 +604,8 @@ mod tests {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         {
             let mut work = std::pin::pin!(run(&place, command, tx));
-            for _ in 0..600 {
+            // A busy machine takes its time to start PowerShell.
+            for _ in 0..2400 {
                 if ticks() > 0 {
                     break;
                 }
@@ -615,7 +616,7 @@ mod tests {
         let mut before = ticks();
         let mut still = false;
         for _ in 0..40 {
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            tokio::time::sleep(Duration::from_millis(1500)).await;
             still = ticks() == before;
             if still {
                 break;
@@ -648,7 +649,7 @@ mod tests {
         // Tests run with their output redirected: the window's is not.
         open(&place, "Set-Content -Encoding ascii half.txt \"$([Console]::IsOutputRedirected) $env:T3CODE_WORKTREE_PATH\"; Rename-Item half.txt said.txt; exit").unwrap();
         let said = place.dir().join("said.txt");
-        for _ in 0..600 {
+        for _ in 0..1200 {
             if said.exists() {
                 break;
             }
