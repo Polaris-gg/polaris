@@ -13,7 +13,6 @@ use crate::view::El;
 use iced::widget::{Column, button, column, container, mouse_area, opaque, pick_list, row, space, stack, text_input, tooltip};
 use iced::{Alignment, Background, Border, Color, Length, Padding, Shadow, Vector};
 use std::borrow::Cow;
-use std::time::Duration;
 
 pub use iced::widget::tooltip::Position;
 
