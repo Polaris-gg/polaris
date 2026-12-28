@@ -338,6 +338,30 @@ fn chevron<'a>(t: Tokens, open: bool) -> El<'a> {
     container(icon(if open { "chevron-down" } else { "chevron-right" }, t.s(12.0), fade(t.muted_foreground, 0.7))).center_x(t.s(16.0)).center_y(t.s(24.0)).into()
 }
 
+/// What the user answered, if this step asked them something.
+fn answers_to<'a>(thread: &'a Thread, m: &Message) -> Option<&'a Answered> {
+    let Message::Tool { id, .. } = m else { return None };
+    thread.answered.iter().find(|a| a.id == *id)
+}
+
+/// The words of a step that asked the user something: what it asked and, brighter, what was
+/// answered, each on its part of one line. Opened, its list says the answers.
+fn answered_words<'a>(t: Tokens, a: &Answered, open: bool) -> El<'a> {
+    let words = |said: String, ink: Color| fit(said, t.s(BODY)).line(t.s(BODY) * LOG_LINE).color(ink);
+    let ink = if open { t.muted_foreground } else { t.foreground };
+    container(crate::fit::pair(words(a.asked(), t.muted_foreground), words(a.given(), ink), 6.0)).padding(LOG_PAD).width(Length::Fill).into()
+}
+
+/// Each question with the answer under it (`QuestionAnswerHistory`).
+fn answered_list<'a>(t: Tokens, a: &'a Answered) -> El<'a> {
+    let words = |said: &'a str| prose(t, said.trim()).size(t.s(BODY)).line_height(BODY_LINE).color(t.muted_foreground);
+    let mut list = Column::new().spacing(8);
+    for (question, answer) in &a.pairs {
+        list = list.push(column![words(question), container(words(answer)).padding(Padding { left: 12.0, ..Padding::ZERO })].spacing(4));
+    }
+    container(list).padding(Padding { top: 8.0, bottom: 4.0, left: 30.0, right: 2.0 }).width(Length::Fill).into()
+}
+
 /// What a tool call was given and what came back (`buildToolCallExpandedBody`), in the code font
 /// under its row: the call, unless the row says it already, then the first of the output.
 fn step_details<'a>(t: Tokens, given: &str, output: Option<&str>, said: &str) -> El<'a> {
@@ -673,7 +697,7 @@ impl App {
                 }
                 Line::Subagents { range, open } => below(self.subagent_rows(t, thread, range, *open, toggle(crate::timeline::SUB_KEY + range.start)), if *open { listed } else { gap }),
                 Line::Live { range, show, open } => {
-                    let head = self.work_live(t, &thread.messages[*show], toggle(range.start));
+                    let head = self.work_live(t, thread, *show, toggle(range.start));
                     if *open { below(column![head, steps(range)].into(), listed) } else { below(head, gap) }
                 }
                 Line::Thinking { range, open } => {
@@ -912,7 +936,12 @@ impl App {
 
     /// The running turn's line for its latest steps (`LiveWorkEntryTimelineRow`): what the one it
     /// shows does, with a band of light crossing the words. A click lists the steps.
-    fn work_live<'a>(&'a self, t: Tokens, m: &'a Message, toggle: Msg) -> El<'a> {
+    fn work_live<'a>(&'a self, t: Tokens, thread: &'a Thread, at: usize, toggle: Msg) -> El<'a> {
+        let m = &thread.messages[at];
+        if let Some(a) = answers_to(thread, m) {
+            let line = log_line(t, icon(crate::timeline::Action::Ask.icon(), t.s(16.0), t.muted_foreground), answered_words(t, a, false));
+            return quiet(container(line).padding([2, 2]).width(Length::Fill), toggle, Color::TRANSPARENT, 6.0).into();
+        }
         let name = match m {
             Message::Tool { name, .. } => crate::timeline::Action::of(name).icon(),
             _ => "brain",
@@ -959,6 +988,11 @@ impl App {
         let m = &thread.messages[idx];
         let Message::Tool { name, summary, output, is_error, .. } = m else { return space().into() };
         let open = self.expanded.contains(&(thread.id.clone(), TOOL_KEY + idx));
+        if let Some(a) = answers_to(thread, m) {
+            let line = log_line(t, icon(crate::timeline::Action::Ask.icon(), t.s(16.0), t.muted_foreground), answered_words(t, a, open)).push(chevron(t, open));
+            let head: El<'a> = quiet(container(line).padding([if alone { 2 } else { 0 }, 2]).width(Length::Fill), Msg::ToggleWork(thread.id.clone(), TOOL_KEY + idx), Color::TRANSPARENT, 6.0).into();
+            return if open { column![head, answered_list(t, a)].into() } else { head };
+        }
         // A failed call keeps its place and its words; its icon says so, faintly.
         let ink = if *is_error { fade(t.error, 0.4) } else { t.muted_foreground };
         let said = if alone { crate::timeline::lone_label(m) } else { crate::timeline::label(name, summary) };

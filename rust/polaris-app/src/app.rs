@@ -3886,10 +3886,17 @@ impl App {
                     let next = state.draft.custom(at + 1).to_owned();
                     self.set_draft_text(&thread_id, &next);
                 } else if let Some(answers) = state.draft.answers(&ask.questions) {
-                    let answer = provider::Answer { id: ask.id.clone(), decision: provider::Decision::Approve, answers };
+                    let answer = provider::Answer { id: ask.id.clone(), decision: provider::Decision::Approve, answers: answers.clone() };
                     if self.answer_tx.get(&thread_id).is_some_and(|tx| tx.send(answer).is_ok()) {
                         self.answered.insert(ask.id.clone());
                         self.set_draft_text(&thread_id, "");
+                        // What was asked and answered stays in the timeline, at the step that asked.
+                        if let Some(t) = self.store.thread_mut(&thread_id)
+                            && polaris_core::questions::note(t, &ask, answers)
+                        {
+                            self.md.entry(thread_id.clone()).or_default().push(None);
+                        }
+                        self.persist();
                     }
                 }
             }
@@ -4599,6 +4606,8 @@ impl App {
                     cache.push(None);
                 }
             },
+            // The step made for a question it asked, when it was answered.
+            AgentEvent::ToolUse { id, .. } if polaris_core::questions::made(t, &id) => {}
             AgentEvent::ToolUse { id, name, summary } => {
                 t.messages.push(Message::Tool { id, name, summary, output: None, is_error: false });
                 cache.push(None);
