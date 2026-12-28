@@ -583,6 +583,8 @@ pub enum Msg {
     AddFinished(Result<PathBuf, String>),
     ToggleWork(String, usize),
     ShowEarlier(String),
+    /// Shows a thread's messages from this one on at least.
+    ShowFrom(String, usize),
     ShowDiff(String, Vec<FileChange>),
     DiffLoaded(String),
     CloseDiff,
@@ -2133,6 +2135,11 @@ impl App {
                 }
             }
             Msg::ShowEarlier(id) => *self.limits.entry(id).or_insert(60) += 60,
+            Msg::ShowFrom(id, at) => {
+                let all = self.thread(&id).map_or(0, |t| t.messages.len());
+                let shown = self.limits.entry(id).or_insert(60);
+                *shown = all.saturating_sub(at).max(*shown);
+            }
             Msg::CloseDiff => self.diff = None,
             Msg::DiffLoaded(text) => self.diff = Some(text),
             Msg::ShowDiff(thread_id, files) => {

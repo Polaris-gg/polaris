@@ -407,7 +407,7 @@ impl App {
                 body = body.push(strip);
             }
             let composer = container(place(self.composer(t, thread, project, running, width, true))).padding(Padding { top: 8.0, bottom: 19.0, ..Padding::ZERO });
-            body.push(feed).push(composer).into()
+            crate::minimap::minimap(t, body.push(feed).push(composer).into(), thread, key_of(&thread.id), left, self.window, !self.covered())
         };
         let crumbs = self.crumbs(t, thread, project, running);
         let Some(p) = project.filter(|_| self.settings().show_right_panel) else {
@@ -646,7 +646,8 @@ impl App {
                     // turn is over) does not bring it in again.
                     let arrives = crate::anim::reveal(el, t.background, 14.0).rise(10.0).duration(0.26).id(key_of(&("message", &thread.id, *at)));
                     // An answer the turn goes on from sits closer to the work that follows it.
-                    below(arrives.into(), if *settled { 16.0 } else { 8.0 })
+                    let row = below(arrives.into(), if *settled { 16.0 } else { 8.0 });
+                    if matches!(thread.messages[*at], Message::User { .. }) { crate::minimap::mark(row, key_of(&thread.id), *at) } else { row }
                 }
                 Line::Thought { at } => below(self.thought(t, thread, *at, true), gap),
                 Line::Step { at } => below(self.step_row(t, thread, *at, true), gap),
