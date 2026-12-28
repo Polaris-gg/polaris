@@ -5,7 +5,7 @@
 
 use anyhow::{Result, bail, ensure};
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::cmp::Reverse;
 use std::net::SocketAddr;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -15,8 +15,9 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 pub const LONGEST: usize = 1 << 20;
 /// How much of a thread goes out at once. Earlier messages come with [`Command::Earlier`].
 pub const PAGE: usize = 256 << 10;
-/// How much of one text is sent, and of a tool's input or output.
-const TEXT: usize = 64 << 10;
+/// How much of one text is sent. An app need not copy much more than that out of its state.
+pub const TEXT: usize = 64 << 10;
+/// The same for a tool's input or output.
 const OUTPUT: usize = 16 << 10;
 /// The same for names and titles, for queued messages, and for all questions of one request.
 const NAME: usize = 256;
@@ -47,6 +48,11 @@ fn clip(s: &mut String, limit: usize) -> bool {
         s.push('\u{2026}');
     }
     end.is_some()
+}
+
+/// Reads a list without the entries that only a newer version knows.
+fn known<'de, T: DeserializeOwned, D: Deserializer<'de>>(from: D) -> Result<Vec<T>, D::Error> {
+    Ok(Vec::<serde_json::Value>::deserialize(from)?.into_iter().filter_map(|v| serde_json::from_value(v).ok()).collect())
 }
 
 /// How long something is as part of a message.
@@ -130,8 +136,11 @@ pub enum Command {
     Resume { thread: String },
     /// Answer a request for leave.
     Answer { thread: String, ask: String, decision: Decision },
-    /// Answer an agent's questions: each question's text with its answers.
-    Questions { thread: String, ask: String, answers: Vec<(String, Vec<String>)> },
+    /// Answer an agent's questions, all of them.
+    Questions { thread: String, ask: String, answers: Vec<Picked> },
+    /// Have a plan carried out that waits for the user's word ([`Message::Plan`]). To change it,
+    /// write to the agent.
+    Implement { thread: String, plan: String },
     /// Change what a thread's agent may do without asking (an access mode's name).
     Access { thread: String, access: String },
 }
@@ -142,9 +151,39 @@ impl Command {
         match self {
             Command::Watch { .. } | Command::Earlier => Level::View,
             Command::Access { .. } => Level::Full,
-            Command::Send { .. } | Command::NewThread { .. } | Command::Stop { .. } | Command::Resume { .. } | Command::Answer { .. } | Command::Questions { .. } => Level::Reply,
+            Command::Send { .. }
+            | Command::NewThread { .. }
+            | Command::Stop { .. }
+            | Command::Resume { .. }
+            | Command::Answer { .. }
+            | Command::Questions { .. }
+            | Command::Implement { .. } => Level::Reply,
         }
     }
+
+    /// The thread it is about.
+    pub fn thread(&self) -> Option<&str> {
+        match self {
+            Command::Earlier | Command::NewThread { .. } => None,
+            Command::Watch { thread } => thread.as_deref(),
+            Command::Send { thread, .. }
+            | Command::Stop { thread }
+            | Command::Resume { thread }
+            | Command::Answer { thread, .. }
+            | Command::Questions { thread, .. }
+            | Command::Implement { thread, .. }
+            | Command::Access { thread, .. } => Some(thread),
+        }
+    }
+}
+
+/// The answer to one question.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Picked {
+    /// The question's words ([`Question::question`]).
+    pub question: String,
+    /// The labels of the options that were picked, or words of the user's own.
+    pub answers: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -278,6 +317,8 @@ pub enum Status {
     Approval,
     /// The agent has questions.
     Input,
+    /// A plan waits for the user's word.
+    Plan,
     Failed,
     #[serde(other)]
     Unknown,
@@ -286,6 +327,10 @@ pub enum Status {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ThreadInfo {
     pub id: String,
+    /// The thread this one's agent was added to: several agents work in that, each in a thread
+    /// of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead: Option<String>,
     pub project: String,
     pub title: String,
     pub agent: String,
@@ -340,6 +385,7 @@ pub struct Ask {
     pub tool: String,
     pub detail: String,
     /// The answers it takes, with their names and what the agent warns of. Empty for questions.
+    #[serde(deserialize_with = "known")]
     pub offers: Vec<Offer>,
     pub questions: Vec<Question>,
     /// It was answered already, and the agent has not taken that in yet.
@@ -378,11 +424,25 @@ pub struct Offer {
 pub struct Question {
     pub header: String,
     pub question: String,
-    /// Each option's name, and what picking it means.
-    pub options: Vec<(String, String)>,
+    pub options: Vec<Choice>,
     pub multi: bool,
     /// Only the options can be the answer, no words of your own.
     pub choices_only: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Choice {
+    pub label: String,
+    /// What picking it means.
+    pub description: String,
+}
+
+/// A file that a turn changed, with the lines added and removed.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct File {
+    pub path: String,
+    pub added: usize,
+    pub removed: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -392,15 +452,23 @@ pub enum Message {
     Assistant { text: String },
     Thinking { text: String },
     Tool { id: String, name: String, summary: String, output: Option<String>, is_error: bool },
+    /// What the agent means to do, in Markdown. `waits`: for the user's word
+    /// ([`Command::Implement`]).
+    Plan { id: String, text: String, waits: bool },
     Error { text: String },
-    /// Files a turn changed: path, lines added, lines removed.
+    /// What a turn changed.
     Changes {
-        files: Vec<(String, usize, usize)>,
+        files: Vec<File>,
         /// How many more there are.
         #[serde(default)]
         more: usize,
     },
-    Worked { secs: u64 },
+    /// A turn is over. `stopped`: by hand, before the agent was done.
+    Worked {
+        secs: u64,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        stopped: bool,
+    },
     #[serde(other)]
     Unknown,
 }
@@ -413,7 +481,7 @@ impl Message {
                 files.truncate(FILES);
                 files.iter_mut().for_each(|f| { clip(f, NAME); });
             }
-            Message::Assistant { text } | Message::Thinking { text } | Message::Error { text } => { clip(text, TEXT); }
+            Message::Assistant { text } | Message::Thinking { text } | Message::Plan { text, .. } | Message::Error { text } => { clip(text, TEXT); }
             Message::Tool { name, summary, output, .. } => {
                 clip(name, NAME);
                 clip(summary, OUTPUT);
@@ -424,7 +492,7 @@ impl Message {
             Message::Changes { files, more } => {
                 *more += files.len().saturating_sub(FILES);
                 files.truncate(FILES);
-                files.iter_mut().for_each(|f| { clip(&mut f.0, 2 * NAME); });
+                files.iter_mut().for_each(|f| { clip(&mut f.path, 2 * NAME); });
             }
             Message::Worked { .. } | Message::Unknown => {}
         }
@@ -626,9 +694,9 @@ mod tests {
             view(0, vec![user.clone()]),
             view(0, vec![user.clone(), say("One")]),
             view(0, vec![user.clone(), say("One twö")]),
-            view(0, vec![user.clone(), say("One twö three"), Message::Worked { secs: 2 }]),
+            view(0, vec![user.clone(), say("One twö three"), Message::Worked { secs: 2, stopped: false }]),
             // The start moves on, and a message in the middle changes.
-            view(1, vec![say("One twö three"), Message::Worked { secs: 3 }, user.clone()]),
+            view(1, vec![say("One twö three"), Message::Worked { secs: 3, stopped: true }, user.clone()]),
             // It went back.
             view(0, vec![user.clone()]),
             view(0, vec![]),
@@ -706,7 +774,7 @@ mod tests {
         for mut m in [
             Message::User { text: long(), files: vec![long(); 300], steer: false },
             Message::Tool { id: "1".into(), name: long(), summary: long(), output: Some(long()), is_error: false },
-            Message::Changes { files: vec![(long(), 1, 1); 300], more: 0 },
+            Message::Changes { files: vec![File { path: long(), added: 1, removed: 1 }; 300], more: 0 },
         ] {
             m.fit();
             assert!(length(&m) < PAGE);
@@ -757,6 +825,8 @@ mod tests {
     fn what_a_newer_host_says_is_no_error() {
         assert_eq!(serde_json::from_str::<ToDevice>(r#"{"say":"party"}"#).unwrap(), ToDevice::Unknown);
         assert_eq!(serde_json::from_str::<Message>(r#"{"kind":"hologram"}"#).unwrap(), Message::Unknown);
+        let ask = r#"{"id":"1","title":"","tool":"","detail":"","questions":[],"answered":false,"offers":[{"decision":"dance","label":"Dance","warning":""},{"decision":"approve","label":"Yes","warning":""}]}"#;
+        assert_eq!(serde_json::from_str::<Ask>(ask).unwrap().offers.iter().map(|o| o.decision).collect::<Vec<_>>(), [Decision::Approve]);
     }
 
     #[test]
@@ -764,6 +834,7 @@ mod tests {
         assert_eq!(Command::Watch { thread: None }.needs(), Level::View);
         assert_eq!(Command::Earlier.needs(), Level::View);
         assert_eq!(Command::Stop { thread: "t".into() }.needs(), Level::Reply);
+        assert_eq!(Command::Implement { thread: "t".into(), plan: "p".into() }.needs(), Level::Reply);
         assert_eq!(Command::Access { thread: "t".into(), access: "full".into() }.needs(), Level::Full);
         assert!(Level::View < Level::Reply && Level::Reply < Level::Full);
     }

@@ -21,6 +21,9 @@ use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 
 /// How long a pairing link works.
 pub const PAIRING: Duration = Duration::from_secs(600);
+/// How many addresses a pairing link names: with more its QR code is too fine to scan. A device
+/// hears of all of them once it is in.
+const PLACES: usize = 10;
 /// How long a device waits for somebody at the host to allow it.
 const ALLOWING: Duration = Duration::from_secs(120);
 /// How long a connection may take to say who it is.
@@ -30,6 +33,10 @@ const STRANGERS: usize = 16;
 
 /// How often a device is told what is new, at most.
 const PACE: Duration = Duration::from_millis(100);
+
+/// How long to wait for the usual port. Whoever had it may be about to let go of it: this same
+/// host when it was just turned off, or the app that an update has just replaced.
+const PORT: Duration = Duration::from_secs(3);
 
 /// What the app has to know or do.
 #[derive(Debug)]
@@ -180,6 +187,13 @@ fn tidy(name: &str) -> String {
     }
 }
 
+/// The addresses that go into a pairing link: those of home networks first.
+fn nearest(mut place: Place) -> Place {
+    place.at.sort_by_key(|a| (a.is_ipv6(), *a));
+    place.at.truncate(PLACES);
+    place
+}
+
 /// Compares two codes in the same time wherever they differ.
 fn same(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0, |d, (x, y)| d | (x ^ y)) == 0
@@ -191,10 +205,14 @@ impl Host {
     pub async fn start(dir: &Path, name: &str) -> Result<(Host, mpsc::UnboundedReceiver<HostEvent>)> {
         let book = Book::open(dir)?;
         let key = Key::in_folder(dir)?.0;
-        // Another program may have the port: then it is any other one, until the next start.
-        let (endpoint, taken) = match crate::endpoint(key.clone(), book.port(), true).await {
-            Ok(e) => (e, None),
-            Err(_) => (crate::endpoint(key, 0, true).await?, Some(book.port())),
+        let until = Instant::now() + PORT;
+        let (endpoint, taken) = loop {
+            match crate::endpoint(key.clone(), book.port(), true).await {
+                Ok(e) => break (e, None),
+                Err(_) if Instant::now() < until => tokio::time::sleep(Duration::from_millis(100)).await,
+                // Another program has it: then it is any other one, until the next start.
+                Err(_) => break (crate::endpoint(key, 0, true).await?, Some(book.port())),
+            }
         };
         let mut address = endpoint.watch_addr();
         let (events, heard) = mpsc::unbounded_channel();
@@ -244,7 +262,7 @@ impl Host {
         Ok((Host { endpoint, inner, tasks: [accepting, moving], runtime, taken }, heard))
     }
 
-    /// Ends all connections and listens no more.
+    /// Ends all connections and listens no more. The port is free once the host is dropped.
     pub fn stop(&self) {
         self.tasks.iter().for_each(|t| t.abort());
         for line in lock(&self.inner.lines).values() {
@@ -270,7 +288,7 @@ impl Host {
     pub fn pair(&self) -> Ticket {
         let code: String = crate::nonce()[..16].iter().map(|b| format!("{b:02x}")).collect();
         *lock(&self.inner.pairing) = Some(Pairing { code: code.clone(), until: Instant::now() + PAIRING });
-        Ticket { place: self.place(), code }
+        Ticket { place: nearest(self.place()), code }
     }
 
     /// The last pairing link works no more.
@@ -632,6 +650,15 @@ mod tests {
         assert!(late.err().expect("it came in").to_string().contains("too old"));
         assert!(host.devices().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_pairing_link_names_a_few_addresses() {
+        let at = |s: &str| s.parse::<SocketAddr>().unwrap();
+        let many = (1..=20).map(|i| at(&format!("[2001:db8::{i}]:47811"))).chain([at("192.168.1.5:47811"), at("10.0.0.2:47811")]).collect();
+        let place = nearest(Place { id: "k".into(), at: many });
+        assert_eq!((place.id.as_str(), place.at.len()), ("k", PLACES));
+        assert_eq!(place.at[..3], [at("10.0.0.2:47811"), at("192.168.1.5:47811"), at("[2001:db8::1]:47811")]);
     }
 
     #[test]

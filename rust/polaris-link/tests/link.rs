@@ -297,6 +297,20 @@ async fn an_approval_is_answered_once() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_plan_is_carried_out_once() {
+    let mut mac = Computer::new("plan").await;
+    let (_, mut phone, mut news) = mac.pair(Level::Reply).await;
+    let mut view = View::default();
+    phone.ask(watch("t0")).await.unwrap();
+    phone.ask(send("make a plan")).await.unwrap();
+    see(&mut news, &mut view, |v| v.info.status == Status::Plan).await;
+    let Some(Message::Plan { id, waits: true, .. }) = view.messages.last().cloned() else { panic!("{:?}", view.messages) };
+    let go = Command::Implement { thread: "t0".into(), plan: id };
+    assert_eq!(ask(&mut phone, &mut news, go.clone()).await, Ok(None));
+    assert!(ask(&mut phone, &mut news, go).await.unwrap_err().contains("not wait any more"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_long_thread_is_read_back_to_its_start() {
     let mut mac = Computer::new("long").await;
     let messages: Vec<_> = (0..350).map(|i| Message::Tool { id: i.to_string(), name: "Bash".into(), summary: format!("step {i}"), output: Some("\u{1b}".repeat(2500)), is_error: false }).collect();
@@ -316,8 +330,8 @@ async fn a_long_thread_is_read_back_to_its_start() {
     assert_eq!(view.messages, messages);
 
     // A change to what was read back arrives too, where the host still has it on show.
-    mac.app.lock().unwrap().threads[0].messages.push(Message::Worked { secs: 9 });
-    see(&mut news, &mut view, |v| v.messages.last() == Some(&Message::Worked { secs: 9 })).await;
+    mac.app.lock().unwrap().threads[0].messages.push(Message::Worked { secs: 9, stopped: false });
+    see(&mut news, &mut view, |v| v.messages.last() == Some(&Message::Worked { secs: 9, stopped: false })).await;
     assert_eq!((view.start, view.messages.len()), (0, 351));
 }
 
@@ -358,7 +372,7 @@ async fn updates_go_out_together() {
     let at = tokio::time::Instant::now();
     for n in 1..=500 {
         let info = view.info.clone();
-        mac.host.show_thread("t0", Some(View { info, messages: vec![Message::Worked { secs: n }], ..View::default() }));
+        mac.host.show_thread("t0", Some(View { info, messages: vec![Message::Worked { secs: n, stopped: false }], ..View::default() }));
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
     let mut came = 0;
@@ -442,4 +456,20 @@ async fn a_port_that_is_taken_is_reported() {
     let (host, _events) = Host::start(&dir.0, "Mac mini").await.unwrap();
     assert_eq!(host.port_taken(), Some(port));
     assert!(host.place().at.iter().all(|a| a.port() != port));
+    drop(host);
+
+    // One that lets go of it in a moment, as the app does that an update replaces, is waited for.
+    let gone = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(600));
+        drop(other);
+    });
+    let (host, _events) = Host::start(&dir.0, "Mac mini").await.unwrap();
+    gone.join().unwrap();
+    assert_eq!(host.port_taken(), None);
+    assert!(host.place().at.iter().all(|a| a.port() == port));
+
+    // So is this host itself, turned off and on again.
+    drop(host);
+    let (host, _events) = Host::start(&dir.0, "Mac mini").await.unwrap();
+    assert_eq!(host.port_taken(), None);
 }

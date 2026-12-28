@@ -2,7 +2,7 @@
 //! in memory, and its agent only repeats what it is told. No real agent runs.
 //!
 //! A message with "approve" in it makes the agent ask for leave, one with "question" makes it
-//! ask something.
+//! ask something, and one with "plan" makes it plan first.
 
 use polaris_link::book::Device;
 use polaris_link::host::{Host, HostEvent};
@@ -46,11 +46,14 @@ impl Thread {
             self.info.status = Status::Approval;
             self.waits.asks.push(ask);
         } else if text.contains("question") {
-            let options = ["Red", "Blue"].map(|o| (o.to_owned(), String::new())).into();
+            let options = ["Red", "Blue"].map(|o| Choice { label: o.into(), description: String::new() }).into();
             ask.title = "Question".into();
             ask.questions = vec![Question { header: "Color".into(), question: "Which color?".into(), options, multi: false, choices_only: false }];
             self.info.status = Status::Input;
             self.waits.asks.push(ask);
+        } else if text.contains("plan") {
+            self.messages.push(Message::Plan { id: ask.id, text: "# Say hello\n\n1. Say it.".into(), waits: true });
+            self.info.status = Status::Plan;
         } else {
             self.write(&format!("You said: {text}. This is a stand-in, so that is all there is to it, word by word."));
         }
@@ -177,6 +180,17 @@ impl App {
                 let at = t.waits.asks.iter().position(|a| a.id == ask && !a.questions.is_empty()).ok_or(OVER)?;
                 t.waits.asks.remove(at);
                 t.write(&format!("The answers were: {answers:?}."));
+            }
+            Command::Implement { thread, plan } => {
+                let t = self.thread(&thread).ok_or(GONE)?;
+                let waiting = t.messages.iter_mut().find_map(|m| match m {
+                    Message::Plan { id, waits, .. } if *id == plan => Some(waits),
+                    _ => None,
+                });
+                if !waiting.is_some_and(std::mem::take) {
+                    return Err("That plan does not wait any more.".into());
+                }
+                t.begin("Do it.".into());
             }
             Command::Access { thread, access } => self.thread(&thread).ok_or(GONE)?.info.access = access,
         }

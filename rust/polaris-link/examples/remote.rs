@@ -11,12 +11,12 @@
 use polaris_link::book::Key;
 use polaris_link::client::Client;
 use polaris_link::ticket::{Place, Ticket};
-use polaris_link::wire::{Command, Decision, Overview, ToDevice, View};
+use polaris_link::wire::{Command, Decision, Message, Overview, Picked, ToDevice, View};
 use std::path::PathBuf;
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 const HELP: &str = "list | watch <n> | earlier | send <text> | steer <text> | new <project n> <text> | stop | resume\n\
-                    approve | always | decline | cancel | reply <answer> | access <supervised|auto_edits|auto|full> | quit";
+                    approve | always | decline | cancel | reply <answer> | implement | access <supervised|auto_edits|auto|full> | quit";
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -72,7 +72,11 @@ async fn main() -> anyhow::Result<()> {
                     "decline" => answer(Decision::Decline),
                     "cancel" => answer(Decision::Cancel),
                     // The same answer to each question: enough to try it.
-                    "reply" => ask.map(|a| Command::Questions { thread: here, ask: a.id.clone(), answers: a.questions.iter().map(|q| (q.question.clone(), vec![rest.clone()])).collect() }),
+                    "reply" => ask.map(|a| Command::Questions { thread: here, ask: a.id.clone(), answers: a.questions.iter().map(|q| Picked { question: q.question.clone(), answers: vec![rest.clone()] }).collect() }),
+                    "implement" => view.messages.iter().rev().find_map(|m| match m {
+                        Message::Plan { id, waits: true, .. } => Some(Command::Implement { thread: here.clone(), plan: id.clone() }),
+                        _ => None,
+                    }),
                     "access" => Some(Command::Access { thread: here, access: rest }),
                     _ => {
                         println!("{HELP}");
@@ -104,7 +108,7 @@ async fn main() -> anyhow::Result<()> {
                     view.messages.iter().skip(known.saturating_sub(view.start + 1)).for_each(|m| println!("  {m:?}"));
                     for a in view.waits.asks.iter().filter(|a| !a.answered) {
                         println!("  ASKS: {}: {}{}", a.title, a.detail, if a.cut { " (this is not all of it: look at the computer)" } else { "" });
-                        a.questions.iter().for_each(|q| println!("    {} {:?}", q.question, q.options.iter().map(|o| &o.0).collect::<Vec<_>>()));
+                        a.questions.iter().for_each(|q| println!("    {} {:?}", q.question, q.options.iter().map(|o| &o.label).collect::<Vec<_>>()));
                     }
                 }
                 Some(ToDevice::Reply { id, error, thread: made }) => {
