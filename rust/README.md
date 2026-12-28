@@ -249,7 +249,7 @@ Menus take the keyboard (`anim::Keys`, around every menu made with `ui::menu` an
 
 Iced's quad shader replaces the fill with the border color instead of blending, so translucent borders punched dark rings into rounded corners; `theme::edge` composites them first. Use it for every border. A theme whose button words are (nearly) the button's own color gets black or white ones instead (`theme::ink_on`).
 
-For screenshots without a screen grabber: `POLARIS_HOME=/tmp/copy POLARIS_SHOT=/tmp/x.rgba [POLARIS_SHOT_PAGE=chat] cargo run --release` captures the window after 2.5 s to `"<w> <h>\n"` + RGBA and quits (`shot.rs`). `POLARIS_SHOT_SCALE=1.5` draws it as a 150 % screen would, to check that pictures stay sharp there.
+For screenshots without a screen grabber: `POLARIS_HOME=/tmp/copy POLARIS_SHOT=/tmp/x.rgba [POLARIS_SHOT_PAGE=chat] cargo run --release` captures the window after 2.5 s to `"<w> <h>\n"` + RGBA and quits (`shot.rs`). `POLARIS_SHOT_NO_WINDOW=1` with it runs the same app without a window and draws it into memory (`headless.rs`), so this also works where there is no desktop: over SSH, in a service, on a build machine. `POLARIS_SHOT_SCALE=1.5` draws it as a 150 % screen would, to check that pictures stay sharp there.
 
 ## Composer pop-ups and usage
 

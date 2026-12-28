@@ -91,7 +91,8 @@ pub fn run() -> iced::Result {
     for file in crate::uifont::BUNDLED {
         app = app.font(file);
     }
-    app.title("Polaris Rust")
+    let app = app
+        .title("Polaris Rust")
         .theme(|app: &App| app.tokens().iced_theme())
         .subscription(App::subscription)
         .window(iced::window::Settings {
@@ -107,8 +108,8 @@ pub fn run() -> iced::Result {
         })
         .style(|_, _| iced::theme::Style { background_color: Color::TRANSPARENT, text_color: Color::WHITE })
         .antialiasing(true)
-        .scale_factor(|_| crate::shot::scale())
-        .run()
+        .scale_factor(|_| crate::shot::scale());
+    if crate::headless::wanted() { crate::headless::run(app) } else { app.run() }
 }
 
 /// The id Linux desktops use to pair the window with its menu entry.

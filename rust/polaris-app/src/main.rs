@@ -44,6 +44,7 @@ mod fields;
 mod file_menu;
 mod fit;
 mod fx;
+mod headless;
 mod hubs;
 mod icons;
 mod lineage;
