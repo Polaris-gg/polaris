@@ -114,6 +114,8 @@ impl Store {
             created_at: now_secs(),
             computer: false,
             roblox: false,
+            scripts: vec![],
+            last_script: None,
         });
         Ok(id)
     }
@@ -237,6 +239,8 @@ impl Store {
             remote: Some(at),
             computer: false,
             roblox: false,
+            scripts: vec![],
+            last_script: None,
         });
         self.save()?;
         Ok(id)
@@ -295,6 +299,8 @@ impl Store {
             created_at: now_secs(),
             computer: true,
             roblox: false,
+            scripts: vec![],
+            last_script: None,
         });
         self.save()?;
         Ok(id)

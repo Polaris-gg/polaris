@@ -410,6 +410,9 @@ impl App {
         if let Some(g) = self.roblox.as_ref().filter(|_| !capturing) {
             layers = layers.push(self.roblox_overlay(t, g));
         }
+        if let Some(e) = self.scripts.editing.as_ref().filter(|_| !capturing) {
+            layers = layers.push(self.script_overlay(t, e));
+        }
         if let Some(pop) = &self.popup {
             layers = layers.push(self.popup_overlay(t, pop));
         }

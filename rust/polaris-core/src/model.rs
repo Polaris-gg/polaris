@@ -89,6 +89,12 @@ pub struct Project {
     /// Its agents edit what is open in Roblox Studio ([`crate::roblox`]), not files in `path`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub roblox: bool,
+    /// Commands that run in its folder with a click ([`crate::scripts`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scripts: Vec<crate::scripts::Script>,
+    /// The one that ran last.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_script: Option<String>,
 }
 
 fn yes() -> bool {

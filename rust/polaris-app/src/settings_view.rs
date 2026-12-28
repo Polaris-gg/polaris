@@ -466,7 +466,7 @@ impl App {
         if rows.is_empty() {
             rows.push(setting_row(t, "No projects", "Add one from the sidebar.", space().into()));
         }
-        column![card(t, Some("Projects"), rows)]
+        column![card(t, Some("Projects"), rows), card(t, Some("Project actions"), self.script_settings(t))]
     }
 
     fn s_archive(&self, t: Tokens) -> Column<'_, Msg> {
@@ -630,6 +630,7 @@ const SEARCHABLE: &[(&str, Section)] = &[
     ("Font smoothing", Section::Appearance),
     ("Projects", Section::Project),
     ("Isolated projects", Section::Project),
+    ("Project actions", Section::Project),
     ("Keyboard shortcuts", Section::Keybindings),
     ("SnapShots", Section::SnapShots),
     ("Capture shortcut", Section::SnapShots),

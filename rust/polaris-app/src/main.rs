@@ -53,6 +53,7 @@ mod providers_view;
 mod pulls_view;
 mod rewind;
 mod roblox_view;
+mod scripts;
 mod select;
 mod send;
 mod settings_view;
