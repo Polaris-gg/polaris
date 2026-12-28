@@ -105,7 +105,7 @@ fn start() -> Task<Msg> {
     let stream = iced::stream::channel(64, async move |mut out: iced::futures::channel::mpsc::Sender<Msg>| {
         use iced::futures::SinkExt;
         let name = polaris_core::platform::computer_name();
-        match Host::start(&folder(), &name).await {
+        match Host::start(&folder(), &name, None).await {
             Err(e) => drop(out.send(Msg::Link(LinkMsg::Started(Err(format!("{e:#}"))))).await),
             Ok((host, mut events)) => {
                 let _ = out.send(Msg::Link(LinkMsg::Started(Ok(Arc::new(host))))).await;

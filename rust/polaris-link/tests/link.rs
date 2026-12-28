@@ -339,7 +339,7 @@ async fn a_thread_that_is_gone_is_told_once() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_host_that_stops_ends_its_connections_and_comes_back_the_same() {
     let dir = Dir::new("back");
-    let (host, mut events) = Host::start(&dir.0, "Mac mini").await.unwrap();
+    let (host, mut events) = Host::start(&dir.0, "Mac mini", None).await.unwrap();
     let (key, ticket) = (Key::generate(), host.pair());
     let allow = async {
         while let Some(e) = events.recv().await {
@@ -362,7 +362,7 @@ async fn a_host_that_stops_ends_its_connections_and_comes_back_the_same() {
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(std::fs::metadata(dir.0.join(name)).unwrap().permissions().mode() & 0o777, mode, "{name}");
     }
-    let (host, _events) = Host::start(&dir.0, "Mac mini").await.unwrap();
+    let (host, _events) = Host::start(&dir.0, "Mac mini", None).await.unwrap();
     assert_eq!(host.place().id, id);
     let (client, _) = soon(Client::connect(&key, "Phone", &host.place())).await.unwrap();
     assert_eq!(client.level, Level::Full);
@@ -376,7 +376,7 @@ async fn a_port_that_is_taken_is_reported() {
     let port = other.local_addr().unwrap().port();
     std::fs::create_dir_all(&dir.0).unwrap();
     std::fs::write(dir.0.join("devices.json"), format!(r#"{{"port":{port}}}"#)).unwrap();
-    let (host, _events) = Host::start(&dir.0, "Mac mini").await.unwrap();
+    let (host, _events) = Host::start(&dir.0, "Mac mini", None).await.unwrap();
     assert_eq!(host.port_taken(), Some(port));
     assert!(host.place().at.iter().all(|a| a.port() != port));
     drop(host);
@@ -386,13 +386,13 @@ async fn a_port_that_is_taken_is_reported() {
         std::thread::sleep(Duration::from_millis(600));
         drop(other);
     });
-    let (host, _events) = Host::start(&dir.0, "Mac mini").await.unwrap();
+    let (host, _events) = Host::start(&dir.0, "Mac mini", None).await.unwrap();
     gone.join().unwrap();
     assert_eq!(host.port_taken(), None);
     assert!(host.place().at.iter().all(|a| a.port() == port));
 
     // So is this host itself, turned off and on again.
     drop(host);
-    let (host, _events) = Host::start(&dir.0, "Mac mini").await.unwrap();
+    let (host, _events) = Host::start(&dir.0, "Mac mini", None).await.unwrap();
     assert_eq!(host.port_taken(), None);
 }

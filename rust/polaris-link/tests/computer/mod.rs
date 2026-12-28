@@ -10,6 +10,7 @@ pub mod stand_in;
 use polaris_link::book::Key;
 use polaris_link::client::Client;
 use polaris_link::host::{Host, HostEvent, PairAsk};
+use polaris_link::relay::Relay;
 use polaris_link::wire::*;
 use stand_in::App;
 use std::path::PathBuf;
@@ -44,24 +45,29 @@ pub struct Computer {
     asks: (UnboundedSender<PairAsk>, UnboundedReceiver<PairAsk>),
     /// The agents write a word at each look while this is so.
     pub writing: Arc<Mutex<bool>>,
+    relay: Option<Relay>,
     dir: Dir,
 }
 
 impl Computer {
     pub async fn new(name: &str) -> Computer {
+        Computer::with(name, None).await
+    }
+
+    pub async fn with(name: &str, relay: Option<Relay>) -> Computer {
         let dir = Dir::new(name);
         // A port of its own: the tests run side by side, and devices are to find it again.
         let port = std::net::UdpSocket::bind("0.0.0.0:0").unwrap().local_addr().unwrap().port();
         std::fs::create_dir_all(&dir.0).unwrap();
         std::fs::write(dir.0.join("devices.json"), format!(r#"{{"port":{port}}}"#)).unwrap();
-        let mut computer = Computer { on: None, app: Arc::new(Mutex::new(App::new())), asks: unbounded_channel(), writing: Arc::new(Mutex::new(true)), dir };
+        let mut computer = Computer { on: None, app: Arc::new(Mutex::new(App::new())), asks: unbounded_channel(), writing: Arc::new(Mutex::new(true)), relay, dir };
         computer.open().await;
         computer
     }
 
     /// Polaris is opened there.
     pub async fn open(&mut self) {
-        let (host, mut events) = Host::start(&self.dir.0, "Mac mini").await.unwrap();
+        let (host, mut events) = Host::start(&self.dir.0, "Mac mini", self.relay.clone()).await.unwrap();
         let host = Arc::new(host);
         tokio::spawn({
             let (host, app, writing, ask) = (Arc::downgrade(&host), self.app.clone(), self.writing.clone(), self.asks.0.clone());

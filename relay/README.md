@@ -13,7 +13,7 @@ At your DNS provider, add an `A` record for `relay.example.com` with the server'
 This makes the server's address public, which a Cloudflare tunnel hides, and the name too, as certificates are listed publicly. See what else the server shows there: `sudo ss -ltnup`.
 
 ```sh
-dig +short relay.example.com                      # the server's address, not one of Cloudflare's
+getent ahosts relay.example.com                   # the server's address, not one of Cloudflare's
 sudo ss -ltnup | grep -E ':(443|7842|3340)\b'     # prints nothing: the ports are free
 ```
 
@@ -70,7 +70,7 @@ systemctl status iroh-relay
 journalctl -u iroh-relay -n 50
 ```
 
-It gets its certificate at the first start, which takes up to a minute, and renews it by itself. If that fails, look at the name and the firewall before you try again: Let's Encrypt allows only a few failures an hour.
+It gets its certificate at the first start and renews it by itself. If the log has errors with `acme` in them, look at the name and the firewall before you start it again: Let's Encrypt allows only a few failures an hour.
 
 ## 6. Check
 
@@ -83,8 +83,9 @@ curl https://relay.example.com/healthz            # {"status":"ok","version":"1.
 That the token is right, and that nobody gets in without it, shows a computer with stand-in agents, from `rust/` in this repository. Type `relay` after a few seconds:
 
 ```sh
-RELAY_TOKEN='<the token>' cargo run -p polaris-link --example host -- /tmp/computer https://relay.example.com   # … Connected
-RELAY_TOKEN=wrong cargo run -p polaris-link --example host -- /tmp/computer https://relay.example.com           # … Refused
+read -rs RELAY_TOKEN && export RELAY_TOKEN        # paste the token: this way it is not kept in the history
+cargo run -p polaris-link --example host -- /tmp/computer https://relay.example.com                     # … Connected
+RELAY_TOKEN=wrong cargo run -p polaris-link --example host -- /tmp/computer https://relay.example.com   # … Refused
 ```
 
 `Away` means that the relay does not answer. For the way through it, type `pair` in the first one, and open the link on a machine in another network with the `remote` example (`rust/README.md`, _Polaris Link_).
@@ -93,9 +94,9 @@ RELAY_TOKEN=wrong cargo run -p polaris-link --example host -- /tmp/computer http
 
 Do this when a device is lost, or a pairing link got into the wrong hands: the token is in it. Remove the device in Polaris as well.
 
-At once: run the `sed` line of step 3 again and restart. Devices that are away then cannot use the relay until they were once on the computer's own network, or are paired again.
+At once: run the `sed` line of step 3 again, restart, and give Polaris the new token. The other devices then cannot use the relay until they were once on the computer's own network, or are paired again.
 
-Without that: put the new token beside the old one, `access.shared_token = ["old", "new"]`, and restart. Give Polaris the new one, have each device connect once, take the old one out and restart.
+If nothing is lost and it can wait: put the new token beside the old one, `access.shared_token = ["old", "new"]`, and restart. Give Polaris the new one, have each device connect once, take the old one out and restart.
 
 ```sh
 sudo systemctl restart iroh-relay

@@ -1,6 +1,7 @@
 //! The other device: pairs with a host once, and connects to it from then on.
 
 use crate::book::Key;
+use crate::relay::Relayed;
 use crate::ticket::{Place, Ticket};
 use crate::wire::{self, Command, Hello, LONGEST, Level, Nonce, Request, ToDevice};
 use anyhow::{Context, Result, bail, ensure};
@@ -49,7 +50,7 @@ impl Client {
     }
 
     async fn open(key: &Key, place: &Place, hello: Hello, waiting: impl FnOnce(&str)) -> Result<(Client, mpsc::Receiver<ToDevice>)> {
-        let endpoint = crate::endpoint(key.0.clone(), 0, false).await?;
+        let endpoint = crate::endpoint(key.0.clone(), 0, false, place.relay()).await?;
         let opened = Self::greet(&endpoint, place, hello, waiting).await;
         if opened.is_err() {
             endpoint.close().await;
@@ -59,16 +60,18 @@ impl Client {
 
     async fn greet(endpoint: &Endpoint, place: &Place, hello: Hello, waiting: impl FnOnce(&str)) -> Result<(Client, mpsc::Receiver<ToDevice>)> {
         // The connection only comes about with the holder of the key in `place`.
-        let connection = tokio::time::timeout(FIND, endpoint.connect(place.addr()?, crate::ALPN))
-            .await
-            .ok()
-            .context("The computer does not answer. It must be awake with Polaris open, and on the same network.")??;
+        let connection = tokio::time::timeout(FIND, endpoint.connect(place.addr()?, crate::ALPN)).await.ok().context(match crate::relayed(endpoint) {
+            _ if place.relay().is_none() => "The computer does not answer. It must be awake with Polaris open, and on the same network.",
+            Relayed::Refused => "The relay does not take the token this device has. Connect once on the computer's own network to get the new one.",
+            Relayed::Away => "Neither the computer nor the relay answers. Is this device online?",
+            Relayed::Connected => "The computer does not answer. It must be awake and online, with Polaris open.",
+        })??;
         let (mut tx, mut rx) = connection.open_bi().await?;
         wire::write(&mut tx, &hello).await?;
         let (mut waiting, own, mut sealed) = (Some(waiting), crate::nonce(), None);
-        let (host, level, at) = loop {
+        let (host, level, at, relay) = loop {
             match wire::read(&mut rx, LONGEST).await? {
-                ToDevice::Welcome { host, level, at } => break (host, level, at),
+                ToDevice::Welcome { host, level, at, relay } => break (host, level, at, relay),
                 ToDevice::Refused { why } => bail!(Refused(why)),
                 ToDevice::Sealed { seal } if sealed.is_none() => {
                     sealed = Some(seal);
@@ -92,7 +95,7 @@ impl Client {
                 }
             }
         });
-        let place = Place { id: place.id.clone(), at };
+        let place = Place { id: place.id.clone(), at, relay };
         Ok((Client { host, level, place, endpoint: endpoint.clone(), connection, tx, next: 1 }, news))
     }
 
@@ -131,9 +134,9 @@ mod tests {
     /// A host that goes by what `turn` makes of its nonce once it knows the device's.
     async fn pair_with_a_host_that(turn: fn([u8; 32]) -> [u8; 32]) -> (Result<()>, Option<String>, String) {
         let key = Key::generate();
-        let endpoint = crate::endpoint(key.0.clone(), 0, true).await.unwrap();
+        let endpoint = crate::endpoint(key.0.clone(), 0, true, None).await.unwrap();
         let addr = endpoint.addr();
-        let ticket = Ticket { place: Place { id: addr.id.to_string(), at: addr.ip_addrs().copied().collect() }, code: "c".into() };
+        let ticket = Ticket { place: Place { id: addr.id.to_string(), at: addr.ip_addrs().copied().collect(), relay: None }, code: "c".into() };
         let host = async {
             let connection = endpoint.accept().await.unwrap().await.unwrap();
             let (mut tx, mut rx) = connection.accept_bi().await.unwrap();
@@ -172,7 +175,7 @@ mod tests {
     async fn a_newer_device_is_told_what_its_host_does_not_know() {
         let dir = std::env::temp_dir().join(format!("polaris-link-newer-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let (host, mut events) = Host::start(&dir, "Mac mini").await.unwrap();
+        let (host, mut events) = Host::start(&dir, "Mac mini", None).await.unwrap();
         let (key, ticket) = (Key::generate(), host.pair());
         let allow = async {
             while let Some(e) = events.recv().await {

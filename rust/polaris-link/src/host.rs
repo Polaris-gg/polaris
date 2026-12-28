@@ -6,6 +6,7 @@
 //! is allowed it at that moment.
 
 use crate::book::{Book, Device, Key};
+use crate::relay::{Relay, Relayed};
 use crate::ticket::{Place, Ticket};
 use crate::wire::{self, Command, Hello, LONGEST, Level, Message, Nonce, Overview, ToDevice, View};
 use anyhow::{Context, Result, bail, ensure};
@@ -140,8 +141,8 @@ struct Inner {
     shown: watch::Sender<Shown>,
     /// Counts changes to what devices may do.
     levels: watch::Sender<u64>,
-    /// Where this computer is.
-    at: watch::Sender<Vec<SocketAddr>>,
+    /// Where this computer is, and its relay.
+    at: watch::Sender<(Vec<SocketAddr>, Option<Relay>)>,
     events: mpsc::UnboundedSender<HostEvent>,
     strangers: Arc<Semaphore>,
     next: AtomicU64,
@@ -190,7 +191,8 @@ fn tidy(name: &str) -> String {
 /// The addresses that go into a pairing link: those of home networks first.
 fn nearest(mut place: Place) -> Place {
     place.at.sort_by_key(|a| (a.is_ipv6(), *a));
-    place.at.truncate(PLACES);
+    // A relay takes the room of two, and does for all that are left out.
+    place.at.truncate(if place.relay.is_some() { PLACES - 2 } else { PLACES });
     place
 }
 
@@ -201,17 +203,19 @@ fn same(a: &str, b: &str) -> bool {
 
 impl Host {
     /// Starts to listen. `dir`: where the key and the devices are kept; `name`: what devices
-    /// call this computer. Must be called in a tokio runtime.
-    pub async fn start(dir: &Path, name: &str) -> Result<(Host, mpsc::UnboundedReceiver<HostEvent>)> {
+    /// call this computer; `relay`: how they get to it where they cannot do so directly. It need
+    /// not answer ([`Host::relayed`]). Must be called in a tokio runtime.
+    pub async fn start(dir: &Path, name: &str, relay: Option<Relay>) -> Result<(Host, mpsc::UnboundedReceiver<HostEvent>)> {
+        relay.as_ref().map(Relay::config).transpose()?;
         let book = Book::open(dir)?;
         let key = Key::in_folder(dir)?.0;
         let until = Instant::now() + PORT;
         let (endpoint, taken) = loop {
-            match crate::endpoint(key.clone(), book.port(), true).await {
+            match crate::endpoint(key.clone(), book.port(), true, relay.as_ref()).await {
                 Ok(e) => break (e, None),
                 Err(_) if Instant::now() < until => tokio::time::sleep(Duration::from_millis(100)).await,
                 // Another program has it: then it is any other one, until the next start.
-                Err(_) => break (crate::endpoint(key, 0, true).await?, Some(book.port())),
+                Err(_) => break (crate::endpoint(key, 0, true, relay.as_ref()).await?, Some(book.port())),
             }
         };
         let mut address = endpoint.watch_addr();
@@ -224,7 +228,7 @@ impl Host {
             lines: Mutex::default(),
             shown: watch::channel(Shown::default()).0,
             levels: watch::channel(0).0,
-            at: watch::channel(address.get().ip_addrs().copied().collect()).0,
+            at: watch::channel((address.get().ip_addrs().copied().collect(), relay)).0,
             events,
             strangers: Arc::new(Semaphore::new(STRANGERS)),
             next: AtomicU64::new(1),
@@ -250,7 +254,7 @@ impl Host {
             async move {
                 while let Ok(now) = address.updated().await {
                     let now: Vec<_> = now.ip_addrs().copied().collect();
-                    inner.at.send_if_modified(|at| {
+                    inner.at.send_if_modified(|(at, _)| {
                         let moved = *at != now;
                         *at = now;
                         moved
@@ -281,7 +285,24 @@ impl Host {
     /// Where devices find this computer.
     pub fn place(&self) -> Place {
         let addr = self.endpoint.addr();
-        Place { id: addr.id.to_string(), at: addr.ip_addrs().copied().collect() }
+        Place { id: addr.id.to_string(), at: addr.ip_addrs().copied().collect(), relay: self.inner.at.borrow().1.clone() }
+    }
+
+    /// Tells the devices that are connected of another relay, or that there is none any more, so
+    /// that they find this computer once it has changed over. It does so when it is started with
+    /// that one: give the news a second to get out before.
+    pub fn tell_relay(&self, relay: Option<Relay>) {
+        self.inner.at.send_if_modified(|(_, old)| {
+            let changed = *old != relay;
+            *old = relay;
+            changed
+        });
+    }
+
+    /// How this computer stands with the relay it was started with. Without one it is
+    /// [`Relayed::Away`].
+    pub fn relayed(&self) -> Relayed {
+        crate::relayed(&self.endpoint)
     }
 
     /// Makes a pairing link. It works once, for [`PAIRING`], and takes the place of the last one.
@@ -421,8 +442,8 @@ impl Inner {
         self.trouble(noted);
         let _ = self.events.send(HostEvent::Devices);
         let mut at = self.at.subscribe();
-        let here = at.borrow_and_update().clone();
-        wire::write(&mut tx, &ToDevice::Welcome { host: self.name.clone(), level, at: here }).await?;
+        let (here, relay) = at.borrow_and_update().clone();
+        wire::write(&mut tx, &ToDevice::Welcome { host: self.name.clone(), level, at: here, relay }).await?;
 
         // Reading a message cannot be broken off half-way, so it has a task of its own.
         let (asked, mut requests) = mpsc::channel(16);
@@ -496,7 +517,7 @@ impl Inner {
     }
 
     /// Tells a device what is new, and does what it asks, until one of the two goes.
-    async fn talk(&self, tx: &mut SendStream, id: &str, line: u64, mut level: Level, requests: &mut mpsc::Receiver<Asked>, mut at: watch::Receiver<Vec<SocketAddr>>) -> Result<()> {
+    async fn talk(&self, tx: &mut SendStream, id: &str, line: u64, mut level: Level, requests: &mut mpsc::Receiver<Asked>, mut at: watch::Receiver<(Vec<SocketAddr>, Option<Relay>)>) -> Result<()> {
         let mut shown = self.shown.subscribe();
         let mut levels = self.levels.subscribe();
         let mut told = Told::default();
@@ -541,8 +562,8 @@ impl Inner {
                 }
                 moved = at.changed() => {
                     moved?;
-                    let at = at.borrow_and_update().clone();
-                    wire::write(tx, &ToDevice::Place { at }).await?;
+                    let (at, relay) = at.borrow_and_update().clone();
+                    wire::write(tx, &ToDevice::Place { at, relay }).await?;
                 }
                 changed = shown.changed() => {
                     changed?;
@@ -638,7 +659,7 @@ mod tests {
     async fn a_pairing_link_works_for_ten_minutes() {
         let dir = std::env::temp_dir().join(format!("polaris-link-old-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let (host, _events) = Host::start(&dir, "Mac mini").await.unwrap();
+        let (host, _events) = Host::start(&dir, "Mac mini", None).await.unwrap();
         let ticket = host.pair();
         assert!(host.pairing());
         let left = lock(&host.inner.pairing).as_ref().unwrap().until - Instant::now();
@@ -656,9 +677,11 @@ mod tests {
     fn a_pairing_link_names_a_few_addresses() {
         let at = |s: &str| s.parse::<SocketAddr>().unwrap();
         let many = (1..=20).map(|i| at(&format!("[2001:db8::{i}]:47811"))).chain([at("192.168.1.5:47811"), at("10.0.0.2:47811")]).collect();
-        let place = nearest(Place { id: "k".into(), at: many });
+        let mut place = nearest(Place { id: "k".into(), at: many, relay: None });
         assert_eq!((place.id.as_str(), place.at.len()), ("k", PLACES));
         assert_eq!(place.at[..3], [at("10.0.0.2:47811"), at("192.168.1.5:47811"), at("[2001:db8::1]:47811")]);
+        place.relay = Some(Relay::new("https://relay.example.com", "t").unwrap());
+        assert_eq!(nearest(place).at.len(), PLACES - 2);
     }
 
     #[test]

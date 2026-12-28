@@ -161,7 +161,7 @@ async fn alone() {
     assert!(!app.link.wanted && !app.link.starting && !folder().exists());
 
     // On, as the window's loop would do it.
-    let (host, events) = Host::start(&folder(), "Mac mini").await.unwrap();
+    let (host, events) = Host::start(&folder(), "Mac mini", None).await.unwrap();
     let mut desk = Desk { app, events, allow: Level::View, numbers: vec![] };
     desk.tell(Msg::Link(LinkMsg::Toggle(true)));
     desk.tell(Msg::Link(LinkMsg::Started(Ok(Arc::new(host)))));
