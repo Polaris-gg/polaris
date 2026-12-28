@@ -1,5 +1,5 @@
 //! What changed in files, line by line, after the Electron app's `StyledDiffCodeView.tsx` and the
-//! viewer under it (`@pierre/diffs`).
+//! viewer under it (`@pierre/diffs`), and a file as it is ([`file_view`]).
 //!
 //! One widget draws all the files. A diff can have tens of thousands of lines, so none of them is
 //! a widget of its own: where each row stands is worked out once, and only those in sight are
@@ -148,10 +148,10 @@ struct Sizes {
 }
 
 impl Sizes {
-    fn new(t: Tokens, font: Font) -> Sizes {
+    fn new(t: Tokens, font: Font, bare: bool) -> Sizes {
         let code = t.s(13.0);
         let ten = Paragraph::with_text(content("0000000000", code, code * 1.5, font));
-        Sizes { head: t.s(32.0), row: t.s(20.0), gap: t.s(24.0), foot: 8.0, code, cell: ten.min_bounds().width / 10.0 }
+        Sizes { head: if bare { 0.0 } else { t.s(32.0) }, row: t.s(20.0), gap: t.s(24.0), foot: 8.0, code, cell: ten.min_bounds().width / 10.0 }
     }
 }
 
@@ -434,7 +434,9 @@ enum Held {
 /// What the rows were placed for.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct For {
+    list: u64,
     version: u64,
+    bare: bool,
     width: f32,
     split: bool,
     wrap: bool,
@@ -470,17 +472,28 @@ pub struct DiffView<'a, M> {
     t: Tokens,
     files: &'a [FileDiff],
     open: &'a [bool],
+    list: u64,
     version: u64,
     split: bool,
     wrap: bool,
     reveals: bool,
-    on: Box<dyn Fn(Act) -> M + 'a>,
+    /// No file has a head.
+    bare: bool,
+    mark: Option<usize>,
+    on: Option<Box<dyn Fn(Act) -> M + 'a>>,
 }
 
-/// The files, each `open` or only its head. `version` has to be another number whenever the files
-/// or which of them are open changed.
-pub fn diff_view<'a, M>(t: Tokens, files: &'a [FileDiff], open: &'a [bool], version: u64, on: impl Fn(Act) -> M + 'a) -> DiffView<'a, M> {
-    DiffView { t, files, open, version, split: false, wrap: true, reveals: false, on: Box::new(on) }
+/// The files, each `open` or only its head. `list` is another number for another list of them, of
+/// which nothing stays as it was; `version` for the same list whenever the files or which of them
+/// are open changed.
+pub fn diff_view<'a, M>(t: Tokens, files: &'a [FileDiff], open: &'a [bool], (list, version): (u64, u64), on: impl Fn(Act) -> M + 'a) -> DiffView<'a, M> {
+    DiffView { t, files, open, list, version, split: false, wrap: true, reveals: false, bare: false, mark: None, on: Some(Box::new(on)) }
+}
+
+/// One file as it is ([`FileDiff::whole`]), without a head. The line with the number `mark` stands
+/// out, and is a child of the layout after the file.
+pub fn file_view<'a, M>(t: Tokens, file: &'a [FileDiff; 1], version: (u64, u64), mark: Option<usize>) -> DiffView<'a, M> {
+    DiffView { t, files: file, open: &[true], list: version.0, version: version.1, split: false, wrap: true, reveals: false, bare: true, mark, on: None }
 }
 
 impl<M> DiffView<'_, M> {
@@ -505,6 +518,21 @@ impl<M> DiffView<'_, M> {
     fn columns(&self, state: &State, file: usize) -> ([Column; 2], usize) {
         let width = state.made.map_or(0.0, |m| m.width);
         columns(self.split, width, state.placed[file].digits, state.sizes.cell)
+    }
+
+    /// The row of the marked line, and where it stands. A line after the last one is the last.
+    fn marked(&self, state: &State) -> Option<(usize, Rectangle)> {
+        let placed = state.placed.first().filter(|_| self.bare)?;
+        let row = self.mark?.min(placed.rows.len()).checked_sub(1)?;
+        let there = matches!(placed.rows[row], Row::Line { .. });
+        let (top, end) = (placed.tops[row], placed.tops[row + 1]);
+        there.then(|| (row, Rectangle { x: 0.0, y: placed.top + state.sizes.head + top, width: state.made.map_or(0.0, |m| m.width), height: end - top }))
+    }
+
+    fn tell(&self, shell: &mut Shell<'_, M>, act: Act) {
+        if let Some(on) = &self.on {
+            shell.publish(on(act));
+        }
     }
 
     /// How far a column can be moved to the side, and how far it is.
@@ -743,6 +771,17 @@ fn part_start(part: (usize, usize)) -> (usize, usize) {
     (part.0, 0)
 }
 
+/// What a marked line stands on, its number and its code, and the color of the number.
+fn marking(dark: bool) -> (Color, Color, Color) {
+    if dark {
+        let blue = Color::from_rgb8(72, 144, 225);
+        (fade(blue, 0.4), fade(blue, 0.25), Color::from_rgb8(0x72, 0xb6, 0xff))
+    } else {
+        let blue = Color::from_rgb8(88, 155, 255);
+        (fade(blue, 0.25), fade(blue, 0.18), Color::from_rgb8(0x20, 0x64, 0x9e))
+    }
+}
+
 /// The colors of the change itself: in the bars, the numbers and the heads (`gitDecoration` of the
 /// Pierre theme, as in `code.rs`).
 pub fn color_of(kind: Kind, dark: bool) -> Color {
@@ -853,6 +892,11 @@ impl<M> DiffView<'_, M> {
                 row = end;
             }
         }
+        if let Some((_, room)) = self.marked(state) {
+            let (room, (number, code, _), numbers) = (room + (origin - Point::ORIGIN), marking(t.dark), columns[0].numbers);
+            pen.fill(Rectangle { width: numbers, ..room }, number);
+            pen.fill(Rectangle { x: room.x + numbers + SEAM, width: (room.width - numbers - SEAM).max(0.0), ..room }, code);
+        }
         for row in first..last {
             let y = under + placed.tops[row];
             match placed.rows[row] {
@@ -932,6 +976,7 @@ impl<M> DiffView<'_, M> {
         let old = if self.split { c == 0 } else { line.side == Side::Old };
         let number = shaped.words(&if old { line.old } else { line.new }.to_string(), s.code, s.row, true);
         let ink = match line.side {
+            Side::Both if self.marked(state).is_some_and(|(marked, _)| marked == row) => marking(t.dark).2,
             Side::Both => fade(t.foreground, if t.dark { 0.62 } else { 0.78 }),
             Side::Old => color_of(Kind::Deleted, t.dark),
             Side::New => color_of(Kind::New, t.dark),
@@ -980,15 +1025,19 @@ impl<M> Widget<M, iced::Theme, iced::Renderer> for DiffView<'_, M> {
 
     fn layout(&mut self, tree: &mut Tree, _renderer: &iced::Renderer, limits: &layout::Limits) -> layout::Node {
         let state = tree.state.downcast_mut::<State>();
-        let now = For { version: self.version, width: limits.max().width, split: self.split, wrap: self.wrap, scale: self.t.scale, font: uifont::code_font() };
+        let now = For { list: self.list, version: self.version, bare: self.bare, width: limits.max().width, split: self.split, wrap: self.wrap, scale: self.t.scale, font: uifont::code_font() };
         if state.made != Some(now) {
             let before = state.made.replace(now);
-            if before.is_none_or(|b| (b.scale, b.font) != (now.scale, now.font)) {
-                state.sizes = Sizes::new(self.t, now.font);
+            if before.is_none_or(|b| (b.scale, b.font, b.bare) != (now.scale, now.font, now.bare)) {
+                state.sizes = Sizes::new(self.t, now.font, now.bare);
             }
             // Other rows, or the same ones at another width: only then what is selected stays.
-            if before.is_none_or(|b| (b.version, b.split) != (now.version, now.split)) {
+            if before.is_none_or(|b| (b.list, b.version, b.split) != (now.list, now.version, now.split)) {
                 (state.picked, state.held, state.pressed) = (None, None, None);
+            }
+            if before.is_none_or(|b| b.list != now.list) {
+                state.aside.clear();
+                state.copied = None;
             }
             let mut top = 0.0;
             state.placed.clear();
@@ -999,7 +1048,8 @@ impl<M> Widget<M, iced::Theme, iced::Renderer> for DiffView<'_, M> {
             }
             state.shaped.get_mut().forget();
         }
-        let nodes = state.placed.iter().map(|f| layout::Node::new(Size::new(now.width, f.bottom - f.top)).move_to(Point::new(0.0, f.top))).collect();
+        let files = state.placed.iter().map(|f| Rectangle { x: 0.0, y: f.top, width: now.width, height: f.bottom - f.top });
+        let nodes = files.chain(self.marked(state).map(|(_, row)| row)).map(|b| layout::Node::new(b.size()).move_to(b.position())).collect();
         layout::Node::with_children(Size::new(now.width, state.placed.last().map_or(0.0, |f| f.bottom)), nodes)
     }
 
@@ -1025,7 +1075,9 @@ impl<M> Widget<M, iced::Theme, iced::Renderer> for DiffView<'_, M> {
             if let Some(mut pen) = pen.within(under).filter(|_| !placed.rows.is_empty()) {
                 self.draw_rows(&mut pen, state, shaped, file, origin);
             }
-            self.draw_head(&mut pen, state, shaped, file, origin, y);
+            if !self.bare {
+                self.draw_head(&mut pen, state, shaped, file, origin, y);
+            }
         }
         shaped.sweep();
     }
@@ -1118,15 +1170,15 @@ impl<M> Widget<M, iced::Theme, iced::Renderer> for DiffView<'_, M> {
                 }
                 let Some(hit) = state.pressed.take().filter(|hit| state.over == Some(*hit)) else { return };
                 match hit {
-                    Hit::Head(file) => shell.publish((self.on)(Act::Toggle { file, stuck: self.head_y(state, file, top) > state.placed[file].top })),
-                    Hit::Name(file) => shell.publish((self.on)(Act::Name(file))),
+                    Hit::Head(file) => self.tell(shell, Act::Toggle { file, stuck: self.head_y(state, file, top) > state.placed[file].top }),
+                    Hit::Name(file) => self.tell(shell, Act::Name(file)),
                     Hit::Copy(file) => {
                         clipboard.write(clipboard::Kind::Standard, self.files[file].path.clone());
                         state.copied = Some((file, Instant::now()));
                     }
                     Hit::Gap { file, row } => {
                         if let Some(Row::Gap { hunk, .. }) = state.placed[file].rows.get(row) {
-                            shell.publish((self.on)(Act::Reveal { file, hunk: *hunk as usize }));
+                            self.tell(shell, Act::Reveal { file, hunk: *hunk as usize });
                         }
                     }
                     Hit::Code { .. } | Hit::Bar { .. } | Hit::Page => {}
@@ -1136,7 +1188,7 @@ impl<M> Widget<M, iced::Theme, iced::Renderer> for DiffView<'_, M> {
             }
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)) => {
                 if let Some(Hit::Head(file) | Hit::Name(file) | Hit::Copy(file)) = state.over.filter(|_| !shell.is_event_captured()) {
-                    shell.publish((self.on)(Act::Menu(file)));
+                    self.tell(shell, Act::Menu(file));
                     shell.capture_event();
                 }
             }
@@ -1297,7 +1349,7 @@ mod tests {
         let files = parse(PATCH);
         let open = [true, true];
         let selected = |split: bool, column: usize, ends: (Spot, Spot)| {
-            let view = diff_view(Tokens::dark(), &files, &open, 1, |_| ()).split(split);
+            let view = diff_view(Tokens::dark(), &files, &open, (0, 1), |_| ()).split(split);
             let placed = files.iter().map(|f| place(f, true, 0.0, &SIZES, split, true, 800.0)).collect();
             let picked = Some(Picked { column, grain: Grain::Letter, first: ends, ends });
             view.selected(&State { placed, picked, ..State::default() })
@@ -1310,6 +1362,23 @@ mod tests {
         assert_eq!(selected(true, 0, (spot(0, 1, 0), spot(0, 5, 5))), "four\nfive\nsix\nseven");
         assert_eq!(selected(true, 1, (spot(0, 1, 0), spot(0, 5, 5))), "four\n5\n6\n6.5\nseven");
         assert_eq!(selected(false, 0, (spot(0, 1, 2), spot(0, 1, 2))), "", "a click selects nothing");
+    }
+
+    #[test]
+    fn a_line_of_a_whole_file_is_marked() {
+        let file = [FileDiff::whole("a.txt".into(), &format!("one\n{}\nthree\n", "word ".repeat(20)))];
+        let bare = Sizes { head: 0.0, ..SIZES };
+        // As above: 40 letters of room.
+        let width = 6.0 * 8.0 + SEAM + 8.0 + 40.0 * 8.0 + 8.0;
+        let marked = |file: &[FileDiff; 1], mark: Option<usize>| {
+            let made = For { list: 0, version: 0, bare: true, width, split: false, wrap: true, scale: 1.0, font: Font::MONOSPACE };
+            let state = State { made: Some(made), sizes: bare, placed: vec![place(&file[0], true, 0.0, &bare, false, true, width)], ..State::default() };
+            let view: DiffView<'_, ()> = file_view(Tokens::dark(), file, (0, 0), mark);
+            view.marked(&state).map(|(row, room)| (row, room.y, room.height))
+        };
+        assert_eq!([marked(&file, Some(1)), marked(&file, Some(2)), marked(&file, None)], [Some((0, 0.0, 20.0)), Some((1, 20.0, 60.0)), None], "with all the rows it takes");
+        assert_eq!([marked(&file, Some(99)), marked(&file, Some(0))], [Some((2, 80.0, 20.0)), None], "one after the end is the last one");
+        assert_eq!(marked(&[FileDiff::whole("b".into(), "")], Some(1)), None, "a file with no lines has only words");
     }
 
     #[test]

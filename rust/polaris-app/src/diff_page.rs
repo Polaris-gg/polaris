@@ -2,6 +2,7 @@
 //! app): a bar with what is on show and how, the files with their lines (`diff_view.rs`), and a tree
 //! of them at the right. What it shows is `diff_tab.rs`'s business.
 
+use crate::anim::{Show, To};
 use crate::app::*;
 use crate::chat::{EDGE, quiet};
 use crate::diff_tab::{DiffMsg, Scope, Shown, Why};
@@ -142,10 +143,11 @@ impl App {
 
     fn diff_list<'a>(&'a self, t: Tokens, shown: &'a Shown, room: f32, fits: bool) -> El<'a> {
         let (look, tab) = (self.settings().diff, &self.diffs);
-        let view = diff_view(t, shown.files(), &tab.open, tab.version, |act| Msg::Diff(DiffMsg::Act(act))).split(look.split).wrap(!look.straight).reveals(true);
-        let seen = tab.seen.as_ref().and_then(|(n, path, at_once)| Some(((*n, shown.place(path)?), *at_once)));
+        let list = key_of(&("diff", &shown.want.thread, &shown.want.scope));
+        let view = diff_view(t, shown.files(), &tab.open, (list, tab.version), |act| Msg::Diff(DiffMsg::Act(act))).split(look.split).wrap(!look.straight).reveals(true);
+        let seen = tab.seen.as_ref().and_then(|(n, path, at_once)| Some(Show { n: *n, at: shown.place(path)?, to: To::Top, at_once: *at_once }));
         let thumb = Color { a: 0.5, ..t.muted_foreground };
-        let list = crate::anim::smooth_scroll_show(view, key_of(&("diff", &shown.want.thread, &shown.want.scope)), thumb, seen, fits);
+        let list = crate::anim::smooth_scroll_show(view, list, thumb, seen, fits);
         if !look.tree {
             return list;
         }
