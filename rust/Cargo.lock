@@ -2913,6 +2913,7 @@ dependencies = [
  "cosmic-text",
  "glam",
  "iced",
+ "iced_runtime",
  "image",
  "polaris-core",
  "polaris-frog",
