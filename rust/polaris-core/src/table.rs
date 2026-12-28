@@ -31,7 +31,7 @@ pub fn parse(text: &str, separator: char) -> Table {
     let mut quoted = false;
     // Whether the last row has begun: a line break at the end of the file begins none.
     let mut begun = false;
-    let mut finish = |row: &mut Vec<String>, value: &mut String, letters: &mut usize, cut: &mut bool| {
+    let finish = |row: &mut Vec<String>, value: &mut String, letters: &mut usize, cut: &mut bool| {
         *letters = 0;
         let value = std::mem::take(value);
         if row.len() < COLUMNS { row.push(value) } else { *cut = true }

@@ -253,7 +253,7 @@ impl OpenFile {
 }
 
 fn later(wait: Duration, id: u32) -> Task<Msg> {
-    Task::perform(tokio::time::sleep(wait), move |()| Msg::Files(FilesMsg::Look(id)))
+    Task::perform(async move { tokio::time::sleep(wait).await }, move |()| Msg::Files(FilesMsg::Look(id)))
 }
 
 impl Away {
@@ -581,7 +581,7 @@ mod tests {
 
     #[test]
     fn the_tabs_of_a_folder_are_put_away_with_it() {
-        use Surface::*;
+        use Surface::{Diff, File, Git};
         let (p, q) = (Some(PathBuf::from("/p")), Some(PathBuf::from("/q")));
         let (mut files, mut panel) = (Files::default(), Panel::default());
         assert!(files.follow(p.clone(), &mut panel));
