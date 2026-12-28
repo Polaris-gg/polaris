@@ -72,6 +72,13 @@ pub struct Palette {
     pub finder: Option<Finder>,
 }
 
+impl Palette {
+    /// What letters mean that came before the field could take them.
+    pub fn typed(&self, letters: &str) -> PaletteMsg {
+        PaletteMsg::Query(format!("{}{letters}", self.query))
+    }
+}
+
 struct Command {
     icon: &'static str,
     label: String,
@@ -475,6 +482,16 @@ mod tests {
         // After a `>` the actions only.
         assert_eq!(labels(&found(sample(), "> polaris")), [("Actions", vec!["New thread in "])]);
         assert!(found(sample(), "nowhere").is_empty());
+    }
+
+    #[test]
+    fn letters_typed_too_early_are_not_lost() {
+        let mut p = Palette::default();
+        for letter in ["n", "e", "w"] {
+            let PaletteMsg::Query(query) = p.typed(letter) else { panic!("not what is searched for") };
+            p.query = query;
+        }
+        assert_eq!(p.query, "new");
     }
 
     #[test]

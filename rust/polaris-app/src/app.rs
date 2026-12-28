@@ -2362,6 +2362,12 @@ impl App {
                 }
             }
             Msg::TypeAhead(txt) => {
+                // The palette comes into sight a moment late (see `Frost`): what is typed until
+                // then is meant for it.
+                if let Some(p) = &self.palette {
+                    let more = p.typed(&txt);
+                    return Task::batch([self.palette_update(more), iced::widget::operation::focus(crate::palette::INPUT_ID)]);
+                }
                 // With the right panel's list of surfaces in sight, a surface's letter opens it.
                 if let Some(s) = self.launcher_surface(&txt) {
                     return self.panel_update(crate::panel::PanelMsg::Open(s));
@@ -2376,10 +2382,8 @@ impl App {
                 let open = self.page == Page::Chat
                     && self.active_thread.is_some()
                     && !self.popup_held()
-                    && self.add.is_none()
-                    && self.new_pull.is_none()
-                    && self.menu.is_none()
-;
+                    && !self.modal_open()
+                    && self.menu.is_none();
                 if open {
                     use text_editor::{Action, Edit, Motion};
                     // Keep the draft and add to its end, as if the caret had been there.
