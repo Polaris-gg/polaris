@@ -1,5 +1,5 @@
 //! The push service: takes notices from the computers its config names, over the same kind of
-//! connection as the rest of Polaris Link, and has Apple show one of four fixed sentences on a
+//! connection as the rest of Polaris Link, and has Apple show one of a few fixed sentences on a
 //! phone.
 
 use anyhow::{Context, Result, ensure};
@@ -48,6 +48,7 @@ fn text(what: What) -> &'static str {
         What::Question => "An agent has a question.",
         What::Done => "An agent is done.",
         What::Failed => "An agent ran into an error.",
+        What::Test => "Notifications from this computer work.",
     }
 }
 

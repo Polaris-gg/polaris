@@ -8,6 +8,7 @@
 //! - [`book`]: the paired devices, and this computer's own key.
 //! - [`ticket`]: the link in the QR code that starts a pairing.
 //! - [`relay`]: a relay of the user's own, for devices that cannot reach the computer directly.
+//! - [`push`]: the user's push service, which has notifications shown on phones.
 //!
 //! Each side is known by its public key, and connections are encrypted from end to end. Nothing
 //! here knows Polaris's own types, so that a phone app can use it without the rest of Polaris.

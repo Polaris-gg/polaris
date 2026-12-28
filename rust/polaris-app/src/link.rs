@@ -453,7 +453,7 @@ impl App {
         let before = self.notes.latest();
         match command {
             // The host sees to these.
-            Command::Watch { .. } | Command::Earlier => ok(Task::none()),
+            Command::Watch { .. } | Command::Earlier | Command::Notify { .. } => ok(Task::none()),
             Command::Send { thread, text, steer } => {
                 let message = Queued { text: text.trim().to_owned(), ..Queued::default() };
                 if message.text.is_empty() {

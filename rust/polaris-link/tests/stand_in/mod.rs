@@ -133,7 +133,7 @@ impl App {
 
     fn carry_out(&mut self, device: &Device, command: Command) -> Result<Option<String>, String> {
         match command {
-            Command::Watch { .. } | Command::Earlier => return Err("The host sees to that.".into()),
+            Command::Watch { .. } | Command::Earlier | Command::Notify { .. } => return Err("The host sees to that.".into()),
             Command::NewThread { text, .. } => {
                 let id = format!("t{}", self.threads.len());
                 let mut t = Thread::new(&id, &text);

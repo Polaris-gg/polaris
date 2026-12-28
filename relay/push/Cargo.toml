@@ -1,6 +1,6 @@
 [package]
 name = "polaris-push"
-description = "Tells an iPhone that an agent needs its owner, in one of four fixed sentences"
+description = "Tells an iPhone that an agent needs its owner, in one of a few fixed sentences"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"

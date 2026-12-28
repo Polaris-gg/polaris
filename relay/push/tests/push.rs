@@ -137,7 +137,8 @@ struct Setup {
     sandbox: Apple,
     /// One the service works for.
     computer: Endpoint,
-    service: EndpointAddr,
+    service: push::Service,
+    at: EndpointAddr,
     public: Vec<u8>,
     _dir: Dir,
 }
@@ -155,12 +156,13 @@ impl Setup {
         let endpoint = listen(&Key::generate(), 0).await.unwrap();
         let port = endpoint.bound_sockets().iter().find(|a| a.is_ipv4()).unwrap().port();
         let at = EndpointAddr::new(endpoint.id()).with_ip_addr(([127, 0, 0, 1], port).into());
+        let written = push::Service::new(&format!("127.0.0.1:{port}"), &endpoint.id().to_string()).unwrap();
         tokio::spawn(service.run(endpoint));
-        Setup { apple, sandbox, computer, service: at, public, _dir: dir }
+        Setup { apple, sandbox, computer, service: written, at, public, _dir: dir }
     }
 
     async fn send(&self, notice: &Notice) -> anyhow::Result<Reply> {
-        soon(push::send(&self.computer, self.service.clone(), notice)).await
+        soon(push::send(&self.computer, &self.service, notice)).await
     }
 
     /// Checks the provider token as Apple does, and gives what it says.
@@ -183,13 +185,14 @@ fn now() -> u64 {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_notice_becomes_one_of_four_sentences() {
+async fn a_notice_becomes_a_fixed_sentence() {
     let s = Setup::new("sentences").await;
     let all = [
         (What::Approval, "An agent needs your approval."),
         (What::Question, "An agent has a question."),
         (What::Done, "An agent is done."),
         (What::Failed, "An agent ran into an error."),
+        (What::Test, "Notifications from this computer work."),
     ];
     let mut passes = vec![];
     for (what, text) in all {
@@ -221,7 +224,7 @@ async fn a_notice_becomes_one_of_four_sentences() {
 async fn a_computer_that_is_not_in_the_config_is_refused() {
     let s = Setup::new("stranger").await;
     let stranger = listen(&Key::generate(), 0).await.unwrap();
-    let e = soon(push::send(&stranger, s.service.clone(), &notice(What::Done))).await.unwrap_err();
+    let e = soon(push::send(&stranger, &s.service, &notice(What::Done))).await.unwrap_err();
     assert!(e.to_string().contains("does not know this computer"), "{e:#}");
     assert_eq!(s.apple.heard().len(), 0);
 }
@@ -275,7 +278,7 @@ async fn a_computer_can_send_so_many_a_minute() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_computer_that_says_nothing_is_cut_off() {
     let s = Setup::new("silent").await;
-    let connection = soon(s.computer.connect(s.service.clone(), push::ALPN)).await.unwrap();
+    let connection = soon(s.computer.connect(s.at.clone(), push::ALPN)).await.unwrap();
     let start = Instant::now();
     soon(connection.closed()).await;
     assert!(start.elapsed() < Duration::from_secs(15), "that was not the service");
@@ -300,7 +303,7 @@ async fn a_notice_that_says_anything_else_is_refused() {
     ];
     for (message, taken) in odd.iter().map(|m| (m, false)).chain([(&good, true)]) {
         let reply = soon(async {
-            let connection = s.computer.connect(s.service.clone(), push::ALPN).await?;
+            let connection = s.computer.connect(s.at.clone(), push::ALPN).await?;
             let (mut tx, mut rx) = connection.open_bi().await?;
             wire::write(&mut tx, message).await?;
             wire::read::<Reply>(&mut rx, push::LONGEST).await

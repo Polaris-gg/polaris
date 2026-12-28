@@ -1,6 +1,7 @@
 //! What is kept on disk, in a folder of its own only the user can read: this computer's key, the
-//! devices it was paired with, whether it lets them in, and its relay.
+//! devices it was paired with, whether it lets them in, its relay and its push service.
 
+use crate::push::{Service, Token};
 use crate::relay::Relay;
 use crate::wire::Level;
 use anyhow::{Context, Result};
@@ -20,6 +21,17 @@ pub struct Device {
     pub level: Level,
     pub paired_at: u64,
     pub last_seen: u64,
+    /// Where notifications reach it, if it wants them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phone: Option<Phone>,
+}
+
+/// The app on a phone, as Apple knows it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Phone {
+    pub token: Token,
+    /// Xcode put it there: see [`Notice`](crate::push::Notice).
+    pub sandbox: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -31,11 +43,13 @@ struct Kept {
     devices: Vec<Device>,
     #[serde(skip_serializing_if = "Option::is_none")]
     relay: Option<Relay>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    push: Option<Service>,
 }
 
 impl Default for Kept {
     fn default() -> Self {
-        Kept { enabled: false, port: PORT, devices: vec![], relay: None }
+        Kept { enabled: false, port: PORT, devices: vec![], relay: None, push: None }
     }
 }
 
@@ -75,6 +89,15 @@ impl Book {
 
     pub fn set_relay(&mut self, relay: Option<Relay>) -> Result<()> {
         self.change(|k| k.relay = relay)
+    }
+
+    /// The service that has notifications shown on phones.
+    pub fn push(&self) -> Option<&Service> {
+        self.kept.push.as_ref()
+    }
+
+    pub(crate) fn set_push(&mut self, service: Option<Service>) -> Result<()> {
+        self.change(|k| k.push = service)
     }
 
     pub fn devices(&self) -> &[Device] {

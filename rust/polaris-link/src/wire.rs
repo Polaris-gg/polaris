@@ -146,13 +146,22 @@ pub enum Command {
     Implement { thread: String, plan: String },
     /// Change what a thread's agent may do without asking (an access mode's name).
     Access { thread: String, access: String },
+    /// Have the phone show a notification when its user is wanted and it is not connected.
+    /// `token`: what Apple knows the app on it by, in hex (`None`: no more of that). `sandbox`:
+    /// Xcode put the app there.
+    Notify {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token: Option<String>,
+        #[serde(default)]
+        sandbox: bool,
+    },
 }
 
 impl Command {
     /// The least a device must be allowed for this.
     pub fn needs(&self) -> Level {
         match self {
-            Command::Watch { .. } | Command::Earlier => Level::View,
+            Command::Watch { .. } | Command::Earlier | Command::Notify { .. } => Level::View,
             Command::Access { .. } => Level::Full,
             Command::Send { .. }
             | Command::NewThread { .. }
@@ -167,7 +176,7 @@ impl Command {
     /// The thread it is about.
     pub fn thread(&self) -> Option<&str> {
         match self {
-            Command::Earlier | Command::NewThread { .. } => None,
+            Command::Earlier | Command::NewThread { .. } | Command::Notify { .. } => None,
             Command::Watch { thread } => thread.as_deref(),
             Command::Send { thread, .. }
             | Command::Stop { thread }
@@ -872,6 +881,7 @@ mod tests {
     fn a_command_says_what_it_needs() {
         assert_eq!(Command::Watch { thread: None }.needs(), Level::View);
         assert_eq!(Command::Earlier.needs(), Level::View);
+        assert_eq!(Command::Notify { token: None, sandbox: false }.needs(), Level::View);
         assert_eq!(Command::Stop { thread: "t".into() }.needs(), Level::Reply);
         assert_eq!(Command::Implement { thread: "t".into(), plan: "p".into() }.needs(), Level::Reply);
         assert_eq!(Command::Access { thread: "t".into(), access: "full".into() }.needs(), Level::Full);
