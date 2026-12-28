@@ -37,7 +37,7 @@ final class PairAndSteerTests: XCTestCase {
         write("Run it, I will approve", into: element("message"))
         picture("3 new thread")
         tap(app.buttons["start"])
-        XCTAssert(app.buttons["approve"].waitForExistence(timeout: 30))
+        XCTAssert(app.buttons["approve"].firstMatch.waitForExistence(timeout: 30))
         picture("4 approval")
         tap(app.buttons["approve"])
         wait(for: "The answer was: Approve.")
@@ -48,14 +48,14 @@ final class PairAndSteerTests: XCTestCase {
         picture("5 reply")
 
         say("I have a question")
-        XCTAssert(app.staticTexts["Which color?"].waitForExistence(timeout: 30))
+        XCTAssert(app.staticTexts["Which color?"].firstMatch.waitForExistence(timeout: 30))
         picture("6 question")
         // A turn that waits can be stopped, too.
         tap(app.buttons["stop"])
         XCTAssert(app.staticTexts["Which color?"].waitForNonExistence(timeout: 30))
 
         say("make a plan first")
-        XCTAssert(app.buttons["Implement"].waitForExistence(timeout: 30))
+        XCTAssert(app.buttons["Implement"].firstMatch.waitForExistence(timeout: 30))
         picture("7 plan")
         tap(app.buttons["Implement"])
         wait(for: "You said: Do it.")
@@ -67,7 +67,10 @@ final class PairAndSteerTests: XCTestCase {
         app.descendants(matching: .any)[id].firstMatch
     }
 
-    private func tap(_ button: XCUIElement, line: UInt = #line) {
+    private func tap(_ any: XCUIElement, line: UInt = #line) {
+        // The first one ends the search, so it does not go through every key of the keyboard: on a
+        // slow machine that takes longer than a test may.
+        let button = any.firstMatch
         XCTAssert(button.waitForExistence(timeout: 30), "\(button) is not there", line: line)
         button.tap()
     }
@@ -81,11 +84,12 @@ final class PairAndSteerTests: XCTestCase {
     private func say(_ text: String) {
         write(text, into: element("composer"))
         tap(app.buttons["send"])
+        XCTAssert(app.keyboards.firstMatch.waitForNonExistence(timeout: 30), "the keyboard makes room for the reply")
     }
 
     /// Replies are made of several texts, so any that has the words will do.
     private func wait(for words: String, line: UInt = #line) {
-        let found = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", words)).firstMatch
+        let found = element("timeline").descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", words)).firstMatch
         XCTAssert(found.waitForExistence(timeout: 60), "\"\(words)\" did not come", line: line)
     }
 
