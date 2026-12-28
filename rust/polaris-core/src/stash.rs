@@ -71,7 +71,7 @@ mod tests {
     }
 
     fn file(mime: &str) -> Attachment {
-        Attachment { path: "x".into(), name: "x".into(), mime: mime.into() }
+        Attachment { path: "x".into(), name: "x".into(), mime: mime.into(), bytes: 0 }
     }
 
     #[test]

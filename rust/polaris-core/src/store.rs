@@ -571,7 +571,7 @@ mod tests {
         let user = |text: &str, at: u64, steer: bool| Message::User { text: text.into(), attachments: vec![], at: Some(at), steer };
         let reply = |text: &str| Message::Assistant { text: text.into(), at: None };
         let step = |id: &str, name: &str| Message::Tool { id: id.into(), name: name.into(), summary: String::new(), output: None, is_error: false };
-        let file = crate::attachment::Attachment { path: proj.join("shot.png"), name: "shot.png".into(), mime: "image/png".into() };
+        let file = crate::attachment::Attachment { path: proj.join("shot.png"), name: "shot.png".into(), mime: "image/png".into(), bytes: 0 };
         let sub = |id: &str| -> Subagent { serde_json::from_value(serde_json::json!({ "id": id, "title": "Look around" })).unwrap() };
         {
             let t = s.thread_mut(&id).unwrap();

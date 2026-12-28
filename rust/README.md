@@ -305,6 +305,7 @@ When the thread's limit is at 0 % or its last turn ended on a limit error, a bar
 ## Work steps and typing
 
 - Click `inline code` in a reply to copy just that text (a toast says so); code blocks keep their Copy button.
+- A file has the icon of its kind, in that kind's color, wherever it is named: changed files, the `@` list, attached files, the file tree and the diffs (`file_icons.rs`; the drawings, colors and rules are those of the Electron app, from `@pierre/trees`). A code block shows the icon of its language, or the file it names (` ```ts src/queue.ts `, ` ```ts title="queue.ts" `), and its language in words when there is no icon for it.
 - Long commands and thinking previews wrap onto the next lines instead of running under the step's status.
 - A turn's thoughts do not stack: the step list shows only its latest one ("+N earlier"); a click opens it with the turn's older thoughts above it.
 - A prompt whose turn ended in an error before any answer gets a **Copy** button under it. If a send is refused before it starts (no worktree, an unreachable host), the text and attachments stay in the composer.

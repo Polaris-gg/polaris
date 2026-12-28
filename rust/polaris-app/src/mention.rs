@@ -609,7 +609,7 @@ fn mention_row<'a>(t: Tokens, item: &'a Item, i: usize, lit: bool, room: f32) ->
     let mut line = Row::new().spacing(8).align_y(Alignment::Center);
     let mut room = room;
     if let Pick::Entry { is_dir, .. } = &item.pick {
-        line = line.push(icon(if *is_dir { "folder" } else { "file" }, t.s(16.0), t.muted_foreground));
+        line = line.push(if *is_dir { icon("folder", t.s(16.0), t.muted_foreground) } else { crate::file_icons::file_icon(t, &item.label, t.s(16.0)) });
         room -= t.s(16.0) + 8.0;
     }
     let label = container(fit(item.label.as_str(), t.s(12.0)).font(uifont::medium()).color(t.foreground).line(t.s(16.0))).max_width(room * 0.45);

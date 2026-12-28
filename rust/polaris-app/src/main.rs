@@ -44,6 +44,7 @@ mod cover;
 mod dashboard;
 mod desktop_entry;
 mod fields;
+mod file_icons;
 mod file_menu;
 mod fit;
 mod fx;

@@ -9,6 +9,7 @@
 use crate::app::*;
 use crate::chat::{EDGE, quiet};
 use crate::diff_tab::{DiffMsg, Scope};
+use crate::file_icons::file_icon;
 use crate::fit::fit;
 use crate::icons::icon;
 use crate::theme::Tokens;
@@ -387,18 +388,6 @@ fn chain(root: &std::path::Path, dir: &std::path::Path) -> Vec<PathBuf> {
 /// A tool call. The line of a compaction is kept as one, and is none.
 fn is_step(m: &Message) -> bool {
     matches!(m, Message::Tool { .. }) && !polaris_core::compaction::is(m)
-}
-
-/// The icon in front of a file's name, by what kind of file it is.
-pub(crate) fn file_icon(name: &str) -> &'static str {
-    let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
-    match ext.as_str() {
-        "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "ico" | "bmp" | "avif" => "image",
-        "md" | "mdx" | "txt" | "rst" | "adoc" | "log" => "file-text",
-        "rs" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "py" | "go" | "java" | "kt" | "swift" | "c" | "h" | "cc" | "cpp" | "hpp" | "cs" | "rb" | "php" | "sh" | "ps1" | "lua" | "zig" | "html" | "css"
-        | "scss" | "vue" | "svelte" | "sql" | "json" | "jsonc" | "toml" | "yaml" | "yml" | "xml" => "file-code",
-        _ => "file",
-    }
 }
 
 impl App {
@@ -1036,7 +1025,7 @@ impl App {
             let (name, dir) = split_path(rel);
             let msg = if is_dir { PanelMsg::Reveal(path.clone()) } else { PanelMsg::OpenFile(path.clone()) };
             let item = row![
-                container(icon(if is_dir { "folder" } else { file_icon(name) }, t.s(14.0), t.muted_foreground)).center(t.s(16.0)),
+                container(if is_dir { icon("folder", t.s(14.0), t.muted_foreground) } else { file_icon(t, name, t.s(16.0)) }).center(t.s(16.0)),
                 column![
                     fit(name.to_owned(), t.s(12.0)).color(t.foreground).width(Length::Fill),
                     fit(if dir.is_empty() { "top folder".to_owned() } else { dir.to_owned() }, t.s(11.0)).color(fade(t.muted_foreground, 0.7)).width(Length::Fill),
@@ -1076,12 +1065,12 @@ impl App {
             }
             let open = e.is_dir && self.panel.open_dirs.contains(&e.path);
             let (mark, msg) = if e.is_dir {
-                (if open { "chevron-down" } else { "chevron-right" }, PanelMsg::Dir(e.path.clone()))
+                (icon(if open { "chevron-down" } else { "chevron-right" }, t.s(14.0), t.muted_foreground), PanelMsg::Dir(e.path.clone()))
             } else {
-                (file_icon(&e.name), PanelMsg::OpenFile(e.path.clone()))
+                (file_icon(t, &e.name, t.s(16.0)), PanelMsg::OpenFile(e.path.clone()))
             };
             let line = stepped(depth)
-                .push(container(icon(mark, t.s(14.0), t.muted_foreground)).center(t.s(16.0)))
+                .push(container(mark).center(t.s(16.0)))
                 .push(space().width(5))
                 .push(fit(e.name.as_str(), t.s(12.0)).color(t.foreground).width(Length::Fill));
             col.push(quiet(container(line).padding([0, 6]).width(Length::Fill), Msg::Panel(msg), fade(t.foreground, 0.07), 5.0).into());
@@ -1155,7 +1144,7 @@ impl App {
             if !dir.is_empty() {
                 names = names.push(fit(dir.to_owned(), t.s(11.0)).color(fade(t.muted_foreground, 0.7)).width(Length::Fill));
             }
-            let item = row![container(icon(file_icon(name), t.s(14.0), t.muted_foreground)).center(t.s(16.0)), names, stat('+', f.added, t.success), stat('-', f.removed, t.error)].spacing(6).align_y(Alignment::Center);
+            let item = row![file_icon(t, name, t.s(16.0)), names, stat('+', f.added, t.success), stat('-', f.removed, t.error)].spacing(6).align_y(Alignment::Center);
             col = col.push(quiet(container(item).center_y(t.s(TREE_ROW)).padding([0, 8]).width(Length::Fill), Msg::Diff(DiffMsg::Show(Scope::Uncommitted, Some(f.path.clone()))), fade(t.foreground, 0.07), 5.0));
         }
         if files.len() > CHANGED_SHOWN {
@@ -1471,13 +1460,5 @@ mod tests {
         assert_eq!(Surface::for_letter("t"), cfg!(target_os = "linux").then_some(Surface::Tests));
         assert!(!letters.contains(&Surface::Tests.letter()));
         assert_eq!(Surface::from_key(Surface::Tests.key()), None);
-    }
-
-    #[test]
-    fn files_get_an_icon_for_their_kind() {
-        assert_eq!(file_icon("README.md"), "file-text");
-        assert_eq!(file_icon("main.RS"), "file-code");
-        assert_eq!(file_icon("logo.png"), "image");
-        assert_eq!(file_icon("Makefile"), "file");
     }
 }

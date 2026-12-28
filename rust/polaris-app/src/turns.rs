@@ -93,7 +93,7 @@ mod tests {
         // An earlier turn that got no answer is not this one's business.
         assert_eq!(steered(&[user("old", false), user("fix the bug", false)], "in main.rs", &[]).0, "fix the bug\n\nin main.rs");
         // Attachments come along, in order.
-        let file = |name: &str| Attachment { path: name.into(), name: name.into(), mime: "image/png".into() };
+        let file = |name: &str| Attachment { path: name.into(), name: name.into(), mime: "image/png".into(), bytes: 0 };
         let earlier = [Message::User { text: String::new(), attachments: vec![file("a.png")], at: None, steer: false }];
         let (said, files) = steered(&earlier, "what is this?", &[file("b.png")]);
         assert_eq!(said, "what is this?");

@@ -1946,8 +1946,8 @@ fn attachment_chips<'a>(t: Tokens, all: &'a [polaris_core::attachment::Attachmen
     })
 }
 
-/// A small pill for an attached file. With an index it has a remove button (the composer), and
-/// with a message it is a picture, which `open` shows large.
+/// An attached file: a chip with its name and size (`FileChipContent`). With an index it has a
+/// remove button (the composer), and with a message it is a picture, which `open` shows large.
 fn attachment_chip<'a>(t: Tokens, a: &'a polaris_core::attachment::Attachment, remove: Option<usize>, open: Option<Msg>) -> El<'a> {
     if let Some(open) = open {
         // The picture itself: large in the conversation, small while composing.
@@ -1959,11 +1959,16 @@ fn attachment_chip<'a>(t: Tokens, a: &'a polaris_core::attachment::Attachment, r
         let close = button(icon("x", t.s(11.0), Color::WHITE)).on_press(Msg::RemoveAttachment(i)).padding(3).flat(Some(Color::from_rgba(0.0, 0.0, 0.0, 0.6)), Color::BLACK, Color::WHITE, 99.0);
         return stack![picture, container(close).padding(3).align_right(side)].width(side).height(side).into();
     }
-    let mut r = row![icon(if a.is_image() { "image" } else { "file-text" }, t.s(13.0), t.muted_foreground), text(a.name.as_str()).size(t.s(12.0)).wrapping(Wrapping::None)].spacing(6).align_y(Alignment::Center);
-    if let Some(i) = remove {
-        r = r.push(button(icon("x", t.s(11.0), t.muted_foreground)).on_press(Msg::RemoveAttachment(i)).padding(2).flat(None, t.accent, t.muted_foreground, 99.0));
+    let look = crate::citations::Chip::of(t, 0.136, 237.0);
+    let name = container(fit(a.name.as_str(), t.s(12.0)).font(uifont::medium()).color(look.ink).line(t.s(15.0)).keep_end()).max_width(t.s(288.0));
+    let mut all = row![crate::file_icons::file_icon(t, &a.name, t.s(14.0)), name].spacing(4).align_y(Alignment::Center);
+    if a.bytes > 0 {
+        all = all.push(text(polaris_core::attachment::size_words(a.bytes)).size(t.s(10.0)).color(look.ink).wrapping(Wrapping::None));
     }
-    container(r).padding([4, 10]).max_width(240).style(move |_| surface(t.muted, t.border, 8.0)).into()
+    if let Some(i) = remove {
+        all = all.push(look.act(t, "x", 11.0, Msg::RemoveAttachment(i), false));
+    }
+    look.around(all)
 }
 
 /// The icon for a tool call (terminal for commands, pencil for edits, ...).
@@ -2326,21 +2331,27 @@ impl<'a, 'b: 'a> markdown::Viewer<'a, Msg> for CopyViewer<'b> {
         iced::widget::mouse_area(container(words).padding(8)).on_press(Msg::LinkClicked(link)).into()
     }
 
-    /// A code block (`MarkdownCodeBlock`): its language at the top left, line wrap and Copy at
-    /// the top right, the code under them in the syntax theme's colors.
+    /// A code block (`MarkdownCodeBlock`): its file or its language at the top left, line wrap and
+    /// Copy at the top right, the code under them in the syntax theme's colors.
     fn code_block(&self, settings: markdown::Settings, language: Option<&'a str>, code: &'a str, _lines: &'a [markdown::Text]) -> El<'a> {
         let t = self.t;
         let source = code.trim_end_matches('\n');
         let key = block_key(source);
         let wraps = self.blocks.is_none_or(|b| !b.unwrapped.contains(&key));
-        // ```ts title="queue.ts": the language is the first word.
-        let language = language.and_then(|l| l.split([' ', ',', '{', ':']).next()).unwrap_or("");
+        let (language, file) = crate::code::fence(language.unwrap_or_default());
         let mut tools = Row::new().spacing(2).align_y(Alignment::Center);
         if self.blocks.is_some() {
             tools = tools.push(press_mini(t, "text-wrap", if wraps { "Disable line wrap" } else { "Wrap lines" }, wraps, Msg::ToggleWrap(key)));
         }
         tools = tools.push(copy_mini(t, source, self.copied, "Copy code"));
-        let head = row![text(language).size(t.s(11.0)).color(fade(t.foreground, 0.72)).font(uifont::code_font()), space::horizontal(), tools].align_y(Alignment::Center).height(t.s(24.0));
+        // A language with an icon of its own is told by that alone (`MarkdownCodeBlockTitleContent`).
+        let words = |words: &'a str| fit(words, t.s(11.0)).color(fade(t.foreground, 0.72)).font(uifont::code_font());
+        let title: El<'a> = match (file, crate::file_icons::language_icon(t, language, t.s(14.0))) {
+            (Some(file), _) => row![crate::file_icons::file_icon(t, file, t.s(14.0)), words(file)].spacing(6).align_y(Alignment::Center).into(),
+            (None, Some(icon)) => ui::tip(t, icon, language, None, Position::Top),
+            (None, None) => words(if language.is_empty() { "text" } else { language }).into(),
+        };
+        let head = row![container(title).width(Length::Fill), tools].spacing(8).align_y(Alignment::Center).height(t.s(24.0));
         let size = settings.code_size;
         let lines = crate::code::lines(language, source).into_iter().enumerate().map(|(k, line)| {
             let mut spans: Vec<iced::advanced::text::Span<'a, markdown::Uri>> = line.into_iter().map(|(run, kind)| iced::advanced::text::Span::new(run).color(crate::code::ink(kind, t.dark, t.foreground))).collect();

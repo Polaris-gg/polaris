@@ -459,13 +459,13 @@ impl<'a, M: 'a, T: 'a> From<Vector> for Element<'a, M, T, iced::Renderer> {
 }
 
 /// A picture in one colour, `ink`.
-fn mono(doc: &'static [u8], size: f32, ink: Color) -> Vector {
+pub fn mono(doc: &'static [u8], size: f32, ink: Color) -> Vector {
     Vector::one(svg::Handle::from_memory(doc), Some(ink), size)
 }
 
 /// A picture in its own colours; what it draws in `currentColor` takes `ink`. A flat picture is
 /// drawn colour by colour, any other as it is.
-fn coloured(doc: &'static [u8], size: f32, ink: Color) -> Vector {
+pub fn coloured(doc: &'static [u8], size: f32, ink: Color) -> Vector {
     type Split = Option<std::sync::Arc<[(svg::Handle, Paint)]>>;
     static SPLIT: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<usize, Split>>> = std::sync::OnceLock::new();
     // Bundled pictures: where one lies in memory tells it from the others.

@@ -21,6 +21,19 @@ pub struct Attachment {
     /// The original file name, for display.
     pub name: String,
     pub mime: String,
+    /// How large it is; 0 where that was not kept.
+    #[serde(default, skip_serializing_if = "unknown")]
+    pub bytes: u64,
+}
+
+fn unknown(bytes: &u64) -> bool {
+    *bytes == 0
+}
+
+/// "4 KB", "2.1 MB" (`formatAttachmentSize`).
+pub fn size_words(bytes: u64) -> String {
+    const MB: u64 = 1024 * 1024;
+    if bytes >= MB { format!("{:.1} MB", bytes as f64 / MB as f64) } else { format!("{} KB", bytes.div_ceil(1024).max(1)) }
 }
 
 impl Attachment {
@@ -84,7 +97,7 @@ pub fn import_into(src: &Path, store: &Path) -> Result<Attachment> {
     std::fs::create_dir_all(store)?;
     let dest = store.join(format!("{}-{safe}", crate::model::new_id("att")));
     std::fs::copy(src, &dest).with_context(|| format!("copying {}", src.display()))?;
-    Ok(Attachment { path: dest, mime: mime_for(src).to_owned(), name })
+    Ok(Attachment { path: dest, mime: mime_for(src).to_owned(), name, bytes: meta.len() })
 }
 
 /// The prompt with one `[Attached ...]` line per file.
@@ -108,7 +121,7 @@ pub fn import_bytes(name: &str, mime: &str, bytes: &[u8], store: &Path) -> Resul
     std::fs::create_dir_all(store)?;
     let dest = store.join(format!("{}-{name}", crate::model::new_id("att")));
     std::fs::write(&dest, bytes)?;
-    Ok(Attachment { path: dest, name: name.to_owned(), mime: mime.to_owned() })
+    Ok(Attachment { path: dest, name: name.to_owned(), mime: mime.to_owned(), bytes: bytes.len() as u64 })
 }
 
 /// The local files named by a `text/uri-list` (or `x-special/gnome-copied-files`) clipboard payload.
