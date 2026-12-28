@@ -25,6 +25,8 @@ pub struct FileDiff {
     pub removed: usize,
     pub hunks: Vec<Hunk>,
     pub part: Part,
+    /// How many lines it has now, once somebody looked ([`FileDiff::reveal`]).
+    pub lines: Option<usize>,
 }
 
 /// How many of a file's lines are in its hunks.
@@ -40,7 +42,41 @@ pub enum Part {
 
 impl FileDiff {
     pub fn new(path: String) -> FileDiff {
-        FileDiff { path, before: None, kind: Kind::Changed, binary: false, mode: false, added: 0, removed: 0, hunks: vec![], part: Part::All }
+        FileDiff { path, before: None, kind: Kind::Changed, binary: false, mode: false, added: 0, removed: 0, hunks: vec![], part: Part::All, lines: None }
+    }
+
+    /// Shows up to `most` more of the lines that stayed, at both ends of those left out above the
+    /// hunk with this number, or after the last one. `text` is the file as it is now. `false`: it
+    /// is not the one that was compared, as it is too short for the hunks.
+    pub fn reveal(&mut self, hunk: usize, most: usize, text: &str) -> bool {
+        let text: Vec<&str> = text.split_terminator('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
+        if self.hunks.last().is_some_and(|h| h.end().1 > text.len() + 1) {
+            return false;
+        }
+        self.lines = Some(text.len());
+        let before = hunk.checked_sub(1).and_then(|h| self.hunks.get(h)).map_or((1, 1), Hunk::end);
+        // How far the numbers of the two sides are apart there.
+        let (old, new) = before;
+        let end = self.hunks.get(hunk).map_or(text.len() + 1, |h| h.start().1);
+        let line = |n: usize| Line { side: Side::Both, old: (n + old).saturating_sub(new), new: n, text: text[n - 1].into(), last: false };
+        let above = hunk > 0 && hunk <= self.hunks.len();
+        let below = hunk < self.hunks.len();
+        let first = if above { new..end.min(new + most) } else { new..new };
+        let last = if below { end.saturating_sub(most).max(first.end)..end } else { end..end };
+        if below && !last.is_empty() {
+            let h = &mut self.hunks[hunk];
+            h.lines.splice(0..0, last.clone().map(line));
+            (h.old, h.new) = (h.lines[0].old, h.lines[0].new);
+        }
+        if above {
+            self.hunks[hunk - 1].lines.extend(first.clone().map(line));
+            // Nothing is left out between the two any more.
+            if below && first.end >= last.start {
+                let next = self.hunks.remove(hunk);
+                self.hunks[hunk - 1].lines.extend(next.lines);
+            }
+        }
+        true
     }
 }
 
@@ -75,6 +111,12 @@ pub struct Line {
 }
 
 impl Hunk {
+    /// The number of its first line, before and after; on a side with no lines, of the next one.
+    pub fn start(&self) -> (usize, usize) {
+        let first = |other: Side, at: usize| if self.lines.iter().any(|l| l.side != other) { at } else { at + 1 };
+        (first(Side::New, self.old), first(Side::Old, self.new))
+    }
+
     /// The number of the first line after it, before and after.
     pub fn end(&self) -> (usize, usize) {
         let count = |side| self.lines.iter().filter(|l| l.side == Side::Both || l.side == side).count();
@@ -314,6 +356,56 @@ mod tests {
             diff --git \"a/say \\\"hi\\\"\" \"b/say \\\"hi\\\"\"\ndeleted file mode 100644\n--- \"a/say \\\"hi\\\"\"\n+++ /dev/null\n@@ -1 +0,0 @@\n-x\n";
         let names: Vec<_> = parse(patch).into_iter().map(|f| f.path).collect();
         assert_eq!(names, ["tab\there \u{fc}.txt", "say \"hi\""]);
+    }
+
+    /// Of a file with the lines 1 to 20: the fifth is another one, the twelfth is gone.
+    fn two_places() -> (FileDiff, String) {
+        let patch = "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -4,3 +4,3 @@\n 4\n-5\n+five\n 6\n@@ -11,3 +11,2 @@ here\n 11\n-12\n 13\n";
+        let text = (1..=20).filter(|n| *n != 12).map(|n| if n == 5 { "five\n".into() } else { format!("{n}\n") }).collect();
+        (parse(patch).remove(0), text)
+    }
+
+    /// The numbers and the text of each line, hunk by hunk.
+    fn shown(f: &FileDiff) -> Vec<String> {
+        f.hunks.iter().map(|h| h.lines.iter().map(|l| format!("{}/{}:{}", l.old, l.new, l.text)).collect::<Vec<_>>().join(" ")).collect()
+    }
+
+    #[test]
+    fn lines_left_out_come_back_at_both_ends() {
+        let (mut f, text) = two_places();
+        assert_eq!((f.hunks[0].start(), f.hunks[1].start(), f.hunks[1].end()), ((4, 4), (11, 11), (14, 13)));
+        // Above the first hunk: those next to it.
+        assert!(f.reveal(0, 2, &text));
+        assert_eq!(shown(&f)[0], "2/2:2 3/3:3 4/4:4 5/0:5 0/5:five 6/6:6");
+        assert_eq!((f.hunks[0].old, f.hunks[0].new, f.lines), (2, 2, Some(19)));
+        // Between two: next to both.
+        assert!(f.reveal(1, 1, &text));
+        assert_eq!(shown(&f), ["2/2:2 3/3:3 4/4:4 5/0:5 0/5:five 6/6:6 7/7:7", "10/10:10 11/11:11 12/0:12 13/12:13"]);
+        assert_eq!(f.hunks[1].start(), (10, 10));
+        // With none left out in between they are one.
+        assert!(f.reveal(1, 1, &text));
+        assert_eq!(shown(&f), ["2/2:2 3/3:3 4/4:4 5/0:5 0/5:five 6/6:6 7/7:7 8/8:8 9/9:9 10/10:10 11/11:11 12/0:12 13/12:13"]);
+        // After the last one, where the two sides count differently.
+        assert!(f.reveal(1, 2, &text));
+        assert!(shown(&f)[0].ends_with("13/12:13 14/13:14 15/14:15"));
+        assert!(f.reveal(1, 100, &text) && f.reveal(0, 100, &text));
+        assert!(shown(&f)[0].starts_with("1/1:1 2/2:2") && shown(&f)[0].ends_with("20/19:20"));
+        assert_eq!((f.hunks.len(), f.hunks[0].end(), f.added, f.removed), (1, (21, 20), 1, 2));
+        // There are no more.
+        let whole = f.clone();
+        assert!(f.reveal(0, 100, &text) && f.reveal(1, 100, &text) && f == whole);
+    }
+
+    #[test]
+    fn a_file_that_became_shorter_meanwhile_is_another_one() {
+        let (mut f, _) = two_places();
+        let before = f.clone();
+        assert!(!f.reveal(1, 100, "1\n2\n3\n") && f == before);
+        // A hunk with nothing on one side stands behind the line it names.
+        let mut f = parse("diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -3 +2,0 @@\n-3\n").remove(0);
+        assert_eq!((f.hunks[0].start(), f.hunks[0].end()), ((3, 3), (4, 3)));
+        assert!(f.reveal(0, 9, "1\r\n2\r\n4\r\n") && f.reveal(1, 9, "1\n2\n4\n"));
+        assert_eq!(shown(&f), ["1/1:1 2/2:2 3/0:3 4/3:4"]);
     }
 
     #[test]

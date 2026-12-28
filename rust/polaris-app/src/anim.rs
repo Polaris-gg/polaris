@@ -140,6 +140,8 @@ pub struct SmoothScroll<'a, M, T, R> {
     fit: bool,
     /// Bring the box at this place into sight: (a number, new for each request; the place).
     show: Option<(u64, usize)>,
+    /// To the top of the list rather than by the shortest way; at once, or as a glide.
+    top: Option<bool>,
 }
 
 struct ScrollState {
@@ -237,24 +239,30 @@ pub fn smooth_scroll<'a, M: 'a, T: 'a, R: iced::advanced::Renderer + 'a>(
     bottom: bool,
     bar: Color,
 ) -> Element<'a, M, T, R> {
-    Element::new(SmoothScroll { content: content.into(), key, bottom, bar, fit: false, show: None })
+    Element::new(SmoothScroll { content: content.into(), key, bottom, bar, fit: false, show: None, top: None })
 }
 
 /// [`smooth_scroll`] that is only as tall as its content and scrolls once it runs out of room.
 pub fn smooth_scroll_fit<'a, M: 'a, T: 'a, R: iced::advanced::Renderer + 'a>(content: impl Into<Element<'a, M, T, R>>, key: u64, bar: Color) -> Element<'a, M, T, R> {
-    Element::new(SmoothScroll { content: content.into(), key, bottom: false, bar, fit: true, show: None })
+    Element::new(SmoothScroll { content: content.into(), key, bottom: false, bar, fit: true, show: None, top: None })
 }
 
 /// [`smooth_scroll`] over boxes laid out by `content` itself (`stacked.rs`): a new number in
 /// `show` glides to the box at that place.
 pub fn smooth_scroll_to<'a, M: 'a, T: 'a, R: iced::advanced::Renderer + 'a>(content: impl Into<Element<'a, M, T, R>>, key: u64, bar: Color, show: (u64, usize)) -> Element<'a, M, T, R> {
-    Element::new(SmoothScroll { content: content.into(), key, bottom: false, bar, fit: false, show: Some(show) })
+    Element::new(SmoothScroll { content: content.into(), key, bottom: false, bar, fit: false, show: Some(show), top: None })
+}
+
+/// [`smooth_scroll`] over a list that is laid out as several: a new number in `show` brings the one
+/// at that place to the top, at once if that is asked for (what was above it is gone).
+pub fn smooth_scroll_show<'a, M: 'a, T: 'a, R: iced::advanced::Renderer + 'a>(content: impl Into<Element<'a, M, T, R>>, key: u64, bar: Color, show: (u64, usize), at_once: bool) -> Element<'a, M, T, R> {
+    Element::new(SmoothScroll { content: content.into(), key, bottom: false, bar, fit: false, show: Some(show), top: Some(at_once) })
 }
 
 /// [`smooth_scroll_fit`] over a list of rows: a new number in `show` brings the row at that place
 /// into sight.
 pub fn smooth_scroll_fit_to<'a, M: 'a, T: 'a, R: iced::advanced::Renderer + 'a>(content: impl Into<Element<'a, M, T, R>>, key: u64, bar: Color, show: (u64, usize)) -> Element<'a, M, T, R> {
-    Element::new(SmoothScroll { content: content.into(), key, bottom: false, bar, fit: true, show: Some(show) })
+    Element::new(SmoothScroll { content: content.into(), key, bottom: false, bar, fit: true, show: Some(show), top: None })
 }
 
 fn shift(cursor: mouse::Cursor, bounds: Rectangle, offset: f32) -> mouse::Cursor {
@@ -316,10 +324,16 @@ impl<M, T, R: iced::advanced::Renderer> Widget<M, T, R> for SmoothScroll<'_, M, 
             && n != st.asked
         {
             st.asked = n;
-            if let Some(b) = child.children().get(at).map(|c| c.bounds())
-                && let Some(to) = nearest(st.offset(), st.view_h, b.y, b.height.min(st.view_h))
-            {
-                st.glide_to(to, 0.2);
+            if let Some(b) = child.children().get(at).map(|c| c.bounds()) {
+                match self.top {
+                    Some(true) => st.jump(b.y),
+                    Some(false) => st.glide_to(b.y, 0.2),
+                    None => {
+                        if let Some(to) = nearest(st.offset(), st.view_h, b.y, b.height.min(st.view_h)) {
+                            st.glide_to(to, 0.2);
+                        }
+                    }
+                }
             }
         }
         layout::Node::with_children(size, vec![child])

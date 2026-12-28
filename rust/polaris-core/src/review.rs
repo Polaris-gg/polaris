@@ -4,6 +4,7 @@
 
 use crate::checkpoint::TempIndex;
 use crate::diff::{self, FileDiff, Kind, Part};
+use crate::model::FileChange;
 use anyhow::{Context, Result, bail};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -83,6 +84,16 @@ pub fn read(dir: &Path, since: &Since, hide_space: bool, only: Option<&FileDiff>
         c.env("GIT_INDEX_FILE", &index.0);
     }
     run(c, if only.is_some() { ONE } else { ALL })
+}
+
+/// The files that differ between two commits or checkpoints, in the folder `dir`.
+pub fn files(dir: &Path, from: &str, to: &str) -> Result<Vec<FileChange>> {
+    let out = crate::git::command(dir)?.args(["diff", "--raw", "--numstat"]).args(PLAIN).args([from, to, "--", "."]).output().context("could not run git diff")?;
+    if !out.status.success() {
+        bail!("git diff: {}", why(&out.stderr));
+    }
+    let mut fields = out.stdout.split(|b| *b == 0).filter(|f| !f.is_empty()).map(|f| String::from_utf8_lossy(f).into_owned());
+    Ok(listed(|| fields.next()).into_iter().map(|f| FileChange { path: f.path, added: f.added, removed: f.removed }).collect())
 }
 
 /// The text of a file at the end of what is compared, for the lines that did not change.
@@ -423,6 +434,9 @@ mod tests {
         repo.write("a.txt", "one\ntwo\nthree\n");
         repo.write("after.txt", "from the next turn\n");
         let (from, to) = ("refs/polaris/checkpoints/t/turn/1".to_owned(), "refs/polaris/checkpoints/t/end/1".to_owned());
+        let changed = files(&repo.0, &from, &to).unwrap();
+        assert_eq!(changed.iter().map(|f| (f.path.as_str(), f.added, f.removed)).collect::<Vec<_>>(), [("a.txt", 1, 0), ("new.txt", 1, 0)]);
+        assert!(files(&repo.0, &from, "refs/polaris/checkpoints/t/turn/9").is_err());
         let turn = Since::Checkpoint { from: from.clone(), to: Some(to) };
         assert_eq!(about(&repo.read(turn.clone())), [("a.txt", Kind::Changed, 1, 0), ("new.txt", Kind::New, 1, 0)]);
         assert_eq!(text(&repo.0, &turn, "a.txt").as_deref(), Some("one\ntwo\n"));

@@ -659,6 +659,31 @@ pub struct Settings {
     /// Your own picture at the top of the sidebar (a file in the data folder), instead of the artwork.
     #[serde(default)]
     pub banner: Option<String>,
+    /// How the Diff tab shows changes.
+    #[serde(default, skip_serializing_if = "DiffLook::is_default")]
+    pub diff: DiffLook,
+}
+
+/// How the Diff tab shows changes. All off at first, as in the Electron app.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DiffLook {
+    /// What was there and what is there now beside each other, not under each other.
+    pub split: bool,
+    /// Long lines go on out of sight instead of breaking.
+    pub straight: bool,
+    /// Changes of nothing but blanks are changes, too.
+    pub blanks: bool,
+    /// Files start open.
+    pub open: bool,
+    /// The files are listed beside the changes.
+    pub tree: bool,
+}
+
+impl DiffLook {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// What one turn cost, per model (Claude reports this; Codex records zero).

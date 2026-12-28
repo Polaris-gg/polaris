@@ -2919,6 +2919,7 @@ dependencies = [
  "polaris-frog",
  "resvg",
  "tokio",
+ "unicode-width",
 ]
 
 [[package]]
