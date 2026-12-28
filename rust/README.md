@@ -31,7 +31,7 @@ The window is drawn with wgpu (Vulkan, falling back to software rendering). It r
 **2. Build and install**
 
 ```sh
-git clone https://github.com/staraepp/polaris && cd polaris/rust
+git clone https://github.com/polaris-gg/polaris && cd polaris/rust
 cargo install --path polaris-app --locked                  # writes ~/.cargo/bin/polaris
 polaris                                                    # or: polaris /path/to/repo
 ```
@@ -159,7 +159,7 @@ A narrow chat (the panel open on a small window) shows the composer's access and
 
 ## Updates
 
-Settings → Updates (`polaris-core/src/update.rs`) checks GitHub (`https://github.com/staraepp/polaris.git`) when you press _Check for updates_: a private clone in `<home>/source` (no file history) is fetched and compared with the commit this build came from. The program carries that commit itself (`polaris-core/build.rs` and the updater record it as `POLARIS_COMMIT`), so it is right however you installed it. Only the changes this build does not have are listed, without the merges that repeat them. A build from commits GitHub never saw counts from where they left `main` (`POLARIS_BASE`); changes that were never committed cannot be told.
+Settings → Updates (`polaris-core/src/update.rs`) checks GitHub (`https://github.com/polaris-gg/polaris.git`) when you press _Check for updates_: a private clone in `<home>/source` (no file history; one made while Polaris was at `staraepp/polaris` is pointed at the new address) is fetched and compared with the commit this build came from. The program carries that commit itself (`polaris-core/build.rs` and the updater record it as `POLARIS_COMMIT`), so it is right however you installed it. Only the changes this build does not have are listed, without the merges that repeat them. A build from commits GitHub never saw counts from where they left `main` (`POLARIS_BASE`); changes that were never committed cannot be told.
 
 **Bring in open pull requests** lists what is open on GitHub (asked without a sign-in, through `curl`), each with a switch. One that changes the same lines as `main`, or as one you picked, says so and cannot be switched on. What is picked is merged on top of the latest `main` in the private clone, in the order of the numbers, at exactly the commits you were shown: when somebody pushed in between, it stops and asks you to check again. The next check has the ones in your build switched on, says when one has new commits, and when one was closed without being merged; switch them all off to go back to plain `main`. A pull request is code nobody has taken into Polaris yet, and it runs with your access. Needs git 2.38 or later.
 

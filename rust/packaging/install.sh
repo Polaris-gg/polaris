@@ -5,7 +5,7 @@
 # by default; --deb, --appimage and --version TAG pick another package.
 set -eu
 
-repo=${POLARIS_REPO:-staraepp/polaris}
+repo=${POLARIS_REPO:-polaris-gg/polaris}
 tag=${POLARIS_TAG:-rust-latest}
 mode=tar
 bin_dir=${POLARIS_BIN_DIR:-$HOME/.local/bin}
