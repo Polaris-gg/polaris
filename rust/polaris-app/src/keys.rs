@@ -28,31 +28,38 @@ pub enum Action {
     Settle,
     /// Puts the prompt aside, or brings one back.
     Stash,
+    /// Sends the first queued message now, as a steer of the running turn.
+    SteerQueued,
+    /// Takes the last queued message into the composer to be rewritten.
+    EditQueued,
     /// The nth model of the list (0 is the first).
     Model(usize),
 }
 
-/// A key held with the command key (Ctrl; Cmd on a Mac), and with Shift or Alt where given.
+/// A key held with the command key (Ctrl; Cmd on a Mac) unless `bare`, and with Shift or Alt
+/// where given.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Shortcut {
     pub action: Action,
     pub key: &'static str,
     pub shift: bool,
     pub alt: bool,
+    /// Without the command key: the composer hears it, not the whole window.
+    pub bare: bool,
     /// What it does, for the list in Settings.
     pub what: &'static str,
 }
 
 const fn on(key: &'static str, action: Action, what: &'static str) -> Shortcut {
-    Shortcut { action, key, shift: false, alt: false, what }
+    Shortcut { action, key, shift: false, alt: false, bare: false, what }
 }
 
 const fn shift(key: &'static str, action: Action, what: &'static str) -> Shortcut {
-    Shortcut { action, key, shift: true, alt: false, what }
+    Shortcut { action, key, shift: true, alt: false, bare: false, what }
 }
 
 const fn alt(key: &'static str, action: Action, what: &'static str) -> Shortcut {
-    Shortcut { action, key, shift: false, alt: true, what }
+    Shortcut { action, key, shift: false, alt: true, bare: false, what }
 }
 
 /// Every shortcut, in the order Settings lists them.
@@ -83,6 +90,8 @@ pub const SHORTCUTS: &[Shortcut] = &[
     on("d", Action::Diff, "Show the uncommitted changes"),
     on("o", Action::OpenIn, "Open the project in your editor"),
     on("s", Action::Stash, "Stash the prompt, or bring a stashed one back"),
+    shift("Enter", Action::SteerQueued, "Send the first queued message now, as a steer"),
+    Shortcut { bare: true, ..alt("Up", Action::EditQueued, "Edit the last queued message") },
     shift("s", Action::Settle, "Settle the thread, or bring it back"),
     on("u", Action::Usage, "Open Usage"),
 ];
@@ -141,7 +150,7 @@ pub fn taken(combo: &polaris_core::keywords::Combo) -> Option<&'static str> {
     if !combo.command {
         return None;
     }
-    if let Some(s) = SHORTCUTS.iter().find(|s| s.key.eq_ignore_ascii_case(&combo.key) && s.shift == combo.shift && s.alt == combo.alt) {
+    if let Some(s) = SHORTCUTS.iter().find(|s| !s.bare && s.key.eq_ignore_ascii_case(&combo.key) && s.shift == combo.shift && s.alt == combo.alt) {
         return Some(s.what);
     }
     EDITING.iter().find(|(key, shift, _)| !combo.alt && *key == combo.key && *shift == combo.shift).map(|e| e.2)
@@ -163,16 +172,19 @@ pub fn clash(combo: &polaris_core::keywords::Combo, keywords: &[polaris_core::ke
 impl Shortcut {
     /// "Ctrl+Shift+M".
     pub fn combo(&self) -> String {
-        let mut out = String::from(COMMAND);
+        let mut keys = Vec::new();
+        if !self.bare {
+            keys.push(COMMAND.to_owned());
+        }
         if self.alt {
-            out.push_str("+Alt");
+            keys.push("Alt".to_owned());
         }
         if self.shift {
-            out.push_str("+Shift");
+            keys.push("Shift".to_owned());
         }
-        out.push('+');
-        out.push_str(&self.key.to_uppercase());
-        out
+        // A letter is a capital on its key; "Enter" and "Up" are names.
+        keys.push(if self.key.chars().count() == 1 { self.key.to_uppercase() } else { self.key.to_owned() });
+        keys.join("+")
     }
 
     /// Its keys one by one, for the caps of the list in Settings: ["Ctrl", "Shift", "M"].
@@ -183,7 +195,7 @@ impl Shortcut {
 
 /// The action of a key pressed with the command key held, if it is a shortcut.
 pub fn action_for(key: &str, shift: bool, alt: bool) -> Option<Action> {
-    SHORTCUTS.iter().find(|s| s.key.eq_ignore_ascii_case(key) && s.shift == shift && s.alt == alt).map(|s| s.action)
+    SHORTCUTS.iter().find(|s| !s.bare && s.key.eq_ignore_ascii_case(key) && s.shift == shift && s.alt == alt).map(|s| s.action)
 }
 
 static HINTS: LazyLock<HashMap<Action, String>> = LazyLock::new(|| {
@@ -207,7 +219,7 @@ mod tests {
     fn no_two_shortcuts_share_a_key() {
         for (i, a) in SHORTCUTS.iter().enumerate() {
             for b in &SHORTCUTS[i + 1..] {
-                assert!(!(a.key.eq_ignore_ascii_case(b.key) && a.shift == b.shift && a.alt == b.alt), "{} is bound twice", a.combo());
+                assert!(!(a.key.eq_ignore_ascii_case(b.key) && a.shift == b.shift && a.alt == b.alt && a.bare == b.bare), "{} is bound twice", a.combo());
             }
         }
     }
@@ -283,6 +295,9 @@ mod tests {
         assert_eq!(hint(Action::NewComputerThread), Some(format!("{command}+Alt+N").as_str()));
         assert_eq!(hint(Action::RightPanel), Some(format!("{command}+Alt+B").as_str()));
         assert_eq!(hint(Action::ModelPicker), Some(format!("{command}+Shift+M").as_str()));
+        assert_eq!(hint(Action::SteerQueued), Some(format!("{command}+Shift+Enter").as_str()));
+        assert_eq!(hint(Action::EditQueued), Some("Alt+Up"), "no command key with this one");
+        assert_eq!(action_for("Up", false, true), None, "with it, it is another key");
         assert_eq!(hint(Action::Model(0)), Some(format!("{command}+1").as_str()));
     }
 }

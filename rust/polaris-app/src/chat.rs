@@ -39,6 +39,8 @@ const DETAILS_CLEARANCE: f32 = 32.0;
 /// there. Ours ends 2 px before the edge (the window's border), so 4 px are left to leave out.
 pub const EDGE: f32 = 4.0;
 const COMPOSER_RADIUS: f32 = 22.0;
+/// How wide the grip at the left of a queued message is.
+const GRIP: f32 = 28.0;
 /// The body text of messages: 14 px on a 22.8 px line.
 const BODY: f32 = 14.0;
 const BODY_LINE: f32 = 22.8 / 14.0;
@@ -1164,6 +1166,10 @@ impl App {
             && self.quotes.is_empty()
             && self.queue_edit.is_none()
             && self.asks.get(&thread.id).is_none_or(|asks| asks.is_empty());
+        // The two keys of the queue: steer with its first message, rewrite its last.
+        let (steers, edits) = (self.steers_next(thread), self.edits_last(thread));
+        let caret = self.editor.cursor();
+        let caret = (caret.position.line, caret.position.column, caret.selection.is_some());
         let editor = text_editor(&self.editor)
             .id(crate::app::COMPOSER_ID)
             .font(uifont::current())
@@ -1218,6 +1224,19 @@ impl App {
                         Key::Named(Named::ArrowDown) if walking => return Some(text_editor::Binding::Custom(Msg::Recall(Direction::Forward))),
                         _ => {}
                     }
+                }
+                // From the start of the draft Alt+Up reaches the queue; from elsewhere in its first
+                // line it goes to that start, so a second press does.
+                if edits && kp.modifiers == iced::keyboard::Modifiers::ALT && matches!(kp.key, Key::Named(Named::ArrowUp)) && matches!(kp.status, text_editor::Status::Focused { .. }) {
+                    match caret {
+                        (0, 0, false) => return Some(text_editor::Binding::Custom(Msg::Shortcut(Action::EditQueued))),
+                        (0, ..) => return Some(text_editor::Binding::Move(text_editor::Motion::DocumentStart)),
+                        _ => {}
+                    }
+                }
+                // The window's own listener sends the queued message; it is no new line here.
+                if steers && matches!(kp.key, Key::Named(Named::Enter)) && kp.modifiers.shift() && kp.modifiers.command() {
+                    return None;
                 }
                 // Shift+Tab goes from building to planning and back.
                 if plans && matches!(kp.key, Key::Named(Named::Tab)) && kp.modifiers.shift() && matches!(kp.status, text_editor::Status::Focused { .. }) {
@@ -1564,7 +1583,8 @@ impl App {
 
     /// The messages that wait behind the running turn, on the composer's top edge
     /// (`QueuedRunsControl.tsx`): a header that folds the list, and for each message what it
-    /// says, with buttons to rewrite it in the composer, to steer with it now, and to drop it.
+    /// says, with buttons to rewrite it in the composer, to steer with it now, and to drop it. The grip
+    /// at its left drags it to another place in line.
     fn queue_banner<'a>(&'a self, t: Tokens, thread: &'a Thread, running: bool) -> Option<El<'a>> {
         if thread.queued.is_empty() {
             return None;
@@ -1584,6 +1604,9 @@ impl App {
         let head = quiet(container(row![title, space::horizontal(), count, fold, feet].align_y(Alignment::Center)).center_y(t.s(28.0)).width(Length::Fill), Msg::Queue(QueueMsg::Toggle), Color::TRANSPARENT, 6.0);
         let mut list = Column::new().push(head);
         if self.queue_open {
+            let last = thread.queued.len() - 1;
+            // The bar of a list that scrolls keeps off the buttons.
+            let scrolls = last >= 5;
             let mut rows = Column::new().spacing(1);
             for (i, q) in thread.queued.iter().enumerate() {
                 let says = polaris_core::queue::preview(q);
@@ -1594,20 +1617,25 @@ impl App {
                 } else {
                     let steer = ui::btn("Steer").icon("corner-up-right").ghost().small().on_maybe(running.then_some(Msg::Queue(QueueMsg::Steer(i)))).el(t);
                     row![
-                        IconBtn::new("pencil").small().on(editing.is_none().then_some(Msg::Queue(QueueMsg::Edit(i)))).el(t, "Edit in the composer", None, Position::Top),
-                        ui::tip(t, steer, if running { "Send as a steer instead" } else { "There is no active run to steer" }, None, Position::Top),
+                        IconBtn::new("pencil").small().on(editing.is_none().then_some(Msg::Queue(QueueMsg::Edit(i)))).el(t, "Edit in the composer", if i == last { keys::hint(Action::EditQueued) } else { None }, Position::Top),
+                        ui::tip(t, steer, if running { "Send as a steer instead" } else { "There is no active run to steer" }, if running && i == 0 { keys::hint(Action::SteerQueued) } else { None }, Position::Top),
                         IconBtn::new("x").small().on(Msg::Queue(QueueMsg::Remove(i))).el(t, "Remove from queue", None, Position::Top),
                     ]
                     .spacing(4)
                     .align_y(Alignment::Center)
                     .into()
                 };
-                let line = row![space().width(t.s(28.0)), words, actions].spacing(4).align_y(Alignment::Center);
+                // Held by its grip, a message can be dragged to another place in line.
+                let grip = container(icon("grip-vertical", t.s(14.0), fade(muted, 0.7))).center_x(t.s(GRIP));
+                let line = row![grip, words, actions, space().width(if scrolls { 6.0 } else { 0.0 })].spacing(4).align_y(Alignment::Center);
                 let lit = editing == Some(i);
                 rows = rows.push(container(line).center_y(t.s(24.0)).width(Length::Fill).style(move |_| if lit { surface(t.accent, Color::TRANSPARENT, 4.0) } else { container::Style::default() }));
             }
+            let line = crate::reorder::Line { down: true, grip: f32::INFINITY, side: t.s(GRIP), inset: Padding::ZERO, radius: 4.0, ink: t.primary };
+            let rows = crate::reorder::reorder(rows, polaris_core::queue::keys(&thread.queued), line, |held, other, after| Msg::Queue(QueueMsg::Move(held, other, after)));
             // `max-h-32`: more than five scroll.
-            list = list.push(container(iced::widget::scrollable(rows).height(Length::Shrink)).max_height(t.s(128.0)));
+            let bar = iced::widget::scrollable::Scrollbar::new().width(4).scroller_width(4);
+            list = list.push(container(iced::widget::scrollable(rows).direction(iced::widget::scrollable::Direction::Vertical(bar)).height(Length::Shrink)).max_height(t.s(128.0)));
         }
         let bg = Color { a: t.card.a * 0.8, ..t.card };
         let edge = if t.dark { Color { a: 0.07, ..Color::WHITE } } else { t.border };

@@ -62,18 +62,28 @@ pub const DEFAULT_FONT_LABEL: &str = "Default (Inter)";
 /// has to be stopped first gets five from OpenCode.
 const LEAVE_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
 
-pub fn run() -> iced::Result {
-    // The window opens at the size it had last time (screenshots keep the fixed size).
-    let state = Store::open_default().ok().map(|s| s.state);
-    let saved = if std::env::var_os("POLARIS_SHOT").is_some() { None } else { state.as_ref().and_then(|s| s.layout.window) };
-    // iced sets blur only when it makes the window, so a change needs a restart.
-    let blur = state.is_some_and(|s| s.settings.transparent && s.settings.transparent_blur);
-    // `POLARIS_SHOT_SIZE=1453x795` sets the window size for a screenshot.
-    let forced = std::env::var("POLARIS_SHOT_SIZE").ok().and_then(|s| {
+/// The size the window opens at: what a screenshot asks for (`POLARIS_SHOT_SIZE=1453x795`),
+/// else the size it had last time, unless that is too small to be right.
+fn opening_size(forced: Option<&str>, saved: Option<(f32, f32)>) -> iced::Size {
+    let forced = forced.and_then(|s| {
         let (w, h) = s.split_once('x')?;
         Some((w.trim().parse::<f32>().ok()?, h.trim().parse::<f32>().ok()?))
     });
     let (w, h) = forced.or(saved.filter(|(w, h)| *w >= 480.0 && *h >= 360.0)).unwrap_or((1280.0, 820.0));
+    iced::Size::new(w, h)
+}
+
+/// [`opening_size`] here and now. Screenshots do not take the remembered size.
+fn opening_size_now(layout: &Layout) -> iced::Size {
+    let saved = if std::env::var_os("POLARIS_SHOT").is_some() { None } else { layout.window };
+    opening_size(std::env::var("POLARIS_SHOT_SIZE").ok().as_deref(), saved)
+}
+
+pub fn run() -> iced::Result {
+    let state = Store::open_default().ok().map(|s| s.state);
+    let size = opening_size_now(&state.as_ref().map(|s| s.layout.clone()).unwrap_or_default());
+    // iced sets blur only when it makes the window, so a change needs a restart.
+    let blur = state.is_some_and(|s| s.settings.transparent && s.settings.transparent_blur);
     let mut app = iced::application(App::new, App::update, App::window_view).default_font(crate::uifont::current());
     for file in crate::uifont::BUNDLED {
         app = app.font(file);
@@ -82,7 +92,7 @@ pub fn run() -> iced::Result {
         .theme(|app: &App| app.tokens().iced_theme())
         .subscription(App::subscription)
         .window(iced::window::Settings {
-            size: iced::Size::new(w, h),
+            size,
             decorations: false,
             transparent: true,
             blur,
@@ -304,6 +314,9 @@ pub enum QueueMsg {
     /// Puts the message in the composer to be rewritten.
     Edit(usize),
     CancelEdit,
+    /// The first message was dragged to the place of the second, which is further on (`true`)
+    /// or further up; by their keys (`polaris_core::queue::keys`).
+    Move(u64, u64, bool),
 }
 
 /// What the user does with an agent's questions over the composer
@@ -1045,6 +1058,7 @@ impl App {
             _ => store.state.settings.dark,
         };
         let default_provider = store.state.settings.default_provider;
+        let window = opening_size_now(&store.state.layout);
         let client_id = if store.state.settings.discord_client_id.trim().is_empty() {
             polaris_core::discord::DEFAULT_CLIENT_ID.to_owned()
         } else {
@@ -1125,7 +1139,8 @@ impl App {
             system_dark: true,
             utc_offset: polaris_core::settle::local_offset(),
             cursor: Point::ORIGIN,
-            window: iced::Size::new(1280.0, 820.0),
+            // Until the window tells of its size: the system need not, if it is what was asked for.
+            window,
             page: Page::Dashboard,
             add: None,
             new_pull: None,
@@ -1366,9 +1381,11 @@ impl App {
             app.editor = text_editor::Content::with_text(&t.draft);
         }
         app.sync_presence();
+        // What the system made of the size asked for (a smaller screen, tiled windows).
+        let size = iced::window::latest().and_then(iced::window::size).map(Msg::WindowResized);
         let probe = Task::perform(async { tokio::time::sleep(std::time::Duration::from_millis(2500)).await }, |_| Msg::FrogProbe);
         let scale = iced::window::latest().and_then(iced::window::scale_factor).map(|s| { crate::bot::set_scale(s); Msg::Nothing });
-        let boot = Task::batch([all_git, scale, probe, load_providers(), crate::open_in::look(), usage, iced::system::theme().map(Msg::SystemTheme), started_again()].into_iter().chain(custom).chain(import).chain(crate::shot::boot()));
+        let boot = Task::batch([all_git, scale, size, probe, load_providers(), crate::open_in::look(), usage, iced::system::theme().map(Msg::SystemTheme), started_again()].into_iter().chain(custom).chain(import).chain(crate::shot::boot()));
         app.mark_read();
         app.note_place();
         (app, boot)
@@ -1543,8 +1560,20 @@ impl App {
                 Some(Msg::Settle(lead, !settled))
             }
             A::Stash => chat.then_some(Msg::Stash(crate::stash::StashMsg::Key)),
+            A::SteerQueued => self.thread(thread.as_deref()?).filter(|t| !self.covered() && self.steers_next(t)).map(|_| Msg::Queue(QueueMsg::Steer(0))),
+            A::EditQueued => self.thread(thread.as_deref()?).filter(|t| self.edits_last(t)).map(|t| Msg::Queue(QueueMsg::Edit(t.queued.len() - 1))),
             A::Model(n) => Some(Msg::QuickModel(n)),
         }
+    }
+
+    /// The thread's first queued message can be sent now, as a steer of its turn.
+    pub fn steers_next(&self, thread: &Thread) -> bool {
+        self.running.contains_key(&thread.id) && !thread.queued.is_empty() && !self.queue_edit.as_ref().is_some_and(|e| e.thread_id == thread.id && e.index == 0)
+    }
+
+    /// The thread's last queued message can be taken into the composer.
+    pub fn edits_last(&self, thread: &Thread) -> bool {
+        !thread.queued.is_empty() && self.queue_edit.is_none()
     }
 
     fn subscription(&self) -> Subscription<Msg> {
@@ -3944,6 +3973,21 @@ impl App {
                 return iced::widget::operation::focus(COMPOSER_ID);
             }
             QueueMsg::CancelEdit => return self.queue_end_edit(false),
+            QueueMsg::Move(held, other, after) => {
+                let Some(t) = self.store.thread_mut(&id) else { return Task::none() };
+                let keys = polaris_core::queue::keys(&t.queued);
+                let at = |key: u64| keys.iter().position(|k| *k == key);
+                // Said twice, or one of them has gone meanwhile: nothing to do.
+                if let (Some(from), Some(to)) = (at(held), at(other))
+                    && (from < to) == after
+                    && t.move_queued(from, to)
+                {
+                    if let Some(e) = self.queue_edit.as_mut().filter(|e| e.thread_id == id) {
+                        e.index = polaris_core::queue::moved(e.index, from, to);
+                    }
+                    self.save_soon = true;
+                }
+            }
         }
         Task::none()
     }
@@ -4695,6 +4739,8 @@ pub(crate) fn hear_keys(ev: event::Event, status: event::Status, _window: iced::
             // A key held down goes on as a shortcut of the app, not as a keyword's: a
             // sentence put in twenty times is nobody's wish.
             iced::keyboard::Key::Character(_) => crate::keys::combo(&key, modifiers, text.as_deref()).map(|combo| Msg::Combo(combo, status == event::Status::Ignored && !repeat)),
+            // The one shortcut on a key without a character. Held down it sends one message.
+            iced::keyboard::Key::Named(iced::keyboard::key::Named::Enter) => (modifiers.command() && !repeat).then(|| crate::keys::action_for("Enter", modifiers.shift(), modifiers.alt())).flatten().map(Msg::Shortcut),
             iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape) => Some(Msg::Escape),
             iced::keyboard::Key::Named(iced::keyboard::key::Named::ArrowDown) => Some(Msg::Palette(crate::palette::PaletteMsg::Move(1))),
             iced::keyboard::Key::Named(iced::keyboard::key::Named::ArrowRight) => Some(Msg::TuneStep(1)),
@@ -4784,6 +4830,19 @@ fn topmost(open: impl Fn(Layer) -> bool) -> Option<Layer> {
 #[cfg(test)]
 mod frost_tests {
     use super::*;
+
+    #[test]
+    fn the_window_opens_at_the_size_it_had() {
+        let size = |forced, saved| {
+            let s = opening_size(forced, saved);
+            (s.width, s.height)
+        };
+        assert_eq!(size(None, None), (1280.0, 820.0));
+        assert_eq!(size(None, Some((1600.0, 900.0))), (1600.0, 900.0));
+        assert_eq!(size(None, Some((200.0, 900.0))), (1280.0, 820.0), "too small to be right");
+        assert_eq!(size(Some("1366x768"), Some((1600.0, 900.0))), (1366.0, 768.0));
+        assert_eq!(size(Some("wide"), Some((1600.0, 900.0))), (1600.0, 900.0));
+    }
 
     #[test]
     fn escape_closes_what_is_on_top() {
