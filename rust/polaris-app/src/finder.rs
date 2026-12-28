@@ -13,20 +13,20 @@ use crate::theme::Tokens;
 use crate::ui::{self, Position, fade};
 use crate::uifont::{self, Wrapping, text};
 use crate::view::*;
-use iced::widget::{Column, button, column, container, rich_text, row, sensor, space, span};
+use iced::widget::{Column, Row, button, column, container, rich_text, row, sensor, space, span};
 use iced::{Alignment, Background, Border, Color, Font, Length, Padding, Task};
 use polaris_core::find_file::{self, Found};
-use polaris_core::find_text::{self, Options};
+use polaris_core::find_text::{self, Options, Search};
 use std::ops::Range;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 /// Text is looked for once nothing was typed for so long.
 const PAUSE: Duration = Duration::from_millis(120);
-/// A search ends after this with what it found.
-const LONG: Duration = Duration::from_secs(4);
+/// What was found is shown so often while a search goes on.
+const STRETCH: Duration = Duration::from_millis(250);
 /// The most files that are named.
 const NAMED: usize = 200;
 /// So many rows are made at first, and more of them whenever the last one is near.
@@ -38,9 +38,10 @@ pub enum FinderMsg {
     Listed(u64, Arc<Vec<PathBuf>>),
     /// Nothing was typed for a while after this question.
     Due(u64),
-    /// The answers to a question.
+    /// The answer to a question.
     Names(u64, Arc<Vec<Found>>),
-    Lines(u64, Arc<Lines>),
+    /// A part of it: what is found comes bit by bit. For whoever takes it first.
+    Lines(u64, Arc<Mutex<Option<Lines>>>),
     Switch(Switch),
     /// The end of the rows came into sight.
     More,
@@ -73,7 +74,7 @@ pub struct Finder {
     /// Ends the search for the last question.
     stop: Arc<AtomicBool>,
     names: Arc<Vec<Found>>,
-    lines: Arc<Lines>,
+    lines: Lines,
     /// How many rows are made at the most.
     rows: usize,
     /// Enter was pressed before the answer came.
@@ -91,6 +92,8 @@ impl Drop for Finder {
 pub struct Lines {
     files: Vec<InFile>,
     count: usize,
+    /// More are to come.
+    goes_on: bool,
     cut: bool,
     bad_pattern: bool,
 }
@@ -117,11 +120,17 @@ struct Run {
 }
 
 impl Lines {
-    fn of(found: find_text::Found) -> Lines {
-        let count = found.lines();
+    fn of(found: Vec<find_text::File>) -> Lines {
+        let count = found.iter().map(|file| file.lines.len()).sum();
         let line = |language: &str, line: find_text::Line| Line { number: line.number, runs: runs(&line.text, &line.hits, language) };
-        let files = found.files.into_iter().map(|file| InFile { lines: file.lines.into_iter().map(|l| line(code::language_of(&file.path), l)).collect(), path: file.path }).collect();
-        Lines { files, count, cut: found.cut, bad_pattern: found.bad_pattern }
+        let files = found.into_iter().map(|file| InFile { lines: file.lines.into_iter().map(|l| line(code::language_of(&file.path), l)).collect(), path: file.path }).collect();
+        Lines { files, count, ..Default::default() }
+    }
+
+    fn add(&mut self, more: Lines) {
+        self.files.extend(more.files);
+        self.count += more.count;
+        (self.goes_on, self.cut, self.bad_pattern) = (more.goes_on, more.cut, more.bad_pattern);
     }
 
     /// The file and the number of the line at `i`, counted over all files.
@@ -138,9 +147,23 @@ impl Lines {
     /// What is said over them.
     fn summary(&self) -> String {
         let count = |n: usize, more: &str, what: &str| format!("{n}{more} {what}{}", if n == 1 && more.is_empty() { "" } else { "s" });
-        match self.count {
-            0 if self.cut => "This took too long: not every file was searched.".into(),
-            n => format!("{} in {}", count(n, if self.cut { "+" } else { "" }, "result"), count(self.files.len(), "", "file")),
+        format!("{} in {}", count(self.count, if self.cut { "+" } else { "" }, "result"), count(self.files.len(), "", "file"))
+    }
+}
+
+/// Goes through the files and gives what is in them to `show`, as long as somebody listens.
+fn look_for_text(search: Option<Search>, stop: &AtomicBool, show: impl Fn(Lines) -> bool) {
+    let Some(mut search) = search else {
+        show(Lines { bad_pattern: true, ..Default::default() });
+        return;
+    };
+    loop {
+        let found = search.go_on(STRETCH, stop);
+        let goes_on = !search.ended() && !stop.load(Relaxed);
+        let some = !found.is_empty();
+        let lines = Lines { goes_on, cut: search.cut, bad_pattern: search.bad_pattern, ..Lines::of(found) };
+        if (some || !goes_on) && !show(lines) || !goes_on {
+            return;
         }
     }
 }
@@ -166,7 +189,7 @@ impl Finder {
         let id = NEXT.fetch_add(1, Relaxed);
         // The first files are named before anything is typed; text is not looked for until then.
         let answered = if view == View::Files { 0 } else { id };
-        Finder { dir, name, files: None, options: Options::default(), id, asked: id, sought: 0, answered, stop: Arc::default(), names: Arc::default(), lines: Arc::default(), rows: ROWS, eager: false }
+        Finder { dir, name, files: None, options: Options::default(), id, asked: id, sought: 0, answered, stop: Arc::default(), names: Arc::default(), lines: Lines::default(), rows: ROWS, eager: false }
     }
 
     fn list(&self, view: View) -> Task<Msg> {
@@ -189,7 +212,7 @@ impl Finder {
         self.eager = false;
         let n = self.asked;
         if view == View::Text && query.trim().is_empty() {
-            self.take_lines(n, Arc::default());
+            self.take_lines(n, Lines::default());
             return Task::none();
         }
         if !pause || view == View::Files {
@@ -208,8 +231,15 @@ impl Finder {
             return Task::perform(look, move |names| Msg::Palette(PaletteMsg::Finder(FinderMsg::Names(n, names))));
         }
         let (dir, options, stop) = (self.dir.clone(), self.options, self.stop.clone());
-        let look = move || Arc::new(Lines::of(find_text::search(&dir, &files, &query, options, Instant::now() + LONG, &stop)));
-        Task::perform(async move { tokio::task::spawn_blocking(look).await.unwrap_or_default() }, move |lines| Msg::Palette(PaletteMsg::Finder(FinderMsg::Lines(n, lines))))
+        let stream = iced::stream::channel(1, async move |mut out: iced::futures::channel::mpsc::Sender<Msg>| {
+            use iced::futures::SinkExt;
+            let (found, mut parts) = tokio::sync::mpsc::channel(1);
+            tokio::task::spawn_blocking(move || look_for_text(Search::new(dir, files, &query, options), &stop, |lines| found.blocking_send(lines).is_ok()));
+            while let Some(lines) = parts.recv().await {
+                let _ = out.send(Msg::Palette(PaletteMsg::Finder(FinderMsg::Lines(n, Arc::new(Mutex::new(Some(lines))))))).await;
+            }
+        });
+        Task::run(stream, |m| m)
     }
 
     fn answer(&mut self, n: u64) -> bool {
@@ -227,11 +257,17 @@ impl Finder {
         }
     }
 
-    fn take_lines(&mut self, n: u64, lines: Arc<Lines>) -> bool {
-        self.answer(n) && {
+    /// Whether these are the first lines for the last question. They take the place of those
+    /// before; what comes later is put under them.
+    fn take_lines(&mut self, n: u64, lines: Lines) -> bool {
+        if self.waits() && self.answer(n) {
             self.lines = lines;
-            true
+            return true;
         }
+        if n == self.asked {
+            self.lines.add(lines);
+        }
+        false
     }
 
     fn flip(&mut self, switch: Switch) {
@@ -299,7 +335,12 @@ impl App {
                     return self.finder_pick(0);
                 }
             }
-            FinderMsg::Lines(n, lines) if finder.take_lines(n, lines.clone()) => p.at = 0,
+            FinderMsg::Lines(n, lines) => {
+                let lines = lines.lock().unwrap_or_else(|e| e.into_inner()).take();
+                if lines.is_some_and(|lines| finder.take_lines(n, lines)) {
+                    p.at = 0;
+                }
+            }
             FinderMsg::Switch(switch) => {
                 finder.flip(switch);
                 // The click took the keyboard from the field.
@@ -391,14 +432,13 @@ pub(crate) fn switches<'a>(t: Tokens, finder: &Finder) -> El<'a> {
 impl Finder {
     /// How the search goes, or went.
     fn status<'a>(&self, t: Tokens) -> El<'a> {
-        let say = |words: String, ink: Color| text(words).size(t.s(12.0)).color(ink);
-        let words: El<'a> = if self.waits() {
-            row![icons::spinner("loader-circle", t.s(12.0), t.muted_foreground, true), say("Searching…".into(), t.muted_foreground)].spacing(8).align_y(Alignment::Center).into()
-        } else if self.lines.bad_pattern {
-            say("Invalid regular expression".into(), t.error_text).into()
-        } else {
-            say(self.lines.summary(), t.muted_foreground).into()
+        let (words, ink) = match self.waits() {
+            true => ("Searching…".into(), t.muted_foreground),
+            false if self.lines.bad_pattern => ("Invalid regular expression".into(), t.error_text),
+            false => (self.lines.summary(), t.muted_foreground),
         };
+        let turns = (self.waits() || self.lines.goes_on).then(|| icons::spinner("loader-circle", t.s(12.0), t.muted_foreground, true));
+        let words = Row::new().push(turns).push(text(words).size(t.s(12.0)).color(ink)).spacing(8).align_y(Alignment::Center);
         let line = container(space()).width(Length::Fill).height(1).style(move |_| container::Style { background: Some(Background::Color(t.border)), ..Default::default() });
         column![container(words).center_y(t.s(35.0)).padding([0, 12]), line].into()
     }
@@ -497,10 +537,9 @@ mod tests {
         Arc::new(find_file::find(&paths.iter().map(PathBuf::from).collect::<Vec<_>>(), "", 50))
     }
 
-    fn lines(files: &[(&str, &[usize])]) -> Arc<Lines> {
+    fn lines(files: &[(&str, &[usize])]) -> Lines {
         let line = |number: &usize| find_text::Line { number: *number, text: "a".into(), hits: vec![0..1] };
-        let files = files.iter().map(|(path, lines)| find_text::File { path: (*path).into(), lines: lines.iter().map(line).collect() }).collect();
-        Arc::new(Lines::of(find_text::Found { files, ..Default::default() }))
+        Lines::of(files.iter().map(|(path, lines)| find_text::File { path: (*path).into(), lines: lines.iter().map(line).collect() }).collect())
     }
 
     #[test]
@@ -541,11 +580,19 @@ mod tests {
     fn rows_are_counted_over_all_files() {
         let mut f = finder(View::Text);
         f.lines = lines(&[("src/a.rs", &[3, 9]), ("b.rs", &[1])]);
-        let at = |i: usize| f.place(View::Text, i).map(|(path, line)| (path.file_name().unwrap().to_string_lossy().into_owned(), line.unwrap()));
-        assert_eq!([at(0), at(1), at(2), at(3)], [Some(("a.rs".into(), 3)), Some(("a.rs".into(), 9)), Some(("b.rs".into(), 1)), None]);
+        let at = |f: &Finder, i: usize| f.place(View::Text, i).map(|(path, line)| (path.file_name().unwrap().to_string_lossy().into_owned(), line.unwrap()));
+        assert_eq!([at(&f, 0), at(&f, 1), at(&f, 2), at(&f, 3)], [Some(("a.rs".into(), 3)), Some(("a.rs".into(), 9)), Some(("b.rs".into(), 1)), None]);
         assert_eq!(f.lines.summary(), "3 results in 2 files");
         assert_eq!(lines(&[("b.rs", &[1])]).summary(), "1 result in 1 file");
-        assert_eq!(Lines { count: 500, cut: true, files: vec![InFile { path: "b.rs".into(), lines: vec![] }], bad_pattern: false }.summary(), "500+ results in 1 file");
+        assert_eq!(Lines { cut: true, ..lines(&[("b.rs", &[1])]) }.summary(), "1+ results in 1 file");
+        // What is found later is put under them; what an earlier question found is not.
+        let n = f.asked;
+        assert!(!f.take_lines(n, Lines { goes_on: true, ..lines(&[("c.rs", &[5])]) }) && f.lines.goes_on);
+        assert!(!f.take_lines(n - 1, lines(&[("d.rs", &[7])])));
+        assert_eq!((at(&f, 3), at(&f, 4), f.lines.count), (Some(("c.rs".into(), 5)), None, 4));
+        // The first lines for the next question take their place.
+        let _ = f.ask(View::Text, "b", true);
+        assert!(f.take_lines(f.asked, lines(&[("e.rs", &[2])])) && f.lines.count == 1 && !f.lines.goes_on);
         // The arrows reach rows that were not made yet.
         f.reach(ROWS - 1);
         assert_eq!(f.rows, ROWS);
@@ -556,16 +603,15 @@ mod tests {
     #[test]
     fn a_line_is_cut_at_its_hits() {
         let line = "    let queue = \"a queue\"; // Queues";
-        let hits = [6..13, 19..24, 29..35];
+        let hits = [6..13, 19..24, 30..36];
         let runs = runs(line, &hits, "rs");
         assert_eq!(runs.iter().map(|run| run.words.as_str()).collect::<String>(), line, "nothing is lost");
-        let of = |k: usize| {
-            let from: usize = hits[..k].iter().map(|hit| hit.len()).sum();
-            let mut at = 0;
-            runs.iter().filter(|run| run.hit.is_some()).filter(|run| (from..from + hits[k].len()).contains(&(std::mem::replace(&mut at, at + run.words.len())))).map(|run| (run.words.as_str(), run.hit.unwrap())).collect::<Vec<_>>()
-        };
-        assert_eq!(of(0), [("t", (true, false)), (" ", (false, false)), ("queue", (false, true))], "over several kinds of words");
-        assert_eq!(of(1), [("queue", (true, true))]);
+        let marked: Vec<_> = runs.iter().filter_map(|run| Some((run.words.as_str(), run.hit?))).collect();
+        // The first goes over words of several colors, and only its ends are round.
+        let (first, rest) = marked.split_at(marked.iter().position(|(_, (_, ends))| *ends).unwrap() + 1);
+        assert_eq!(first.iter().map(|(words, _)| *words).collect::<String>(), &line[hits[0].clone()]);
+        assert!(first.len() > 1 && first.iter().enumerate().all(|(i, (_, (begins, ends)))| *begins == (i == 0) && *ends == (i + 1 == first.len())));
+        assert_eq!(rest, [("queue", (true, true)), ("Queues", (true, true))]);
         assert!(super::runs("", &[], "rs").is_empty());
     }
 }

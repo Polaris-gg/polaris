@@ -2,15 +2,15 @@
 //! (`WorkspaceSearchIndex.ts`): the lines in which something is, with the places of every hit.
 //!
 //! There is no index: each search reads the files, on several threads, and stops at a number of
-//! lines or a time.
+//! lines. It goes on in stretches, so that what it found can be shown meanwhile.
 
 use crate::{files, git};
 use regex::{Regex, RegexBuilder};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
-use std::time::Instant;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// How what is typed is meant.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -39,21 +39,6 @@ pub struct Line {
     pub hits: Vec<Range<usize>>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Found {
-    pub files: Vec<File>,
-    /// There may be more of them.
-    pub cut: bool,
-    /// What was typed is no regular expression, so it was looked for as it stands.
-    pub bad_pattern: bool,
-}
-
-impl Found {
-    pub fn lines(&self) -> usize {
-        self.files.iter().map(|file| file.lines.len()).sum()
-    }
-}
-
 /// The most lines that are looked for, and in one file, so that it does not fill the list.
 pub const LINES: usize = 500;
 const LINES_OF_ONE: usize = 100;
@@ -78,60 +63,83 @@ pub fn files(dir: &Path) -> Vec<PathBuf> {
     known
 }
 
-/// Looks for `query` in these files of a folder until `until`, or until `stop` is set. The files
-/// come in the order they were given in.
-pub fn search(dir: &Path, files: &[PathBuf], query: &str, options: Options, until: Instant, stop: &AtomicBool) -> Found {
-    let (pattern, bad_pattern) = match pattern(query, options) {
-        Some(found) if !query.trim().is_empty() => found,
-        _ => return Found::default(),
-    };
-    let (next, lines, late) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicBool::new(false));
-    let found: Mutex<Vec<(usize, File)>> = Mutex::default();
-    let look = || {
-        // One buffer for all files that this thread reads.
-        let mut held = Vec::new();
-        while lines.load(Relaxed) < LINES && !stop.load(Relaxed) {
-            if Instant::now() >= until {
-                late.store(true, Relaxed);
-                return;
-            }
-            // Taken in turn, so that all files before the last one that has a hit were searched.
-            let at = next.fetch_add(1, Relaxed);
-            let Some(path) = files.get(at) else { return };
-            let Some(text) = text(&dir.join(path), &mut held) else { continue };
-            let in_it = lines_of(&text, &pattern, options.word);
-            if !in_it.is_empty() {
-                lines.fetch_add(in_it.len(), Relaxed);
-                let path = path.to_string_lossy();
-                let path = if std::path::MAIN_SEPARATOR == '/' { path.into_owned() } else { path.replace(std::path::MAIN_SEPARATOR, "/") };
-                found.lock().unwrap_or_else(|e| e.into_inner()).push((at, File { path, lines: in_it }));
-            }
-        }
-    };
-    let threads = std::thread::available_parallelism().map_or(2, usize::from).clamp(2, 8).min(files.len().max(1));
-    std::thread::scope(|scope| {
-        for _ in 1..threads {
-            scope.spawn(look);
-        }
-        look();
-    });
-    let mut found = found.into_inner().unwrap_or_else(|e| e.into_inner());
-    found.sort_by_key(|(at, _)| *at);
-    let mut room = LINES;
-    let mut cut = late.into_inner();
-    let mut out = vec![];
-    for (_, mut file) in found {
-        cut |= file.lines.len() > room;
-        file.lines.truncate(room);
-        room -= file.lines.len();
-        if file.lines.is_empty() {
-            break;
-        }
-        out.push(file);
+/// A search on its way through the files of a folder, one stretch of time after the other.
+pub struct Search {
+    dir: PathBuf,
+    files: Arc<Vec<PathBuf>>,
+    pattern: Regex,
+    word: bool,
+    /// The first file that was not searched yet, and how many more lines are wanted.
+    next: usize,
+    room: usize,
+    /// Enough was found, and there may be more.
+    pub cut: bool,
+    /// What was typed is no regular expression, so it is looked for as it stands.
+    pub bad_pattern: bool,
+}
+
+impl Search {
+    /// `None` if there is nothing to look for.
+    pub fn new(dir: PathBuf, files: Arc<Vec<PathBuf>>, query: &str, options: Options) -> Option<Search> {
+        let (pattern, bad_pattern) = pattern(query, options).filter(|_| !query.trim().is_empty())?;
+        Some(Search { dir, files, pattern, word: options.word, next: 0, room: LINES, cut: false, bad_pattern })
     }
-    // All that were asked for, and files are left.
-    cut |= room == 0 && next.into_inner() < files.len();
-    Found { files: out, cut, bad_pattern }
+
+    /// All files were searched, or enough was found.
+    pub fn ended(&self) -> bool {
+        self.room == 0 || self.next >= self.files.len()
+    }
+
+    /// Searches on for so long, or until `stop` is set. What is found comes in the order the files
+    /// were given in.
+    pub fn go_on(&mut self, long: Duration, stop: &AtomicBool) -> Vec<File> {
+        let until = Instant::now() + long;
+        let (next, lines) = (AtomicUsize::new(self.next), AtomicUsize::new(0));
+        let found: Mutex<Vec<(usize, File)>> = Mutex::default();
+        let look = || {
+            // One buffer for all files that this thread reads.
+            let mut held = Vec::new();
+            while lines.load(Relaxed) < self.room && !stop.load(Relaxed) {
+                // Taken in turn, so that no file before the last one that has a hit is left out.
+                let at = next.fetch_add(1, Relaxed);
+                let Some(path) = self.files.get(at) else { return };
+                let in_it = text(&self.dir.join(path), &mut held).map(|text| lines_of(&text, &self.pattern, self.word)).unwrap_or_default();
+                if !in_it.is_empty() {
+                    lines.fetch_add(in_it.len(), Relaxed);
+                    let path = path.to_string_lossy();
+                    let path = if std::path::MAIN_SEPARATOR == '/' { path.into_owned() } else { path.replace(std::path::MAIN_SEPARATOR, "/") };
+                    found.lock().unwrap_or_else(|e| e.into_inner()).push((at, File { path, lines: in_it }));
+                }
+                // Asked after a file, so that every stretch gets somewhere.
+                if Instant::now() >= until {
+                    return;
+                }
+            }
+        };
+        let threads = std::thread::available_parallelism().map_or(2, usize::from).clamp(2, 8).min(self.files.len().max(1));
+        std::thread::scope(|scope| {
+            for _ in 1..threads {
+                scope.spawn(look);
+            }
+            look();
+        });
+        self.next = next.into_inner().min(self.files.len());
+        let mut found = found.into_inner().unwrap_or_else(|e| e.into_inner());
+        found.sort_by_key(|(at, _)| *at);
+        let mut out = vec![];
+        for (_, mut file) in found {
+            self.cut |= file.lines.len() > self.room;
+            file.lines.truncate(self.room);
+            self.room -= file.lines.len();
+            if file.lines.is_empty() {
+                break;
+            }
+            out.push(file);
+        }
+        // All that were asked for, and files are left.
+        self.cut |= self.room == 0 && self.next < self.files.len();
+        out
+    }
 }
 
 /// What is looked for, and whether what was typed is none and is taken as it stands.
@@ -239,7 +247,6 @@ fn shown(line: &str, hits: &[Range<usize>]) -> (String, Vec<Range<usize>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     fn dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("polaris-find-text-{name}-{}", std::process::id()));
@@ -248,8 +255,19 @@ mod tests {
         dir
     }
 
-    fn look(dir: &Path, query: &str, options: Options) -> Found {
-        search(dir, &files(dir), query, options, Instant::now() + Duration::from_secs(60), &AtomicBool::new(false))
+    fn search(dir: &Path, query: &str, options: Options) -> Search {
+        Search::new(dir.to_owned(), Arc::new(files(dir)), query, options).unwrap()
+    }
+
+    fn look(dir: &Path, query: &str, options: Options) -> Vec<File> {
+        let mut search = search(dir, query, options);
+        let found = search.go_on(Duration::from_secs(60), &AtomicBool::new(false));
+        assert!(search.ended());
+        found
+    }
+
+    fn count(found: &[File]) -> usize {
+        found.iter().map(|file| file.lines.len()).sum()
     }
 
     /// The numbers of the lines, and what was found in each.
@@ -288,9 +306,10 @@ mod tests {
         // One that is none is looked for as it stands, and said so.
         let folder = dir("pattern");
         std::fs::write(folder.join("a.rs"), "call(x)\n").unwrap();
-        let found = look(&folder, "call(", regex);
-        assert_eq!((found.bad_pattern, found.lines()), (true, 1));
-        assert!(!look(&folder, r"call\(", regex).bad_pattern);
+        assert!(search(&folder, "call(", regex).bad_pattern);
+        assert_eq!(count(&look(&folder, "call(", regex)), 1);
+        assert!(!search(&folder, r"call\(", regex).bad_pattern);
+        assert!(Search::new(folder.clone(), Arc::default(), "  ", regex).is_none(), "blanks are nothing to look for");
         std::fs::remove_dir_all(folder).unwrap();
     }
 
@@ -320,15 +339,14 @@ mod tests {
         std::fs::write(dir.join("latin.txt"), b"caf\xe9 needle").unwrap();
         std::fs::create_dir_all(dir.join("node_modules")).unwrap();
         std::fs::write(dir.join("node_modules/x.js"), "needle").unwrap();
-        let paths = |found: &Found| {
-            let mut paths: Vec<String> = found.files.iter().map(|file| file.path.clone()).collect();
+        let paths = |found: &[File]| {
+            let mut paths: Vec<String> = found.iter().map(|file| file.path.clone()).collect();
             paths.sort();
             paths
         };
         let found = look(&dir, "needle", ANY);
         assert_eq!(paths(&found), ["a.txt", "latin.txt", "src/b.rs"]);
-        assert_eq!((found.lines(), found.cut), (4, false));
-        assert_eq!(look(&dir, " ", ANY), Found::default(), "blanks alone are no search");
+        assert_eq!(count(&found), 4);
         // A link out of the folder leads to nothing.
         #[cfg(unix)]
         {
@@ -352,14 +370,33 @@ mod tests {
         for k in 0..12 {
             std::fs::write(dir.join(format!("f{k:02}.txt")), "needle\n".repeat(120)).unwrap();
         }
-        let found = look(&dir, "needle", ANY);
-        assert_eq!((found.lines(), found.files.len(), found.cut), (LINES, 5, true), "a hundred of each");
-        assert_eq!(found.files.iter().map(|file| file.path.as_str()).collect::<Vec<_>>(), ["f00.txt", "f01.txt", "f02.txt", "f03.txt", "f04.txt"]);
-        // Out of time, or a newer search began.
-        let files = files(&dir);
-        let late = search(&dir, &files, "needle", ANY, Instant::now(), &AtomicBool::new(false));
-        assert_eq!((late.lines(), late.cut), (0, true));
-        assert_eq!(search(&dir, &files, "needle", ANY, Instant::now() + Duration::from_secs(60), &AtomicBool::new(true)).lines(), 0);
+        let mut search = search(&dir, "needle", ANY);
+        let found = search.go_on(Duration::from_secs(60), &AtomicBool::new(false));
+        assert_eq!((count(&found), found.len(), search.cut, search.ended()), (LINES, 5, true, true), "a hundred of each");
+        assert_eq!(found.iter().map(|file| file.path.as_str()).collect::<Vec<_>>(), ["f00.txt", "f01.txt", "f02.txt", "f03.txt", "f04.txt"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_search_goes_on_where_it_was() {
+        let dir = dir("stretches");
+        for k in 0..60 {
+            std::fs::write(dir.join(format!("f{k:02}.txt")), format!("needle {k}\n")).unwrap();
+        }
+        let mut search = search(&dir, "needle", ANY);
+        let stop = AtomicBool::new(false);
+        // Without any time at all each thread still searches a file.
+        let mut found = search.go_on(Duration::ZERO, &stop);
+        assert!(!found.is_empty() && found.len() < 60 && !search.ended() && !search.cut, "{}", found.len());
+        while !search.ended() {
+            found.extend(search.go_on(Duration::ZERO, &stop));
+        }
+        assert_eq!(found.iter().map(|file| file.path.clone()).collect::<Vec<_>>(), (0..60).map(|k| format!("f{k:02}.txt")).collect::<Vec<_>>(), "every file once, in order");
+        assert!(!search.cut);
+        // Something else was asked for meanwhile.
+        let mut search = Search { next: 0, room: LINES, ..search };
+        stop.store(true, Relaxed);
+        assert!(search.go_on(Duration::from_secs(60), &stop).is_empty() && !search.ended());
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
