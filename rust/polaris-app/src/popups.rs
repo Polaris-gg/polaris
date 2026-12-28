@@ -163,7 +163,7 @@ impl App {
             }
             list = list.push(item.el(t));
         }
-        column![iced::widget::scrollable(list).height(Length::Shrink), ui::menu_rule(t), ui::item("Add project").icon("folder-plus").on(Msg::TogglePathInput).el(t)].into()
+        column![smooth_fit(t, list, key_of(&"pick-project")), ui::menu_rule(t), ui::item("Add project").icon("folder-plus").on(Msg::TogglePathInput).el(t)].into()
     }
 
     /// Where a new thread works: in the project's folder as it is, or in a worktree of its own.
@@ -192,7 +192,7 @@ impl App {
             }
             list = list.push(item.el(t));
         }
-        container(iced::widget::scrollable(list).height(Length::Shrink)).max_height(t.s(232.0)).into()
+        container(smooth_fit(t, list, key_of(&("pick-branch", &thread.project_id)))).max_height(t.s(232.0)).into()
     }
 
     /// The answers that are no buttons of the approval itself (`ComposerPendingApprovalActions`).

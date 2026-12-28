@@ -697,6 +697,7 @@ pub enum Msg {
     Changes(crate::changes::ChangesMsg),
     /// The menu of a file.
     File(crate::file_menu::FileMsg),
+    Lineage(crate::lineage::LineageMsg),
     /// Shows what a subagent did in the panel at the right: the thread it is of, and its id.
     OpenSubagent(String, String),
     /// Answers what a running agent asked: the thread, the request's id, the answer.
@@ -928,6 +929,7 @@ pub struct App {
     pub changed_folders: HashMap<(String, usize), HashSet<String>>,
     /// The menu of the file that was right-clicked.
     pub file_menu: Option<crate::file_menu::FileMenu>,
+    pub lineage: crate::lineage::Lineage,
     pub panel: crate::panel::Panel,
     last_save: Instant,
     pub limits: HashMap<String, usize>,
@@ -1175,6 +1177,7 @@ impl App {
             expanded: HashSet::new(),
             changed_folders: HashMap::new(),
             file_menu: None,
+            lineage: Default::default(),
             last_save: Instant::now(),
             limits: HashMap::new(),
             diff: None,
@@ -1989,7 +1992,7 @@ impl App {
         self.save_soon = true;
     }
 
-    fn update_inner(&mut self, msg: Msg) -> Task<Msg> {
+    pub(crate) fn update_inner(&mut self, msg: Msg) -> Task<Msg> {
         match msg {
             Msg::Star(c) => self.companion.control(c),
             Msg::FrostShot(shot) => {
@@ -3077,6 +3080,7 @@ impl App {
             Msg::OpenIn(msg) => return self.open_in_update(msg),
             Msg::Changes(msg) => return self.changes_update(msg),
             Msg::File(msg) => return self.file_update(msg),
+            Msg::Lineage(msg) => return self.lineage_update(msg),
             Msg::SetFollowUp(how) => {
                 self.store.state.settings.follow_up = how;
                 let r = self.store.save();
@@ -4080,10 +4084,10 @@ impl App {
             self.shared_turns.insert(thread_id.clone());
         }
         // What the agent's session does not know of the talk before it (the chat this one took
-        // the place of, the thread it was forked from, what was said before it went back) goes
-        // ahead of the prompt, and again with the next one until the agent answered
-        // (`apply_event`): a turn that fails before that never took it in.
-        let seed = thread.seed.clone();
+        // the place of, the thread it was forked from, what was said before it went back, what a
+        // fork handed back) goes ahead of the prompt, and again with the next one until the agent
+        // answered (`apply_event`): a turn that fails before that never took it in.
+        let seed = polaris_core::context::join(thread.seed.as_deref(), polaris_core::lineage::untold(&thread));
         // Steered before the agent said anything, it may not have taken in what was asked: that
         // goes along again (`turns::steered`).
         let (said, files) = if steer { crate::turns::steered(&thread.messages, &prompt, &attachments) } else { (prompt.clone(), attachments.clone()) };
@@ -4487,6 +4491,7 @@ impl App {
         // The agent took its prompt in, and with it what that carried of the talk before.
         if ev.heard() && let Some(t) = self.store.thread_mut(thread_id) {
             t.seed = None;
+            polaris_core::lineage::heard(t);
         }
         match &ev {
             // What the agent asks is not part of the conversation: it stands over the composer

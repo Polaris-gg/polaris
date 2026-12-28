@@ -43,6 +43,7 @@ mod fit;
 mod fx;
 mod hubs;
 mod icons;
+mod lineage;
 mod looks;
 mod mdtable;
 mod mention;

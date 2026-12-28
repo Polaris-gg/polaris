@@ -143,7 +143,7 @@ impl App {
                     8.0,
                 ));
             }
-            rows = rows.push(container(iced::widget::scrollable(list).height(Length::Shrink)).max_height(t.s(LINE * LINES as f32 + 4.0)));
+            rows = rows.push(container(smooth_fit(t, list, key_of(&"editors"))).max_height(t.s(LINE * LINES as f32 + 4.0)));
         }
         rows.into()
     }

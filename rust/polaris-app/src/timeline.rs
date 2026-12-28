@@ -71,21 +71,26 @@ impl Row {
     }
 }
 
-/// A divider of the timeline for a fork (`V2LifecycleRow.tsx`).
+/// A divider of the timeline for a fork, or for one that was merged back (`V2LifecycleRow.tsx`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ForkMark {
     /// This thread began as a copy of another: the one to open, unless it is gone.
     From(Option<String>),
     /// Another thread was forked from this one here.
     To(String),
+    /// The agent was handed another one's talk here: the thread's handoff at this place.
+    Handoff(usize),
 }
 
 /// The fork marks of `thread` among `all`, each with the message it stands ahead of, in the
-/// order they show: where the thread came from, then what was forked from it.
+/// order they show: where the thread came from, then what was forked from it, then what was
+/// handed over. That goes with a prompt, so its mark waits for the next one after it came.
 pub fn fork_marks(thread: &Thread, all: &[Thread]) -> Vec<(usize, ForkMark)> {
     let from = thread.fork.as_ref().map(|f| (f.at, ForkMark::From(all.iter().any(|o| o.id == f.from).then(|| f.from.clone()))));
     let to = all.iter().filter_map(|o| o.fork.as_ref().filter(|f| f.from == thread.id && !f.detached).map(|f| (f.at, ForkMark::To(o.id.clone()))));
-    let mut out: Vec<(usize, ForkMark)> = from.into_iter().chain(to).collect();
+    let next = |at: usize| (at..thread.messages.len()).find(|&i| thread.messages[i].starts_turn()).unwrap_or(thread.messages.len());
+    let handed = thread.handoffs.iter().enumerate().map(|(k, h)| (next(h.at), ForkMark::Handoff(k)));
+    let mut out: Vec<(usize, ForkMark)> = from.into_iter().chain(to).chain(handed).collect();
     out.sort_by_key(|(at, _)| *at);
     out
 }
@@ -650,6 +655,24 @@ mod tests {
         assert_eq!(fork_marks(&all[4], &all), [(6, ForkMark::From(None))], "a source that was deleted cannot be opened");
         assert!(fork_marks(&all[3], &[]).iter().all(|(_, m)| *m == ForkMark::From(None)));
     }
+
+    #[test]
+    fn a_handed_over_talk_is_marked_ahead_of_the_prompt_that_told_of_it() {
+        use polaris_core::{
+            lineage::{Handoff, Who},
+            model::ProviderKind,
+        };
+        let mut t = Thread::new("a".into(), "p".into(), ProviderKind::Claude, "a".into(), 0);
+        let who = Who { provider: ProviderKind::Claude, model: None };
+        let handoff = |at: usize| Handoff { from: Some("b".into()), at, upto: 9, by: who.clone(), to: who.clone(), text: "said".into(), heard: false };
+        t.messages = vec![user(), say("1"), user(), say("2")];
+        // One before the second prompt, one while its turn ran, one after it.
+        t.handoffs = vec![handoff(2), handoff(3), handoff(4)];
+        assert_eq!(fork_marks(&t, &[]), [(2, ForkMark::Handoff(0)), (4, ForkMark::Handoff(1)), (4, ForkMark::Handoff(2))]);
+        t.messages.extend([user(), say("3")]);
+        assert_eq!(fork_marks(&t, &[]), [(2, ForkMark::Handoff(0)), (4, ForkMark::Handoff(1)), (4, ForkMark::Handoff(2))]);
+    }
+
     fn think(s: &str) -> Message {
         Message::Thinking { text: s.into() }
     }

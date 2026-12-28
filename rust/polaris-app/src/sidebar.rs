@@ -116,19 +116,24 @@ pub fn elapsed(secs: u64) -> String {
     }
 }
 
-/// The folded header of a shelf: its name, a hairline, and which way it opens
-/// (`collapsible-section-header.tsx`). The snoozed shelf is the blue one.
-fn shelf<'a>(t: Tokens, label: &'static str, snoozed: bool, open: bool, msg: Msg) -> El<'a> {
-    let (ink, rule) = if snoozed { (t.info_text, ui::fade(t.info_text, 0.15)) } else { (ui::fade(t.sidebar_muted, 0.6), ui::fade(t.sidebar_line, 0.6)) };
+/// The header of a part of a list that folds: its name, a hairline, what there is to say of it
+/// (`accessory`), and which way it opens (`collapsible-section-header.tsx`). `info`: in blue.
+pub(crate) fn section_head<'a>(t: Tokens, label: impl iced::widget::text::IntoFragment<'a>, info: bool, accessory: Option<El<'a>>, open: bool, msg: Msg) -> El<'a> {
+    let (ink, rule) = if info { (t.info_text, ui::fade(t.info_text, 0.15)) } else { (ui::fade(t.sidebar_muted, 0.6), ui::fade(t.sidebar_line, 0.6)) };
     let line = row![
         text(label).size(t.s(12.0)).font(uifont::medium()).color(ink).wrapping(uifont::Wrapping::None),
         container(space().height(1)).width(Length::Fill).style(move |_| surface(rule, Color::TRANSPARENT, 0.0)),
-        icon(if open { "chevron-up" } else { "chevron-down" }, t.s(12.0), ink),
     ]
+    .push(accessory)
+    .push(icon(if open { "chevron-up" } else { "chevron-down" }, t.s(12.0), ink))
     .spacing(8)
     .align_y(Alignment::Center);
-    let face = button(container(line).center_y(t.s(32.0)).padding([0, 8]).width(Length::Fill)).padding(0).width(Length::Fill).on_press(msg).style(|_, _| button::Style::default());
-    container(face).padding([0, 2]).into()
+    button(container(line).center_y(t.s(32.0)).padding([0, 8]).width(Length::Fill)).padding(0).width(Length::Fill).on_press(msg).style(|_, _| button::Style::default()).into()
+}
+
+/// The header of a shelf of the sidebar. The snoozed one is the blue one.
+fn shelf<'a>(t: Tokens, label: &'static str, snoozed: bool, open: bool, msg: Msg) -> El<'a> {
+    container(section_head(t, label, snoozed, None, open, msg)).padding([0, 2]).into()
 }
 
 impl App {
