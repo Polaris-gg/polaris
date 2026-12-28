@@ -3,6 +3,7 @@
 //! on a folder.
 
 use anyhow::{Context, Result};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
@@ -220,13 +221,31 @@ pub fn preferred<'a>(last: Option<&str>, installed: &[&'a str]) -> Option<&'a st
     installed.iter().copied().find(|id| Some(*id) == last).or_else(|| installed.first().copied())
 }
 
-/// Starts `id` on a folder and lets it go. Not for the file manager, which the system opens
-/// (`platform::open_path_checked`).
-pub fn open(id: &str, dir: &Path) -> Result<()> {
+/// A line in a file, and maybe a column of it.
+pub type Place = (usize, Option<usize>);
+
+/// What says to an editor which file to open and where to go in it (`resolveEditorArgs` in the
+/// Electron app's `externalLauncher.ts`).
+fn aimed(editor: &Editor, path: &Path, place: Option<Place>) -> Vec<OsString> {
+    let Some((line, column)) = place else { return vec![path.into()] };
+    if editor.jetbrains {
+        let column = column.map(|column| ["--column".into(), column.to_string().into()]);
+        return ["--line".into(), line.to_string().into()].into_iter().chain(column.into_iter().flatten()).chain([path.into()]).collect();
+    }
+    let mut there = path.as_os_str().to_owned();
+    for n in [Some(line), column].into_iter().flatten() {
+        there.push(format!(":{n}"));
+    }
+    if editor.id == "zed" { vec![there] } else { vec!["--goto".into(), there] }
+}
+
+/// Starts `id` on a folder or a file and lets it go. Not for the file manager, which the system
+/// opens (`platform::open_path_checked`).
+pub fn open(id: &str, path: &Path, place: Option<Place>) -> Result<()> {
     let editor = by_id(id).filter(|e| e.id != FILE_MANAGER).with_context(|| format!("No editor is known as {id}."))?;
     let (program, args) = command(editor).with_context(|| format!("{} was not found on this computer.", editor.label))?;
     let mut start = crate::platform::cmd(&program);
-    start.args(args).arg(dir).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    start.args(args).args(aimed(editor, path, place)).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     // Polaris runs through XWayland; the editor gets the real session back.
     if std::env::var_os("WAYLAND_DISPLAY").is_none()
         && let Some(display) = std::env::var_os("POLARIS_WAYLAND_DISPLAY")
@@ -275,9 +294,20 @@ mod tests {
     #[test]
     fn only_an_editor_of_the_list_is_started() {
         let dir = std::env::temp_dir();
-        assert!(open("no such editor", &dir).unwrap_err().to_string().contains("No editor is known"));
+        assert!(open("no such editor", &dir, None).unwrap_err().to_string().contains("No editor is known"));
         // The file manager is the system's to start (`platform::open_path`).
-        assert!(open(FILE_MANAGER, &dir).is_err());
+        assert!(open(FILE_MANAGER, &dir, None).is_err());
+    }
+
+    #[test]
+    fn each_editor_is_told_the_line_its_own_way() {
+        let args = |id: &str, place: Option<Place>| aimed(by_id(id).unwrap(), Path::new("a.rs"), place).into_iter().map(|a| a.into_string().unwrap()).collect::<Vec<_>>().join(" ");
+        assert_eq!(args("vscode", None), "a.rs");
+        assert_eq!(args("vscode", Some((12, None))), "--goto a.rs:12");
+        assert_eq!(args("cursor", Some((12, Some(5)))), "--goto a.rs:12:5");
+        assert_eq!(args("zed", Some((12, Some(5)))), "a.rs:12:5");
+        assert_eq!(args("idea", Some((12, Some(5)))), "--line 12 --column 5 a.rs");
+        assert_eq!(args("idea", Some((12, None))), "--line 12 a.rs");
     }
 
     #[test]

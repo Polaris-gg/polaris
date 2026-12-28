@@ -737,6 +737,8 @@ pub enum Msg {
     Changes(crate::changes::ChangesMsg),
     /// The menu of a file.
     File(crate::file_menu::FileMsg),
+    /// A file that a text names.
+    Named(crate::named::NamedMsg),
     Lineage(crate::lineage::LineageMsg),
     /// Shows what a subagent did in the panel at the right: the thread it is of, and its id.
     OpenSubagent(String, String),
@@ -3172,6 +3174,7 @@ impl App {
             Msg::OpenIn(msg) => return self.open_in_update(msg),
             Msg::Changes(msg) => return self.changes_update(msg),
             Msg::File(msg) => return self.file_update(msg),
+            Msg::Named(msg) => return self.named_update(msg),
             Msg::Lineage(msg) => return self.lineage_update(msg),
             Msg::SetFollowUp(how) => {
                 self.store.state.settings.follow_up = how;

@@ -3,6 +3,7 @@
 //! on the web is not taken for a file.
 
 use crate::attachment::percent_decode;
+use crate::editors::Place;
 use crate::{files, platform};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -30,6 +31,9 @@ const NAMES: [&str; 27] = [
 const DOMAINS: [&str; 25] = ["com", "net", "org", "io", "dev", "app", "ai", "co", "edu", "gov", "mil", "info", "biz", "xyz", "me", "tv", "cc", "gg", "chat", "cloud", "site", "online", "tech", "store", "link"];
 const COUNTRIES: [&str; 31] =
     ["uk", "de", "fr", "nl", "se", "no", "fi", "dk", "pl", "ch", "at", "be", "es", "it", "pt", "eu", "us", "ca", "au", "nz", "jp", "kr", "cn", "br", "ru", "mx", "ie", "cz", "tr", "sg", "hk"];
+
+/// How many files and folders are looked at for one that only has its name.
+const BUDGET: usize = 60_000;
 
 /// `C:\` or `C:/`, or a folder that another computer shares.
 fn windows(path: &str) -> bool {
@@ -173,6 +177,22 @@ impl Named {
             None => folder.join(&self.path),
         };
         (files::here(&path, Some(folder)) && path.exists()).then_some(path)
+    }
+
+    /// Where it is, looked for in more places: beside the text, in the `project`, and, where only a
+    /// name is given, anywhere in the project.
+    pub fn look_for(&self, folder: &Path, project: &Path) -> Option<PathBuf> {
+        let anywhere = || if self.path.contains(['/', '\\']) { None } else { files::by_name(project, &self.path, BUDGET) };
+        self.find(folder).or_else(|| self.find(project)).or_else(anywhere)
+    }
+
+    pub fn place(&self) -> Option<Place> {
+        self.line.map(|line| (line, self.column))
+    }
+
+    /// "src/queue.ts:12:5"
+    pub fn written(&self) -> String {
+        [self.line, self.column].into_iter().flatten().fold(self.path.clone(), |path, n| format!("{path}:{n}"))
     }
 
     /// "queue.ts · L12:C5"; `more`: what tells it from another file of the same name.
@@ -369,6 +389,16 @@ mod tests {
         assert_eq!(find("src/a.rs:4"), Some(dir.join("src/a.rs")));
         assert_eq!(find(&dir.join("src/a.rs").to_string_lossy()), Some(dir.join("src/a.rs")));
         assert_eq!((find("src/b.rs"), find("~/polaris-no-such-file.md"), find(r"\\server\share\a.png")), (None, None, None));
+        // Beside a text in "docs" it is not, but in the project, and by its name anywhere in it.
+        std::fs::create_dir_all(dir.join("docs/more")).unwrap();
+        for file in ["docs/more/b.rs", "docs/b.rs", "src/More.md", "docs/more/more.md"] {
+            std::fs::write(dir.join(file), "").unwrap();
+        }
+        let look = |target: &str| of_link(target).unwrap().look_for(&dir.join("docs"), &dir).map(|path| path.strip_prefix(&dir).unwrap().to_string_lossy().replace('\\', "/"));
+        assert_eq!(look("src/a.rs").as_deref(), Some("src/a.rs"));
+        assert_eq!(look("a.rs:3").as_deref(), Some("src/a.rs"));
+        assert_eq!(look("b.rs").as_deref(), Some("docs/b.rs"), "the nearest");
+        assert_eq!((look("A.RS").as_deref(), look("MORE.md"), look("x/a.rs")), (Some("src/a.rs"), None, None), "two that only differ in case are neither");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

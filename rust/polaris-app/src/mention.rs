@@ -334,12 +334,15 @@ pub fn entries(hits: Vec<Hit>) -> Vec<Item> {
         .collect()
 }
 
-/// What goes into the text for a picked row. A path with a gap in it is quoted, so it stays one
-/// word for the agent.
+/// How a file is named to an agent. A path with a gap in it is quoted, so it stays one word.
+pub fn at_file(path: &str) -> String {
+    if path.contains(char::is_whitespace) { format!("@\"{path}\"") } else { format!("@{path}") }
+}
+
+/// What goes into the text for a picked row.
 pub fn words_for(pick: &Pick) -> String {
     match pick {
-        Pick::Entry { path, .. } if path.contains(char::is_whitespace) => format!("@\"{path}\" "),
-        Pick::Entry { path, .. } => format!("@{path} "),
+        Pick::Entry { path, .. } => format!("{} ", at_file(path)),
         Pick::Model | Pick::Mode(_) => String::new(),
         Pick::Compact => format!("{} ", polaris_core::compaction::COMMAND),
         Pick::Skill(name) => format!("${name} "),

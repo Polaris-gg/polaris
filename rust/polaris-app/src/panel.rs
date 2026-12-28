@@ -12,7 +12,7 @@ use crate::app::*;
 use crate::chat::{EDGE, quiet};
 use crate::diff_tab::{DiffMsg, Scope};
 use crate::file_icons::file_icon;
-use crate::file_menu::FileMsg;
+use crate::file_menu::{FileMsg, Origin};
 use crate::fit::fit;
 use crate::icons::icon;
 use crate::theme::Tokens;
@@ -1121,7 +1121,7 @@ impl App {
             .spacing(5)
             .align_y(Alignment::Center);
             let row = quiet(container(item).padding([3, 6]).width(Length::Fill), Msg::Panel(msg), fade(t.foreground, 0.07), 5.0).selected(on, fade(t.foreground, 0.12), None);
-            col = col.push(mouse_area(row).on_right_press(Msg::File(FileMsg::Menu(path))));
+            col = col.push(mouse_area(row).on_right_press(Msg::File(FileMsg::Menu(path, Origin::Tree))));
         }
         let mut all = column![container(col).padding(Padding { left: TREE_SIDE, right: TREE_SIDE, bottom: 4.0, top: 0.0 })];
         if found.len() >= FOUND {
@@ -1164,7 +1164,7 @@ impl App {
                 .push(fit(e.name.as_str(), t.s(12.0)).color(t.foreground).width(Length::Fill));
             let on = tree.on == Some(e.path.as_path());
             let row = quiet(container(line).padding([0, 6]).width(Length::Fill), Msg::Panel(msg), fade(t.foreground, 0.07), 5.0).selected(on, fade(t.foreground, 0.12), None);
-            tree.rows.push(mouse_area(row).on_right_press(Msg::File(FileMsg::Menu(e.path.clone()))).into());
+            tree.rows.push(mouse_area(row).on_right_press(Msg::File(FileMsg::Menu(e.path.clone(), Origin::Tree))).into());
             if open {
                 if self.panel.listings.contains_key(&e.path) {
                     self.tree_rows(t, &e.path, depth + 1, tree);

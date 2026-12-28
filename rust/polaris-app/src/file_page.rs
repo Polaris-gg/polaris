@@ -22,7 +22,7 @@ use polaris_core::attachment::size_words;
 use polaris_core::files::{Unread, launches_something};
 use polaris_core::model::{FileLook, Project};
 use polaris_core::table;
-use std::path::{Component, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// The project's files at its right take this part of the page, but no less and no more than these.
 const BESIDE: f32 = 0.46;
@@ -214,7 +214,7 @@ impl App {
                 }
                 (Way::Markdown, _, Some(reply)) => {
                     let width = room.min(t.s(READING)) - 48.0;
-                    let viewer = CopyViewer::new(t, self.copied.as_deref()).card(&self.blocks, &reply.tables, width).beside(&file.path);
+                    let viewer = CopyViewer::new(t, self.copied.as_deref()).card(&self.blocks, reply, width).within(file.path.parent().map(Path::to_owned));
                     let words = markdown::view_with(reply.content.items(), md_settings(t), &viewer);
                     let page = container(container(words).padding([20, 24]).max_width(t.s(READING))).center_x(Length::Fill);
                     return smooth_scroll_show(page, list(Way::Markdown), thumb, None, fits);

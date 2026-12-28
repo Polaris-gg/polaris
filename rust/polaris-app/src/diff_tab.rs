@@ -681,7 +681,7 @@ impl App {
             Act::Menu(file) => {
                 let Some(path) = path(file) else { return Task::none() };
                 let file = shown.want.dir.join(path);
-                return self.update_inner(Msg::File(crate::file_menu::FileMsg::Menu(file)));
+                return self.update_inner(Msg::File(crate::file_menu::FileMsg::Menu(file, crate::file_menu::Origin::Changed)));
             }
             Act::Reveal { file, hunk } => {
                 let Some(path) = path(file) else { return Task::none() };

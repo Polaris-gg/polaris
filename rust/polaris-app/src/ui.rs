@@ -312,8 +312,13 @@ pub(crate) fn tip_noted<'a>(t: Tokens, content: impl Into<El<'a>>, hint: impl In
         Some(note) => iced::widget::column![line, text(note).size(t.s(12.0)).color(t.muted_foreground)].spacing(2).into(),
         None => line.into(),
     };
-    let bubble = container(words).padding([4, 8]).max_width(t.s(320.0)).style(move |_| container::Style { shadow: Shadow { color: Color::from_rgba(0.0, 0.0, 0.0, 0.25), offset: Vector::new(0.0, 4.0), blur_radius: 12.0 }, ..popover(t, 6.0)(&iced::Theme::Dark) });
-    tooltip(content, bubble, at).gap(5).padding(0).delay(Duration::from_millis(420)).into()
+    tooltip(content, bubble(t, words, 320.0), at).gap(5).padding(0).delay(crate::chips::REST).into()
+}
+
+/// What the words of a tip stand on, `width` at the most.
+pub(crate) fn bubble<'a>(t: Tokens, words: El<'a>, width: f32) -> El<'a> {
+    let shadow = Shadow { color: Color::from_rgba(0.0, 0.0, 0.0, 0.25), offset: Vector::new(0.0, 4.0), blur_radius: 12.0 };
+    container(words).padding([4, 8]).max_width(t.s(width)).style(move |_| container::Style { shadow, ..popover(t, 6.0)(&iced::Theme::Dark) }).into()
 }
 
 /// A keyboard shortcut.

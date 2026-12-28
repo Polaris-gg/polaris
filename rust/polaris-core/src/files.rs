@@ -74,6 +74,21 @@ pub fn search(dir: &Path, query: &str, limit: usize, budget: usize) -> Vec<Strin
     out
 }
 
+/// The file of this name somewhere under `dir`: the one nearest to it, or the only one whose name
+/// is the same but for the case of its letters. Walks and skips like [`search`].
+pub fn by_name(dir: &Path, name: &str, budget: usize) -> Option<PathBuf> {
+    let folded = name.to_lowercase();
+    let mut found: Vec<(bool, PathBuf)> = vec![];
+    walk(dir, budget, |other, path, is_dir| {
+        if !is_dir && other.to_lowercase() == folded {
+            found.push((other == name, path.to_owned()));
+        }
+    });
+    let near = |path: &PathBuf| (path.components().count(), path.as_os_str().len());
+    let same = found.iter().filter(|(same, _)| *same).map(|(_, path)| path).min_by_key(|path| near(path)).cloned();
+    same.or_else(|| if found.len() == 1 { found.pop().map(|(_, path)| path) } else { None })
+}
+
 /// A file or folder a search found.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Hit {

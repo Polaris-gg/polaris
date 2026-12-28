@@ -457,7 +457,7 @@ impl App {
                     self.store.state.settings.last_editor = Some(id.to_owned());
                     self.save_soon = true;
                 }
-                return if id == editors::FILE_MANAGER { self.reveal_file(path) } else { self.open_file_with(path, id) };
+                return if id == editors::FILE_MANAGER { self.reveal_file(path) } else { self.open_file_with(path, id, None) };
             }
             // What would start a program is shown in its folder instead.
             FilesMsg::Launch(path) => return if files::launches_something(&path) { self.reveal_file(path) } else { self.open_file_outside(path) },
