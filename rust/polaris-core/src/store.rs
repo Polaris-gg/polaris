@@ -345,9 +345,10 @@ impl Store {
         // The plans proposed up to there come along, each at its step. What became of the last
         // one stayed behind: here it waits again.
         t.plans = crate::plan::standing(&t.messages, &src.plans);
+        t.answered = crate::questions::kept(&t.messages, &src.answered);
         // So does the summary the source began with: the fork's agent knows as much as its own.
         t.base = src.base.clone();
-        t.seed = crate::context::join(t.base.as_deref(), Some(crate::context::carry(&src.title, &t.messages, &t.plans)));
+        t.seed = crate::context::join(t.base.as_deref(), Some(crate::context::carry(&src.title, &t.messages, &t.plans, &t.answered)));
         t.fork = Some(Fork { from: src.id.clone(), at: end, detached: false });
         let id = t.id.clone();
         self.state.threads.push(t);
@@ -368,10 +369,11 @@ impl Store {
         }
         let gone = t.messages.split_off(at);
         t.plans = crate::plan::standing(&t.messages, &t.plans);
+        t.answered = crate::questions::kept(&t.messages, &t.answered);
         let steps: std::collections::HashSet<&str> = t.messages.iter().filter_map(|m| if let Message::Tool { id, .. } = m { Some(id.as_str()) } else { None }).collect();
         t.subagents.retain(|s| steps.contains(s.id.as_str()));
         t.session_id = None;
-        t.seed = crate::context::join(t.base.as_deref(), crate::context::rewound(&t.messages, &t.plans, files_kept));
+        t.seed = crate::context::join(t.base.as_deref(), crate::context::rewound(&t.messages, &t.plans, &t.answered, files_kept));
         // What came along from another thread ends where this one now ends, at the latest.
         if let Some(fork) = &mut t.fork {
             fork.at = fork.at.min(at);

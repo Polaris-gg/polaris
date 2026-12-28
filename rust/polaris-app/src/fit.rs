@@ -2,7 +2,8 @@
 //!
 //! iced only clips, which cuts a letter in half. This widget measures the line in its own font,
 //! so titles, paths and branch names use all the room they have. A name that says as much at
-//! its end can keep that and lose its middle (the Electron app's `MiddleTruncate`).
+//! its end can keep that and lose its middle (the Electron app's `MiddleTruncate`). Two lines
+//! side by side can give way together ([`pair`]).
 
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::text::{self, Hit, LineHeight, Paragraph as _, Shaping, Wrapping, paragraph::Plain};
@@ -173,6 +174,80 @@ impl<'a, M: 'a> From<Fit<'a>> for Element<'a, M> {
     }
 }
 
+/// Two lines side by side, `gap` apart. Where there is no room for both, each gives up as much
+/// of its width in proportion (two `truncate` spans in a flexbox).
+pub struct Pair<'a> {
+    lines: [Fit<'a>; 2],
+    gap: f32,
+}
+
+pub fn pair<'a>(first: Fit<'a>, second: Fit<'a>, gap: f32) -> Pair<'a> {
+    Pair { lines: [first, second], gap }
+}
+
+/// The widths of two lines that would take `wanted`, in a place `room` wide.
+fn parts(wanted: [f32; 2], room: f32) -> [f32; 2] {
+    let all = wanted[0] + wanted[1];
+    if all <= room { wanted } else { wanted.map(|w| w * room.max(0.0) / all) }
+}
+
+type Child<'a> = dyn Widget<(), iced::Theme, iced::Renderer> + 'a;
+
+impl<'a> Pair<'a> {
+    fn each(&self) -> [&Child<'a>; 2] {
+        let [first, second] = &self.lines;
+        [first, second]
+    }
+}
+
+impl<M> Widget<M, iced::Theme, iced::Renderer> for Pair<'_> {
+    fn children(&self) -> Vec<Tree> {
+        self.each().map(Tree::new).into()
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(&self.each());
+    }
+
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fill, Length::Shrink)
+    }
+
+    fn layout(&mut self, tree: &mut Tree, renderer: &iced::Renderer, limits: &layout::Limits) -> layout::Node {
+        let width = limits.max().width;
+        let mut lay = |i: usize, width: f32| {
+            let line: &mut Child<'_> = &mut self.lines[i];
+            line.layout(&mut tree.children[i], renderer, &layout::Limits::new(Size::ZERO, Size::new(width, f32::INFINITY)))
+        };
+        // Once with all the room there is, to learn what each would take.
+        let wanted = [lay(0, f32::INFINITY), lay(1, f32::INFINITY)].map(|n| n.size().width);
+        let [first, second] = parts(wanted, width - self.gap);
+        let (first, second) = (lay(0, first), lay(1, second));
+        let height = first.size().height.max(second.size().height);
+        let at = first.size().width + self.gap;
+        layout::Node::with_children(Size::new(width, height), vec![first, second.move_to(Point::new(at, 0.0))])
+    }
+
+    fn operate(&mut self, tree: &mut Tree, layout: Layout<'_>, renderer: &iced::Renderer, operation: &mut dyn Operation) {
+        for ((line, state), layout) in self.lines.iter_mut().zip(&mut tree.children).zip(layout.children()) {
+            let line: &mut Child<'_> = line;
+            line.operate(state, layout, renderer, operation);
+        }
+    }
+
+    fn draw(&self, tree: &Tree, renderer: &mut iced::Renderer, theme: &iced::Theme, style: &renderer::Style, layout: Layout<'_>, cursor: mouse::Cursor, viewport: &Rectangle) {
+        for ((line, state), layout) in self.each().into_iter().zip(&tree.children).zip(layout.children()) {
+            line.draw(state, renderer, theme, style, layout, cursor, viewport);
+        }
+    }
+}
+
+impl<'a, M: 'a> From<Pair<'a>> for Element<'a, M> {
+    fn from(pair: Pair<'a>) -> Self {
+        Element::new(pair)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -196,6 +271,13 @@ mod tests {
         assert_eq!((kept("Cargo.toml"), kept("src/fourteen.rs"), kept("a/very/long/folder/")), ("", "", "ng/folder/"));
         // Whole characters only.
         assert_eq!(kept("übersicht-über-äöü"), "t-über-äöü");
+    }
+
+    #[test]
+    fn two_lines_give_way_together() {
+        assert_eq!(parts([100.0, 50.0], 200.0), [100.0, 50.0], "room for both");
+        assert_eq!(parts([300.0, 100.0], 200.0), [150.0, 50.0]);
+        assert_eq!(parts([300.0, 100.0], -6.0), [0.0, 0.0]);
     }
 
     #[test]
