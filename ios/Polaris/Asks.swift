@@ -43,7 +43,7 @@ private struct LeaveCard: View {
                 }
             }
             if !ask.detail.isEmpty {
-                TextBox(text: ask.detail, limit: 160)
+                TextBox(text: ask.detail.plain, limit: 160)
             }
             if ask.cut {
                 Label("This is not all of it. What you allow is more than you see here.", systemImage: "exclamationmark.triangle.fill")
@@ -122,6 +122,22 @@ private struct LeaveCard: View {
     }
 }
 
+private extension String {
+    /// With the signs written out that nobody sees, but that could make a command read as another.
+    var plain: String {
+        var text = ""
+        for sign in unicodeScalars {
+            switch sign.value {
+            case 0x200B...0x200F, 0x2028...0x202E, 0x2066...0x2069, 0xFEFF:
+                text += "\\u{\(String(sign.value, radix: 16))}"
+            default:
+                text.unicodeScalars.append(sign)
+            }
+        }
+        return text
+    }
+}
+
 /// An agent's questions, answered all at once.
 private struct QuestionsCard: View {
     let desk: Desk
@@ -162,7 +178,8 @@ private struct QuestionsCard: View {
 
     private var answers: [Picked] {
         ask.questions.enumerated().map { place, question in
-            var answers = (picked[place] ?? []).sorted().map { question.options[$0].label }
+            // The options may have become fewer since they were picked.
+            var answers = (picked[place] ?? []).sorted().filter { question.options.indices.contains($0) }.map { question.options[$0].label }
             let words = (own[place] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             if !question.choicesOnly, !words.isEmpty {
                 answers.append(words)

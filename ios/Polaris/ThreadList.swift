@@ -129,7 +129,10 @@ struct ThreadList: View {
             if !Task.isCancelled {
                 trouble = now
             }
-        case .connecting, .away, .out:
+        case .connecting:
+            // The reason stays in sight while it is tried again.
+            break
+        case .away, .out:
             trouble = now
         }
     }

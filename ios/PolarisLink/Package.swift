@@ -11,7 +11,11 @@ let package = Package(
         .target(
             name: "PolarisLink",
             dependencies: ["polaris_linkFFI"],
-            linkerSettings: [.linkedFramework("Network"), .linkedFramework("Security"), .linkedFramework("SystemConfiguration")]
+            // What the Rust side uses of the system: its library cannot say so itself.
+            linkerSettings: [
+                .linkedFramework("Network"), .linkedFramework("Security"), .linkedFramework("SystemConfiguration"),
+                .linkedLibrary("resolv"),
+            ]
         ),
     ]
 )

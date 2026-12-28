@@ -85,7 +85,7 @@ final class PairAndSteerTests: XCTestCase {
 
     /// Replies are made of several texts, so any that has the words will do.
     private func wait(for words: String, line: UInt = #line) {
-        let found = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@ OR value CONTAINS %@", words, words)).firstMatch
+        let found = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", words)).firstMatch
         XCTAssert(found.waitForExistence(timeout: 60), "\"\(words)\" did not come", line: line)
     }
 

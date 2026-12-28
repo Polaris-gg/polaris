@@ -27,6 +27,10 @@ final class PictureTests: XCTestCase {
         app.launch()
         for thread in ["limits", "totals", "offline", "search", "login", "images"] {
             let row = app.descendants(matching: .any)["thread-\(thread)"].firstMatch
+            // A row below the edge is not there before the list is scrolled.
+            if thread != "limits", !row.waitForExistence(timeout: 5) {
+                app.collectionViews.firstMatch.swipeUp()
+            }
             XCTAssert(row.waitForExistence(timeout: 30), "\(thread) is in the list")
             if thread == "limits" {
                 picture("\(name) list")

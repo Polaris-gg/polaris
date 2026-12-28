@@ -5,18 +5,18 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 rm -rf build/results build/pictures build/computer build/orders build/host.log
-mkdir -p build
+mkdir -p build/results
 
 xcode() { xcodebuild -project Polaris.xcodeproj -scheme Polaris -derivedDataPath build/derived "$@"; }
 
 # The newest simulator of a kind that this Xcode can use.
 simulator() {
-    xcode -showdestinations 2>/dev/null | python3 -c '
+    xcode -showdestinations | python3 -c '
 import re, sys
 found = []
 for line in sys.stdin:
     about = dict(re.findall(r"(\w+):([^,}]+?)\s*(?:,|\})", line))
-    if about.get("platform") == "iOS Simulator" and about.get("name", "").startswith(sys.argv[1]) and "OS" in about:
+    if about.get("platform") == "iOS Simulator" and about.get("name", "").startswith(sys.argv[1]) and "OS" in about and "error" not in about:
         found.append(([-int(n) for n in about["OS"].split(".")], about["name"], about["id"]))
 print(min(found)[2])' "$1"
 }
@@ -29,6 +29,8 @@ xcode build-for-testing -destination "id=$phone" -quiet
 for device in "$phone" "$tablet"; do
     xcrun simctl boot "$device" || true
     xcrun simctl bootstatus "$device" -b
+    # A new simulator explains its keyboard first, and swallows what is typed meanwhile.
+    xcrun simctl spawn "$device" defaults write com.apple.keyboard.preferences DidShowContinuousPathIntroduction -bool true
 done
 
 mkfifo build/orders
@@ -37,10 +39,14 @@ computer=$!
 exec 3> build/orders
 trap 'kill $computer 2>/dev/null || true' EXIT
 echo pair >&3
-until link=$(grep -o -m1 'polaris://[^ ]*' build/host.log); do sleep 0.2; done
-# Somebody at the computer, who allows whoever asks.
-(tail -n +1 -F build/host.log 2>/dev/null | while read -r line; do
-    case "$line" in *"wants to connect"*) echo "allow full" >&3 ;; esac
+until link=$(grep -o -m1 'polaris://[^ ]*' build/host.log); do
+    kill -0 $computer || { cat build/host.log; exit 1; }
+    sleep 0.2
+done
+# Somebody at the computer, who allows the one that asks.
+(while kill -0 $computer 2>/dev/null; do
+    if grep -q "wants to connect" build/host.log; then echo "allow full" >&3; break; fi
+    sleep 0.2
 done) &
 
 failed=0

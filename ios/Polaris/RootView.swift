@@ -27,7 +27,7 @@ struct RootView: View {
 
     /// The thread that was picked. It means nothing on another computer.
     private struct Spot {
-        let desk: ObjectIdentifier
+        let visit: UUID
         let thread: String
     }
 
@@ -45,7 +45,8 @@ struct RootView: View {
             get: { adding.map(Page.adding) ?? own },
             set: { if $0 == nil { close() } }
         )
-        Group {
+        // Not a group: that would give each side a sheet of its own.
+        ZStack {
             if let desk {
                 DeskView(
                     desk: desk,
@@ -60,7 +61,7 @@ struct RootView: View {
             }
         }
         .sheet(item: page) { content(of: $0).tint(Look.green) }
-        .onChange(of: desk.map { ObjectIdentifier($0) }) {
+        .onChange(of: desk?.visit) {
             column = .sidebar
         }
         .onChange(of: demo?.shown) { _, thread in
@@ -94,10 +95,10 @@ struct RootView: View {
     }
 
     private func selected(on desk: Desk) -> Binding<String?> {
-        let here = ObjectIdentifier(desk)
+        let here = desk.visit
         return Binding(
-            get: { spot?.desk == here ? spot?.thread : nil },
-            set: { thread in spot = thread.map { Spot(desk: here, thread: $0) } }
+            get: { spot?.visit == here ? spot?.thread : nil },
+            set: { thread in spot = thread.map { Spot(visit: here, thread: $0) } }
         )
     }
 }
@@ -116,7 +117,7 @@ private struct DeskView: View {
     var body: some View {
         NavigationSplitView(columnVisibility: $columns, preferredCompactColumn: $column) {
             ThreadList(desk: desk, computers: computers, selected: $selected, settings: settings, newThread: newThread)
-                .id(ObjectIdentifier(desk))
+                .id(desk.visit)
         } detail: {
             NavigationStack {
                 if let selected {
