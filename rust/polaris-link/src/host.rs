@@ -7,10 +7,10 @@
 
 use crate::book::{Book, Device, Key};
 use crate::ticket::{Place, Ticket};
-use crate::wire::{self, Command, Hello, LONGEST, Level, Message, Overview, ToDevice, View};
+use crate::wire::{self, Command, Hello, LONGEST, Level, Message, Nonce, Overview, ToDevice, View};
 use anyhow::{Context, Result, bail, ensure};
 use iroh::Watcher;
-use iroh::endpoint::{Connection, Endpoint, Incoming, SendStream};
+use iroh::endpoint::{Connection, Endpoint, Incoming, RecvStream, SendStream};
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::Path;
@@ -268,8 +268,7 @@ impl Host {
 
     /// Makes a pairing link. It works once, for [`PAIRING`], and takes the place of the last one.
     pub fn pair(&self) -> Ticket {
-        // A fresh key's bytes are random ones from the system.
-        let code: String = iroh::SecretKey::generate().to_bytes()[..16].iter().map(|b| format!("{b:02x}")).collect();
+        let code: String = crate::nonce()[..16].iter().map(|b| format!("{b:02x}")).collect();
         *lock(&self.inner.pairing) = Some(Pairing { code: code.clone(), until: Instant::now() + PAIRING });
         Ticket { place: self.place(), code }
     }
@@ -385,7 +384,7 @@ impl Inner {
         // The key the connection was made with: nobody else can have it.
         let id = connection.remote_id().to_string();
 
-        if let Err(why) = self.admit(&connection, &mut tx, &id, hello).await {
+        if let Err(why) = self.admit(&connection, &mut tx, &mut rx, &id, hello).await {
             wire::write(&mut tx, &ToDevice::Refused { why: format!("{why:#}") }).await?;
             tx.finish()?;
             // The device closes once it has read that.
@@ -426,7 +425,7 @@ impl Inner {
     }
 
     /// Whether the device may come in: it is paired, or it has the code and is allowed now.
-    async fn admit(&self, connection: &Connection, tx: &mut SendStream, id: &str, hello: Hello) -> Result<()> {
+    async fn admit(&self, connection: &Connection, tx: &mut SendStream, rx: &mut RecvStream, id: &str, hello: Hello) -> Result<()> {
         let Some(code) = hello.code else {
             ensure!(self.level(id).is_some(), "This device is not paired with this computer.");
             return Ok(());
@@ -438,14 +437,19 @@ impl Inner {
                 _ => bail!("This pairing link was used already or is too old. Make a new one."),
             }
         }
+        // The order matters: see `crate::number`.
+        let own = crate::nonce();
+        wire::write(tx, &ToDevice::Sealed { seal: crate::seal(connection, &own)? }).await?;
+        let theirs: Nonce = tokio::time::timeout(HELLO, wire::read(rx, 4096)).await.ok().context("The device did not answer.")??;
+        let number = crate::number(connection, &own, &theirs.nonce)?;
+
         let name = tidy(&hello.name);
         let key = self.next.fetch_add(1, Ordering::Relaxed);
         let (decide, decided) = oneshot::channel();
         lock(&self.waiting).insert(key, decide);
         let _pending = Pending(self, key);
-        let number = crate::number(connection)?;
         let _ = self.events.send(HostEvent::PairAsk(PairAsk { key, name: name.clone(), number }));
-        wire::write(tx, &ToDevice::Waiting).await?;
+        wire::write(tx, &ToDevice::Waiting { nonce: own }).await?;
         let level = tokio::select! {
             d = tokio::time::timeout(ALLOWING, decided) => d.ok().context("Nobody at the computer answered.")?.ok().flatten(),
             _ = connection.closed() => bail!("the device left"),

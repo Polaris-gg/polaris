@@ -39,11 +39,34 @@ async fn endpoint(key: SecretKey, port: u16, listen: bool) -> Result<Endpoint> {
     b.bind().await.context("could not open a network port")
 }
 
+/// What the two sides of a connection agree on alone: nobody else can work it out.
+fn secret<const N: usize>(connection: &Connection, label: &[u8], about: &[u8]) -> Result<[u8; N]> {
+    let mut bytes = [0; N];
+    connection.export_keying_material(&mut bytes, label, about).ok().context("the connection has no secrets to compare")?;
+    Ok(bytes)
+}
+
+/// A number nobody can guess.
+fn nonce() -> [u8; 32] {
+    // A fresh key's bytes are random ones from the system.
+    SecretKey::generate().to_bytes()
+}
+
+/// What a host says of its nonce before it hears the device's. The nonce cannot be told from it,
+/// and no other nonce has the same.
+fn seal(connection: &Connection, nonce: &[u8; 32]) -> Result<[u8; 32]> {
+    secret(connection, b"polaris link pairing seal", nonce)
+}
+
 /// The six digits both sides show while a device waits to be allowed. Each works them out by
-/// itself from the secrets of this one connection, so they only agree when there is nobody in
-/// between, and a device that used somebody else's pairing link shows other ones.
-fn number(connection: &Connection) -> Result<String> {
-    let mut bytes = [0; 8];
-    connection.export_keying_material(&mut bytes, b"polaris link pairing number", b"").ok().context("the connection has no secrets to compare")?;
+/// itself, from the secrets of this one connection and a nonce of each side.
+///
+/// Somebody who stands in between, with a connection to each, has two numbers that have to be
+/// alike. They could try connections until they are, were it not for the nonces: the host is
+/// bound to its own ([`seal`]) before it hears the device's, and the device gives its own before
+/// it sees the host's. So whoever is in between has to settle before they know a number, and has
+/// one try in a million.
+fn number(connection: &Connection, host: &[u8; 32], device: &[u8; 32]) -> Result<String> {
+    let bytes = secret(connection, b"polaris link pairing number", &[*host, *device].concat())?;
     Ok(format!("{:06}", u64::from_be_bytes(bytes) % 1_000_000))
 }

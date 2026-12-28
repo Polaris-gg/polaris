@@ -94,6 +94,12 @@ pub struct Hello {
     pub code: Option<String>,
 }
 
+/// What a device that pairs says next, once it has the host's seal.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Nonce {
+    pub nonce: [u8; 32],
+}
+
 /// What a device asks for. The answer carries `id` back ([`ToDevice::Reply`]).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Request {
@@ -154,8 +160,12 @@ pub enum Decision {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "say", rename_all = "snake_case")]
 pub enum ToDevice {
-    /// The pairing code was right: somebody at the host has to allow the device now.
-    Waiting,
+    /// The pairing code was right. The host is bound to its nonce by this `seal`, and waits for
+    /// the device's [`Nonce`].
+    Sealed { seal: [u8; 32] },
+    /// Somebody at the host has to allow the device now, and to compare the number that comes of
+    /// both nonces. `nonce`: the host's.
+    Waiting { nonce: [u8; 32] },
     /// `at`: where the host can be found now, which may be elsewhere than when they were paired.
     Welcome { host: String, level: Level, at: Vec<SocketAddr> },
     /// The host can be found elsewhere now.

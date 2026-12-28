@@ -2,8 +2,8 @@
 
 use crate::book::Key;
 use crate::ticket::{Place, Ticket};
-use crate::wire::{self, Command, Hello, LONGEST, Level, Request, ToDevice};
-use anyhow::{Context, Result, bail};
+use crate::wire::{self, Command, Hello, LONGEST, Level, Nonce, Request, ToDevice};
+use anyhow::{Context, Result, bail, ensure};
 use iroh::endpoint::{Connection, Endpoint, SendStream};
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -52,14 +52,20 @@ impl Client {
             .context("The computer does not answer. It must be awake with Polaris open, and on the same network.")??;
         let (mut tx, mut rx) = connection.open_bi().await?;
         wire::write(&mut tx, &hello).await?;
-        let mut waiting = Some(waiting);
+        let (mut waiting, own, mut sealed) = (Some(waiting), crate::nonce(), None);
         let (host, level, at) = loop {
             match wire::read(&mut rx, LONGEST).await? {
                 ToDevice::Welcome { host, level, at } => break (host, level, at),
                 ToDevice::Refused { why } => bail!("{why}"),
-                ToDevice::Waiting => {
+                ToDevice::Sealed { seal } if sealed.is_none() => {
+                    sealed = Some(seal);
+                    wire::write(&mut tx, &Nonce { nonce: own }).await?;
+                }
+                ToDevice::Waiting { nonce } => {
+                    // One that picked its nonce late may have picked it for the number it makes.
+                    ensure!(sealed == Some(crate::seal(&connection, &nonce)?), "This computer cannot be trusted: its number was changed. Do not allow the device.");
                     if let Some(tell) = waiting.take() {
-                        tell(&crate::number(&connection)?);
+                        tell(&crate::number(&connection, &nonce, &own)?);
                     }
                 }
                 _ => {}
@@ -103,6 +109,46 @@ impl Drop for Client {
 mod tests {
     use super::*;
     use crate::host::{Host, HostEvent};
+
+    /// A host that goes by what `turn` makes of its nonce once it knows the device's.
+    async fn pair_with_a_host_that(turn: fn([u8; 32]) -> [u8; 32]) -> (Result<()>, Option<String>, String) {
+        let key = Key::generate();
+        let endpoint = crate::endpoint(key.0.clone(), 0, true).await.unwrap();
+        let addr = endpoint.addr();
+        let ticket = Ticket { place: Place { id: addr.id.to_string(), at: addr.ip_addrs().copied().collect() }, code: "c".into() };
+        let host = async {
+            let connection = endpoint.accept().await.unwrap().await.unwrap();
+            let (mut tx, mut rx) = connection.accept_bi().await.unwrap();
+            let _: Hello = wire::read(&mut rx, 4096).await.unwrap();
+            let own = crate::nonce();
+            wire::write(&mut tx, &ToDevice::Sealed { seal: crate::seal(&connection, &own).unwrap() }).await.unwrap();
+            let device: Nonce = wire::read(&mut rx, 4096).await.unwrap();
+            let nonce = turn(own);
+            wire::write(&mut tx, &ToDevice::Waiting { nonce }).await.unwrap();
+            let _ = wire::write(&mut tx, &ToDevice::Refused { why: "enough".into() }).await;
+            connection.closed().await;
+            crate::number(&connection, &nonce, &device.nonce).unwrap()
+        };
+        let mut shown = None;
+        let (device, number) = (Key::generate(), |n: &str| shown = Some(n.to_owned()));
+        let (paired, theirs) = tokio::time::timeout(FIND, async { tokio::join!(Client::pair(&device, "Phone", &ticket, number), host) }).await.unwrap();
+        (paired.map(|_| ()), shown, theirs)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_host_cannot_change_its_mind_about_the_number() {
+        let (paired, shown, theirs) = pair_with_a_host_that(|own| own).await;
+        assert!(paired.unwrap_err().to_string().contains("enough"));
+        assert_eq!(shown, Some(theirs), "an honest one shows the same");
+
+        let (paired, shown, _) = pair_with_a_host_that(|mut own| {
+            own[0] ^= 1;
+            own
+        })
+        .await;
+        assert!(paired.unwrap_err().to_string().contains("cannot be trusted"));
+        assert_eq!(shown, None, "there is no number to compare");
+    }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_newer_device_is_told_what_its_host_does_not_know() {
