@@ -2,6 +2,7 @@ import SwiftUI
 
 @main
 struct PolarisApp: App {
+    @UIApplicationDelegateAdaptor(Notices.self) private var notices
     @Environment(\.scenePhase) private var phase
     @State private var home: Home
     /// Made-up data in place of a computer, for pictures of the app (launch argument `-demo`).
@@ -17,11 +18,15 @@ struct PolarisApp: App {
         WindowGroup {
             RootView(demo: demo)
                 .environment(home)
+                .environment(notices)
                 .tint(Look.green)
                 .onOpenURL { home.open($0) }
         }
         .onChange(of: phase) { _, now in
             home.phase(now)
+            if now == .active {
+                Task { await notices.check() }
+            }
         }
     }
 }

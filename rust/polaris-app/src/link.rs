@@ -42,8 +42,6 @@ const TOPIC: &str = "pairing";
 /// Devices that are connected hear of another relay within this time, before the host starts anew
 /// with it.
 const NEWS: Duration = Duration::from_secs(1);
-/// How to set up a relay.
-const STEPS: &str = "https://github.com/polaris-gg/polaris/blob/main/relay/README.md";
 
 /// An event on its way through a message, which has to be `Clone`: taken out once.
 pub type Parcel = Arc<Mutex<Option<HostEvent>>>;
@@ -60,16 +58,29 @@ pub enum LinkMsg {
     Decide(u64, bool),
     SetLevel(String, Level),
     Remove(String),
-    /// The relay is being set up or changed, or not any more.
-    Form(bool),
-    /// Something was typed there: the address (0) or the token (1).
+    /// A server is being set up or changed, or none any more.
+    Form(Option<Server>),
+    /// Something was typed there: the address (0), or the token or the key (1).
     Type(usize, String),
-    SaveRelay,
-    DropRelay,
+    Save,
+    Drop(Server),
+    /// Show a notification on the phones that want them.
+    Test,
+    /// What came of one, by the device. `true`: it was a test.
+    Told(bool, Result<Vec<(String, polaris_link::push::Reply)>, String>),
     /// Start anew, with the relay that was set.
     Restart,
     /// Look whether there is something new to tell.
     Look,
+}
+
+/// A server of the user's own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Server {
+    /// Devices that are elsewhere come in through it.
+    Relay,
+    /// It has notifications shown on phones.
+    Push,
 }
 
 #[derive(Default)]
@@ -83,8 +94,9 @@ pub struct Link {
     error: Option<String>,
     /// The pairing link on show.
     ticket: Option<Shown>,
-    /// The relay being set up.
+    /// The server being set up.
     form: Option<Form>,
+    pub notices: notices::Notices,
     asks: Vec<PairAsk>,
     picks: HashMap<u64, Level>,
     /// Devices that are connected now.
@@ -96,8 +108,9 @@ pub struct Link {
     due: bool,
 }
 
-/// A relay's address and its token as typed so far, and what is wrong with them.
+/// A server's address, and its token or key, as typed so far, and what is wrong with them.
 struct Form {
+    of: Server,
     typed: [String; 2],
     error: Option<String>,
 }
@@ -338,24 +351,41 @@ impl App {
                     done = h.remove(&id);
                 }
             }
-            LinkMsg::Form(open) => {
-                let relay = host.and_then(|h| h.place().relay);
-                self.link.form = open.then(|| Form { typed: relay.map_or_else(Default::default, |r| [r.url, r.token]), error: None });
+            LinkMsg::Form(of) => {
+                let known = |of| match of {
+                    Server::Relay => host.and_then(|h| h.place().relay).map(|r| [r.url, r.token]),
+                    Server::Push => host.and_then(|h| h.push()).map(|p| [p.at, p.key]),
+                };
+                self.link.form = of.map(|of| Form { of, typed: known(of).unwrap_or_default(), error: None });
             }
             LinkMsg::Type(i, text) => {
                 if let Some(f) = &mut self.link.form {
                     (f.typed[i], f.error) = (text, None);
                 }
             }
-            LinkMsg::SaveRelay => {
+            LinkMsg::Save => {
                 if let Some(f) = &mut self.link.form {
-                    match Relay::new(&f.typed[0], &f.typed[1]) {
-                        Ok(relay) => return self.link_relay(Some(relay)),
-                        Err(e) => f.error = Some(e.to_string()),
-                    }
+                    let [at, secret] = &f.typed;
+                    let wrong = match f.of {
+                        Server::Relay => match Relay::new(at, secret) {
+                            Ok(relay) => return self.link_relay(Some(relay)),
+                            Err(e) => e,
+                        },
+                        Server::Push => match polaris_link::push::Service::new(at, secret) {
+                            Ok(service) => {
+                                self.link_push(Some(service));
+                                return Task::none();
+                            }
+                            Err(e) => e,
+                        },
+                    };
+                    f.error = Some(wrong.to_string());
                 }
             }
-            LinkMsg::DropRelay => return self.link_relay(None),
+            LinkMsg::Drop(Server::Relay) => return self.link_relay(None),
+            LinkMsg::Drop(Server::Push) => self.link_push(None),
+            LinkMsg::Test => return self.link_send(polaris_link::push::What::Test),
+            LinkMsg::Told(test, told) => self.link_told(test, told),
             LinkMsg::Restart => {
                 if host.is_some() {
                     self.link.stop();
@@ -706,47 +736,52 @@ impl App {
             rows.push(setting_row(t, &d.name, &format!("{seen}. {}", hint(d.level)), controls.into()));
         }
         rows.push(self.s_relay(t, relay, host.relayed()));
+        rows.push(self.s_push(t, host));
         card(t, Some("Your devices"), rows)
     }
 
-    /// The relay: a server of the user's own, for devices that cannot reach this computer directly.
+    /// The relay, for devices that cannot reach this computer directly.
     fn s_relay(&self, t: Tokens, relay: Option<Relay>, stands: Relayed) -> El<'_> {
-        let edit = |label| small_button(t, label, Msg::Link(LinkMsg::Form(true)), false);
-        let Some(form) = &self.link.form else {
-            let Some(relay) = relay else {
-                let about = "For devices that are elsewhere, such as a phone on mobile data. It runs on a server of yours and cannot read what goes through it.";
-                return setting_row(t, "Relay", about, edit("Set up"));
-            };
-            let controls = row![edit("Change"), small_button(t, "Remove", Msg::Link(LinkMsg::DropRelay), true)].spacing(8);
-            return setting_row(t, "Relay", &relay_line(&relay, stands), controls.into());
+        if let Some(form) = self.link.form.as_ref().filter(|f| f.of == Server::Relay) {
+            let about = "Its address, and the token out of its settings. Your devices hear of it when they connect the next time.";
+            return server_form(t, form, "Relay", about, ["https://relay.example.com", "Token"], None);
+        }
+        let edit = |label| small_button(t, label, Msg::Link(LinkMsg::Form(Some(Server::Relay))), false);
+        let Some(relay) = relay else {
+            let about = "For devices that are elsewhere, such as a phone on mobile data. It runs on a server of yours and cannot read what goes through it.";
+            return setting_row(t, "Relay", about, edit("Set up"));
         };
-        let save = Msg::Link(LinkMsg::SaveRelay);
-        let field = |i: usize, hint: &'static str, share: u16| -> El<'_> {
-            let done = save.clone();
-            crate::fields::input(hint, &form.typed[i], move |s| Msg::Link(LinkMsg::Type(i, s)), move |f| {
-                let f = f.font(crate::uifont::current()).size(t.s(13.0)).padding([7, 10]).width(Length::FillPortion(share));
-                f.secure(i == 1).on_submit(done).style(move |_, s| input_style(t, s))
-            })
-        };
-        let buttons = row![
-            small_button(t, "How to set one up", Msg::LinkClicked(STEPS.into()), false),
-            space::horizontal(),
-            small_button(t, "Cancel", Msg::Link(LinkMsg::Form(false)), false),
-            ui::btn("Save").small().primary().on(save.clone()).el(t),
-        ]
+        let controls = row![edit("Change"), small_button(t, "Remove", Msg::Link(LinkMsg::Drop(Server::Relay)), true)].spacing(8);
+        setting_row(t, "Relay", &relay_line(&relay, stands), controls.into())
+    }
+}
+
+/// A server of the user's own is set up here. `more`: another button.
+fn server_form<'a>(t: Tokens, form: &'a Form, title: &'a str, about: &'a str, hints: [&'static str; 2], more: Option<El<'a>>) -> El<'a> {
+    let (steps, shares, secret) = match form.of {
+        Server::Relay => ("https://github.com/polaris-gg/polaris/blob/main/relay/README.md", [3, 2], true),
+        Server::Push => ("https://github.com/polaris-gg/polaris/blob/main/relay/push/README.md", [2, 3], false),
+    };
+    let save = Msg::Link(LinkMsg::Save);
+    let field = |i: usize| -> El<'a> {
+        let done = save.clone();
+        crate::fields::input(hints[i], &form.typed[i], move |s| Msg::Link(LinkMsg::Type(i, s)), move |f| {
+            let f = f.font(crate::uifont::current()).size(t.s(13.0)).padding([7, 10]).width(Length::FillPortion(shares[i]));
+            f.secure(secret && i == 1).on_submit(done).style(move |_, s| input_style(t, s))
+        })
+    };
+    let buttons = row![small_button(t, "How to set one up", Msg::LinkClicked(steps.into()), false)]
+        .push(more)
+        .push(space::horizontal())
+        .push(small_button(t, "Cancel", Msg::Link(LinkMsg::Form(None)), false))
+        .push(ui::btn("Save").small().primary().on(save.clone()).el(t))
         .spacing(8)
         .align_y(Alignment::Center);
-        let mut words = column![
-            text("Relay").size(t.s(14.0)).font(crate::uifont::medium()).color(t.foreground),
-            text("Its address, and the token out of its settings. Your devices hear of it when they connect the next time.").size(t.s(12.0)).color(t.muted_foreground),
-        ]
-        .spacing(6);
-        if let Some(e) = &form.error {
-            words = words.push(text(e.as_str()).size(t.s(12.0)).color(t.error_text));
-        }
-        let fields = row![field(0, "https://relay.example.com", 3), field(1, "Token", 2)].spacing(8);
-        container(column![words, fields, buttons].spacing(12)).padding([14, 16]).into()
+    let mut words = column![text(title).size(t.s(14.0)).font(crate::uifont::medium()).color(t.foreground), text(about).size(t.s(12.0)).color(t.muted_foreground)].spacing(6);
+    if let Some(e) = &form.error {
+        words = words.push(text(e.as_str()).size(t.s(12.0)).color(t.error_text));
     }
+    container(column![words, row![field(0), field(1)].spacing(8), buttons].spacing(12)).padding([14, 16]).into()
 }
 
 impl Link {
@@ -806,6 +841,8 @@ fn hint(level: Level) -> &'static str {
         Level::Full => "It steers your threads as this computer does, and can give them Full access, so that agents act without asking. Only for devices you trust like this computer.",
     }
 }
+
+mod notices;
 
 #[cfg(test)]
 mod in_the_app;

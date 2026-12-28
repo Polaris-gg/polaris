@@ -1,11 +1,12 @@
 # Push notifications for Polaris Link
 
-Shows a notification on your iPhone when an agent needs you while the app is closed. Apple takes these only from somebody with a key of the app's developer, and that key does not belong on every computer: so it is on a server of yours, with this small service. A computer tells it which phone and which of four things happened, and it has Apple show one of these, under the title _Polaris_:
+Shows a notification on your iPhone when an agent needs you while the app is closed. Apple takes these only from somebody with a key of the app's developer, and that key does not belong on every computer: so it is on a server of yours, with this small service. A computer tells it which phone and what happened, and it has Apple show one of these, under the title _Polaris_:
 
 - An agent needs your approval.
 - An agent has a question.
 - An agent is done.
 - An agent ran into an error.
+- Notifications from this computer work. (You pressed _Test_.)
 
 There is no room for more: no code, prompts, thread names or project names. Computers reach it as your devices reach them, over an encrypted connection between two keys, so there is no certificate and no password. It works only for the computers its config names.
 
@@ -52,7 +53,7 @@ team_id = "DEF123GHIJ"
 topic = "com.example.polaris"
 ```
 
-A computer's public key is in its pairing link (Settings → Connections → _Copy link_): the 64 characters after `id=`. Do not pass on the rest of the link.
+Polaris has the computer's public key under **Settings → Connections → Notifications → Set up**: _Copy this computer's key_. ("Your devices" has to be on.)
 
 ## 4. Firewall
 
@@ -70,13 +71,17 @@ sudo systemctl enable --now polaris-push
 journalctl -u polaris-push
 ```
 
-The log starts with `public key …, UDP port 47812`. Polaris needs that key, and `relay.example.com:47812`. The service makes the key at its first start and keeps it in `/var/lib/polaris-push`. If something is wrong with the settings there is one line about it instead, and the service stays off.
+The log starts with `public key …, UDP port 47812`. The service makes the key at its first start and keeps it in `/var/lib/polaris-push`. If something is wrong with the settings there is one line about it instead, and the service stays off.
 
 After a change to the settings: `sudo systemctl restart polaris-push`.
 
-## 6. Check
+## 6. Polaris
 
-From another machine, in this folder, with the public key from the log:
+Back under **Settings → Connections → Notifications → Set up**, type `relay.example.com:47812` and the service's public key. On the phone, turn notifications on in Polaris's settings and leave the app. Then press _Test_ on the computer: the phone shows it within seconds, and Polaris says so or what went wrong.
+
+## 7. If nothing comes
+
+Without Polaris and a phone, from another machine, in this folder, with the public key from the log:
 
 ```sh
 cargo run --example notice -- /tmp/computer '<public key>' relay.example.com:47812

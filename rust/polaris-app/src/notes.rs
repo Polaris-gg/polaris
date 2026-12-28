@@ -203,14 +203,15 @@ impl App {
 
     /// Tells the user of a thread's news, the ways the settings ask for (`notify::route`).
     pub fn tell(&mut self, thread_id: &str, news: News) -> Task<Msg> {
+        let phones = self.link_notify(thread_id, news);
         let st = self.settings();
         let (mode, in_app) = (st.notification_mode, st.in_app_notifications);
         if mode.is_off() && !in_app {
-            return Task::none();
+            return phones;
         }
         // An agent added to a thread tells under that thread's name.
         let lead = self.store.state.lead_of(thread_id).to_owned();
-        let Some(title) = self.thread(&lead).map(|t| t.title.clone()) else { return Task::none() };
+        let Some(title) = self.thread(&lead).map(|t| t.title.clone()) else { return phones };
         let open = self.page == Page::Chat && self.active_lead() == Some(lead.as_str());
         let route = notify::route(mode, in_app, self.focused, open);
         if route.sound {
@@ -221,9 +222,10 @@ impl App {
         }
         if route.system {
             // The taskbar's button flashes, the dock's icon jumps.
-            return iced::window::latest().and_then(|id| iced::window::request_user_attention(id, Some(iced::window::UserAttention::Informational)));
+            let calls = iced::window::latest().and_then(|id| iced::window::request_user_attention(id, Some(iced::window::UserAttention::Informational)));
+            return Task::batch([phones, calls]);
         }
-        Task::none()
+        phones
     }
 
     pub fn note_update(&mut self, msg: NoteMsg) -> Task<Msg> {

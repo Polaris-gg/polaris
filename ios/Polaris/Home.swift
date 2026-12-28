@@ -24,6 +24,10 @@ final class Home {
     private(set) var desk: Desk?
     /// The user is adding a computer.
     var adding: Adding?
+    /// Where this device's notifications go. `nil`: that is not known yet.
+    @ObservationIgnored var inbox: Inbox? {
+        didSet { desk?.inbox = inbox }
+    }
     /// What this device is called on the computers it is paired with from now on.
     var deviceName: String {
         didSet { shelf.set(deviceName, forKey: "name") }
@@ -47,6 +51,7 @@ final class Home {
         desk = computer.map { computer in
             Desk(computer, as: deviceName)
         }
+        desk?.inbox = inbox
         shelf.set(computer?.id, forKey: "computer")
         if awake { desk?.wake() }
     }
@@ -70,6 +75,7 @@ final class Home {
         computers.removeAll { $0.id == id }
         keep()
         if desk?.id == id {
+            desk?.leave()
             look(at: nil)
         }
         Vault.forget(id)

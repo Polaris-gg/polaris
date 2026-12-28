@@ -16,7 +16,8 @@ use std::path::PathBuf;
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 const HELP: &str = "list | watch <n> | earlier | send <text> | steer <text> | new <project n> <text> | stop | resume\n\
-                    approve | always | decline | cancel | reply <answer> | implement | access <supervised|auto_edits|auto|full> | quit";
+                    approve | always | decline | cancel | reply <answer> | implement | access <supervised|auto_edits|auto|full>\n\
+                    notify <a phone's token, or none> | quit";
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -78,6 +79,7 @@ async fn main() -> anyhow::Result<()> {
                         _ => None,
                     }),
                     "access" => Some(Command::Access { thread: here, access: rest }),
+                    "notify" => Some(Command::Notify { token: Some(rest).filter(|t| !t.is_empty()), sandbox: true }),
                     _ => {
                         println!("{HELP}");
                         continue;

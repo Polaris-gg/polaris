@@ -1,5 +1,6 @@
 import PolarisLink
 import SwiftUI
+import UIKit
 
 struct SettingsView: View {
     /// The computer this device looks at.
@@ -31,6 +32,7 @@ struct SettingsView: View {
                 } footer: {
                     Text("The name your computers show for this device. A new name counts for computers you add from now on.")
                 }
+                NoticesSection(desk: desk)
                 Section("Privacy") {
                     Text("What this device and your computer say is encrypted between the two. They connect directly, or through a relay of your own if you set one up on the computer, which cannot read it.")
                         .font(.subheadline)
@@ -65,6 +67,41 @@ struct SettingsView: View {
     }
 }
 
+private struct NoticesSection: View {
+    let desk: Desk?
+
+    @Environment(Notices.self) private var notices
+    @Environment(\.openURL) private var openURL
+
+    var body: some View {
+        Section {
+            Toggle("When an agent is done or needs you", isOn: Binding(get: { notices.on }, set: { notices.want($0) }))
+            if notices.on, notices.barred, let settings = URL(string: UIApplication.openNotificationSettingsURLString) {
+                Button("Allow them in iOS Settings") { openURL(settings) }
+            }
+        } header: {
+            Text("Notifications")
+        } footer: {
+            Text(about)
+        }
+    }
+
+    private var about: String {
+        if notices.on {
+            if notices.barred {
+                return "iOS does not let Polaris show notifications."
+            }
+            if let trouble = notices.trouble {
+                return "Apple sends none to this device: \(trouble)"
+            }
+            if let desk, desk.level != nil, let silent = desk.silent {
+                return "\(desk.name): \(silent)"
+            }
+        }
+        return "They come while nobody is at the computer, and say nothing about your code or threads. The computer sends them through a small service on a server of yours."
+    }
+}
+
 private struct ComputerRow: View {
     let computer: Known
     let level: Level?
@@ -86,6 +123,7 @@ private struct ComputerPage: View {
     let level: Level?
 
     @Environment(Home.self) private var home
+    @Environment(Notices.self) private var notices
     @Environment(\.dismiss) private var dismiss
     @State private var asking = false
 
@@ -115,8 +153,14 @@ private struct ComputerPage: View {
                 dismiss()
             }
         } message: {
-            Text("This device stays in the list on \(computer.name) until it is removed there.")
+            Text(parting)
         }
+    }
+
+    private var parting: String {
+        let stays = "This device stays in the list on \(computer.name) until it is removed there."
+        // Connected, it is told that this device wants none.
+        return notices.on && level == nil ? stays + " Until then, notifications may still come from it." : stays
     }
 }
 
