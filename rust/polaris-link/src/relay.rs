@@ -45,7 +45,8 @@ impl Relay {
         ensure!(!host.is_empty() && url.path() == "/", NAME);
         // What a header takes as a token (RFC 6750). None of it has a meaning in a pairing link.
         let fits = |c: char| c.is_ascii_alphanumeric() || "-._~+/=".contains(c);
-        ensure!(!self.token.is_empty() && self.token.chars().all(fits), "The relay's token has to be of letters, digits and - . _ ~ + / = only.");
+        ensure!(!self.token.is_empty(), "The relay's token is missing.");
+        ensure!(self.token.chars().all(fits), "The relay's token has to be of letters, digits and - . _ ~ + / = only.");
         let mut config = RelayConfig::from(url);
         if config.url.scheme() == "http" {
             // It tells devices their address on the internet over TLS only.
