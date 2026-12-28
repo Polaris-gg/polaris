@@ -152,7 +152,7 @@ fn told(intro: String, messages: &[Message], plans: &[Plan], answered: &[Answere
                 parts.push(format!("User: {}{with}", cut(text, CARRY_ONE)));
             }
             Message::Assistant { text, .. } if !text.trim().is_empty() => parts.push(format!("Assistant: {}", cut(text, CARRY_ONE))),
-            Message::Changes { files } => parts.push(format!("Files changed: {}", files.iter().take(40).map(|f| f.path.as_str()).collect::<Vec<_>>().join(", "))),
+            Message::Changes { files } if !files.is_empty() => parts.push(format!("Files changed: {}", files.iter().take(40).map(|f| f.path.as_str()).collect::<Vec<_>>().join(", "))),
             Message::Error { text } => parts.push(format!("Error: {}", cut(text, 600))),
             _ => {}
         }

@@ -152,6 +152,11 @@ impl Message {
     pub fn starts_turn(&self) -> bool {
         matches!(self, Message::User { steer: false, .. })
     }
+
+    /// A card that was kept free for the files of a turn that changed none: nothing shows.
+    pub fn is_blank(&self) -> bool {
+        matches!(self, Message::Changes { files } if files.is_empty())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

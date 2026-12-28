@@ -467,14 +467,6 @@ pub fn switch(dir: &Path, branch: &str) -> Result<(), String> {
     if out.status.success() { Ok(()) } else { Err(String::from_utf8_lossy(&out.stderr).trim().to_owned()) }
 }
 
-/// One commit's message, file list and patch. Only hex hashes are accepted.
-pub fn show(dir: &Path, hash: &str) -> String {
-    if hash.is_empty() || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
-        return String::new();
-    }
-    git(dir, &["show", "--stat", "--patch", "--format=commit %H%nAuthor: %an%nDate:   %ad%n%n    %s%n", hash]).unwrap_or_default()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

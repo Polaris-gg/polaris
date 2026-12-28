@@ -4,6 +4,7 @@
 
 use crate::app::*;
 use crate::chat::quiet;
+use crate::diff_tab::{DiffMsg, Scope};
 use crate::fit::fit;
 use crate::icons::icon;
 use crate::theme::Tokens;
@@ -57,7 +58,9 @@ impl App {
     pub(crate) fn changed_files<'a>(&'a self, t: Tokens, thread: &'a Thread, at: usize, width: f32) -> El<'a> {
         let Some(Message::Changes { files }) = thread.messages.get(at) else { return space().into() };
         let all = self.expanded.contains(&(thread.id.clone(), ALL + at));
-        let show = |files: Vec<FileChange>| Msg::ShowDiff(thread.id.clone(), files);
+        // What the turn did, or, of one from before prompts had a time, what is not committed.
+        let sent = crate::turn_files::last_sent(&thread.messages[..at]);
+        let show = |file: Option<&FileChange>| Msg::Diff(DiffMsg::Show(sent.map_or(Scope::Uncommitted, Scope::Turn), file.map(|f| f.path.clone())));
 
         let (added, removed) = files.iter().fold((0, 0), |(a, r), f| (a + f.added, r + f.removed));
         let title = text(format!("{} changed file{}", files.len(), if files.len() == 1 { "" } else { "s" })).size(t.s(12.0)).font(uifont::medium()).color(t.foreground).wrapping(Wrapping::None);
@@ -71,7 +74,7 @@ impl App {
             buttons = buttons.push(IconBtn::new(glyph).small().on(Msg::Changes(ChangesMsg::All(thread.id.clone(), at))).el(t, hint, None, Position::Top));
         }
         let mut open = ui::btn(if width >= t.s(WORDS_FROM) { "Open diff" } else { "" }).icon("file-diff").ghost().small().ink(t.muted_foreground);
-        open = open.on(show(files.clone()));
+        open = open.on(show(files.first()));
         buttons = buttons.push(ui::tip(t, open.el(t), "Open the full diff", None, Position::Top));
         let head = container(row![container(said).width(Length::Fill), buttons].spacing(8).align_y(Alignment::Center)).padding(Padding { top: 6.0, bottom: 6.0, left: 12.0, right: 8.0 });
 
@@ -105,8 +108,7 @@ impl App {
                 Msg::Changes(ChangesMsg::Folder(thread.id.clone(), at, r.node.path.clone()))
             } else {
                 // The diff takes the name as git gave it.
-                let file = files.iter().find(|f| f.path == r.node.path || f.path.replace('\\', "/") == r.node.path).cloned();
-                show(file.into_iter().collect())
+                show(files.iter().find(|f| f.path == r.node.path || f.path.replace('\\', "/") == r.node.path))
             };
             let item = quiet(face(line), msg, fade(t.accent, 0.6), 6.0);
             list = list.push(match folder.as_ref().filter(|_| r.node.inside.is_none()) {

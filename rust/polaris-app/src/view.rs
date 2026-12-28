@@ -7,7 +7,7 @@ use crate::fx;
 use crate::icons::icon;
 use crate::theme::{Tokens, oklch};
 use iced::widget::{
-    Column, button, canvas, column, container, mouse_area, pick_list, row, space, stack, text_input,
+    button, canvas, column, container, mouse_area, pick_list, row, space, stack, text_input,
 };
 use crate::ui::{self, IconBtn, Position};
 use crate::uifont::text;
@@ -425,9 +425,6 @@ impl App {
         if let Some(menu) = self.open_model_menu() {
             layers = layers.push(self.model_menu_overlay(t, menu));
         }
-        if let Some(d) = self.diff.as_ref().filter(|_| !capturing) {
-            layers = layers.push(self.diff_overlay(t, d));
-        }
         if self.fresh_open && !capturing {
             layers = layers.push(self.fresh_overlay(t));
         }
@@ -583,44 +580,6 @@ impl App {
         stack![
             mouse_area(container(space()).width(Length::Fill).height(Length::Fill)).on_press(Msg::FreshClose),
             container(crate::anim::reveal(solid(card), popup_bg(t), 16.0).pop()).center(Length::Fill)
-        ]
-        .into()
-    }
-
-    fn diff_overlay<'a>(&'a self, t: Tokens, diff: &'a str) -> El<'a> {
-        let mut lines = Column::new().spacing(0);
-        for l in diff.lines().take(4000) {
-            let color = if l.starts_with('+') && !l.starts_with("+++") {
-                t.success
-            } else if l.starts_with('-') && !l.starts_with("---") {
-                t.error
-            } else if l.starts_with("@@") || l.starts_with("diff ") {
-                t.primary_text
-            } else {
-                t.muted_foreground
-            };
-            lines = lines.push(text(l.to_owned()).size(t.s(12.0)).font(crate::uifont::code_font()).color(color));
-        }
-        let card = container(
-            column![
-                row![text("Changes").size(t.s(14.0)), space::horizontal(), button(icon("x", t.s(14.0), t.muted_foreground)).on_press(Msg::CloseDiff).padding(6).flat(None, t.accent, t.muted_foreground, 6.0)]
-                    .align_y(Alignment::Center),
-                container(smooth(t, lines.padding(Padding { right: 12.0, ..Padding::ZERO }), 1, false)).height(Length::Fill),
-            ]
-            .spacing(10),
-        )
-        .padding(16)
-        .max_width(980)
-        .max_height(680)
-        .style(move |_| container::Style {
-            background: Some(Background::Color(t.card)),
-            border: Border { color: crate::theme::edge(t.card, t.input), width: 1.0, radius: 14.0.into() },
-            shadow: Shadow { color: Color::from_rgba(0.0, 0.0, 0.0, 0.4), offset: Vector::new(0.0, 12.0), blur_radius: 40.0 },
-            ..Default::default()
-        });
-        stack![
-            mouse_area(container(space()).width(Length::Fill).height(Length::Fill)).on_press(Msg::CloseDiff),
-            container(crate::anim::reveal(solid(card), t.card, 14.0).pop()).center(Length::Fill).padding(40)
         ]
         .into()
     }

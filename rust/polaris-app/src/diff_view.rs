@@ -65,6 +65,7 @@ enum Row {
 fn why_empty(file: &FileDiff) -> &'static str {
     match file {
         FileDiff { part: Part::None, .. } => "Loading\u{2026}",
+        FileDiff { part: Part::Lost, .. } => "This file could not be read.",
         FileDiff { binary: true, .. } => "This is not a text file.",
         FileDiff { kind: Kind::Renamed, .. } => "Its name changed, nothing in it did.",
         FileDiff { mode: true, .. } => "Only its permissions changed.",

@@ -38,6 +38,8 @@ pub enum Part {
     None,
     /// The first ones, of a very long file. The counts are of all.
     Some,
+    /// None, and they could not be read.
+    Lost,
 }
 
 impl FileDiff {

@@ -254,9 +254,11 @@ pub fn smooth_scroll_to<'a, M: 'a, T: 'a, R: iced::advanced::Renderer + 'a>(cont
 }
 
 /// [`smooth_scroll`] over a list that is laid out as several: a new number in `show` brings the one
-/// at that place to the top, at once if that is asked for (what was above it is gone).
-pub fn smooth_scroll_show<'a, M: 'a, T: 'a, R: iced::advanced::Renderer + 'a>(content: impl Into<Element<'a, M, T, R>>, key: u64, bar: Color, show: (u64, usize), at_once: bool) -> Element<'a, M, T, R> {
-    Element::new(SmoothScroll { content: content.into(), key, bottom: false, bar, fit: false, show: Some(show), top: Some(at_once) })
+/// at that place to the top, at once if that is asked for (what was above it is gone). The list
+/// starts there when it comes into sight. `fit`: it is only as tall as its content.
+pub fn smooth_scroll_show<'a, M: 'a, T: 'a, R: iced::advanced::Renderer + 'a>(content: impl Into<Element<'a, M, T, R>>, key: u64, bar: Color, show: Option<((u64, usize), bool)>, fit: bool) -> Element<'a, M, T, R> {
+    let (show, top) = show.unzip();
+    Element::new(SmoothScroll { content: content.into(), key, bottom: false, bar, fit, show, top })
 }
 
 /// [`smooth_scroll_fit`] over a list of rows: a new number in `show` brings the row at that place
@@ -310,6 +312,11 @@ impl<M, T, R: iced::advanced::Renderer> Widget<M, T, R> for SmoothScroll<'_, M, 
             st.drag = None;
             st.jump(if self.bottom { new_max } else { 0.0 });
             st.asked = self.show.map_or(0, |(n, _)| n);
+            if let (Some((_, at)), Some(_)) = (self.show, self.top)
+                && let Some(b) = child.children().get(at).map(|c| c.bounds())
+            {
+                st.jump(b.y);
+            }
         } else if self.bottom && was_at_bottom && new_max > old_max + 0.5 {
             // Follow growing content (streamed text) with a short glide.
             if st.glide.running() || new_max - old_max > 4.0 {
