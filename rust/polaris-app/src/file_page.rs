@@ -224,8 +224,15 @@ impl App {
                 _ => lines,
             },
         };
-        let view = file_view(t, lines, (list(Way::Source), file.version), file.line.map(|(_, line)| line)).wrap(!look.straight);
-        let show = file.line.map(|(n, _)| Show { n, at: 1, to: To::Middle, at_once: true });
+        let id = file.id;
+        let notes = self.remark_notes(t, &format!("file:{}", file.known_as()), lines, &[true], |_| Some(0));
+        // What was asked for last: a comment, which comes after the file and the marked line, or that line.
+        let show = match (file.note, file.line) {
+            (Some((n, at, to)), line) if line.is_none_or(|(before, _)| before < n) => notes.at(0, at).map(|i| Show { n, at: 1 + usize::from(line.is_some()) + i, to, at_once: false }),
+            (_, line) => line.map(|(n, _)| Show { n, at: 1, to: To::Middle, at_once: true }),
+        };
+        let view = file_view(t, lines, (list(Way::Source), file.version), file.line.map(|(_, line)| line), move |act| Msg::Files(FilesMsg::Act(id, act)));
+        let view = view.wrap(!look.straight).notes(notes.notes).picked(notes.picked).remarks(notes.free);
         // `--code-background`
         let code = Color { a: 0.9 * t.card.a, ..t.card };
         container(smooth_scroll_show(view, list(Way::Source), thumb, show, fits)).height(height).style(move |_| surface(code, Color::TRANSPARENT, 0.0)).into()

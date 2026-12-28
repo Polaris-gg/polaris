@@ -72,6 +72,7 @@ mod open_in;
 mod popups;
 mod providers_view;
 mod pulls_view;
+mod remarks;
 mod rewind;
 mod roblox_view;
 mod scripts;

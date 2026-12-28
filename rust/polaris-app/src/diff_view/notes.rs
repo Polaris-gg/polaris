@@ -17,6 +17,10 @@ pub struct Note<'a, M> {
 /// Lines of a file, from one to another.
 pub type Lines = (usize, At, At);
 
+/// A field this tall is full, and the wheel moves what is in it; else it moves the list, wherever
+/// the pointer is.
+const FULL: f32 = 300.0;
+
 /// The light behind the lines that are picked goes over these rows of a file, in this column.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Lit {
@@ -36,7 +40,7 @@ fn column_of(side: Side, split: bool) -> usize {
 }
 
 /// The rows of a file with those of its notes after the lines they are about. `notes`: which one,
-/// and where it belongs.
+/// and where it belongs. The first of all, which is being written, comes last at its line.
 pub(super) fn with_notes(rows: Vec<Row>, file: &FileDiff, split: bool, notes: &[(usize, At)]) -> Vec<Row> {
     let (mut out, mut due) = (Vec::with_capacity(rows.len() + notes.len()), vec![]);
     for row in rows {
@@ -45,7 +49,7 @@ pub(super) fn with_notes(rows: Vec<Row>, file: &FileDiff, split: bool, notes: &[
             out.append(&mut due);
         }
         out.push(row);
-        for (note, at) in notes {
+        for (note, at) in notes.iter().rev() {
             if line_in(file, row, split, column_of(at.0, split)).is_some_and(|line| is_at(line, *at)) {
                 due.push(Row::Note(*note as u32));
             }
@@ -145,7 +149,11 @@ impl<'a, M> DiffView<'a, M> {
         let origin = layout.bounds().position() - Point::ORIGIN;
         let places: Vec<_> = self.note_nodes(state, layout).collect();
         let sights: Vec<_> = (0..places.len()).map(|note| state.notes.get(note).copied().flatten().map(|_| self.note_in_sight(state, note, seen, origin))).collect();
+        let wheel = matches!(event, Event::Mouse(mouse::Event::WheelScrolled { .. }));
         for (((face, child), place), sight) in self.faces.iter_mut().zip(&mut tree.children).zip(places).zip(sights) {
+            if wheel && place.bounds().height < self.t.s(FULL) {
+                continue;
+            }
             // One whose line is not on show has no place. One that is only out of sight goes on
             // hearing the keys: what is written in it does not stop there.
             let Some(sight) = sight else { continue };
@@ -288,7 +296,7 @@ mod tests {
         };
         // Row 0 is what is left out above, then "four", "five", "six", "5", "6", "seven" and its end.
         assert_eq!(noted(false, &[(0, old(5)), (1, new(5)), (2, new(4))]), [(2, 2), (4, 0), (7, 1)]);
-        assert_eq!(noted(false, &[(0, new(7)), (1, new(7))]), [(8, 0), (9, 1)], "after the word that the file ends there, one under the other");
+        assert_eq!(noted(false, &[(0, new(7)), (1, new(7))]), [(8, 1), (9, 0)], "after the word that the file ends there, the one being written under the other");
         // Beside each other "five" and "5" share a row.
         assert_eq!(noted(true, &[(0, old(5)), (1, new(5)), (2, old(4))]), [(2, 2), (4, 0), (5, 1)]);
         assert_eq!(noted(false, &[(0, new(3)), (1, old(40))]), [], "their lines are not on show");

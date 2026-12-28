@@ -88,10 +88,22 @@ fn cut(code: String) -> String {
     }
 }
 
-/// A comment on lines of a file as it is, by their numbers.
-pub fn on_file(path: &str, text: &str, a: usize, b: usize, comment: &str) -> Quote {
+/// The line of a file that is there and nearest to this one: while a comment on it is being
+/// written, somebody may have changed the file.
+pub fn nearest(file: &FileDiff, (side, n): Spot) -> Option<Spot> {
+    let lines = || file.hunks.iter().flat_map(|hunk| &hunk.lines);
+    let on = |side: Side| {
+        let (other, number): (Side, fn(&Line) -> usize) = if side == Side::Old { (Side::New, |l| l.old) } else { (Side::Old, |l| l.new) };
+        lines().filter(|l| l.side != other).map(number).min_by_key(|m| m.abs_diff(n)).map(|m| (side, m))
+    };
+    on(side).or_else(|| on(if side == Side::Old { Side::New } else { Side::Old }))
+}
+
+/// A comment on lines of a file as it is ([`FileDiff::whole`]), by their numbers. `path`: what an
+/// agent knows it by.
+pub fn on_file(path: &str, file: &FileDiff, a: usize, b: usize, comment: &str) -> Quote {
     let (first, last) = (a.min(b).max(1), a.max(b).max(1));
-    let code: Vec<&str> = text.lines().skip(first - 1).take(last - first + 1).collect();
+    let code: Vec<&str> = file.hunks.iter().flat_map(|hunk| &hunk.lines).filter(|l| (first..=last).contains(&l.new)).map(|l| l.text.as_ref()).collect();
     let range = if first == last { format!("L{first}") } else { format!("L{first} to L{last}") };
     let lines = Lines { section: format!("file:{path}"), title: "File comment".into(), path: path.into(), range, from: first - 1, to: last - 1, fence: fence_of(path) };
     Quote { text: cut(code.join("\n")), comment: comment.trim().to_owned(), lines: Some(lines) }
@@ -255,7 +267,8 @@ mod tests {
 
     #[test]
     fn a_comment_on_a_file_holds_its_lines() {
-        let quote = on_file("src/Queue.TS", "one\r\ntwo\r\nthree\r\nfour", 3, 2, "Swap them");
+        let whole = |text: &str| FileDiff::whole("/p/x".into(), text);
+        let quote = on_file("src/Queue.TS", &whole("one\r\ntwo\r\nthree\r\nfour"), 3, 2, "Swap them");
         assert_eq!(quote.text, "two\nthree");
         let lines = quote.lines.unwrap();
         assert_eq!(lines, Lines { section: "file:src/Queue.TS".into(), title: "File comment".into(), path: "src/Queue.TS".into(), range: "L2 to L3".into(), from: 1, to: 2, fence: "ts".into() });
@@ -264,13 +277,24 @@ mod tests {
         let fences = [".gitignore", "Makefile", "a.b/c", "x.tar.gz", "odd."].map(fence_of);
         assert_eq!(fences, ["gitignore", "text", "text", "gz", "text"]);
         // A whole large file is not a prompt.
-        let long = on_file("a.txt", &"x".repeat(CODE_MAX + 5), 1, 1, "?").text;
+        let long = on_file("a.txt", &whole(&"x".repeat(CODE_MAX + 5)), 1, 1, "?").text;
         assert!(long.ends_with("x\n… truncated …") && long.chars().count() == CODE_MAX + CUT.chars().count());
     }
 
     #[test]
+    fn a_line_that_is_gone_has_a_nearest_one() {
+        let at = |spot: Spot| nearest(&file(), spot);
+        assert_eq!([at((Side::New, 5)), at((Side::New, 12)), at((Side::New, 90))], [Some((Side::New, 5)), Some((Side::New, 7)), Some((Side::New, 21))]);
+        assert_eq!(at((Side::Old, 90)), Some((Side::Old, 21)));
+        // Nothing of it was there before, or is there any more.
+        let new = crate::diff::parse("diff --git a/a b/a\nnew file mode 100644\n--- /dev/null\n+++ b/a\n@@ -0,0 +1,2 @@\n+one\n+two\n");
+        assert_eq!(nearest(&new[0], (Side::Old, 9)), Some((Side::New, 2)));
+        assert_eq!(nearest(&FileDiff::new("a".into()), (Side::New, 1)), None);
+    }
+
+    #[test]
     fn comments_go_after_the_words_and_come_back_out() {
-        let odd = on_file("a \"b\" & <c>.md", "```ts\nlet a = 1;\n```", 1, 3, "As in\n\n```\nlet b;\n```\n\nright?");
+        let odd = on_file("a \"b\" & <c>.md", &FileDiff::whole("a".into(), "```ts\nlet a = 1;\n```"), 1, 3, "As in\n\n```\nlet b;\n```\n\nright?");
         let all = vec!["Use a mutex.".into(), on((Side::New, 4), (Side::New, 5)), odd];
         let sent = with_quotes(&all, "Please fix these.\n");
         assert_eq!(

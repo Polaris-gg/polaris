@@ -29,9 +29,10 @@ pub enum Direction {
 }
 
 /// What a sent message gives back: the text the user typed. What the app composed itself (a
-/// plan handed over to be carried out) was not typed, so it is no history.
+/// plan handed over to be carried out) was not typed, so it is no history, and the comments on
+/// lines at its end belong to that message.
 pub fn recallable(text: &str) -> &str {
-    let typed = text.trim();
+    let (_, typed) = crate::remark::split(text.trim());
     if typed.starts_with(crate::plan::IMPLEMENT_PREFIX.trim_end()) { "" } else { typed }
 }
 
@@ -130,6 +131,10 @@ mod tests {
         assert!(plan.starts_with(crate::plan::IMPLEMENT_PREFIX));
         assert!(entries(&[user(&plan)]).is_empty());
         assert_eq!(recallable("  typed  "), "typed");
+        // Comments on lines went with that message, and stay there.
+        let comment = crate::remark::on_file("a.rs", &crate::diff::FileDiff::whole("a.rs".into(), "one\n"), 1, 1, "Why?");
+        assert_eq!(recallable(&crate::context::with_quotes(&[comment.clone()], "Fix this.")), "Fix this.");
+        assert!(entries(&[user(&crate::context::with_quotes(&[comment], ""))]).is_empty());
     }
 
     #[test]

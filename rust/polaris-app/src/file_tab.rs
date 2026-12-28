@@ -5,15 +5,18 @@
 //! the folder a thread works in: with a thread of another folder on screen it is put away until one
 //! of its own is back. `file_page.rs` draws a tab.
 
+use crate::anim::To;
 use crate::app::*;
 use crate::chat::Reply;
 use crate::diff_tab::SOON;
+use crate::diff_view::Act;
 use crate::file_picture::{self, Picture};
 use crate::panel::{Panel, Surface};
 use iced::Task;
 use polaris_core::diff::FileDiff;
 use polaris_core::files::{self, Unread};
 use polaris_core::model::{FileLook, PanelFile};
+use polaris_core::remark::{self, Spot};
 use polaris_core::table::{self, Table};
 use polaris_core::editors;
 use std::collections::HashMap;
@@ -49,6 +52,8 @@ pub enum FilesMsg {
     Launch(PathBuf),
     /// Time has passed: look whether there is something to do.
     Look(u32),
+    /// Something was done among its lines.
+    Act(u32, Act),
 }
 
 /// What was read, for whoever takes it first.
@@ -102,7 +107,9 @@ pub struct OpenFile {
     pub version: u64,
     /// The line that was asked for, with another number for each time.
     pub line: Option<(u64, usize)>,
-    /// It is shown as it is written because of that line, whatever is usual.
+    /// The comment that was asked for, in the same way: the line it stands under, and where it goes.
+    pub note: Option<(u64, Spot, To)>,
+    /// It is shown as it is written because of one of them, whatever is usual.
     raw: bool,
     reading: Option<(u64, Instant)>,
     /// It may have changed since it was read.
@@ -182,7 +189,7 @@ fn read(path: &Path, dir: &Path, old: Option<u64>, render: bool, rendered: bool)
 
 impl OpenFile {
     pub fn new(id: u32, dir: PathBuf, path: PathBuf) -> OpenFile {
-        OpenFile { id, dir, path, shown: None, seal: None, reply: None, version: 0, line: None, raw: false, reading: None, stale: false, rest: None, waiting: false }
+        OpenFile { id, dir, path, shown: None, seal: None, reply: None, version: 0, line: None, note: None, raw: false, reading: None, stale: false, rest: None, waiting: false }
     }
 
     pub fn name(&self) -> String {
@@ -192,6 +199,14 @@ impl OpenFile {
     /// Where it is: in its folder, or on this computer.
     pub fn place(&self) -> String {
         self.path.strip_prefix(&self.dir).unwrap_or(&self.path).display().to_string()
+    }
+
+    /// What an agent knows it by: the path from its folder on, or where it is on this computer.
+    pub fn known_as(&self) -> String {
+        match self.path.strip_prefix(&self.dir) {
+            Ok(inside) => inside.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/"),
+            Err(_) => self.path.display().to_string(),
+        }
     }
 
     /// How it can be shown other than as it is written.
@@ -414,6 +429,19 @@ impl App {
         if find { self.show_in_tree(&path) } else { Task::none() }
     }
 
+    /// Brings a comment into sight that stands under a line of a file, as that is written.
+    pub(crate) fn file_note(&mut self, path: &str, at: Spot, to: To) -> Task<Msg> {
+        let Some(dir) = self.active_thread.as_deref().and_then(|id| self.thread_dir(id)) else { return Task::none() };
+        let path = dir.join(path);
+        let shown = self.page == Page::Chat && self.settings().show_right_panel && self.panel.shown().iter().any(|s| matches!(s, Surface::File(id) if self.files.get(*id).is_some_and(|f| f.path == path)));
+        let task = if shown { Task::none() } else { self.open_file(path.clone(), None, true) };
+        let n = self.files.next();
+        if let Some(file) = self.files.open.iter_mut().find(|f| f.path == path && f.dir == dir) {
+            (file.note, file.raw) = (Some((n, at, to)), true);
+        }
+        task
+    }
+
     pub(crate) fn files_update(&mut self, msg: FilesMsg) -> Task<Msg> {
         match msg {
             FilesMsg::Read(id, n, parcel) => {
@@ -466,6 +494,14 @@ impl App {
                     file.waiting = false;
                 }
             }
+            FilesMsg::Act(id, Act::Remark((_, first, last))) => {
+                let Some(file) = self.files.get(id) else { return Task::none() };
+                let Some(Ok(Shown::Text { lines, .. })) = &file.shown else { return Task::none() };
+                let about = remark::on_file(&file.known_as(), &lines[0], first.1, last.1, "");
+                return self.remark_begin(about, (first, last));
+            }
+            // It has no head, and nothing is left out of it.
+            FilesMsg::Act(..) => {}
         }
         Task::none()
     }
@@ -485,6 +521,12 @@ mod tests {
     fn shown(text: &str) -> Answer {
         let content = files::Content { text: text.into(), bytes: text.len() as u64, cut: false };
         Answer { seal: seal(text), shown: Some(Ok(Shown::Text { lines: [FileDiff::whole("a".into(), &content.text)], bytes: content.bytes, cut: false, table: None })), reply: None }
+    }
+
+    #[test]
+    fn an_agent_knows_a_file_by_its_place_in_the_project() {
+        let known = |path: &str| OpenFile::new(1, "/w/p".into(), Path::new("/w").join(path)).known_as().replace('\\', "/");
+        assert_eq!([known("p/src/a.rs"), known("elsewhere/b.md")], ["src/a.rs", "/w/elsewhere/b.md"]);
     }
 
     #[test]
