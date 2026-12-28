@@ -1629,6 +1629,8 @@ impl App {
             A::Back => Some(Msg::NavBack),
             A::Forward => Some(Msg::NavForward),
             A::Palette => Some(Msg::Palette(crate::palette::PaletteMsg::Toggle)),
+            A::GoToFile => Some(Msg::Palette(crate::palette::PaletteMsg::Find(crate::palette::View::Files))),
+            A::FindText => Some(Msg::Palette(crate::palette::PaletteMsg::Find(crate::palette::View::Text))),
             A::Usage => Some(Msg::GoUsage),
             A::NewThread => Some(self.new_thread_msg(false)),
             A::NewThreadHere => Some(self.new_thread_msg(true)),
@@ -1865,7 +1867,7 @@ impl App {
         let open = |layer| self.layer_open(layer);
         Some(match topmost(open)? {
             Layer::KeywordListen => Msg::Keyword(crate::keywords::KeywordMsg::Listen(None)),
-            Layer::Palette => Msg::Palette(crate::palette::PaletteMsg::Close),
+            Layer::Palette => Msg::Palette(crate::palette::PaletteMsg::Escape),
             Layer::Viewer => Msg::Viewer(crate::viewer::ViewerMsg::Close),
             Layer::Fresh => Msg::FreshClose,
             Layer::ModelMenu => Msg::CloseModelMenu,
