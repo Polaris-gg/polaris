@@ -299,7 +299,7 @@ pub fn tip<'a>(t: Tokens, content: impl Into<El<'a>>, hint: impl Into<Cow<'a, st
 }
 
 /// [`tip`] with a quieter second line.
-fn tip_noted<'a>(t: Tokens, content: impl Into<El<'a>>, hint: impl Into<Cow<'a, str>>, keys: Option<&'static str>, note: Option<String>, at: Position) -> El<'a> {
+pub(crate) fn tip_noted<'a>(t: Tokens, content: impl Into<El<'a>>, hint: impl Into<Cow<'a, str>>, keys: Option<&'static str>, note: Option<String>, at: Position) -> El<'a> {
     let hint = hint.into();
     if hint.is_empty() {
         return content.into();

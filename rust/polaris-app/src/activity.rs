@@ -139,7 +139,7 @@ mod tests {
 
     #[test]
     fn buckets_by_day_and_names_them() {
-        let rec = |at| UsageRecord { at, project_id: "p".into(), provider: ProviderKind::Claude, model: "m".into(), cost_usd: 1.0, input_tokens: 2, output_tokens: 3 };
+        let rec = |at| UsageRecord { at, project_id: "p".into(), provider: ProviderKind::Claude, model: "m".into(), cost_usd: 1.0, input_tokens: 2, output_tokens: 3, thread: None };
         let now = 100 * 86_400 + 5;
         let d = days(&[rec(now), rec(now - 86_400), rec(now - 40 * 86_400)], now, DAYS);
         assert_eq!((d.len(), d[29], d[28], d[0]), (30, (1.0, 5), (1.0, 5), (0.0, 0)));

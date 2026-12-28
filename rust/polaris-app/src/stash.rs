@@ -141,7 +141,7 @@ impl App {
     }
 
     fn stash_key(&mut self) -> Task<Msg> {
-        if self.page != Page::Chat || self.modal_open() || self.popup.is_some() {
+        if self.page != Page::Chat || self.modal_open() || self.popup_held() {
             return Task::none();
         }
         let Some(id) = self.active_thread.clone() else { return Task::none() };

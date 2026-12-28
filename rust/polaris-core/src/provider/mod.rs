@@ -297,6 +297,11 @@ impl TurnRequest {
         }
     }
 
+    /// The turn only makes room in the agent's context window (`compaction.rs`).
+    pub fn compacts(&self) -> bool {
+        self.session_id.is_some() && crate::compaction::offered(self.provider) && crate::compaction::asked(&self.prompt, self.attachments.len())
+    }
+
     /// The agent can turn to the user while it works: for leave to act, or with questions of
     /// its own. Claude Code, Codex and the agents that speak ACP are spoken to this way so far:
     /// OpenCode from 2.0 on is one of those (its driver takes the answers away for 1.x).

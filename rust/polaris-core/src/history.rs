@@ -330,6 +330,7 @@ pub fn price(entries: &[Entry], rates: &Rates, projects: &[(String, PathBuf)]) -
                 cost_usd: cost.unwrap_or(0.0),
                 input_tokens: e.tokens.input + e.tokens.cache_read + e.tokens.cache_write,
                 output_tokens: e.tokens.output,
+                thread: None,
             }
         })
         .collect();

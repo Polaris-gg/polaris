@@ -239,6 +239,9 @@ pub struct Thread {
     /// (`lineage.rs`), oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub handoffs: Vec<crate::lineage::Handoff>,
+    /// How full the context window of the agent's session was when it last said so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<ContextUse>,
 }
 
 /// The questions an agent put to the user in one request, with the answers it was given.
@@ -432,7 +435,7 @@ pub struct WorktreeRef {
 impl Thread {
     /// An empty thread.
     pub fn new(id: String, project_id: String, provider: ProviderKind, title: String, updated_at: u64) -> Thread {
-        Thread { id, project_id, provider, title, session_id: None, model: None, effort: None, fast: false, access: Default::default(), messages: vec![], updated_at, seed: None, base: None, settled: None, snoozed_until: None, snoozed_at: None, draft: String::new(), lead: None, worktree: None, unread: false, fork: None, queued: vec![], queue_held: false, subagents: vec![], plans: vec![], plan_mode: false, answered: vec![], handoffs: vec![] }
+        Thread { id, project_id, provider, title, session_id: None, model: None, effort: None, fast: false, access: Default::default(), messages: vec![], updated_at, seed: None, base: None, settled: None, snoozed_until: None, snoozed_at: None, draft: String::new(), lead: None, worktree: None, unread: false, fork: None, queued: vec![], queue_held: false, subagents: vec![], plans: vec![], plan_mode: false, answered: vec![], handoffs: vec![], context: None }
     }
 
     /// The plan that the tool call under `id` proposed.
@@ -575,6 +578,12 @@ pub struct Settings {
     /// Always show the composer's usage button, not just the percent left under 20 %.
     #[serde(default)]
     pub usage_always_show: bool,
+    /// The agent's usage limits as a gauge beside the send button.
+    #[serde(default = "yes")]
+    pub usage_meter: bool,
+    /// How full the agent's context window is, as a ring beside the send button.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub context_meter: bool,
     /// Discord Rich Presence while Polaris is open.
     #[serde(default = "yes")]
     pub discord: bool,
@@ -665,6 +674,29 @@ pub struct UsageRecord {
     pub input_tokens: u64,
     #[serde(default)]
     pub output_tokens: u64,
+    /// The thread it was for; records from before this was kept have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread: Option<String>,
+}
+
+/// How much of its context window a thread's agent uses, as it said last.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextUse {
+    /// Tokens.
+    pub used: u64,
+    /// The size of the window, where the agent tells it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<u64>,
+    /// When it said so, in Unix seconds.
+    #[serde(default)]
+    pub at: u64,
+}
+
+impl ContextUse {
+    /// The part of the window that is used, 0 to 1.
+    pub fn share(&self) -> Option<f32> {
+        self.window.filter(|w| *w > 0).map(|w| (self.used as f64 / w as f64).min(1.0) as f32)
+    }
 }
 
 /// An agent run over ACP: the program, its arguments and the variables it needs.
@@ -1025,9 +1057,9 @@ mod layout_tests {
         // What a CLI reports for it (a context tag, a snapshot date) is the same model.
         assert_eq!(st.model_label(c, Some("claude-opus-5-5[1m]")), "Big O");
         assert_eq!(st.model_label(c, Some("claude-opus-5-5-20261001")), "Big O");
-        // Other models keep their names, and so does one that is not listed.
+        // Other models keep their names; one that is not listed is named after its id.
         assert_eq!(st.model_label(c, Some("claude-haiku-5-5")), "Claude Haiku 5.5");
-        assert_eq!(st.model_label(c, Some("claude-mystery-9")), "claude-mystery-9");
+        assert_eq!(st.model_label(c, Some("claude-mystery-9")), "Claude Mystery 9");
         // Nothing picked: the model named then is the one whose nickname shows.
         assert_eq!(st.model_label(c, None), crate::catalog::model_name(c, None));
         st.set_nickname("claude-sonnet-5-5", "Sonny");

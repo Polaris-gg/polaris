@@ -48,6 +48,7 @@ mod lineage;
 mod looks;
 mod mdtable;
 mod mention;
+mod meters;
 mod minimap;
 mod nav;
 mod new_pull;

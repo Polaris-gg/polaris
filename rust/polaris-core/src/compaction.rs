@@ -4,12 +4,48 @@
 //! The line is kept as a step of the thread, "Context", with the rest of its words as what the
 //! step was given: Polaris from before there was such a line shows it as a step that says so.
 
-use crate::model::Message;
+use crate::model::{ContextUse, Message, ProviderKind, Thread};
 
 /// The name of the step.
 const NAME: &str = "Context";
 /// What its id begins with: a tool of an agent may have that name too.
 const ID: &str = "polaris-compaction-";
+
+/// The prompt that asks an agent for nothing else. It is a turn of its own, whichever way the
+/// agent has to be asked.
+pub const COMMAND: &str = "/compact";
+
+/// `prompt` with `attached` files and quotes is that prompt.
+pub fn asked(prompt: &str, attached: usize) -> bool {
+    attached == 0 && prompt.trim().eq_ignore_ascii_case(COMMAND)
+}
+
+/// The agent makes room when it is asked to. The others do so by themselves, if at all.
+pub fn offered(p: ProviderKind) -> bool {
+    use ProviderKind::{Claude, Codex, Grok, OpenCode, Pi};
+    matches!(p, Claude | Codex | OpenCode | Pi | Grok)
+}
+
+/// The thread's agent has a talk in its session that can be summed up.
+pub fn possible(t: &Thread) -> bool {
+    offered(t.provider) && t.session_id.is_some() && t.messages.iter().any(|m| matches!(m, Message::User { text, attachments, .. } if !asked(text, attachments.len())))
+}
+
+/// The latest turn of a thread was started to make room.
+pub fn is_turn(t: &Thread) -> bool {
+    offered(t.provider) && matches!(t.messages.iter().rfind(|m| m.starts_turn()), Some(Message::User { text, attachments, .. }) if asked(text, attachments.len()))
+}
+
+/// An agent left alone this long with this many tokens in its context reads them all again when
+/// it goes on: its provider has forgotten them. Making room first saves that.
+const COLD_AFTER: u64 = 70 * 60;
+const MUCH: u64 = 100_000;
+
+/// "Resume with less context" is worth offering at `now` (`shouldOfferResumeCompaction`): not
+/// again right after it was done.
+pub fn advised(t: &Thread, now: u64) -> bool {
+    t.provider == ProviderKind::Claude && possible(t) && !is_turn(t) && t.context.is_some_and(|c| c.used >= MUCH && now.saturating_sub(c.at) >= COLD_AFTER)
+}
 
 /// News of a compaction. An agent runs one at a time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,7 +72,7 @@ impl Compaction {
 }
 
 /// A number of tokens (`formatTokens`): "980", "9.5K", "155K", "1.2M".
-fn tokens(n: u64) -> String {
+pub fn tokens(n: u64) -> String {
     let short = |by: f64, unit: char| {
         let n = n as f64 / by;
         let digits = if n >= 100.0 { 0 } else if n >= 10.0 { 1 } else { 2 };
@@ -72,11 +108,24 @@ pub fn label(m: &Message, active: bool) -> String {
     }
 }
 
-/// The turn is over, and with it a compaction of which no end was told. `well`: the turn came
-/// to its own end, so the talk was summed up.
-pub fn settle(messages: &mut Vec<Message>, well: bool) {
-    if messages.iter().any(runs) {
-        note(messages, if well { Compaction::Done { before: None, after: None } } else { Compaction::Stopped });
+/// The turn is over at `now`, and with it a compaction of which no end was told. `well`: the
+/// turn came to its own end, so the talk was summed up.
+pub fn settle(t: &mut Thread, well: bool, now: u64) {
+    if t.messages.iter().any(runs) {
+        let news = if well { Compaction::Done { before: None, after: None } } else { Compaction::Stopped };
+        note(&mut t.messages, news);
+        t.context = left(t.context, news, now);
+    }
+}
+
+/// What is known of the agent's context window after such news at `now`. An agent that summed the
+/// talk up and does not say what that left has less in it than was last known: then nothing is
+/// known, until it says so again.
+pub fn left(known: Option<ContextUse>, news: Compaction, now: u64) -> Option<ContextUse> {
+    match news {
+        Compaction::Done { after: Some(_), .. } => known.map(|c| ContextUse { at: now, ..c }),
+        Compaction::Done { after: None, .. } => None,
+        _ => known,
     }
 }
 
@@ -98,6 +147,43 @@ pub fn note(messages: &mut Vec<Message>, news: Compaction) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_compaction_is_asked_for_with_a_prompt_of_its_own() {
+        assert!(asked("/compact", 0) && asked("  /Compact\n", 0));
+        assert!(!asked("/compact", 1) && !asked("/compact the notes", 0) && !asked("compact", 0));
+        let user = |text: &str| Message::User { text: text.into(), attachments: vec![], at: None, steer: false };
+        let mut t = Thread::new("a".into(), "p".into(), ProviderKind::Claude, "t".into(), 1);
+        assert!(!is_turn(&t));
+        t.messages = vec![user("/compact"), user("hello")];
+        assert!(!is_turn(&t));
+        t.messages = vec![user("hello"), user("/compact")];
+        assert!(is_turn(&t));
+        t.provider = ProviderKind::Cursor;
+        assert!(!is_turn(&t), "to an agent that cannot be asked to it is a prompt like any other");
+        t.provider = ProviderKind::Claude;
+        t.messages = vec![user("/compact")];
+        t.session_id = Some("s".into());
+        assert!(!possible(&t), "nothing was said yet");
+        t.messages.push(user("hello"));
+        assert!(possible(&t));
+        // Worth it for a long talk that was left alone.
+        let hour = 3600;
+        t.context = Some(ContextUse { used: 100_000, window: None, at: 1_000 });
+        assert!(!advised(&t, 1_000 + hour) && advised(&t, 1_000 + 2 * hour));
+        t.context = Some(ContextUse { used: 99_999, window: None, at: 1_000 });
+        assert!(!advised(&t, 1_000 + 2 * hour));
+        t.context = Some(ContextUse { used: 500_000, window: None, at: 1_000 });
+        t.messages.push(user("/compact"));
+        assert!(!advised(&t, 1_000 + 2 * hour), "that was just done");
+        t.messages.pop();
+        t.provider = ProviderKind::Codex;
+        assert!(possible(&t) && !advised(&t, 1_000 + 2 * hour), "Claude's sessions only");
+        t.provider = ProviderKind::Cursor;
+        assert!(!possible(&t));
+        (t.provider, t.session_id) = (ProviderKind::Claude, None);
+        assert!(!possible(&t), "a session of its own has yet to begin");
+    }
 
     #[test]
     fn one_line_tells_how_it_went() {
@@ -123,19 +209,36 @@ mod tests {
     #[test]
     fn a_turn_that_ends_ends_its_compaction() {
         let line = |well: Option<bool>| {
-            let mut all = vec![];
-            note(&mut all, Compaction::Running);
+            let mut t = thread();
+            note(&mut t.messages, Compaction::Running);
             if let Some(well) = well {
-                settle(&mut all, well);
-                settle(&mut all, !well);
+                settle(&mut t, well, 9);
+                settle(&mut t, !well, 9);
             }
-            assert_eq!(all.len(), 1);
-            label(&all[0], false)
+            assert_eq!(t.messages.len(), 1);
+            (label(&t.messages[0], false), t.context.is_some())
         };
-        assert_eq!([line(Some(true)), line(Some(false))], ["Context compacted", "Context compaction stopped"]);
-        let mut none = vec![];
-        settle(&mut none, true);
-        assert!(none.is_empty(), "a turn without one gets none");
+        assert_eq!(line(Some(true)), ("Context compacted".to_owned(), false), "what was in the window before no longer is");
+        assert_eq!(line(Some(false)), ("Context compaction stopped".to_owned(), true));
+        let mut none = thread();
+        settle(&mut none, true, 9);
+        assert!(none.messages.is_empty() && none.context.is_some(), "a turn without one gets none");
+    }
+
+    #[test]
+    fn a_figure_from_before_a_compaction_is_forgotten() {
+        let known = thread().context;
+        assert_eq!(left(known, Compaction::Done { before: Some(9), after: Some(4) }, 7).map(|c| c.at), Some(7), "the agent said what is left");
+        assert_eq!(left(known, Compaction::Done { before: Some(9), after: None }, 7), None);
+        for other in [Compaction::Running, Compaction::Failed, Compaction::Stopped] {
+            assert_eq!(left(known, other, 7), known);
+        }
+    }
+
+    fn thread() -> Thread {
+        let mut t = Thread::new("a".into(), "p".into(), ProviderKind::OpenCode, "t".into(), 1);
+        t.context = Some(ContextUse { used: 100_000, window: Some(200_000), at: 1 });
+        t
     }
 
     #[test]

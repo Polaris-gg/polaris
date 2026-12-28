@@ -7,6 +7,7 @@ use iced::{Color, Point, Subscription, Task, event, mouse};
 use crate::add_project::{AddProject, AddSource};
 use polaris_core::platform::Pick;
 use polaris_core::catalog::{self, Access};
+use polaris_core::compaction;
 use polaris_core::context::Quote;
 use polaris_core::model::*;
 use polaris_core::provider::{self, AgentEvent, TurnRequest};
@@ -229,6 +230,8 @@ pub enum Flag {
     Snow,
     Ice,
     UsageAlways,
+    UsageMeter,
+    ContextMeter,
     Discord,
     DiscordProject,
     DiscordNames,
@@ -243,7 +246,10 @@ pub enum Flag {
 pub enum PopupKind {
     DraftProject,
     Access,
+    /// The card of the usage meter.
     Usage,
+    /// The card of the context window's meter.
+    Context,
     /// The model picker.
     Model,
     /// The reasoning menu.
@@ -267,6 +273,9 @@ pub enum PopupKind {
 #[derive(Clone, Debug)]
 pub struct Popup {
     pub kind: PopupKind,
+    /// It is there while the pointer rests on what opened it, and goes with the pointer
+    /// (`meters.rs`).
+    pub hover: bool,
 }
 
 /// The model picker's left rail.
@@ -551,6 +560,7 @@ pub enum Msg {
     SkillSource(bool),
     OpenPopup(PopupKind),
     ClosePopup,
+    Meter(crate::meters::MeterMsg),
     /// The Escape key: closes the topmost thing that is open over the window.
     Escape,
     ModelQuery(String),
@@ -994,7 +1004,11 @@ pub struct App {
     /// Codex's limits from `codex app-server` (`quota::codex`).
     pub codex_limits: Option<Result<Vec<polaris_core::usage::Window>, String>>,
     pub quota_pending: u8,
-    quota_at: u64,
+    pub(crate) quota_at: u64,
+    /// Counts the pointer's moves onto the composer's meters and off them (`meters.rs`).
+    pub(crate) meter_moves: u64,
+    /// Threads that go on with their full history, with the time of the context that was said of.
+    pub(crate) full_history: HashMap<String, u64>,
     /// What the agent CLIs recorded on this computer (`None` until first read).
     /// The scheduled task being edited.
     pub draft: Option<crate::tasks::Draft>,
@@ -1221,6 +1235,8 @@ impl App {
             codex_limits: None,
             quota_pending: 0,
             quota_at: 0,
+            meter_moves: 0,
+            full_history: HashMap::new(),
             sources: vec![],
             importing: false,
             fresh_open: false,
@@ -1299,7 +1315,7 @@ impl App {
             Ok("general") => app.page = Page::Settings(Section::General),
             Ok("tools") => {
                 app.page = Page::Usage;
-                app.popup = Some(Popup { kind: PopupKind::Tools });
+                app.popup = Some(Popup { kind: PopupKind::Tools, hover: false });
                 app.pill_at.insert(PopupKind::Tools, iced::Rectangle::new(Point::new(326.0, 6.0), iced::Size::new(80.0, 28.0)));
             }
             Ok("setsearch") => {
@@ -1664,6 +1680,12 @@ impl App {
         self.md.insert(thread_id.to_owned(), cache);
     }
 
+    /// Whether a pop-up takes the keys: not one that is there only while the pointer rests on
+    /// what opened it.
+    pub fn popup_held(&self) -> bool {
+        self.popup.as_ref().is_some_and(|p| !p.hover)
+    }
+
     /// A dialog (new chat, add project, new pull request, diff, palette, saving a plan, going
     /// back to before a prompt) is open.
     pub fn modal_open(&self) -> bool {
@@ -1730,7 +1752,7 @@ impl App {
         // Whatever moved the composer's caret may have opened, changed or closed its list.
         let task = Task::batch([task, self.refresh_mention()]);
         // The stash's list is a quick pick, not a panel: typing on, or anything else opening, ends it.
-        if self.stash_menu.is_some() && (moved_on || self.mention.is_some() || self.popup.is_some() || self.modal_open()) {
+        if self.stash_menu.is_some() && (moved_on || self.mention.is_some() || self.popup_held() || self.modal_open()) {
             self.stash_menu = None;
         }
         if crate::view::TOOLS.iter().any(|x| x.0 == self.page) {
@@ -2068,6 +2090,7 @@ impl App {
                 }
             }
             Msg::GoUsage => {
+                self.popup = None;
                 self.page = Page::Usage;
                 return Task::batch([self.fetch_usage(), self.fetch_quota(false), self.load_history()]);
             }
@@ -2242,14 +2265,11 @@ impl App {
                 // The turn is whole now: what waited behind it goes.
                 return self.queue_next(&id);
             }
+            Msg::Meter(m) => return self.meter_update(m),
+            Msg::OpenPopup(kind @ (PopupKind::Usage | PopupKind::Context)) => return self.open_meter(kind, false),
             Msg::OpenPopup(kind) => {
-                self.popup = Some(Popup { kind });
+                self.popup = Some(Popup { kind, hover: false });
                 self.model_menu = None;
-                if kind == PopupKind::Usage {
-                    let stale = self.usage.as_ref().is_none_or(|u| now_secs().saturating_sub(u.fetched_at) > 60);
-                    let claude = if stale { self.fetch_usage() } else { Task::none() };
-                    return Task::batch([claude, self.fetch_quota(false)]);
-                }
                 self.model_query.clear();
                 if kind == PopupKind::Model {
                     if let Some(t) = self.active_thread.as_deref().and_then(|id| self.thread(id)) {
@@ -2281,6 +2301,7 @@ impl App {
                         if t.provider != m.provider {
                             t.provider = m.provider;
                             t.session_id = None; // another provider cannot resume this session
+                            t.context = None;
                             t.fast = false;
                         }
                         t.model = Some(m.id.to_owned());
@@ -2306,7 +2327,7 @@ impl App {
                 }
                 let open = self.page == Page::Chat
                     && self.active_thread.is_some()
-                    && self.popup.is_none()
+                    && !self.popup_held()
                     && self.add.is_none()
                     && self.new_pull.is_none()
                     && self.menu.is_none()
@@ -2545,7 +2566,7 @@ impl App {
                 if matches!(flag, Flag::Details) && !self.details_fit() {
                     self.popup = match self.popup.take() {
                         Some(p) if p.kind == PopupKind::Details => None,
-                        _ => Some(Popup { kind: PopupKind::Details }),
+                        _ => Some(Popup { kind: PopupKind::Details, hover: false }),
                     };
                     return Task::none();
                 }
@@ -2565,6 +2586,8 @@ impl App {
                     Flag::Snow => s.snow = !s.snow,
                     Flag::Ice => s.ice = !s.ice,
                     Flag::UsageAlways => s.usage_always_show = !s.usage_always_show,
+                    Flag::UsageMeter => s.usage_meter = !s.usage_meter,
+                    Flag::ContextMeter => s.context_meter = !s.context_meter,
                     Flag::IsolateNew => s.isolate_new_projects = !s.isolate_new_projects,
                     Flag::SidebarArtwork => s.sidebar_artwork = !s.sidebar_artwork,
                     Flag::Discord => s.discord = !s.discord,
@@ -3589,6 +3612,17 @@ impl App {
             // Nothing to send: the button lets a queue that waits go on (`showResume`).
             return if running { Task::none() } else { self.queue_resume(&thread_id) };
         }
+        // Summing the talk up is a turn of its own: it waits for the one that runs, and what is
+        // written while it goes on waits for it.
+        let compacts = compaction::asked(&typed, self.quotes.len() + self.attachments.len());
+        let mode = match self.thread(&thread_id) {
+            Some(t) if running && ((compacts && compaction::offered(t.provider)) || compaction::is_turn(t)) => polaris_core::queue::Mode::Queue,
+            Some(t) if compacts && !running && compaction::offered(t.provider) && !compaction::possible(t) => {
+                self.notice = Some("There is nothing to compact yet.".into());
+                return Task::none();
+            }
+            _ => mode,
+        };
         let Some(project) = self.thread(&thread_id).and_then(|t| self.project(&t.project_id)) else { return Task::none() };
         if project.remote.is_some() && !self.attachments.is_empty() {
             self.notice = Some("Attachments cannot be sent to a project on another machine yet. Remove them to send.".into());
@@ -3839,7 +3873,7 @@ impl App {
     /// A digit typed outside any field picks that option of the question on show. Folded
     /// away, the numbers are not in sight and pick nothing.
     fn question_digit(&self, typed: &str) -> Option<QuestionMsg> {
-        let thread_id = self.active_thread.as_deref().filter(|_| self.page == Page::Chat && self.popup.is_none() && !self.modal_open())?;
+        let thread_id = self.active_thread.as_deref().filter(|_| self.page == Page::Chat && !self.popup_held() && !self.modal_open())?;
         let (ask, q) = self.question_of(thread_id)?;
         let at = q.draft.at(&ask.questions);
         let option = polaris_core::questions::digit(typed, ask.questions.get(at)?.options.len()).filter(|_| q.folded != Some(at))?;
@@ -4011,7 +4045,12 @@ impl App {
                 if !self.running.contains_key(&id) || self.queue_edit.as_ref().is_some_and(|e| e.thread_id == id && e.index == i) {
                     return Task::none();
                 }
-                let Some(q) = self.thread(&id).and_then(|t| t.queued.get(i).cloned()) else { return Task::none() };
+                let Some(t) = self.thread(&id) else { return Task::none() };
+                let Some(q) = t.queued.get(i).cloned() else { return Task::none() };
+                if compaction::is_turn(t) || (compaction::offered(t.provider) && compaction::asked(&q.text, q.quotes.len() + q.attachments.len())) {
+                    self.notice = Some("Context compaction must run as a separate turn. Queue it or wait for the active turn to finish.".into());
+                    return Task::none();
+                }
                 let (task, went) = self.send_now(&id, polaris_core::context::with_quotes(&q.quotes, &q.text), q.attachments);
                 if went {
                     if let Some(t) = self.store.thread_mut(&id) {
@@ -4082,8 +4121,10 @@ impl App {
         };
 
         self.markdown_for(&thread_id);
+        // "/compact" goes as it is: with anything ahead of it, it would be a prompt like any other.
+        let compacts = compaction::offered(thread.provider) && compaction::asked(&prompt, attachments.len());
         // Other agents in this folder: a briefing goes ahead of the prompt so they keep out of each other's way.
-        let briefing = if self.settings().team_briefing { polaris_core::team::briefing(&self.teammates(&thread)) } else { None };
+        let briefing = if self.settings().team_briefing && !compacts { polaris_core::team::briefing(&self.teammates(&thread)) } else { None };
         for other in self.running_in(&project.id) {
             self.shared_turns.insert(other);
             self.shared_turns.insert(thread_id.clone());
@@ -4092,7 +4133,7 @@ impl App {
         // the place of, the thread it was forked from, what was said before it went back, what a
         // fork handed back) goes ahead of the prompt, and again with the next one until the agent
         // answered (`apply_event`): a turn that fails before that never took it in.
-        let seed = polaris_core::context::join(thread.seed.as_deref(), polaris_core::lineage::untold(&thread));
+        let seed = if compacts { None } else { polaris_core::context::join(thread.seed.as_deref(), polaris_core::lineage::untold(&thread)) };
         // Steered before the agent said anything, it may not have taken in what was asked: that
         // goes along again (`turns::steered`).
         let (said, files) = if steer { crate::turns::steered(&thread.messages, &prompt, &attachments) } else { (prompt.clone(), attachments.clone()) };
@@ -4334,7 +4375,7 @@ impl App {
         if let Some(t) = self.store.thread_mut(thread_id) {
             t.subs_stop(now_secs());
             let failed = matches!(t.messages.last(), Some(Message::Error { .. }));
-            polaris_core::compaction::settle(&mut t.messages, !stopped && !failed);
+            polaris_core::compaction::settle(t, !stopped && !failed, now_secs());
         }
         if let Some(start) = self.started.remove(thread_id) {
             let secs = start.elapsed().as_secs();
@@ -4494,7 +4535,8 @@ impl App {
     /// Folds one agent event into the thread's messages and markdown cache.
     fn apply_event(&mut self, thread_id: &str, ev: AgentEvent) {
         // The agent took its prompt in, and with it what that carried of the talk before.
-        if ev.heard() && let Some(t) = self.store.thread_mut(thread_id) {
+        // "/compact" carried nothing.
+        if ev.heard() && let Some(t) = self.store.thread_mut(thread_id).filter(|t| !compaction::is_turn(t)) {
             t.seed = None;
             polaris_core::lineage::heard(t);
         }
@@ -4550,14 +4592,12 @@ impl App {
                 return;
             }
             AgentEvent::OpenCodeContext { used, window, cache_hit } => {
-                self.panel.context.insert(thread_id.to_owned(), (Some(*used), *window));
+                self.note_context(thread_id, Some(*used), *window);
                 self.panel.cache_hit.insert(thread_id.to_owned(), *cache_hit);
                 return;
             }
             AgentEvent::Context { used, window } => {
-                let c = self.panel.context.entry(thread_id.to_owned()).or_default();
-                c.0 = used.or(c.0);
-                c.1 = window.or(c.1);
+                self.note_context(thread_id, *used, *window);
                 return;
             }
             AgentEvent::Cost { model, cost_usd, input_tokens, output_tokens } => {
@@ -4570,6 +4610,7 @@ impl App {
                         cost_usd: *cost_usd,
                         input_tokens: *input_tokens,
                         output_tokens: *output_tokens,
+                        thread: Some(thread_id.to_owned()),
                     });
                     self.persist();
                 }
@@ -4661,13 +4702,25 @@ impl App {
                 cache.push(None);
             }
             AgentEvent::Compaction(news) => {
-                if polaris_core::compaction::note(&mut t.messages, news) {
+                if compaction::note(&mut t.messages, news) {
                     cache.push(None);
                 }
+                t.context = compaction::left(t.context, news, now_secs());
             }
             AgentEvent::Done => self.finish_turn(thread_id, false),
             AgentEvent::Model(_) | AgentEvent::Cost { .. } | AgentEvent::Context { .. } | AgentEvent::OpenCodeContext { .. } | AgentEvent::Ask(_) | AgentEvent::AskGone(_) | AgentEvent::Allowed(_) | AgentEvent::Todo(_) => {}
         }
+    }
+
+    /// What an agent said about its context window: how much is in it, or how large it is.
+    fn note_context(&mut self, thread_id: &str, used: Option<u64>, window: Option<u64>) {
+        let Some(t) = self.store.thread_mut(thread_id) else { return };
+        let known = t.context;
+        t.context = match used {
+            Some(used) => Some(ContextUse { used, window: window.or(known.and_then(|c| c.window)), at: now_secs() }),
+            None => known.map(|c| ContextUse { window: window.or(c.window), ..c }),
+        };
+        self.save_soon = true;
     }
 
     /// Notes what a running turn is doing now (read by the Discord card).
@@ -4764,10 +4817,10 @@ fn draft_of(text: &str) -> String {
 /// What "Continue" sends after a usage limit cut a turn short.
 pub const CONTINUE_PROMPT: &str = "Continue where you left off.";
 
-/// Whether a Claude limit window counts for `model`: the Opus and Sonnet weeklies only for their own models.
+/// Whether a Claude limit counts for `model`: one that names a model ("Weekly · Opus") only for
+/// the models that go by that name.
 fn limit_applies(label: &str, model: &str) -> bool {
-    let label = label.to_ascii_lowercase();
-    ["opus", "sonnet"].iter().all(|family| !label.contains(family) || model.contains(family))
+    label.split_once(" · ").is_none_or(|(_, of)| model.contains(&of.to_ascii_lowercase().replace([' ', '.'], "-")))
 }
 
 /// An agent's error that means the plan's usage ran out (Claude, Codex and OpenCode word it differently).
@@ -4997,6 +5050,8 @@ mod frost_tests {
         assert!(limit_applies("Weekly · Sonnet", "claude-sonnet-5-5"));
         assert!(!limit_applies("Weekly · Opus", "claude-sonnet-5-5"));
         assert!(limit_applies("Weekly · Opus", "claude-opus-5-5"));
+        assert!(limit_applies("Weekly · Fable", "claude-fable-5-2") && !limit_applies("Weekly · Fable", "claude-opus-5-5"), "a name this build never heard of");
+        assert!(limit_applies("Weekly · Opus 5.5", "claude-opus-5-5"));
         assert!(is_limit_error("Claude AI usage limit reached|1765000000"));
         assert!(is_limit_error("You've hit your usage limit. Try again later."));
         assert!(!is_limit_error("command not found"));

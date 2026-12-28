@@ -318,7 +318,8 @@ async fn turn(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>) -> Result<()>
 
     // The prompt goes over stdin so it can never be mistaken for a flag. A
     // keyword level (ultrathink, ultracode) is a word at its start.
-    let keyword = req.effort.as_deref().and_then(|l| crate::catalog::effort_args(req.provider, l).1);
+    // In front of a command it would make it a prompt like any other.
+    let keyword = req.effort.as_deref().filter(|_| !req.compacts()).and_then(|l| crate::catalog::effort_args(req.provider, l).1);
     let mut stdin = child.stdin.take().unwrap();
     // Every attachment is named by path (the agent can open it); images also go inline.
     let prompt = crate::attachment::prompt_with_paths(&req.prompt, &req.attachments);

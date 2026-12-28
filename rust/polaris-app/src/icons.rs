@@ -321,6 +321,12 @@ pub fn icon(name: &str, size: f32, color: Color) -> Vector {
     Vector::one(handle(name, "none"), Some(color), size)
 }
 
+/// Drawings of one's own, laid over each other from the bottom up, each a whole SVG document in
+/// `currentColor` and the colour that stands for.
+pub fn drawn(layers: Vec<(String, Color)>, size: f32) -> Vector {
+    Vector { layers: layers.into_iter().map(|(doc, ink)| (svg::Handle::from_memory(doc.into_bytes()), Some(ink))).collect(), whole: None, size }
+}
+
 /// Like `icon`, but filled inside too (a starred star).
 pub fn icon_filled(name: &str, size: f32, color: Color) -> Vector {
     Vector::one(handle(name, "currentColor"), Some(color), size)
@@ -367,6 +373,15 @@ pub(crate) fn fitted(b: Rectangle, natural: Size, k: f32) -> Option<Rectangle> {
     };
     let (x, y) = (x + ((bw - w) / 2.0).floor(), y + ((bh - h) / 2.0).floor());
     Some(Rectangle { x: x / k, y: y / k, width: (w - HAIR) / k, height: (h - HAIR) / k })
+}
+
+/// `handle` drawn in one colour, or in its own. iced takes red, green and blue from the colour
+/// and leaves out how strong it is: an icon at 60 % came out as strong as one at 100 %.
+pub(crate) fn tinted(handle: &svg::Handle, tint: Option<Color>) -> svg::Svg {
+    let mut picture = svg::Svg::new(handle.clone());
+    picture.color = tint.map(|c| Color { a: 1.0, ..c });
+    picture.opacity = tint.map_or(1.0, |c| c.a);
+    picture
 }
 
 /// A vector picture, as sharp as the screen allows at any scale.
@@ -420,9 +435,7 @@ impl<M, T> Widget<M, T, iced::Renderer> for Vector {
         for (handle, tint) in &self.layers {
             let natural = renderer.measure_svg(handle);
             let Some(room) = fitted(b, Size::new(natural.width as f32, natural.height as f32), k) else { continue };
-            let mut picture = svg::Svg::new(handle.clone());
-            picture.color = *tint;
-            renderer.draw_svg(picture, room, room.expand(1.0));
+            renderer.draw_svg(tinted(handle, *tint), room, room.expand(1.0));
         }
     }
 }
@@ -669,6 +682,15 @@ impl<M, T> Widget<M, T, iced::Renderer> for Bitmap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_icon_is_as_strong_as_its_colour() {
+        let handle = handle("star", "none");
+        let faint = tinted(&handle, Some(Color { a: 0.4, ..Color::WHITE }));
+        assert_eq!((faint.opacity, faint.color), (0.4, Some(Color::WHITE)));
+        let own = tinted(&handle, None);
+        assert_eq!((own.opacity, own.color), (1.0, None), "a picture in its own colours is as it is");
+    }
 
     /// The pixels iced rasterizes a picture drawn in `room` at: its size times the scale, rounded up.
     fn rasterized(room: Rectangle, k: f32) -> (f32, f32) {

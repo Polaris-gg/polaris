@@ -7,7 +7,7 @@
 //! - Codex: `codex app-server`'s `account/rateLimits/read`, as the Electron app's
 //!   provider probe does (`CodexProvider.ts`); Codex asks OpenAI itself.
 
-use crate::usage::{Window, get_with_token, parse_iso};
+use crate::usage::{SESSION, WEEK, Window, get_with_token, parse_iso};
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 use std::path::PathBuf;
@@ -25,10 +25,17 @@ async fn json_of(bin: &str, args: &[&str]) -> Result<Value> {
     let run = crate::platform::acmd(program).args(args).stdin(std::process::Stdio::null()).kill_on_drop(true).output();
     let out = tokio::time::timeout(Duration::from_secs(45), run).await.with_context(|| format!("`{bin}` did not answer in time"))??;
     if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        bail!("`{bin}` failed: {}", crate::provider::short(err.trim(), 160));
+        bail!(failed(bin, &String::from_utf8_lossy(&out.stderr)));
     }
     serde_json::from_slice(&out.stdout).with_context(|| format!("`{bin}` printed something unexpected; it may need an update or a sign-in"))
+}
+
+/// What to say of a CLI that ended with an error: its own words, where it left any.
+fn failed(bin: &str, err: &str) -> String {
+    match err.trim() {
+        "" => format!("`{bin}` ended without an answer"),
+        why => format!("`{bin}` failed: {}", crate::provider::short(why, 160)),
+    }
 }
 
 pub async fn antigravity() -> Result<Vec<Window>> {
@@ -41,16 +48,17 @@ pub fn parse_antigravity(v: &Value) -> Result<Vec<Window>> {
         let name = group["name"].as_str().unwrap_or("Models").trim_end_matches(" Models").trim_end_matches(" models");
         for b in group["buckets"].as_array().into_iter().flatten() {
             let Some(left) = b["remaining_fraction"].as_f64() else { continue };
-            let span = match b["window"].as_str() {
-                Some("5h") => "Session (5 h)",
-                Some("weekly") => "Weekly",
-                _ => b["name"].as_str().unwrap_or("Limit"),
+            let (span, minutes) = match b["window"].as_str() {
+                Some("5h") => ("Session", Some(SESSION)),
+                Some("weekly") => ("Weekly", Some(WEEK)),
+                _ => (b["name"].as_str().unwrap_or("Limit"), None),
             };
             windows.push(Window {
                 label: format!("{} · {span}", name.replace("Claude and GPT", "Claude/GPT")),
                 used: ((1.0 - left) * 100.0).clamp(0.0, 100.0) as f32,
                 // An untouched bucket reports the epoch: no reset to show.
                 resets_at: b["reset_time"].as_str().and_then(|s| parse_iso(&s.replace('Z', "+00:00"))).filter(|t| *t > 0),
+                minutes,
             });
         }
     }
@@ -120,14 +128,15 @@ fn go_key() -> Option<String> {
 
 pub fn parse_go(body: &str) -> Vec<Window> {
     let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
-    [("rolling", "Go · Session"), ("weekly", "Go · Weekly"), ("monthly", "Go · Monthly")]
+    [("rolling", "Go · Session", Some(SESSION)), ("weekly", "Go · Weekly", Some(WEEK)), ("monthly", "Go · Monthly", None)]
         .iter()
-        .filter_map(|(key, label)| {
+        .filter_map(|(key, label, minutes)| {
             let w = &v["usage"][*key];
             Some(Window {
                 label: (*label).to_owned(),
                 used: w["percent"].as_f64()?.clamp(0.0, 100.0) as f32,
                 resets_at: w["resetsAt"].as_str().and_then(|s| parse_iso(&s.replace('Z', "+00:00"))),
+                minutes: *minutes,
             })
         })
         .collect()
@@ -146,11 +155,11 @@ pub async fn opencode() -> Result<OpenCode> {
     Ok(usage)
 }
 
-/// "Session (5 h)", "Weekly", or the window's length.
+/// "Session", "Weekly", or the window's length.
 fn span_label(mins: u64) -> String {
     match mins {
-        300 => "Session (5 h)".into(),
-        10_080 => "Weekly".into(),
+        SESSION => "Session".into(),
+        WEEK => "Weekly".into(),
         m if m % 1440 == 0 => format!("{} d", m / 1440),
         m if m % 60 == 0 => format!("{} h", m / 60),
         m => format!("{m} min"),
@@ -163,10 +172,12 @@ pub fn parse_codex(v: &Value) -> Vec<Window> {
         .iter()
         .filter_map(|k| {
             let w = &v[*k];
+            let minutes = w["windowDurationMins"].as_u64().unwrap_or(if *k == "primary" { SESSION } else { WEEK });
             Some(Window {
-                label: w["windowDurationMins"].as_u64().map(span_label).unwrap_or_else(|| if *k == "primary" { "Session".into() } else { "Weekly".into() }),
+                label: span_label(minutes),
                 used: w["usedPercent"].as_f64()?.clamp(0.0, 100.0) as f32,
                 resets_at: w["resetsAt"].as_u64().filter(|t| *t > 0),
+                minutes: Some(minutes),
             })
         })
         .collect()
@@ -236,9 +247,15 @@ mod tests {
             "secondary":{"usedPercent":23,"windowDurationMins":10080,"resetsAt":1777959590},"credits":null});
         let w = parse_codex(&v);
         assert_eq!(w.len(), 2);
-        assert_eq!((w[0].label.as_str(), w[0].used, w[0].resets_at), ("Session (5 h)", 61.0, Some(1777429830)));
+        assert_eq!((w[0].label.as_str(), w[0].used, w[0].resets_at), ("Session", 61.0, Some(1777429830)));
         assert_eq!((w[1].label.as_str(), w[1].used), ("Weekly", 23.0));
         assert!(parse_codex(&json!({"primary":null})).is_empty());
+    }
+
+    #[test]
+    fn a_failed_cli_is_quoted_only_when_it_said_something() {
+        assert_eq!(failed("opencode", " no such command\n"), "`opencode` failed: no such command");
+        assert_eq!(failed("opencode", " \n"), "`opencode` ended without an answer");
     }
 
     #[test]
