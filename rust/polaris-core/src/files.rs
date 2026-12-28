@@ -217,7 +217,7 @@ pub fn linked(link: &str, folder: Option<&Path>) -> Option<PathBuf> {
 
 /// Whether a path stays on this computer, or on the one that `folder` is on. Only to ask whether
 /// there is a file at `\\server\share` would sign in to that server.
-fn here(path: &Path, folder: Option<&Path>) -> bool {
+pub(crate) fn here(path: &Path, folder: Option<&Path>) -> bool {
     use std::path::{Component, Prefix};
     let drive = |path: &Path| path.components().next().filter(|c| matches!(c, Component::Prefix(p) if !matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))).map(|c| c.as_os_str().to_owned());
     drive(path).is_none_or(|server| folder.and_then(drive) == Some(server))

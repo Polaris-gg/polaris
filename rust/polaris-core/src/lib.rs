@@ -17,6 +17,7 @@ pub mod context;
 pub mod diff;
 pub mod discord;
 pub mod editors;
+pub mod file_links;
 pub mod files;
 pub mod font;
 pub mod forgejo;
