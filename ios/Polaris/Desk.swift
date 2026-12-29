@@ -55,19 +55,15 @@ final class Desk: Identifiable {
     @ObservationIgnored private var line: Computer?
     @ObservationIgnored private var hearing: Task<Void, Never>?
 
-    init(_ computer: Known, as device: String, moved: @escaping @MainActor (String) -> Void) {
+    init(_ computer: Known, as device: String) {
         (id, name) = (computer.id, computer.name)
         let ear = Ear()
-        start = { try Computer.open(keyBytes: Vault.key(), name: device, place: computer.place, screen: ear) }
+        start = { try Computer.open(keyBytes: Vault.key(), name: device, place: Vault.place(of: computer.id), screen: ear) }
         connect()
         hearing = Task { [weak self] in
             // One after the other, in the order the computer told.
             for await news in ear.news {
-                if case let .place(place) = news {
-                    moved(place)
-                } else {
-                    self?.take(news)
-                }
+                self?.take(news)
             }
         }
     }
@@ -111,7 +107,9 @@ final class Desk: Identifiable {
     func take(_ news: News) {
         switch news {
         case let .standing(now): standing = now
-        case .place: break
+        case let .place(place):
+            // What cannot be kept is told again with the next connection.
+            try? Vault.keep(place: place, of: id)
         case let .overview(now): overview = now
         case let .thread(change):
             guard change.info.id == shown else { return }

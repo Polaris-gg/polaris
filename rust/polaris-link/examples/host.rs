@@ -5,19 +5,22 @@
 //! cargo run -p polaris-link --example host -- /tmp/computer
 //! ```
 //!
-//! It keeps its key and devices in that folder. Then type `help`.
+//! It keeps its key and devices in that folder. Then type `help`. With a relay (`relay/`), name its
+//! address after the folder, and its token in `RELAY_TOKEN`.
 
 #[path = "../tests/stand_in/mod.rs"]
 mod stand_in;
 
+use polaris_link::book::Book;
 use polaris_link::host::{Host, HostEvent, PairAsk};
+use polaris_link::relay::Relay;
 use polaris_link::wire::Level;
 use stand_in::App;
 use std::path::Path;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader};
 
-const HELP: &str = "pair | allow <view|reply|full> | decline | devices | level <n> <view|reply|full> | remove <n> | quit";
+const HELP: &str = "pair | allow <view|reply|full> | decline | devices | level <n> <view|reply|full> | remove <n> | relay | quit";
 
 fn level(word: &str) -> Option<Level> {
     match word {
@@ -30,7 +33,9 @@ fn level(word: &str) -> Option<Level> {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let Some(dir) = std::env::args().nth(1) else { anyhow::bail!("usage: host <folder>") };
+    let Some(dir) = std::env::args().nth(1) else { anyhow::bail!("usage: host <folder> [relay]") };
+    let relay = std::env::args().nth(2).map(|url| Relay::new(&url, &std::env::var("RELAY_TOKEN").unwrap_or_default())).transpose()?;
+    Book::open(Path::new(&dir))?.set_relay(relay)?;
     let (host, mut events) = Host::start(Path::new(&dir), "Example computer").await?;
     println!("listening at {:?}", host.place().at);
     if let Some(port) = host.port_taken() {
@@ -51,6 +56,7 @@ async fn main() -> anyhow::Result<()> {
                 Some(HostEvent::PairGone(key)) => asks.retain(|a| a.key != key),
                 Some(HostEvent::Devices) => println!("connected now: {}", host.online().len()),
                 Some(HostEvent::Trouble(why)) => println!("{why}"),
+                Some(HostEvent::Relay) => println!("the relay: {:?}", host.relayed()),
                 _ => {}
             },
             line = lines.next_line() => {
@@ -61,6 +67,7 @@ async fn main() -> anyhow::Result<()> {
                     [] => {}
                     ["quit"] => break,
                     ["pair"] => println!("{}", host.pair()),
+                    ["relay"] => println!("{:?}: {:?}", host.place().relay, host.relayed()),
                     ["allow", l] if level(l).is_some() && !asks.is_empty() => host.decide(asks.remove(0).key, level(l)),
                     ["decline"] if !asks.is_empty() => host.decide(asks.remove(0).key, None),
                     ["devices"] => host.devices().iter().enumerate().for_each(|(i, d)| println!("{i}: {} ({}){}", d.name, d.level, if host.online().contains(&d.id) { ", connected" } else { "" })),

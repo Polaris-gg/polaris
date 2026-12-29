@@ -1,0 +1,55 @@
+[Unit]
+Description=iroh relay for Polaris Link
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=iroh-relay
+Group=iroh-relay
+# Not "debug": at that level the relay writes its settings into the log, and the token with them.
+Environment=RUST_LOG=info
+# If it does not find its settings, it starts without: open to everybody, and without TLS.
+ExecStartPre=/usr/bin/test -r /etc/iroh-relay/iroh-relay.toml
+ExecStart=/usr/local/bin/iroh-relay --config-path /etc/iroh-relay/iroh-relay.toml
+# It ends cleanly on this one only.
+KillSignal=SIGINT
+Restart=always
+RestartSec=5
+# The certificates: /var/lib/iroh-relay.
+StateDirectory=iroh-relay
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/iroh-relay
+UMask=0077
+LimitNOFILE=16384
+MemoryMax=1G
+
+# All it needs is the network and its folder.
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectProc=invisible
+ProcSubset=pid
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

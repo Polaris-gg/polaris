@@ -91,8 +91,8 @@ async fn main() -> anyhow::Result<()> {
             message = news.recv() => match message {
                 None => { println!("the computer closed the connection"); break }
                 Some(ToDevice::Overview(o)) => overview.apply(o),
-                Some(ToDevice::Place { at }) => {
-                    client.place.at = at;
+                Some(ToDevice::Place { at, relay }) => {
+                    (client.place.at, client.place.relay) = (at, relay);
                     keep(&client.place)?;
                 }
                 Some(ToDevice::Earlier { thread, start, messages }) => {
