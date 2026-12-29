@@ -4,19 +4,16 @@ import PolarisLink
 import SwiftUI
 import UIKit
 
-/// A computer this device was paired with.
+/// A computer this device was paired with. Where it is, the vault keeps.
 struct Known: Codable, Identifiable, Equatable {
     /// Its public key: a computer that is paired again is the same one.
     let id: String
     var name: String
-    /// Where it was last. It goes back to the line as it came.
-    var place: String
 
     init(_ paired: Paired) throws {
         struct Place: Decodable { let id: String }
         id = try JSONDecoder().decode(Place.self, from: Data(paired.place.utf8)).id
         name = paired.host
-        place = paired.place
     }
 }
 
@@ -48,7 +45,7 @@ final class Home {
         guard desk?.id != computer?.id else { return }
         desk?.close()
         desk = computer.map { computer in
-            Desk(computer, as: deviceName) { [weak self] place in self?.moved(computer.id, to: place) }
+            Desk(computer, as: deviceName)
         }
         shelf.set(computer?.id, forKey: "computer")
         if awake { desk?.wake() }
@@ -57,6 +54,7 @@ final class Home {
     /// A computer was paired, for the first time or again.
     func add(_ paired: Paired) throws {
         let new = try Known(paired)
+        try Vault.keep(place: paired.place, of: new.id)
         computers.removeAll { $0.id == new.id }
         computers.insert(new, at: 0)
         keep()
@@ -74,6 +72,7 @@ final class Home {
         if desk?.id == id {
             look(at: nil)
         }
+        Vault.forget(id)
     }
 
     /// The app is looked at, or not any more.
@@ -94,12 +93,6 @@ final class Home {
         if isPairingLink(text: url.absoluteString) {
             adding = Adding(link: url.absoluteString, sure: false)
         }
-    }
-
-    private func moved(_ id: String, to place: String) {
-        guard let at = computers.firstIndex(where: { $0.id == id }), computers[at].place != place else { return }
-        computers[at].place = place
-        keep()
     }
 
     private func keep() {
