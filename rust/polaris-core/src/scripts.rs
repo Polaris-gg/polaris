@@ -629,12 +629,14 @@ mod tests {
 
     #[test]
     fn a_page_is_waited_for_until_its_server_answers() {
-        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        let url = format!("http://127.0.0.1:{port}/");
-        assert!(!answers(&url, Duration::from_millis(100)));
+        let page = |port: u16| format!("http://127.0.0.1:{port}/");
+        let free = || std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        // A port that was free a moment ago can still be held by a program another test starts.
+        let port = (0..50).map(|_| free()).find(|port| !answers(&page(*port), Duration::from_millis(100))).expect("a port without a server");
+        let url = page(port);
         let later = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(500));
-            std::net::TcpListener::bind(("127.0.0.1", port)).unwrap()
+            std::net::TcpListener::bind(("127.0.0.1", port))
         });
         assert!(answers(&url, Duration::from_secs(20)));
         drop(later.join());
