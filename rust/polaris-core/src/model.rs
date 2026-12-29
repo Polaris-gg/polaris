@@ -95,6 +95,9 @@ pub struct Project {
     /// The one that ran last.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_script: Option<String>,
+    /// The pages that were open beside its chats, the newest first ([`crate::browser::remember`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pages: Vec<crate::browser::Visit>,
 }
 
 fn yes() -> bool {
@@ -670,6 +673,9 @@ pub struct Settings {
     /// How the right panel shows a file.
     #[serde(default, skip_serializing_if = "FileLook::is_default")]
     pub file: FileLook,
+    /// Links in the chat and the terminals open beside the chat, not in the system's browser.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub links_inside: bool,
 }
 
 /// How the Diff tab shows changes. All off at first, as in the Electron app.

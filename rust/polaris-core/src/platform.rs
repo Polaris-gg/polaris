@@ -362,6 +362,45 @@ pub async fn reveal(path: PathBuf) -> Result<(), String> {
     }
 }
 
+/// The programs that put a PNG file into the clipboard as a picture, with their arguments; the
+/// first that works will do. The picture is on their input too, and named in `POLARIS_PICTURE`.
+fn picture_copiers(os: &str, file: &Path) -> Vec<(&'static str, Vec<std::ffi::OsString>)> {
+    let of = |args: &[&str]| args.iter().map(Into::into).collect::<Vec<std::ffi::OsString>>();
+    match os {
+        "windows" => {
+            let script = "Add-Type -AssemblyName System.Windows.Forms, System.Drawing; $p = [Drawing.Image]::FromFile($env:POLARIS_PICTURE); [Windows.Forms.Clipboard]::SetImage($p)";
+            vec![("powershell", of(&["-NoProfile", "-STA", "-Command", script]))]
+        }
+        "macos" => {
+            let mut args = of(&["-e", "on run argv", "-e", "set the clipboard to (read (POSIX file (item 1 of argv)) as \u{ab}class PNGf\u{bb})", "-e", "end run"]);
+            args.push(file.into());
+            vec![("osascript", args)]
+        }
+        _ => vec![("wl-copy", of(&["--type", "image/png"])), ("xclip", of(&["-selection", "clipboard", "-t", "image/png", "-i"]))],
+    }
+}
+
+/// Puts a PNG file into the clipboard as a picture.
+pub async fn copy_picture(file: PathBuf) -> Result<(), String> {
+    let mut last = "wl-clipboard or xclip is needed for it".to_owned();
+    // With POLARIS_X11, main hides WAYLAND_DISPLAY from the window library and saves it here.
+    let wayland = std::env::var_os("POLARIS_WAYLAND_DISPLAY").or_else(|| std::env::var_os("WAYLAND_DISPLAY")).filter(|w| !w.is_empty());
+    for (program, args) in picture_copiers(std::env::consts::OS, &file).into_iter().filter(|(p, _)| *p != "wl-copy" || wayland.is_some()) {
+        let picture = std::fs::File::open(&file).map_err(|e| e.to_string())?;
+        let mut c = acmd(program);
+        c.args(args).env("POLARIS_PICTURE", &file).stdin(picture).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        if let Some(w) = &wayland {
+            c.env("WAYLAND_DISPLAY", w);
+        }
+        match c.status().await {
+            Ok(status) if status.success() => return Ok(()),
+            Ok(_) => last = format!("{program} failed"),
+            Err(_) => {}
+        }
+    }
+    Err(last)
+}
+
 /// Opens a link. Callers check the scheme first.
 pub fn open_url(url: &str) {
     if cfg!(windows) {
@@ -668,6 +707,19 @@ pub fn shell_is_busy(shell: u32, line: &std::fs::File) -> bool {
 /// The same on Windows, where a shell has nothing but the programs it started.
 #[cfg(windows)]
 pub fn shell_is_busy(shell: u32) -> bool {
+    processes().iter().any(|p| p.parent == shell)
+}
+
+#[cfg(windows)]
+struct Process {
+    id: u32,
+    parent: u32,
+    name: String,
+}
+
+/// Every process there is.
+#[cfg(windows)]
+fn processes() -> Vec<Process> {
     /// `PROCESSENTRY32W`.
     #[repr(C)]
     struct Entry {
@@ -692,20 +744,148 @@ pub fn shell_is_busy(shell: u32) -> bool {
     const PROCESSES: u32 = 0x2;
     const NONE: isize = -1;
     let mut entry = Entry { size: size_of::<Entry>() as u32, usage: 0, id: 0, heap: 0, module: 0, threads: 0, parent: 0, priority: 0, flags: 0, name: [0; 260] };
+    let mut all = Vec::new();
     // SAFETY: the list is open until it is closed here, and the calls only fill the struct they
     // are given, whose size is in it.
     unsafe {
         let list = CreateToolhelp32Snapshot(PROCESSES, 0);
         if list == NONE {
-            return false;
+            return all;
         }
         let mut more = Process32FirstW(list, &mut entry) != 0;
-        while more && entry.parent != shell {
+        while more {
+            let end = entry.name.iter().position(|&c| c == 0).unwrap_or(entry.name.len());
+            all.push(Process { id: entry.id, parent: entry.parent, name: String::from_utf16_lossy(&entry.name[..end]) });
             more = Process32NextW(list, &mut entry) != 0;
         }
         CloseHandle(list);
-        more
     }
+    all
+}
+
+/// Has a browser that is about to start talk over two pipes besides the usual three: its files 3
+/// and 4. Both are to be dropped here once it runs.
+#[cfg(unix)]
+pub fn browser_pipes(c: &mut Command, hears: &std::io::PipeReader, says: &std::io::PipeWriter) -> std::io::Result<()> {
+    use std::ffi::c_int;
+    use std::os::fd::AsRawFd;
+    unsafe extern "C" {
+        fn fcntl(file: c_int, what: c_int, ...) -> c_int;
+        fn dup2(file: c_int, to: c_int) -> c_int;
+    }
+    const F_DUPFD: c_int = 0;
+    let (hears, says) = (hears.as_raw_fd(), says.as_raw_fd());
+    let done = |n: c_int| if n < 0 { Err(std::io::Error::last_os_error()) } else { Ok(n) };
+    // SAFETY: between fork and exec only these calls are made, which may be made there; they
+    // take numbers. Both files are put out of the way first: they may be 3 or 4 themselves.
+    unsafe {
+        std::os::unix::process::CommandExt::pre_exec(c, move || {
+            let (hears, says) = (done(fcntl(hears, F_DUPFD, 10))?, done(fcntl(says, F_DUPFD, 10))?);
+            done(dup2(hears, 3))?;
+            done(dup2(says, 4))?;
+            Ok(())
+        });
+    }
+    c.arg("--remote-debugging-pipe");
+    Ok(())
+}
+
+/// The same on Windows, where the browser is told which handles it has.
+#[cfg(windows)]
+pub fn browser_pipes(c: &mut Command, hears: &std::io::PipeReader, says: &std::io::PipeWriter) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetHandleInformation(handle: *mut std::ffi::c_void, which: u32, flags: u32) -> i32;
+    }
+    const INHERIT: u32 = 1;
+    let (hears, says) = (hears.as_raw_handle(), says.as_raw_handle());
+    for handle in [hears, says] {
+        // SAFETY: the handle is open, its owner is borrowed.
+        if unsafe { SetHandleInformation(handle.cast(), INHERIT, INHERIT) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    c.arg("--remote-debugging-pipe").arg(format!("--remote-debugging-io-pipes={},{}", hears as usize, says as usize));
+    Ok(())
+}
+
+/// Who waits for connections from this computer, as far as this program may know.
+#[cfg(target_os = "linux")]
+pub fn listeners() -> Vec<crate::ports::Listener> {
+    let read = |list: &str| crate::ports::of_proc(&std::fs::read_to_string(list).unwrap_or_default());
+    let all: Vec<_> = read("/proc/net/tcp").into_iter().chain(read("/proc/net/tcp6")).collect();
+    // Whose socket it is: that of the process with a file that is a link to it.
+    let mut owners = std::collections::HashMap::new();
+    let numbered = |dir: &std::path::Path| std::fs::read_dir(dir).into_iter().flatten().flatten();
+    for process in numbered(std::path::Path::new("/proc")) {
+        let Some(id) = process.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else { continue };
+        for file in numbered(&process.path().join("fd")) {
+            let link = std::fs::read_link(file.path()).unwrap_or_default();
+            if let Some(socket) = link.to_str().and_then(|l| l.strip_prefix("socket:[")?.strip_suffix(']')?.parse::<u64>().ok()) {
+                owners.entry(socket).or_insert(id);
+            }
+        }
+    }
+    let name = |id: u32| std::fs::read_to_string(format!("/proc/{id}/comm")).ok().map(|n| n.trim().to_owned());
+    all.into_iter()
+        .filter_map(|(address, port, socket)| {
+            let process = owners.get(&socket).copied();
+            crate::ports::Listener::new(address, port, process, process.and_then(name))
+        })
+        .collect()
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+pub fn listeners() -> Vec<crate::ports::Listener> {
+    let said = cmd("lsof").args(["-iTCP", "-sTCP:LISTEN", "-P", "-n", "-F", "pcn"]).stdin(std::process::Stdio::null()).output();
+    said.map(|o| crate::ports::of_lsof(&String::from_utf8_lossy(&o.stdout))).unwrap_or_default()
+}
+
+#[cfg(windows)]
+pub fn listeners() -> Vec<crate::ports::Listener> {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    #[link(name = "iphlpapi")]
+    unsafe extern "system" {
+        fn GetExtendedTcpTable(table: *mut u32, size: *mut u32, sorted: i32, family: u32, class: i32, reserved: u32) -> u32;
+    }
+    /// `TCP_TABLE_OWNER_PID_LISTENER`.
+    const LISTENERS: i32 = 3;
+    const TOO_SMALL: u32 = 122;
+    // A table: how many rows, then the rows, all of them of whole numbers.
+    let table = |family: u32| {
+        let mut table = vec![0u32; 1 << 12];
+        loop {
+            let mut size = (table.len() * 4) as u32;
+            // SAFETY: it writes no more than `size` bytes into the table and says what it needs.
+            match unsafe { GetExtendedTcpTable(table.as_mut_ptr(), &mut size, 0, family, LISTENERS, 0) } {
+                0 => return table,
+                TOO_SMALL if size as usize > table.len() * 4 => table.resize(size as usize / 4 + 64, 0),
+                _ => return vec![0],
+            }
+        }
+    };
+    let names: std::collections::HashMap<u32, String> = processes().into_iter().map(|p| (p.id, p.name)).collect();
+    let mut all = Vec::new();
+    let mut add = |address: IpAddr, port: u32, process: u32| {
+        let name = names.get(&process).map(|n| n.strip_suffix(".exe").unwrap_or(n).to_owned());
+        all.extend(crate::ports::Listener::new(address, u16::from_be(port as u16), Some(process), name));
+    };
+    // State, own address, own port, other address, other port, process.
+    let four = table(2);
+    for row in four[1..].chunks_exact(6).take(four[0] as usize) {
+        add(Ipv4Addr::from(row[1].to_ne_bytes()).into(), row[2], row[5]);
+    }
+    // Own address (4), its scope, own port, other address (4), its scope, other port, state, process.
+    let six = table(23);
+    for row in six[1..].chunks_exact(14).take(six[0] as usize) {
+        let mut address = [0; 16];
+        for (to, from) in address.chunks_mut(4).zip(row) {
+            to.copy_from_slice(&from.to_ne_bytes());
+        }
+        add(Ipv6Addr::from(address).into(), row[5], row[13]);
+    }
+    all
 }
 
 /// The flag for the folder, for terminals whose windows are opened by an already running process
@@ -894,6 +1074,15 @@ mod tests {
         assert_eq!(file, ["gio", "xdg-open"]);
         assert_eq!(openers("macos", true)[0].0, "open");
         assert_eq!(openers("windows", true)[0].0, "explorer");
+    }
+
+    #[test]
+    fn a_picture_is_copied_as_one() {
+        let on = |os: &str| picture_copiers(os, Path::new("/a b/page.png")).into_iter().map(|(p, args)| (p, args.last().unwrap().to_string_lossy().into_owned())).collect::<Vec<_>>();
+        assert_eq!(on("linux"), [("wl-copy", "image/png".to_owned()), ("xclip", "-i".to_owned())]);
+        // AppleScript gets the file as an argument, not in its text.
+        assert_eq!(on("macos"), [("osascript", "/a b/page.png".to_owned())]);
+        assert!(matches!(&on("windows")[..], [("powershell", script)] if script.contains("$env:POLARIS_PICTURE")));
     }
 
     #[test]

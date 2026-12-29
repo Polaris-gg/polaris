@@ -26,6 +26,17 @@ pub fn private_dir(dir: &Path) -> std::io::Result<()> {
     builder.create(dir)
 }
 
+/// Deletes a folder. What a program had open until a moment ago can be in the way a little longer.
+fn remove_dir(dir: &Path) -> std::io::Result<()> {
+    for _ in 0..20 {
+        if std::fs::remove_dir_all(dir).is_ok() {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    std::fs::remove_dir_all(dir)
+}
+
 /// Writes a file readable only by the owner (0600), replacing any old copy.
 pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
@@ -117,6 +128,7 @@ impl Store {
             roblox: false,
             scripts: vec![],
             last_script: None,
+            pages: vec![],
         });
         Ok(id)
     }
@@ -183,13 +195,15 @@ impl Store {
         if keep_projects {
             self.state.projects = old.projects.clone();
             self.state.threads = old.threads;
+            // What was looked at goes with what the sites left behind.
+            self.state.projects.iter_mut().for_each(|p| p.pages.clear());
         }
         let Some(dir) = self.path.parent().map(Path::to_owned) else { return self.save() };
         let exe = std::env::current_exe().ok().and_then(|e| e.canonicalize().ok());
         let mut failed = vec![];
         for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            let ours = matches!(name.as_str(), "attachments" | "fonts" | "model-prices.json" | "source" | "worktrees" | "snapshots" | "star.preferences" | "link")
+            let ours = matches!(name.as_str(), "attachments" | "fonts" | "model-prices.json" | "source" | "worktrees" | "snapshots" | "star.preferences" | "link" | "browser")
                 || name.starts_with("banner-")
                 || name.starts_with("background.")
                 || name.ends_with(".json.tmp");
@@ -200,7 +214,7 @@ impl Store {
             if !ours || kept || running {
                 continue;
             }
-            let r = if entry.file_type().is_ok_and(|t| t.is_dir()) { std::fs::remove_dir_all(&path) } else { std::fs::remove_file(&path) };
+            let r = if entry.file_type().is_ok_and(|t| t.is_dir()) { remove_dir(&path) } else { std::fs::remove_file(&path) };
             if let Err(e) = r {
                 failed.push(format!("{name}: {e}"));
             }
@@ -242,6 +256,7 @@ impl Store {
             roblox: false,
             scripts: vec![],
             last_script: None,
+            pages: vec![],
         });
         self.save()?;
         Ok(id)
@@ -302,6 +317,7 @@ impl Store {
             roblox: false,
             scripts: vec![],
             last_script: None,
+            pages: vec![],
         });
         self.save()?;
         Ok(id)
@@ -766,7 +782,7 @@ mod tests {
         let dir = tmp("wipe");
         let proj = tmp("wipe-proj");
         std::fs::write(proj.join("code.rs"), "x").unwrap();
-        for d in ["attachments", "fonts", "worktrees", "source", "snapshots", "link"] {
+        for d in ["attachments", "fonts", "worktrees", "source", "snapshots", "link", "browser"] {
             std::fs::create_dir_all(dir.join(d)).unwrap();
         }
         for f in ["model-prices.json", "banner-1.png", "background.jpg", "star.preferences", "notes.txt"] {
@@ -776,13 +792,15 @@ mod tests {
         let p = s.add_project(&proj).unwrap();
         s.add_thread(&p, ProviderKind::Claude).unwrap();
         s.state.settings.calm = true;
+        crate::browser::remember(&mut s.state.projects[0].pages, "http://localhost:3000/", "Mine", 1);
         s.save().unwrap();
 
         s.wipe(true).unwrap();
         let after = Store::open(dir.join("rust-state.json")).unwrap();
         assert_eq!((after.state.projects.len(), after.state.threads.len(), after.state.settings.calm), (1, 1, false));
+        assert!(after.state.projects[0].pages.is_empty());
         assert!(dir.join("attachments").exists() && dir.join("worktrees").exists());
-        for gone in ["fonts", "source", "snapshots", "link", "model-prices.json", "banner-1.png", "background.jpg", "star.preferences"] {
+        for gone in ["fonts", "source", "snapshots", "link", "browser", "model-prices.json", "banner-1.png", "background.jpg", "star.preferences"] {
             assert!(!dir.join(gone).exists(), "{gone} stays");
         }
 
