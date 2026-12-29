@@ -290,6 +290,34 @@ async fn alone() {
     desk.tell(Msg::Link(LinkMsg::Remove(id)));
     let ended = async { while phone.news.recv().await.is_some() {} };
     desk.during(ended).await;
+
+    // A relay: what cannot be one is said in the form.
+    let fill = |desk: &mut Desk, at: usize, text: &str| desk.tell(Msg::Link(LinkMsg::Type(at, text.into())));
+    desk.tell(Msg::Link(LinkMsg::Form(true)));
+    fill(&mut desk, 0, "http://relay.example.com");
+    fill(&mut desk, 1, "s3cret");
+    desk.tell(Msg::Link(LinkMsg::SaveRelay));
+    assert!(desk.app.link.form.as_ref().unwrap().error.as_ref().unwrap().contains("https://"));
+    // One that can be is kept, and the devices hear of it before the computer starts anew with it.
+    // (Nobody answers there.)
+    fill(&mut desk, 0, "https://127.0.0.1:1");
+    assert!(desk.app.link.form.as_ref().unwrap().error.is_none());
+    desk.tell(Msg::Link(LinkMsg::SaveRelay));
+    assert!(desk.app.link.form.is_none());
+    let relay = desk.during(tablet.hear(|_, _, m| if let Some(ToDevice::Place { relay, .. }) = m { relay.clone() } else { None })).await;
+    assert_eq!((relay.url.as_str(), relay.token.as_str()), ("https://127.0.0.1:1/", "s3cret"));
+    desk.tell(Msg::Link(LinkMsg::Restart));
+    assert!(desk.app.link.host.is_none() && desk.app.link.wanted && desk.app.link.starting);
+    let ended = async { while tablet.news.recv().await.is_some() {} };
+    tokio::time::timeout(Duration::from_secs(20), ended).await.unwrap();
+    let (host, events) = Host::start(&folder(), "Mac mini").await.unwrap();
+    assert_eq!((host.place().relay, host.devices().len()), (Some(relay), 3));
+    desk.events = events;
+    desk.tell(Msg::Link(LinkMsg::Started(Ok(Arc::new(host)))));
+    desk.tell(Msg::Link(LinkMsg::DropRelay));
+    assert_eq!(desk.app.link.host.as_ref().unwrap().place().relay, None);
+    let mut tablet = desk.pair("Tablet", Level::Reply).await;
+
     // Off, everybody is.
     desk.tell(Msg::Link(LinkMsg::Toggle(false)));
     let ended = async { while tablet.news.recv().await.is_some() {} };

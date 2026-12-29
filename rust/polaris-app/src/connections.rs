@@ -194,7 +194,7 @@ impl App {
             rows.push(container(foot).padding([14, 16]).into());
             page = page.push(card(t, None, rows));
         }
-        let limits = "Remote projects have no git panel, file changes, attachments or isolation. Your devices reach Polaris on the same network only, and while its window is open.";
+        let limits = "Remote projects have no git panel, file changes, attachments or isolation. Your devices reach Polaris only while its window is open: on the same network, through a private one such as Tailscale, or through a relay of yours.";
         page.push(card(t, Some("Limits"), vec![container(text(limits).size(t.s(12.0)).color(t.muted_foreground)).padding([14, 16]).into()]))
     }
 }

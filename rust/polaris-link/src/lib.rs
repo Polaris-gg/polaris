@@ -7,6 +7,7 @@
 //! - `phone` (a feature): [`line`] for apps in other languages.
 //! - [`book`]: the paired devices, and this computer's own key.
 //! - [`ticket`]: the link in the QR code that starts a pairing.
+//! - [`relay`]: a relay of the user's own, for devices that cannot reach the computer directly.
 //!
 //! Each side is known by its public key, and connections are encrypted from end to end. Nothing
 //! here knows Polaris's own types, so that a phone app can use it without the rest of Polaris.
@@ -17,12 +18,15 @@ pub mod host;
 pub mod line;
 #[cfg(feature = "phone")]
 pub mod phone;
+pub mod relay;
 pub mod ticket;
 pub mod wire;
 
 use anyhow::{Context, Result};
-use iroh::endpoint::{BindOpts, Connection, Endpoint, PortmapperConfig, presets};
-use iroh::{RelayMode, SecretKey};
+use iroh::dns::DnsResolver;
+use iroh::endpoint::{BindOpts, Connection, Endpoint, NetReportConfig, PortmapperConfig, RelayStatus, presets};
+use iroh::{RelayMode, SecretKey, Watcher};
+use relay::{Relay, Relayed};
 
 #[cfg(feature = "phone")]
 uniffi::setup_scaffolding!();
@@ -30,10 +34,10 @@ uniffi::setup_scaffolding!();
 /// Names the protocol in the connection's handshake. Another number: the two cannot talk.
 const ALPN: &[u8] = b"polaris/link/1";
 
-/// An endpoint that talks to nobody by itself: no relay, no address book on the internet, no
-/// opening of ports in the router. `port` 0: any free one. Else it is the same for IPv4 and IPv6,
-/// so that one rule in a firewall does for both.
-async fn endpoint(key: SecretKey, port: u16, listen: bool) -> Result<Endpoint> {
+/// An endpoint that talks to nobody by itself but `relay`, if there is one: no address book on the
+/// internet, no opening of ports in the router. `port` 0: any free one. Else it is the same for
+/// IPv4 and IPv6, so that one rule in a firewall does for both.
+async fn endpoint(key: SecretKey, port: u16, listen: bool, relay: Option<&Relay>) -> Result<Endpoint> {
     let mut b = Endpoint::builder(presets::Minimal)
         .secret_key(key)
         .relay_mode(RelayMode::Disabled)
@@ -41,10 +45,33 @@ async fn endpoint(key: SecretKey, port: u16, listen: bool) -> Result<Endpoint> {
         .bind_addr((std::net::Ipv4Addr::UNSPECIFIED, port))?
         // Not every computer has it.
         .bind_addr_with_opts((std::net::Ipv6Addr::UNSPECIFIED, port), BindOpts::default().set_is_required(false))?;
+    if let Some(relay) = relay {
+        // It would ask port 80 of the relay, where something else may answer.
+        let mut probes = NetReportConfig::default();
+        probes.captive_portal_check = false;
+        b = b
+            .relay_mode(RelayMode::Custom(relay.config()?.into()))
+            .net_report_config(probes)
+            // The relay's name is looked up where the system does it, and not at Google's too.
+            .dns_resolver(DnsResolver::builder().with_system_defaults().disable_fallback().build());
+    }
     if listen {
         b = b.alpns(vec![ALPN.to_vec()]);
     }
     b.bind().await.context("could not open a network port")
+}
+
+/// How an endpoint stands with its relay.
+fn relayed(endpoint: &Endpoint) -> Relayed {
+    standing(&endpoint.home_relay_status().get())
+}
+
+fn standing(status: &[RelayStatus]) -> Relayed {
+    match status.first() {
+        Some(r) if r.is_connected() => Relayed::Connected,
+        Some(r) if r.auth_denied_reason().is_some() => Relayed::Refused,
+        _ => Relayed::Away,
+    }
 }
 
 /// What the two sides of a connection agree on alone: nobody else can work it out.

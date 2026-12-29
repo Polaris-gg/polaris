@@ -24,6 +24,7 @@ CI is `.github/workflows/rust.yml`: check, clippy, test, build and package on Li
 - `ios`: the app for iPhone and iPad (SwiftUI), on top of `rust/polaris-link`. Needs a Mac; `.github/workflows/ios.yml` builds and tests it.
 - `rust/polaris-app`: the Iced 0.14 UI.
 - `rust/tools`: offline asset tools.
+- `relay/`: how to run a relay of your own for Polaris Link.
 
 ## Dev isolation (rule)
 
