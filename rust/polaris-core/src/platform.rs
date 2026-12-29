@@ -766,28 +766,35 @@ fn programs_of(parent: u32, since: Option<u64>) -> Vec<u32> {
     named.filter(|&id| began(id).is_some_and(|at| since.is_none_or(|since| at >= since))).collect()
 }
 
-/// When a process began, in the system's own count. `None`: it is gone.
+/// When a process began, in the system's own count. `None`: it is gone, or over: one that is over
+/// stays in the list of processes while something still holds on to it, for minutes on a busy
+/// computer.
 #[cfg(windows)]
 fn began(process: u32) -> Option<u64> {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn OpenProcess(access: u32, inherit: i32, process: u32) -> isize;
+        fn GetExitCodeProcess(process: isize, code: *mut u32) -> i32;
         fn GetProcessTimes(process: isize, began: *mut u64, ended: *mut u64, kernel: *mut u64, user: *mut u64) -> i32;
         fn CloseHandle(handle: isize) -> i32;
     }
     /// `PROCESS_QUERY_LIMITED_INFORMATION`, which any program of the user's may have.
     const ASK: u32 = 0x1000;
+    /// `STILL_ACTIVE`, the code of a process that is not over.
+    const RUNS: u32 = 259;
+    let mut code = 0;
     let (mut at, mut ended, mut kernel, mut user) = (0, 0, 0, 0);
-    // SAFETY: the process is open until it is closed here, and the call only fills the four
-    // counts, each a `FILETIME` of eight bytes.
+    // SAFETY: the process is open until it is closed here, and the calls only fill the number
+    // and the four counts, each a `FILETIME` of eight bytes.
     unsafe {
         let open = OpenProcess(ASK, 0, process);
         if open == 0 {
             return None;
         }
+        let runs = GetExitCodeProcess(open, &mut code) != 0 && code == RUNS;
         let known = GetProcessTimes(open, &mut at, &mut ended, &mut kernel, &mut user) != 0;
         CloseHandle(open);
-        known.then_some(at)
+        (runs && known).then_some(at)
     }
 }
 
@@ -1122,6 +1129,7 @@ mod tests {
         child.kill().unwrap();
         child.wait().unwrap();
         // It is held here, and over all the same.
+        assert_eq!(began(its), None);
         assert!(!programs_of(us, began(us)).contains(&its));
     }
 
