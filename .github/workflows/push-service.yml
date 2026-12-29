@@ -26,7 +26,7 @@ concurrency:
 
 jobs:
   test:
-    name: Test the push service
+    name: Test and build the push service
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -48,3 +48,14 @@ jobs:
       - name: Test
         working-directory: relay/push
         run: cargo test --locked
+
+      - name: Release build
+        working-directory: relay/push
+        run: cargo build --release --locked
+
+      - name: The program, for a server with the same system
+        uses: actions/upload-artifact@v4
+        with:
+          name: polaris-push-ubuntu-24.04-x86_64
+          path: relay/push/target/release/polaris-push
+          if-no-files-found: error

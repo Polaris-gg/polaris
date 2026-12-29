@@ -31,7 +31,7 @@ cargo build --release --locked
 sudo install -m 755 target/release/polaris-push /usr/local/bin/
 ```
 
-Or build it on another computer with Ubuntu 24.04 and the same kind of processor, and copy `target/release/polaris-push`.
+Or build it on another computer with Ubuntu 24.04 and the same kind of processor, and copy `target/release/polaris-push`. For x86_64 GitHub has built it already: it is at the bottom of each run of the workflow _Push service_, as `polaris-push-ubuntu-24.04-x86_64` (a zip, kept for 90 days, for people who are signed in).
 
 ## 3. Settings
 
