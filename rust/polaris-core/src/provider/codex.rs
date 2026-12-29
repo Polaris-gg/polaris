@@ -694,13 +694,13 @@ mod tests {
     }
 
     /// A request of a thread that goes on, and the end the user speaks at.
-    fn spoken_to() -> (TurnRequest, UnboundedSender<super::super::Steer>) {
-        let (tx, steers) = super::super::Steers::channel();
+    fn spoken_to() -> (TurnRequest, UnboundedSender<super::super::Prompt>) {
+        let (tx, steers) = super::super::Prompts::channel();
         (TurnRequest { session_id: Some("t".into()), effort: Some("high".into()), steers: Some(steers), ..request(Access::Full, true) }, tx)
     }
 
-    fn steer(words: &str) -> super::super::Steer {
-        super::super::Steer { prompt: words.into(), attachments: vec![] }
+    fn steer(words: &str) -> super::super::Prompt {
+        super::super::Prompt { text: words.into(), ..Default::default() }
     }
 
     #[tokio::test]

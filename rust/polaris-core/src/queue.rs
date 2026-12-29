@@ -33,13 +33,14 @@ pub enum Ended {
     Stopped,
 }
 
-/// How the turn that `messages` end with came out: it failed if an error was noted since the
-/// last prompt.
+/// How the turn that `messages` end with came out: it failed if an error was noted since it
+/// started, or since something was last said to it.
 pub fn ended(messages: &[Message]) -> Ended {
     for m in messages.iter().rev() {
         match m {
             Message::Error { .. } => return Ended::Failed,
             Message::User { .. } => break,
+            m if m.starts_turn() => break,
             _ => {}
         }
     }

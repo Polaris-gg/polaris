@@ -10,6 +10,7 @@ pub mod acp_registry;
 pub mod addresses;
 pub mod agy_usage;
 pub mod attachment;
+pub mod background;
 pub mod browser;
 pub mod catalog;
 pub mod changed;

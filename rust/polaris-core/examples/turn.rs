@@ -36,6 +36,7 @@ async fn main() {
         // Nobody answers what the agent asks here.
         answers: None,
         steers: None,
+        next: None,
         allowed: vec![],
         plan: false,
         planning: None,

@@ -20,8 +20,8 @@ pub fn turns(thread: &Thread, log: &[UsageRecord]) -> Vec<Turn> {
     let mut begun: Vec<u64> = vec![];
     for m in &thread.messages {
         match m {
-            Message::User { at, .. } if m.starts_turn() => {
-                begun.push(at.unwrap_or_else(|| begun.last().copied().unwrap_or(0)));
+            m if m.starts_turn() => {
+                begun.push(m.began().unwrap_or_else(|| begun.last().copied().unwrap_or(0)));
                 turns.push(Turn::default());
             }
             Message::Tool { .. } if !crate::compaction::is(m) => {

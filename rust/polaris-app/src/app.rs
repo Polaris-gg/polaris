@@ -83,8 +83,8 @@ pub struct Setup {
 pub const DEFAULT_FONT_LABEL: &str = "Default (Inter)";
 
 /// How long a closing window waits for agents that are told of the end of their turn
-/// (`polaris_core::provider::acp::left`): they answer in well under a second, and a tool that
-/// has to be stopped first gets five from OpenCode.
+/// (`polaris_core::provider::left`): they answer in well under a second, and a tool that has to
+/// be stopped first gets five from OpenCode.
 const LEAVE_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// The size the window opens at: what a screenshot asks for (`POLARIS_SHOT_SIZE=1453x795`),
@@ -939,7 +939,7 @@ pub struct App {
     /// Where each running turn takes the answers from.
     pub answer_tx: HashMap<String, tokio::sync::mpsc::UnboundedSender<polaris_core::provider::Answer>>,
     /// Where a running turn hears what the user says to it, if its agent does ([`provider::hears`]).
-    pub steer_tx: HashMap<String, tokio::sync::mpsc::UnboundedSender<polaris_core::provider::Steer>>,
+    pub steer_tx: HashMap<String, tokio::sync::mpsc::UnboundedSender<polaris_core::provider::Prompt>>,
     /// Requests that were answered and are not gone yet: their buttons rest.
     pub answered: HashSet<(String, String)>,
     /// The answers in the making to an agent's questions, by thread.
@@ -2392,7 +2392,7 @@ impl App {
                     np.writing = None;
                 }
                 let hide = iced::window::latest().and_then(|id| iced::window::set_mode(id, iced::window::Mode::Hidden));
-                let leave = Task::perform(polaris_core::provider::acp::left(LEAVE_LIMIT), |_| Msg::Closed);
+                let leave = Task::perform(polaris_core::provider::left(LEAVE_LIMIT), |_| Msg::Closed);
                 return Task::batch([hide, leave]);
             }
             Msg::Closed => {
@@ -3880,8 +3880,8 @@ impl App {
     /// `false`: the prompt did not go.
     pub(crate) fn send_now(&mut self, thread_id: &str, prompt: String, attachments: Vec<polaris_core::attachment::Attachment>) -> (Task<Msg>, bool) {
         if self.hears_now(thread_id) {
-            let said = provider::Steer { prompt: prompt.clone(), attachments: attachments.clone() };
-            if self.steer_tx.get(thread_id).is_some_and(|tx| tx.send(said).is_ok()) {
+            let said = self.as_said(thread_id, &prompt, &attachments);
+            if self.steer_tx.get(thread_id).zip(said).is_some_and(|(tx, said)| tx.send(said).is_ok()) {
                 self.keep_prompt(thread_id, prompt, attachments, now_secs(), true);
                 return (Task::none(), true);
             }
@@ -4543,7 +4543,7 @@ impl App {
         self.forget_asks(&thread_id);
         let (answer_tx, answers) = provider::Answers::channel();
         // Making room in its context is all it does in such a turn.
-        let (steer_tx, steers) = (provider::hears(thread.provider) && !compacts).then(provider::Steers::channel).unzip();
+        let (steer_tx, steers) = (provider::hears(thread.provider) && !compacts).then(provider::Prompts::channel).unzip();
         // The list of steps over the composer is the running turn's own: the last turn's
         // goes out of sight, folded.
         if let Some(list) = self.todos.get_mut(&thread_id) {
@@ -4576,6 +4576,7 @@ impl App {
             acp: thread.model.as_deref().and_then(|m| m.strip_prefix("acp:")).and_then(|id| self.store.state.acp_agents.iter().find(|a| a.id == id)).cloned(),
             answers: Some(answers),
             steers,
+            next: None,
             allowed: self.allowed.get(&thread_id).cloned().unwrap_or_default(),
             plan: setup.plan,
             planning: thread.planning.clone(),
@@ -5180,6 +5181,7 @@ impl App {
             }
             AgentEvent::Planning(planning) => t.planning = planning,
             AgentEvent::Done => self.finish_turn(thread_id, false),
+            AgentEvent::Work(_) | AgentEvent::Rests | AgentEvent::Wakes(_) => {}
             AgentEvent::Model(_) | AgentEvent::Cost { .. } | AgentEvent::Context { .. } | AgentEvent::OpenCodeContext { .. } | AgentEvent::Ask(_) | AgentEvent::AskGone(_) | AgentEvent::Allowed(_) | AgentEvent::Todo(_) | AgentEvent::Commands(_) | AgentEvent::Mark(_) => {}
         }
     }

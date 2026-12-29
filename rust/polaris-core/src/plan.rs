@@ -186,7 +186,7 @@ pub fn standing(messages: &[Message], plans: &[Plan]) -> Vec<Plan> {
     let step = |plan: &Plan| messages.iter().position(|m| matches!(m, Message::Tool { id, .. } if *id == plan.id));
     let mut kept: Vec<(usize, Plan)> = plans.iter().filter_map(|plan| Some((step(plan)?, plan.clone()))).collect();
     if let Some((at, last)) = kept.last_mut() {
-        let answered = messages[*at..].iter().any(Message::starts_turn);
+        let answered = messages[*at..].iter().any(Message::is_prompt);
         if last.status == PlanStatus::Superseded || !answered {
             last.status = PlanStatus::Active;
         }
@@ -246,6 +246,10 @@ mod tests {
         // Cut before the prompt that had it carried out: it waits again.
         assert_eq!(at(3), [("a".to_owned(), PlanStatus::Active)]);
         assert_eq!(at(1), []);
+        // That the agent went on by itself was no answer to it.
+        let mut woke = all[..3].to_vec();
+        woke.push(crate::background::notice(&woke, &[], 9));
+        assert_eq!(standing(&woke, &plans)[0].status, PlanStatus::Active);
     }
 
     const PLAN: &str = "# Sync offline edits\n\n## Summary\n\nQueue edits while offline.\n\n## Steps\n\n1. Add a queue\n2. Drain it on reconnect\n";
