@@ -2,7 +2,7 @@
 
 See and steer the agents that run in Polaris on your computer: threads, live replies, approvals, questions, plans, new threads. It is a small SwiftUI app on top of `rust/polaris-link`, the same library the desktop app uses, so the connection, the pairing and what a device may do are described in [`rust/README.md`](../rust/README.md#polaris-link).
 
-It connects straight to your computer: in the same network, or wherever both are in the same VPN (Tailscale, for example: the pairing link holds that address, too).
+It connects straight to your computer: in the same network, or wherever both are in the same VPN (Tailscale, for example: the pairing link holds that address, too). With a relay on a server of yours ([`relay/`](../relay/README.md)) it does so from anywhere.
 
 ## Build
 
@@ -33,7 +33,7 @@ Then switch "Your devices" on in Polaris on the computer (Settings, Connections)
 | `PolarisLink/` | The Swift package around the Rust library. `Pair.swift` is written by hand, the rest is made by `build-link.sh`. |
 | `Polaris/Home.swift` | The computers this device knows, and which one it looks at. |
 | `Polaris/Desk.swift` | One computer: what it tells, and what the user has done there. |
-| `Polaris/Vault.swift` | This device's key, in the keychain. |
+| `Polaris/Vault.swift` | This device's key and where the computers are, in the keychain. |
 | `Polaris/Pairing.swift`, `Scanner.swift` | Adding a computer. |
 | `Polaris/ThreadList.swift`, `NewThread.swift`, `SettingsView.swift` | The list and its sheets. |
 | `Polaris/ThreadView.swift`, `Timeline.swift`, `Markdown.swift`, `Asks.swift`, `Composer.swift` | A thread. |

@@ -229,7 +229,7 @@ private struct Join: View {
                 ProgressView().controlSize(.large)
                 Text("Looking for the computer")
                     .font(.title3.weight(.semibold))
-                Text("It has to be awake with Polaris open, and on the same network as this device.")
+                Text("It has to be awake with Polaris open, and on the same network as this device, unless it has a relay.")
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
             }

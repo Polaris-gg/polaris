@@ -286,8 +286,8 @@ impl Keeper {
                         }
                     }
                     Some(ToDevice::Level { level }) => self.stands(Standing::Connected { host: client.host.clone(), level }),
-                    Some(ToDevice::Place { at }) => {
-                        self.place.at = at;
+                    Some(ToDevice::Place { at, relay }) => {
+                        (self.place.at, self.place.relay) = (at, relay);
                         self.say(News::Place(self.place.clone()));
                     }
                     Some(ToDevice::Reply { id, error, thread }) => {
@@ -358,7 +358,7 @@ mod tests {
     #[test]
     fn a_late_update_of_a_thread_that_was_left_is_passed_over() {
         let (tell, mut heard) = mpsc::unbounded_channel();
-        let place = Place { id: String::new(), at: vec![] };
+        let place = Place { id: String::new(), at: vec![], relay: None };
         let mut keeper = Keeper { key: Key::generate(), name: String::new(), place, tell, orders: mpsc::unbounded_channel().1, thread: None, overview: Overview::default(), view: None, awake: true };
         let info = ThreadInfo { id: "t".into(), ..Default::default() };
         let update = |fresh: bool, from| Update { thread: "t".into(), fresh, info: fresh.then(|| info.clone()), waits: None, from, append: String::new(), messages: vec![Message::Error { text: "!".into() }] };
