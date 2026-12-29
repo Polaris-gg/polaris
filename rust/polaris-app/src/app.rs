@@ -275,6 +275,8 @@ pub enum PopupKind {
     DiffBase,
     /// The editors that an open file (its number) can be opened in.
     FileEditors(u32),
+    /// What is in a folder of its path: the file's number, and that of the part.
+    Crumb(u32, usize),
 }
 
 #[derive(Clone, Debug)]

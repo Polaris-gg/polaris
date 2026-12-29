@@ -45,6 +45,7 @@ mod cover;
 mod dashboard;
 mod desktop_entry;
 mod fields;
+mod file_crumbs;
 mod file_icons;
 mod file_menu;
 mod file_page;

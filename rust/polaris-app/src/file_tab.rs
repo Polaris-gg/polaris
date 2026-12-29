@@ -10,6 +10,7 @@ use crate::app::*;
 use crate::chat::Reply;
 use crate::diff_tab::SOON;
 use crate::diff_view::Act;
+use crate::file_crumbs::{Browse, CrumbMsg};
 use crate::file_picture::{self, Picture};
 use crate::panel::{Panel, Surface};
 use iced::Task;
@@ -44,8 +45,8 @@ pub enum FilesMsg {
     Wrap,
     /// The project's files beside it.
     Explorer,
-    /// Show a folder among them.
-    Folder(PathBuf),
+    /// Something in the menus of the folders it is in.
+    Crumb(CrumbMsg),
     /// Open it in this editor, which is the preferred one from then on.
     Edit(PathBuf, &'static str),
     /// Open it in the system's program for it.
@@ -137,6 +138,8 @@ pub struct Files {
     /// The folder whose files have their tabs in the panel, and those of the others.
     dir: Option<PathBuf>,
     away: HashMap<PathBuf, Away>,
+    /// The menu of a folder in a file's path.
+    pub(crate) browse: Option<Browse>,
 }
 
 fn is_file(s: &Surface) -> bool {
@@ -301,7 +304,7 @@ impl Files {
         self.open.iter_mut().find(|f| f.id == id)
     }
 
-    fn next(&mut self) -> u64 {
+    pub(crate) fn next(&mut self) -> u64 {
         self.count += 1;
         self.count
     }
@@ -471,14 +474,7 @@ impl App {
             }
             FilesMsg::Wrap => self.file_look(FileLook { straight: !self.settings().file.straight, ..self.settings().file }),
             FilesMsg::Explorer => self.file_look(FileLook { alone: !self.settings().file.alone, ..self.settings().file }),
-            FilesMsg::Folder(path) => {
-                if self.panel.stacked() {
-                    self.panel.open(Surface::Files);
-                } else {
-                    self.file_look(FileLook { alone: false, ..self.settings().file });
-                }
-                return self.show_in_tree(&path);
-            }
+            FilesMsg::Crumb(msg) => return self.crumb_update(msg),
             FilesMsg::Edit(path, id) => {
                 self.popup = None;
                 if self.settings().last_editor.as_deref() != Some(id) {
