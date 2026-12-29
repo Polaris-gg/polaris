@@ -1,8 +1,5 @@
 //! Real devices and the real app: its own state, its own functions, and connections over this
 //! computer's network. Only the agent is not one: the test holds the end its answers arrive at.
-//!
-//! The app reads its folder from the environment, which all tests of a program share. So the test
-//! starts itself again as a process of its own, with folders of its own and no agent on its path.
 
 use super::*;
 use polaris_core::model::ProviderKind;
@@ -13,25 +10,9 @@ use polaris_link::ticket::Ticket;
 use polaris_link::wire::{Overview, ToDevice, View};
 use tokio::sync::mpsc::{Receiver, UnboundedReceiver, unbounded_channel};
 
-const ALONE: &str = "POLARIS_LINK_TEST";
-
 #[test]
 fn devices_steer_the_real_app() {
-    let dir = std::env::temp_dir().join(format!("polaris-link-app-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(dir.join("home")).unwrap();
-    let run = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "link::in_the_app::alone", "--ignored", "--nocapture"])
-        .env(ALONE, &dir)
-        .env("POLARIS_HOME", dir.join("polaris"))
-        .env("POLARIS_NO_DESKTOP_ENTRY", "1")
-        .envs(["HOME", "USERPROFILE", "XDG_CONFIG_HOME", "APPDATA", "LOCALAPPDATA"].map(|k| (k, dir.join("home"))))
-        .env("PATH", dir.join("home"))
-        .output()
-        .unwrap();
-    let said = format!("{}\n{}", String::from_utf8_lossy(&run.stdout), String::from_utf8_lossy(&run.stderr));
-    assert!(run.status.success() && said.contains("1 passed"), "{said}");
-    let _ = std::fs::remove_dir_all(&dir);
+    crate::alone::run("link::in_the_app::alone");
 }
 
 /// The app, going on as it does in its window: what happens comes in as messages.
@@ -159,8 +140,7 @@ fn answer(thread: &str, ask: &str, decision: wire::Decision) -> Command {
 #[ignore = "devices_steer_the_real_app runs it, as a process of its own"]
 #[tokio::test(flavor = "multi_thread")]
 async fn alone() {
-    // By itself it would use the state of whoever runs the tests.
-    let Some(dir) = std::env::var_os(ALONE).map(std::path::PathBuf::from) else { return };
+    let Some(dir) = crate::alone::folder() else { return };
     assert!(folder().starts_with(&dir), "{}", folder().display());
 
     // Off, there is nothing: no key, no list of devices, no host.

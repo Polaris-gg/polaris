@@ -222,7 +222,11 @@ fn merge(store: &mut Store, projects: Vec<Incoming>, report: &mut Report) {
         };
         for mut t in p.threads {
             // The same conversation can arrive twice: by id, or by the agent's session.
-            let is_part = |x: &Thread| x.parts.iter().any(|p| p.who.provider == t.provider && Some(&p.session) == t.session_id.as_ref());
+            // One that a thread went on from in a copy (`marks.rs`) is that thread's, too.
+            let is_part = |x: &Thread| {
+                let mut had = x.parts.iter().map(|p| (p.who.provider, &p.session)).chain(x.marks.iter().map(|m| (m.provider, &m.point.session)));
+                had.any(|(provider, session)| provider == t.provider && Some(session) == t.session_id.as_ref())
+            };
             let known = store.state.threads.iter().any(|x| x.id == t.id || (t.session_id.is_some() && x.session_id == t.session_id && x.provider == t.provider) || is_part(x));
             if known {
                 continue;
@@ -734,6 +738,14 @@ mod tests {
         assert_eq!((t.session_id.as_deref(), t.provider, t.updated_at, t.messages.len()), (Some("ses_1"), ProviderKind::OpenCode, 5, 2));
         assert!(matches!(&t.messages[1], Message::Assistant { text, .. } if text == "hi"));
         assert_eq!(add(&mut store, gather(&sources).unwrap()).unwrap().threads, 0);
+        // Nor does one come that a thread left for a copy of it.
+        use crate::marks::{Mark, Point};
+        let mut left = store.state.threads[0].clone();
+        (left.id, left.session_id) = ("left".into(), Some("ses_2".into()));
+        left.marks = vec![Mark { at: 0, provider: ProviderKind::OpenCode, point: Point { session: "ses_1".into(), last: "m2".into() } }];
+        let mut gone_on = Store::open(dir.join("gone-on.json")).unwrap();
+        gone_on.state.threads = vec![left];
+        assert_eq!(add(&mut gone_on, gather(&sources).unwrap()).unwrap().threads, 0);
 
         // Another Polaris (Rust) instance brings the same project and thread: nothing doubles.
         let mut other = Store::open(dir.join("other.json")).unwrap();

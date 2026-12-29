@@ -98,6 +98,18 @@ pub fn rewound(messages: &[Message], plans: &[Plan], answered: &[Answered], file
     (!messages.is_empty()).then(|| told(intro, messages, plans, answered))
 }
 
+/// What an agent is told that goes on from an earlier point of its own session (`marks.rs`), when
+/// the files are not as they were there: it knows them as it left them.
+pub const FILES_KEPT: &str = "This chat goes on from an earlier point, and what was said after that point is not part of it. The files were left as they are now, so they can hold changes made after that point.";
+
+/// What a thread tells its agent when the session it had is gone, and a new one begins: all that
+/// was said here, with what the thread began with and what its forks handed back.
+pub fn lost(t: &Thread) -> String {
+    let intro = "The session that this chat had is gone, and this is a new one. What was said so far follows, oldest first. It is background; the request after it is new.\n";
+    let all = join(t.base.as_deref(), Some(told(intro.to_owned(), &t.messages, &t.plans, &t.answered)));
+    t.handoffs.iter().filter(|h| !h.text.is_empty()).fold(all, |all, h| join(all.as_deref(), Some(h.text.clone()))).unwrap_or_default()
+}
+
 /// What a thread tells its agent of a fork that was merged back into it: `messages`, what was
 /// said there and is not known here. `elsewhere`: the fork worked in this other folder, so what
 /// it changed is not in this thread's.
@@ -141,7 +153,9 @@ fn told(intro: String, messages: &[Message], plans: &[Plan], answered: &[Answere
         }
     };
     for m in messages {
-        if crate::compaction::is(m) {
+        // That room was made in a session is nothing for another one.
+        let asked = matches!(m, Message::User { text, attachments, .. } if crate::compaction::asked(text, attachments.len()));
+        if asked || crate::compaction::is(m) {
             continue;
         }
         if let Message::Tool { id, name, summary, .. } = m {

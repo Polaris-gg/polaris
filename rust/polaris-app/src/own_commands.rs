@@ -45,7 +45,8 @@ impl App {
         // An agent reads the settings of the folder it is started in, and these can name programs
         // that it runs. So it is started in a project's folder only if it worked in the project
         // before; otherwise it tells what it has everywhere, as Grok always does.
-        let worked = |t: &Thread| t.project_id == project.id && ((t.provider == provider && t.session_id.is_some()) || t.parts.iter().any(|p| p.who.provider == provider));
+        let had = |t: &Thread| (t.provider == provider && t.session_id.is_some()) || t.parts.iter().any(|p| p.who.provider == provider) || t.marks.iter().any(|m| m.provider == provider);
+        let worked = |t: &Thread| t.project_id == project.id && had(t);
         let there = provider != ProviderKind::Grok && project.remote.is_none() && !project.isolated && self.store.state.threads.iter().any(worked);
         let folder = if there { folder } else { String::new() };
         if !self.known_commands.book().due(&agent, &folder, now_secs()) {

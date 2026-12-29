@@ -105,7 +105,12 @@ pub fn forks<'a>(thread: &Thread, all: &'a [Thread]) -> Vec<&'a Thread> {
 
 /// What the thread's agent has to be told of the talks it was handed and did not take in yet.
 pub fn untold(thread: &Thread) -> Option<String> {
-    thread.handoffs.iter().filter(|h| !h.heard && !h.text.is_empty()).fold(None, |all, h| crate::context::join(all.as_deref(), Some(h.text.clone())))
+    untold_since(thread, 0)
+}
+
+/// Of those that were handed over when the thread had `at` messages, or later.
+pub fn untold_since(thread: &Thread, at: usize) -> Option<String> {
+    thread.handoffs.iter().filter(|h| !h.heard && h.at >= at && !h.text.is_empty()).fold(None, |all, h| crate::context::join(all.as_deref(), Some(h.text.clone())))
 }
 
 /// The agent took its last prompt in, and with it the talks that were handed over before it.

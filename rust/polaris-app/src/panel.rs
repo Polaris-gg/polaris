@@ -1439,8 +1439,9 @@ impl App {
         let (model, own) = (self.settings().model_label(thread.provider, thread.model.as_deref()), polaris_core::catalog::model_name(thread.provider, thread.model.as_deref()));
         col = col.push(fact("Model", if model == own { own } else { format!("{model} ({own})") }));
         col = col.push(fact("Reasoning", thread.reasoning_label()));
-        col = col.push(fact("Session", if thread.session_id.is_some() { "continues".into() } else { "new".into() }));
-        if thread.seed.is_some() {
+        let back = polaris_core::marks::start(thread).is_some();
+        col = col.push(fact("Session", if back { "from an earlier point".into() } else if thread.session_id.is_some() { "continues".into() } else { "new".into() }));
+        if thread.seed.is_some() && !back {
             col = col.push(fact("Summary carried", "yes".into()));
         }
         col = col.push(row![tile("Your messages", users.to_string()), tile("Tool calls", tools.to_string())].spacing(8));

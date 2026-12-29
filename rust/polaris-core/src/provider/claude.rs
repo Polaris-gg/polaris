@@ -1,5 +1,6 @@
 //! Claude Code: `claude -p --output-format stream-json`, one process per turn,
-//! continued with `--resume <session>`.
+//! continued with `--resume <session>`, or from an earlier point of one in a copy of it
+//! (`--resume-session-at`, `--fork-session`; see `marks.rs`).
 //!
 //! Where somebody can answer, the CLI puts what it needs from the user to us
 //! (`--permission-prompt-tool stdio`, the way the Claude Agent SDK's `canUseTool` gets it):
@@ -12,9 +13,10 @@
 //! it: the CLI's own description of its input says that "initialize is optional", and that
 //! "closing the stream tells the CLI to finish the current turn and exit".
 
-use super::{ASKED, AgentEvent, Ask, AskKind, Choice, Decision, GIVEN, PLAN_CAPTURED, Question, SubState, TurnRequest, next_answer, short, whole};
+use super::{ASKED, AgentEvent, Ask, AskKind, Choice, Decision, GIVEN, PLAN_CAPTURED, Question, SubState, TurnRequest, next_answer, session_gone, short, whole};
 use crate::catalog::Access;
 use crate::compaction::Compaction;
+use crate::marks::Point;
 use crate::model::SubStatus;
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -46,7 +48,10 @@ pub fn args(req: &TurnRequest) -> Vec<OsString> {
     if let Some(e) = crate::catalog::effort_args(req.provider, level).0 {
         a.extend(["--effort".into(), e.into()]);
     }
-    if let Some(s) = &req.session_id {
+    if let Some(from) = &req.from {
+        // In a copy of the session: with it alone, that would go on from there itself.
+        a.extend(["--resume".into(), from.session.clone().into(), format!("--resume-session-at={}", from.last).into(), "--fork-session".into()]);
+    } else if let Some(s) = &req.session_id {
         a.extend(["--resume".into(), s.into()]);
     }
     if !req.attachments.is_empty() {
@@ -293,25 +298,72 @@ pub fn user_message(text: &str, command: Option<&str>, attachments: &[crate::att
     Ok(line)
 }
 
-/// The agent ended in failure before it wrote a line: nothing of the turn has happened.
+/// The agent ended in failure before the turn began: nothing of it has happened.
 #[derive(Debug)]
-struct Unheard(String);
+struct Unheard {
+    why: String,
+    /// It wrote no line at all.
+    silent: bool,
+}
 
 impl std::fmt::Display for Unheard {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.why)
     }
 }
 
 impl std::error::Error for Unheard {}
 
 pub async fn run(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>) -> Result<()> {
-    match turn(req, tx).await {
-        // A Claude Code that does not take the two-way flags ends before it says anything.
-        // The turn is then started the plain way: it works, without questions and approvals.
-        Err(e) if req.two_way() && e.is::<Unheard>() => turn(&TurnRequest { answers: None, ..req.clone() }, tx).await,
-        other => other,
+    let mut other: Option<TurnRequest> = None;
+    loop {
+        let now = other.as_ref().unwrap_or(req);
+        let went = turn(now, tx).await;
+        match went.as_ref().err().and_then(|e| e.downcast_ref::<Unheard>()).and_then(|e| instead(now, e)) {
+            Some(next) => other = Some(next),
+            None => return went,
+        }
     }
+}
+
+/// Another way for a turn that could not begin.
+fn instead(req: &TurnRequest, failed: &Unheard) -> Option<TurnRequest> {
+    // Its session is gone, or has no such point: one from before a compaction is out of reach.
+    // A new session is told the talk.
+    if (req.from.is_some() || session_gone(&failed.why))
+        && let Some(anew) = req.begun_anew()
+    {
+        return Some(anew);
+    }
+    // A Claude Code that does not take the two-way flags ends before it says anything. The turn
+    // is then started the plain way: it works, without questions and approvals.
+    (failed.silent && req.two_way()).then(|| TurnRequest { answers: None, ..req.clone() })
+}
+
+/// Whether a turn began: `init` opens it. Without the session it is to go on with, Claude Code
+/// ends with a result ahead of that.
+#[derive(Default)]
+struct Start {
+    begun: bool,
+    refused: Option<String>,
+}
+
+impl Start {
+    /// `false`: the line says that there will be no turn, and belongs to none.
+    fn goes_on(&mut self, v: &Value) -> bool {
+        self.begun |= v["type"] == "system" && v["subtype"] == "init";
+        if !self.begun && v["type"] == "result" && v["is_error"] == true {
+            self.refused = Some(failure(v));
+        }
+        self.refused.is_none()
+    }
+}
+
+/// Why a turn failed, from its result.
+fn failure(v: &Value) -> String {
+    // What is in square brackets there is for Claude Code's makers (`resultUserFacingError`).
+    let listed = || v["errors"].as_array().into_iter().flatten().filter_map(Value::as_str).find(|e| !e.starts_with("[ede_diagnostic]"));
+    v["result"].as_str().or_else(listed).unwrap_or("the turn failed").to_owned()
 }
 
 async fn turn(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>) -> Result<()> {
@@ -363,6 +415,7 @@ async fn turn(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>) -> Result<()>
 
     let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
     let mut words = Words::default();
+    let mut start = Start::default();
     let mut saw_result_error = false;
     let mut heard = false;
     // What the CLI asked and still waits for, by the request's id.
@@ -423,6 +476,9 @@ async fn turn(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>) -> Result<()>
                                 let _ = tx.send(AgentEvent::AskGone(id));
                             }
                         }
+                        if !start.goes_on(&v) {
+                            continue;
+                        }
                         if let Some(whole) = words.untold(&v) {
                             let _ = tx.send(AgentEvent::Text(whole));
                         }
@@ -455,10 +511,13 @@ async fn turn(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>) -> Result<()>
     }
     let status = child.wait().await?;
     let stderr = err_task.await.unwrap_or_default();
+    if let Some(why) = start.refused {
+        return Err(Unheard { why, silent: false }.into());
+    }
     if !status.success() && !saw_result_error {
         let why = format!("claude exited with {status}: {}", short(&stderr, 400));
-        if !heard {
-            return Err(Unheard(why).into());
+        if !start.begun {
+            return Err(Unheard { why, silent: !heard }.into());
         }
         anyhow::bail!(why);
     }
@@ -730,12 +789,16 @@ pub fn parse_value(v: &Value) -> Vec<AgentEvent> {
                 }
             }
         }
-        Some("result") if v["is_error"].as_bool() == Some(true) => {
-            out.push(AgentEvent::Error(
-                v["result"].as_str().unwrap_or("the turn failed").to_owned(),
-            ));
-        }
+        Some("result") if v["is_error"].as_bool() == Some(true) => out.push(AgentEvent::Error(failure(v))),
         _ => {}
+    }
+    // The messages of the talk itself, and what its tools gave back: each has a name that a copy
+    // of the session can end with. A subagent has a talk of its own.
+    if matches!(v["type"].as_str(), Some("assistant" | "user"))
+        && v["parent_tool_use_id"].is_null()
+        && let (Some(session), Some(last)) = (v["session_id"].as_str(), v["uuid"].as_str())
+    {
+        out.push(AgentEvent::Mark(Point { session: session.to_owned(), last: last.to_owned() }));
     }
     out
 }
@@ -1145,6 +1208,52 @@ mod tests {
         // An older version does not count what is left.
         let old = r#"{"type":"system","subtype":"compact_boundary","compact_metadata":{"trigger":"manual","pre_tokens":9000}}"#;
         assert_eq!(parse_line(old), [AgentEvent::Compaction(Compaction::Done { before: Some(9000), after: None })]);
+    }
+
+    #[test]
+    fn a_turn_goes_on_from_an_earlier_message_in_a_copy_of_the_session() {
+        let mut req = request(Access::Full, false);
+        (req.session_id, req.anew) = (Some("s1".into()), Some("The talk so far. hi".into()));
+        let resumed = |req: &TurnRequest| args(req).iter().skip_while(|a| *a != "--resume").map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>();
+        assert_eq!(resumed(&req), ["--resume", "s1"]);
+        req.from = Some(Point { session: "s0".into(), last: "u7".into() });
+        assert_eq!(resumed(&req), ["--resume", "s0", "--resume-session-at=u7", "--fork-session"]);
+        // Every message of the talk can be the last of a copy: what the agent says and does, and
+        // what came of it. A subagent's are in a talk of their own, and news are none.
+        let line = |kind: &str, parent: &str| format!(r#"{{"type":"{kind}","message":{{"content":[]}},"parent_tool_use_id":{parent},"session_id":"s1","uuid":"u8"}}"#);
+        let mark = [AgentEvent::Mark(Point { session: "s1".into(), last: "u8".into() })];
+        assert_eq!((parse_line(&line("assistant", "null")), parse_line(&line("user", "null"))), (mark.to_vec(), mark.to_vec()));
+        assert_eq!((parse_line(&line("assistant", r#""t1""#)), parse_line(&line("rate_limit_event", "null"))), (vec![], vec![]));
+    }
+
+    #[test]
+    fn a_turn_that_could_not_begin_is_tried_another_way() {
+        // Hooks may speak before a session that is not there is found missing.
+        let refused = |lines: &[&str]| {
+            let mut start = Start::default();
+            let on: Vec<bool> = lines.iter().map(|line| start.goes_on(&serde_json::from_str(line).unwrap())).collect();
+            (on, start.refused)
+        };
+        let gone = r#"{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["[ede_diagnostic] x","No conversation found with session ID: s1"]}"#;
+        let init = r#"{"type":"system","subtype":"init","session_id":"s1"}"#;
+        let why = "No conversation found with session ID: s1";
+        assert_eq!(refused(&[r#"{"type":"system","subtype":"hook_started"}"#, gone]), (vec![true, false], Some(why.to_owned())));
+        assert_eq!(refused(&[init, gone]), (vec![true, true], None), "that is how the turn ended");
+        assert_eq!(parse_line(gone), [AgentEvent::Error(why.into())]);
+
+        let failed = |why: &str, silent: bool| Unheard { why: why.into(), silent };
+        let req = TurnRequest { session_id: Some("s1".into()), anew: Some("The talk so far. hi".into()), ..request(Access::Full, true) };
+        let then = |req: &TurnRequest, failed: Unheard| instead(req, &failed).map(|next| (next.prompt, next.session_id, next.answers.is_some()));
+        let anew = || Some(("The talk so far. hi".to_owned(), None, true));
+        assert_eq!(then(&req, failed(why, false)), anew());
+        // One that knows nothing of a flag says so, and never began either.
+        let plain = Some(("hi".to_owned(), Some("s1".to_owned()), false));
+        assert_eq!(then(&req, failed("claude exited with 1: error: unknown option '--permission-prompt-tool'", true)), plain);
+        assert_eq!(then(&req, failed("Not logged in", false)), None);
+        // An earlier point can be out of reach in many ways.
+        let from = Some(Point { session: "s1".into(), last: "u7".into() });
+        assert_eq!(then(&TurnRequest { from: from.clone(), ..req.clone() }, failed("No message found with message.uuid of: u7", false)), anew());
+        assert_eq!(then(&TurnRequest { from, anew: None, ..req }, failed(why, false)), None, "there is nothing to tell it");
     }
 
     #[test]
