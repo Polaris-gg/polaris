@@ -30,6 +30,7 @@ pub fn spec() -> AcpSpec {
         asks: acp::Asks::Antigravity,
         calls: acp::Calls::Plain,
         stop: acp::Stop::Kill,
+        cancel_meta: serde_json::Value::Null,
         forms: false,
         family: None,
         plan: acp::Plans::Not,

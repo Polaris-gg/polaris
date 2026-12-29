@@ -1021,17 +1021,19 @@ pub fn open_terminal(dir: &std::path::Path) -> std::io::Result<()> {
 }
 
 /// Stops an agent process the way Ctrl+C would, so it can save its state, then kills it
-/// if it is still running after `grace`. Returns at once; the waiting happens on a thread.
+/// if it is still running after `grace`. Returns at once; the waiting happens on a thread, and
+/// what comes back is ready once the process has gone.
 /// A sandboxed agent runs under bubblewrap, which would kill it outright on SIGTERM, so
 /// the signal goes to the program bubblewrap started instead. Windows has no SIGTERM: there
 /// the app starts itself once more to send the process's console Ctrl+C ([`ctrl_c_helper`]),
 /// and where no app told its program (a test, an example) the process is killed right away.
-pub fn terminate(mut child: tokio::process::Child, grace: std::time::Duration) {
+pub fn terminate(mut child: tokio::process::Child, grace: std::time::Duration) -> tokio::sync::oneshot::Receiver<()> {
+    let (here, gone) = tokio::sync::oneshot::channel();
     if !matches!(child.try_wait(), Ok(None)) {
-        return;
+        return gone;
     }
     #[cfg(unix)]
-    if let Some(pid) = child.id() {
+    let asked = child.id().is_some_and(|pid| {
         let targets = signal_targets(pid, &|p| {
             let comm = std::fs::read_to_string(format!("/proc/{p}/comm")).unwrap_or_default();
             let kids = std::fs::read_dir(format!("/proc/{p}/task")).into_iter().flatten().flatten()
@@ -1040,47 +1042,52 @@ pub fn terminate(mut child: tokio::process::Child, grace: std::time::Duration) {
                 .collect();
             (comm.trim() == "bwrap", kids)
         });
-        let sent = !targets.is_empty()
+        !targets.is_empty()
             && cmd("kill").arg("-TERM").args(targets.iter().map(u32::to_string))
                 .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
-                .status().is_ok_and(|s| s.success());
-        if sent {
-            std::thread::spawn(move || {
-                let until = std::time::Instant::now() + grace;
-                while std::time::Instant::now() < until {
-                    if !matches!(child.try_wait(), Ok(None)) {
-                        return;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(50));
-                }
-                let _ = child.start_kill();
-            });
-            return;
-        }
-    }
+                .status().is_ok_and(|s| s.success())
+    });
+    // Started before this returns: when the app is closing, a thread would not live to do it.
     #[cfg(windows)]
-    if let Some(pid) = child.id() && let Some(me) = CTRL_C_SENDER.get() {
-        // Started before this returns: when the app is closing, a thread would not live to do it.
-        let asked = cmd(me).arg(CTRL_C_ARG).arg(pid.to_string())
+    let asked = child.id().zip(CTRL_C_SENDER.get()).and_then(|(pid, me)| {
+        cmd(me).arg(CTRL_C_ARG).arg(pid.to_string())
             .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
-            .spawn();
-        if let Ok(mut asked) = asked {
-            std::thread::spawn(move || {
-                let until = std::time::Instant::now() + grace;
-                let sent = asked.wait().is_ok_and(|s| s.success());
-                while sent && std::time::Instant::now() < until {
-                    if !matches!(child.try_wait(), Ok(None)) {
-                        return;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(50));
-                }
-                let _ = child.start_kill();
-            });
-            return;
+            .spawn().ok()
+    });
+    std::thread::spawn(move || {
+        #[cfg(windows)]
+        let asked = asked.is_some_and(|mut asked| asked.wait().is_ok_and(|s| s.success()));
+        if !(asked && over_within(&mut child, grace)) {
+            kill(&mut child);
+            over_within(&mut child, std::time::Duration::from_secs(1));
         }
+        drop(here);
+    });
+    gone
+}
+
+/// Kills a program. Windows runs an agent from npm as a script, which has started the agent
+/// itself: that would stay, and goes with it.
+fn kill(child: &mut tokio::process::Child) {
+    #[cfg(windows)]
+    if let Some(pid) = child.id() {
+        let _ = cmd("taskkill").args(["/T", "/F", "/PID", &pid.to_string()])
+            .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
+            .status();
     }
-    let _ = grace;
     let _ = child.start_kill();
+}
+
+/// Waits on this thread until a program is over, `limit` at most.
+fn over_within(child: &mut tokio::process::Child, limit: std::time::Duration) -> bool {
+    let until = std::time::Instant::now() + limit;
+    while matches!(child.try_wait(), Ok(None)) {
+        if std::time::Instant::now() >= until {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    true
 }
 
 /// The processes to send SIGTERM: `pid` itself, or, while it is bubblewrap, what it started.
@@ -1115,6 +1122,24 @@ mod tests {
     #[test]
     fn the_file_manager_has_the_systems_name() {
         assert_eq!([file_manager("windows"), file_manager("macos"), file_manager("linux")], ["File Explorer", "Finder", "Files"]);
+    }
+
+    /// An agent from npm is such a script.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_script_ends_with_the_program_that_it_runs() {
+        let script = acmd("cmd").args(["/c", "ping -n 60 127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
+        let id = script.id().unwrap();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let ping = loop {
+            if let Some(ping) = processes().iter().find(|p| p.parent == id && p.name.eq_ignore_ascii_case("ping.exe")) {
+                break ping.id;
+            }
+            assert!(std::time::Instant::now() < until, "it runs nothing");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
+        let _ = terminate(script, std::time::Duration::ZERO).await;
+        assert_eq!((began(id), began(ping)), (None, None));
     }
 
     #[cfg(windows)]

@@ -5,6 +5,7 @@
 
 use super::items::script;
 use crate::background::{Kind, Outcome, Report, Work};
+use crate::provider::ended::last;
 use serde_json::{Value, json};
 
 #[derive(Default)]
@@ -152,12 +153,6 @@ fn told(item: &Value) -> String {
     words
 }
 
-/// The last `max` characters of a text, one at least.
-pub(super) fn last(text: &str, max: usize) -> &str {
-    let from = text.char_indices().rev().nth(max.saturating_sub(1)).map_or(0, |(at, _)| at);
-    &text[from..]
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -242,6 +237,5 @@ mod tests {
         let (long, wrote) = ("x".repeat(201), "ü".repeat(1001));
         let words = told(&item(&long, Some(2), Some(&wrote)));
         assert_eq!(words, format!("Background command completed (exit 2): {}...\n\nOutput tail:\n...{}", "x".repeat(200), "ü".repeat(1000)));
-        assert_eq!((last("größe", 3), last("ab", 3), last("", 3)), ("öße", "ab", ""));
     }
 }

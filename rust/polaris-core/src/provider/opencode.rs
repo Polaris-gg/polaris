@@ -138,7 +138,8 @@ pub fn spec(access: Access) -> AcpSpec {
         effort: acp::Effort::ConfigOption,
         asks: acp::Asks::Plain,
         calls: acp::Calls::InputLater,
-        stop: acp::Stop::Cancel,
+        stop: acp::Stop::Leave,
+        cancel_meta: Value::Null,
         // Its question tool asks with a form.
         forms: true,
         // Its sub-agents work in the background.
@@ -257,7 +258,8 @@ async fn converse(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>) -> Result
     if req.remote.is_some() {
         spec.family = Some(acp::Family { busy: unread });
     }
-    let ended = acp::drive(req, tx, &spec).await?;
+    let mut ended = acp::Ended::default();
+    acp::drive(req, tx, &spec, &mut |turn| ended = turn.clone()).await?;
     // A turn that stayed for its sub-agents or for a command went on after OpenCode last said
     // what it used, if it said so at all: its records have the whole of it.
     let db = if ended.followed && req.remote.is_none() { records() } else { None };
@@ -565,7 +567,7 @@ mod tests {
         assert_eq!((permission(Auto), permission(Full)), (Some(json!({"edit": "allow", "bash": "allow"})), Some(json!({"edit": "allow", "bash": "allow"}))));
         let spec = spec(Supervised);
         assert_eq!(spec.args, ["acp"]);
-        assert_eq!((spec.calls, spec.stop, spec.effort), (acp::Calls::InputLater, acp::Stop::Cancel, acp::Effort::ConfigOption));
+        assert_eq!((spec.calls, spec.stop, spec.effort), (acp::Calls::InputLater, acp::Stop::Leave, acp::Effort::ConfigOption));
         assert_eq!(spec.client_meta["opencode/child-session-updates"], true);
         assert!(spec.family.is_some(), "its sub-agents outlast the prompt");
         // Somebody can be asked now; `run`, which cannot ask, still refuses.

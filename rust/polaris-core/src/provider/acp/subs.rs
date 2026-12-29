@@ -5,7 +5,8 @@
 //! of a session that is not the turn's, with more in words of its own (`wakes.rs`). Cursor only
 //! says of one that it is done (`cursor/task`).
 
-use super::{Calls, Tools, map_update, tool_output, words};
+use super::steps::{Tools, map_update, tool_output};
+use super::{Calls, words};
 use crate::model::SubStatus;
 use crate::provider::{AgentEvent, SubState, doing, short};
 use serde_json::{Value, json};
@@ -309,7 +310,9 @@ fn state(session: &str, state: SubState) -> AgentEvent {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Asks, Turn, notification, tool_name, tool_summary, wakes::Wakes};
+    use super::super::Asks;
+    use super::super::steps::{tool_name, tool_summary};
+    use super::super::turn::{Turn, notification};
     use super::*;
     use crate::catalog::Access;
     use crate::model::{Message, ProviderKind, Subagent, Thread};
@@ -323,7 +326,7 @@ mod tests {
     fn turn(tx: &tokio::sync::mpsc::UnboundedSender<AgentEvent>) -> Turn<'_> {
         let mut turn = Turn::new(tx, Access::Full);
         (turn.session, turn.asks, turn.paragraphs) = (Some(US.into()), Asks::Grok, true);
-        (turn.subs, turn.wakes) = (Subs::new(Calls::Plain), Wakes::new("polaris-1"));
+        turn.subs = Subs::new(Calls::Plain);
         turn
     }
 
@@ -402,7 +405,7 @@ mod tests {
         let (mut turn, mut thread) = (turn(&tx), thread());
         let mut heard = |messages: &[Value]| {
             let own = hear(&mut turn, &mut rx, &mut thread, messages);
-            (own, thread.subagents.clone(), turn.wakes.any())
+            (own, thread.subagents.clone(), turn.tasks.helpers() || turn.wakes.at().is_some())
         };
         let (call, theirs) = ("call-19d2ab22-0", "call-d5448d70-0");
         let started = format!("Subagent started in background.\nsubagent_id: {CHILD}\ndescription: Sleep then reply done\n\nWhen you need its result, use get_command_or_subagent_output with task_ids=[\"{CHILD}\"] and a positive timeout_ms.");
@@ -508,13 +511,12 @@ mod tests {
         hear(&mut turn, &mut rx, &mut thread, &[over(CHILD, json!({"status": "failed", "error": "No such log.", "tokens_used": 12})), over(OTHER, json!({"status": "cancelled"})), over("k1", json!({"status": "completed", "output": "All lit."}))]);
         let ends: Vec<_> = thread.subagents.iter().map(|sub| (sub.status, steps(sub))).collect();
         assert_eq!(ends, [(SubStatus::Failed, vec!["fails No such log.".to_owned()]), (SubStatus::Stopped, vec![]), (SubStatus::Completed, vec!["says All lit.".to_owned()])]);
-        turn.wakes.answered();
-        assert!(!turn.wakes.any(), "none of them wakes it");
+        assert!(!turn.tasks.any() && !turn.wakes.due(), "none of them wakes it");
         // Given more to do, it works again in the row it has.
         let more = json!({"sessionUpdate": "tool_call", "toolCallId": "c3", "title": "spawn_subagent", "rawInput": {"description": "Read on", "prompt": "The rest.", "resume_from": OTHER}});
         hear(&mut turn, &mut rx, &mut thread, &[update(US, "p", more), begun(OTHER, "Read on")]);
         assert_eq!((thread.subagents.len(), thread.subagents[1].title.as_str(), thread.subagents[1].status), (3, "Read on", SubStatus::Running));
-        assert!(turn.wakes.any());
+        assert!(turn.tasks.helpers());
     }
 
     #[test]

@@ -208,7 +208,7 @@ impl App {
         let Some(rest) = self.resting.get(&thread.id) else { return Ok(None) };
         // After "Edit from here" its session is to go on from an earlier point.
         let same = rest.live.who.same(&Who::of(thread)) && thread.back.is_none();
-        let set = (rest.live.setup == *setup || provider::resets(thread.provider)) && rest.live.place == *place;
+        let set = provider::resets(thread.provider, &rest.live.setup, setup) && rest.live.place == *place;
         if let Some(next) = rest.live.next.as_ref().filter(|next| same && set && !next.is_closed()) {
             return Ok(Some(next.clone()));
         }
@@ -269,6 +269,7 @@ mod tests {
     use super::*;
     use crate::sidebar::Status;
     use polaris_core::background::Outcome;
+    use polaris_core::catalog::Access;
     use polaris_core::provider::Prompts;
     use polaris_core::queue::Mode;
 
@@ -508,5 +509,39 @@ mod tests {
         assert_eq!(desk.send("is it up?", Mode::Queue), Sent::Went);
         assert!(desk.runs() && other(&prompts.next().await.unwrap()).as_deref() == Some("gpt-large"));
         assert_eq!(desk.app.live[&desk.id].model.as_deref(), Some("gpt-large"));
+
+        // Not every agent's program can: a turn is stopped, and started again, for what it cannot
+        // take along. What is said alone goes into the turn that runs.
+        type Change = fn(&mut Thread);
+        let none: Change = |_| ();
+        let model: Change = |t| t.model = Some("small".into());
+        let access: Change = |t| t.access = Access::Supervised;
+        for (agent, change, hears) in [
+            (ProviderKind::Grok, none, true),
+            (ProviderKind::Grok, model, true),
+            (ProviderKind::Grok, access, false),
+            (ProviderKind::Cursor, none, true),
+            (ProviderKind::Cursor, model, false),
+        ] {
+            desk.id = desk.app.store.add_thread(&project, agent).unwrap();
+            let (_prompts, steers) = desk.start("build it");
+            change(desk.app.store.thread_mut(&desk.id).unwrap());
+            assert_eq!(desk.send("in red", Mode::Steer), Sent::Went);
+            desk.programs += u64::from(!hears);
+            assert_eq!(steers.next().await.is_some(), hears, "{agent:?}");
+        }
+
+        // While something goes on, such a change is refused.
+        desk.id = desk.app.store.add_thread(&project, ProviderKind::Grok).unwrap();
+        let (prompts, _steers) = desk.start("start the server");
+        for event in [said("It runs."), server(), AgentEvent::Rests] {
+            desk.agent(event);
+        }
+        for (change, sent) in [(access, Sent::Not), (|t| t.access = Access::Full, Sent::Went)] {
+            model(desk.app.store.thread_mut(&desk.id).unwrap());
+            change(desk.app.store.thread_mut(&desk.id).unwrap());
+            assert_eq!((desk.send("is it up?", Mode::Queue), desk.rests()), (sent, sent == Sent::Not));
+        }
+        assert_eq!(other(&prompts.next().await.unwrap()).as_deref(), Some("small"));
     }
 }

@@ -4,15 +4,14 @@
 //! it runs. Killed right away, it would leave its commands behind.
 
 use super::turn::Turn;
-use super::work::last;
+use crate::provider::ended::Errors;
 use crate::provider::input::Input;
 use crate::provider::leaving::Held;
-use crate::provider::short;
 use anyhow::{Context, Result, anyhow};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::time::Duration;
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader, Lines};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdout};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
@@ -21,9 +20,6 @@ use tokio::time::timeout;
 /// that does not help either.
 const LEAVE_LIMIT: Duration = Duration::from_secs(4);
 const GRACE: Duration = Duration::from_secs(2);
-
-/// How long the last words of a program that has ended may take to arrive.
-const LAST_WORDS: Duration = Duration::from_secs(2);
 
 pub(super) struct Program {
     /// `None`: it has left, or is on its way.
@@ -34,28 +30,24 @@ pub(super) struct Program {
     pub(super) held: Option<Held>,
     /// What it is at.
     pub(super) turn: Turn,
-    /// The end of what it wrote to its error output, once that is closed.
-    errors: JoinHandle<String>,
+    errors: Errors,
 }
 
 impl Program {
     pub(super) fn new(mut child: Child, held: Held) -> Result<Program> {
         let input = child.stdin.take().context("no stdin")?;
         let lines = child.stdout.take().context("no stdout")?;
-        let errors = tokio::spawn(end_of(child.stderr.take().context("no stderr")?));
+        let errors = Errors::of(&mut child);
         Ok(Program { child: Some(child), lines: Some(BufReader::new(lines).lines()), input: Some(Input::new(input)), held: Some(held), turn: Turn::default(), errors })
     }
 
     /// Why it ended, as nobody asked it to.
     pub(super) async fn why(&mut self) -> anyhow::Error {
-        let status = match self.child.as_mut() {
-            Some(child) => timeout(LAST_WORDS, child.wait()).await.ok().and_then(Result::ok),
+        let how = match self.child.as_mut() {
+            Some(child) => self.errors.how(child).await,
             None => None,
         };
-        let Some(status) = status else { return anyhow!("codex does not answer any more") };
-        let errors = timeout(LAST_WORDS, &mut self.errors).await.ok().and_then(Result::ok).unwrap_or_default();
-        let errors = short(last(errors.trim(), 400), 400);
-        anyhow!("codex exited with {status}{}{errors}", if errors.is_empty() { "" } else { ": " })
+        how.map_or_else(|| anyhow!("codex does not answer any more"), |how| anyhow!("codex exited with {how}"))
     }
 
     /// It has done what it was there for.
@@ -79,18 +71,11 @@ impl Program {
             if ended {
                 let _ = child.kill().await;
             } else {
-                crate::platform::terminate(child, GRACE);
+                let _ = crate::platform::terminate(child, GRACE).await;
             }
             drop(held);
         }))
     }
-}
-
-/// Returns when it has ended, and its last words had time to arrive: what it started can hold its
-/// output open for longer.
-pub(super) async fn gone(child: &mut Child) {
-    let _ = child.wait().await;
-    tokio::time::sleep(LAST_WORDS).await;
 }
 
 impl Drop for Program {
@@ -98,18 +83,6 @@ impl Drop for Program {
     fn drop(&mut self) {
         self.see_off();
     }
-}
-
-/// So much of its error output is kept.
-const KEPT: usize = 4096;
-
-async fn end_of(mut errors: impl AsyncRead + Unpin) -> String {
-    let (mut kept, mut piece) = (Vec::with_capacity(2 * KEPT), [0; KEPT]);
-    while let Ok(n @ 1..) = errors.read(&mut piece).await {
-        kept.extend_from_slice(&piece[..n]);
-        kept.drain(..kept.len().saturating_sub(KEPT));
-    }
-    String::from_utf8_lossy(&kept).into_owned()
 }
 
 /// Has Codex end the turns and commands that run. Returns once it has answered for all of them, or
@@ -207,17 +180,5 @@ mod tests {
         })
         .await;
         assert_eq!(all[3..], [("thread/backgroundTerminals/list".to_owned(), json!({"threadId": "t"})), (terminate, of("t", "processId", "418"))]);
-    }
-
-    #[tokio::test]
-    async fn the_end_of_its_errors_is_kept() {
-        let (mut write, read) = tokio::io::duplex(64);
-        let writes = async move {
-            for n in 0..2000 {
-                write.write_all(format!("line {n}\n").as_bytes()).await.unwrap();
-            }
-        };
-        let kept = tokio::join!(end_of(read), writes).0;
-        assert!(kept.len() == KEPT && kept.ends_with("line 1999\n"), "{} {}", kept.len(), &kept[kept.len() - 40..]);
     }
 }

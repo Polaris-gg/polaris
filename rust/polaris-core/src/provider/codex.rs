@@ -19,6 +19,7 @@ mod work;
 
 pub(super) use asks::RULE;
 
+use super::ended::gone;
 use super::leaving::{Held, SESSION_LIMIT};
 use super::{AgentEvent, TurnRequest};
 use crate::catalog::Access;
@@ -77,7 +78,7 @@ async fn talk(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>, program: &mut
     let Program { child: Some(child), lines: Some(lines), input: Some(input), held: Some(held), turn, .. } = program else { return Ok(false) };
     tokio::select! {
         left = Talk::new(req, tx, held, input, turn).run(lines) => left,
-        () = program::gone(child) => Ok(false),
+        () = gone(child) => Ok(false),
     }
 }
 
