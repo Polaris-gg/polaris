@@ -1,6 +1,6 @@
 //! What the composer offers while a word is typed (the web's `composer-logic.ts`,
-//! `ComposerCommandMenu.tsx` and `searchRanking.ts`): files and folders after `@`, commands after
-//! a `/` that opens a line, skills after `$`. The list stands on the composer's top edge. The
+//! `ComposerCommandMenu.tsx` and `searchRanking.ts`): files and folders after `@`, commands and
+//! skills after a `/` that opens a line, skills after `$`. The list stands on the composer's top edge. The
 //! arrows move through it, Enter or Tab takes the lit row, Escape puts it away until the caret
 //! leaves the word.
 //!
@@ -17,6 +17,7 @@ use crate::uifont::{self, text};
 use crate::view::*;
 use iced::widget::{Column, Row, container, mouse_area, space, stack, text_editor};
 use iced::{Alignment, Background, Border, Color, Length, Padding, Shadow, Task, Vector};
+use polaris_core::commands::Command;
 use polaris_core::files::Hit;
 use polaris_core::model::ProviderKind;
 use polaris_core::skills::Skill;
@@ -170,6 +171,8 @@ pub enum Pick {
     Mode(bool),
     /// `/compact`: a prompt that has the agent sum the talk up.
     Compact,
+    /// A command of the agent's own, by its name.
+    Agent(String),
     /// A skill, by its name.
     Skill(String),
 }
@@ -208,8 +211,7 @@ pub struct Item {
     pub source: Option<Source>,
 }
 
-/// The commands the app itself answers. The web also lists the commands each agent reports
-/// (the drivers here do not ask for them).
+/// The commands the app itself answers.
 const COMMANDS: &[(&str, &str, Pick)] = &[
     ("model", "Switch response model for this thread", Pick::Model),
     ("plan", "Switch this thread into plan mode", Pick::Mode(true)),
@@ -217,30 +219,78 @@ const COMMANDS: &[(&str, &str, Pick)] = &[
     ("compact", "Summarize the conversation and reduce context usage", Pick::Compact),
 ];
 
-/// The commands that answer what was typed after `/`, closest first. `plans`: plan mode is
-/// offered for the thread, so `/plan` and `/default` are among them. `compacts`: its agent sums
-/// the talk up when it is asked to.
-pub fn commands(query: &str, plans: bool, compacts: bool) -> Vec<Item> {
+/// What there is after `/` besides `/model`.
+#[derive(Default)]
+pub struct Shelf<'a> {
+    /// Plan mode is offered for the thread, so `/plan` and `/default` are.
+    pub plans: bool,
+    /// Its agent sums the talk up when it is asked to.
+    pub compacts: bool,
+    /// Nothing else is in the composer. A `/compact` with more to it would be none.
+    pub alone: bool,
+    /// The commands of the agent's own. It runs one only if the message opens with it: further
+    /// down there are none.
+    pub own: &'a [Command],
+    /// The rows of its skills.
+    pub skills: Vec<Item>,
+}
+
+/// The commands that answer what was typed after `/`, closest first (`searchSlashCommandItems`):
+/// ours, then the agent's, then its skills where two are as close.
+pub fn commands(query: &str, shelf: Shelf<'_>) -> Vec<Item> {
     let q = query.trim().trim_start_matches('/').to_lowercase();
-    let mut found: Vec<(u32, &(&str, &str, Pick))> = COMMANDS
+    let compact = |name: &str| name.eq_ignore_ascii_case("compact");
+    let ours: Vec<Item> = COMMANDS
         .iter()
-        .filter(|c| match c.2 {
-            Pick::Mode(_) => plans,
-            Pick::Compact => compacts,
+        .filter(|(_, _, pick)| match pick {
+            Pick::Mode(_) => shelf.plans,
+            Pick::Compact => shelf.compacts && shelf.alone,
             _ => true,
         })
-        .filter_map(|c| {
-            if q.is_empty() {
-                return Some((0, c));
-            }
-            let name = score(c.0, &q, Cost { exact: 0, prefix: Some(2), boundary: Some(4), includes: Some(6), fuzzy: Some(100) }, &['-', '_', '/']);
-            let note = score(&c.1.to_lowercase(), &q, Cost { exact: 20, prefix: Some(22), boundary: Some(24), includes: Some(26), fuzzy: None }, &[' ', '-', '_', '/']);
-            name.into_iter().chain(note).min().map(|s| (s, c))
-        })
+        .map(|(name, note, pick)| Item { pick: pick.clone(), label: format!("/{name}"), note: (*note).to_owned(), source: None })
         .collect();
-    // An empty query keeps the commands as they are listed.
-    found.sort_by_key(|(s, c)| (*s, if q.is_empty() { "" } else { c.0 }));
-    found.into_iter().map(|(_, c)| Item { pick: c.2.clone(), label: format!("/{}", c.0), note: c.1.to_owned(), source: None }).collect()
+    // What has a row already gets no second one.
+    let free = |name: &str| {
+        !(ours.iter().any(|i| i.label[1..].eq_ignore_ascii_case(name)) || shelf.skills.iter().any(|s| matches!(&s.pick, Pick::Skill(skill) if skill.eq_ignore_ascii_case(name))))
+    };
+    let own = shelf.own.iter().filter(|c| free(&c.name) && (shelf.alone || !compact(&c.name))).map(|c| {
+        let note = [c.about.as_str(), c.hint.as_str(), "Run provider command"].into_iter().find(|words| !words.is_empty());
+        Item { pick: Pick::Agent(c.name.clone()), label: format!("/{}", c.name), note: note.unwrap_or_default().to_owned(), source: None }
+    });
+    let own: Vec<Item> = own.collect();
+    let mut found: Vec<(u32, u8, String, Item)> = vec![];
+    for (kind, item) in ours.into_iter().map(|i| (0, i)).chain(own.into_iter().map(|i| (1, i))).chain(shelf.skills.into_iter().map(|i| (2, i))) {
+        let name = if let Pick::Skill(name) = &item.pick { name.clone() } else { item.label[1..].to_owned() };
+        let rank = if q.is_empty() {
+            Some(0)
+        } else if kind == 2 {
+            // "skill" lists them all, "skill:re" looks among them.
+            match q.strip_prefix("skill").map(|rest| rest.strip_prefix(':').unwrap_or(rest)) {
+                Some("") => Some(0),
+                _ => skill_rank(&name, &item.label, &item.note, q.strip_prefix("skill:").unwrap_or(&q)).or("skill".starts_with(&q).then_some(u32::MAX)),
+            }
+        } else {
+            let by_name = score(&name.to_lowercase(), &q, Cost { exact: 0, prefix: Some(2), boundary: Some(4), includes: Some(6), fuzzy: Some(100) }, &['-', '_', '/']);
+            let by_note = score(&item.note.to_lowercase(), &q, Cost { exact: 20, prefix: Some(22), boundary: Some(24), includes: Some(26), fuzzy: None }, &[' ', '-', '_', '/']);
+            by_name.into_iter().chain(by_note).min()
+        };
+        if let Some(rank) = rank {
+            found.push((rank, kind, name, item));
+        }
+    }
+    // An empty query keeps them as they are listed.
+    if !q.is_empty() {
+        found.sort_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)));
+    }
+    found.into_iter().map(|(_, _, _, item)| item).collect()
+}
+
+/// How close a skill is to `q`: by its name, by the name as words, then by what it says it does.
+fn skill_rank(name: &str, label: &str, note: &str, q: &str) -> Option<u32> {
+    let by_name = score(&name.trim().to_lowercase(), q, Cost { exact: 0, prefix: Some(2), boundary: Some(4), includes: Some(6), fuzzy: Some(100) }, &['-', '_', '/']);
+    let by_label = score(&label.to_lowercase(), q, Cost { exact: 1, prefix: Some(3), boundary: Some(5), includes: Some(7), fuzzy: Some(110) }, &[' ', '-', '_', '/']);
+    let by_note = score(&note.to_lowercase(), q, Cost { exact: 30, prefix: Some(32), boundary: Some(34), includes: Some(36), fuzzy: None }, &[' ', '-', '_', '/']);
+    by_name.into_iter().chain(by_label).chain(by_note).min()
 }
 
 /// A skill's name as words: `code-review` reads "Code Review".
@@ -296,17 +346,10 @@ pub fn skills(pool: &[Skill], provider: ProviderKind, project: &Path, query: &st
         }
         seen.push(name.clone());
         let label = title(&s.name);
-        let rank = if q.is_empty() {
-            0
-        } else {
-            let by_name = score(&name, &q, Cost { exact: 0, prefix: Some(2), boundary: Some(4), includes: Some(6), fuzzy: Some(100) }, &['-', '_', '/']);
-            let by_label = score(&label.to_lowercase(), &q, Cost { exact: 1, prefix: Some(3), boundary: Some(5), includes: Some(7), fuzzy: Some(110) }, &[' ', '-', '_', '/']);
-            let by_note = score(&s.description.to_lowercase(), &q, Cost { exact: 30, prefix: Some(32), boundary: Some(34), includes: Some(36), fuzzy: None }, &[' ', '-', '_', '/']);
-            match by_name.into_iter().chain(by_label).chain(by_note).min() {
-                Some(rank) => rank,
-                None => continue,
-            }
-        };
+        let rank = if q.is_empty() { 0 } else { skill_rank(&name, &label, &s.description, &q).unwrap_or(u32::MAX) };
+        if rank == u32::MAX {
+            continue;
+        }
         let source = if s.path.starts_with(project) {
             Source::Project
         } else if s.path.components().any(|c| c.as_os_str() == ".system") {
@@ -345,6 +388,7 @@ pub fn words_for(pick: &Pick) -> String {
         Pick::Entry { path, .. } => format!("{} ", at_file(path)),
         Pick::Model | Pick::Mode(_) => String::new(),
         Pick::Compact => format!("{} ", polaris_core::compaction::COMMAND),
+        Pick::Agent(name) => format!("/{name} "),
         Pick::Skill(name) => format!("${name} "),
     }
 }
@@ -369,7 +413,7 @@ pub struct Mention {
     pub first: usize,
     /// A file search is still out.
     pub loading: bool,
-    /// The skills read when `$` was typed.
+    /// The skills read when the word began.
     pool: Vec<Skill>,
 }
 
@@ -407,6 +451,8 @@ impl Mention {
 pub enum MentionMsg {
     /// A file search came back, with the query it was for.
     Found(String, Vec<Hit>),
+    /// An agent told its commands: its name in the book, the folder it was asked in, and the list.
+    Told(String, String, Vec<Command>),
     /// The arrows: one row down or up, around the ends.
     Nudge(i32),
     /// The pointer moved over a row.
@@ -454,22 +500,27 @@ impl App {
             return Task::none();
         }
         let Some(thread) = self.active_thread.as_deref().and_then(|id| self.thread(id)) else { return Task::none() };
-        let (provider, plans) = (thread.provider, self.plan_offered(thread));
+        let (id, provider) = (thread.id.clone(), thread.provider);
         // Agents on another machine keep their files and skills there: nothing to list from here.
         let dir = self.project(&thread.project_id).filter(|p| p.remote.is_none()).map(|p| self.checkout_path(p).clone());
         let old = self.mention.take().filter(|m| m.trigger.kind == trigger.kind && m.line == line && m.trigger.start == trigger.start);
         let same_search = old.as_ref().is_some_and(|m| m.trigger.query.trim().eq_ignore_ascii_case(trigger.query.trim()));
         let mut next = Mention { trigger, line, items: vec![], active: 0, first: 0, loading: false, pool: vec![] };
         let mut task = Task::none();
+        // The skills' folders are read once per word, not per letter.
+        let pool = |wanted: bool| match (old.as_ref(), &dir) {
+            (Some(m), _) => m.pool.clone(),
+            (None, Some(dir)) if wanted => polaris_core::skills::list(&polaris_core::platform::home(), std::slice::from_ref(dir)),
+            _ => vec![],
+        };
         match next.trigger.kind {
-            Kind::Command => next.items = commands(&next.trigger.query, plans, polaris_core::compaction::offered(provider)),
+            Kind::Command => {
+                next.pool = pool(self.settings().slash_skills);
+                next.items = self.command_rows(&next);
+                task = self.ask_commands(&id);
+            }
             Kind::Skill => {
-                // The folders are read once per word, not per letter.
-                next.pool = match (old.as_ref(), &dir) {
-                    (Some(m), _) => m.pool.clone(),
-                    (None, Some(dir)) => polaris_core::skills::list(&polaris_core::platform::home(), std::slice::from_ref(dir)),
-                    (None, None) => vec![],
-                };
+                next.pool = pool(true);
                 next.items = skills(&next.pool, provider, dir.as_deref().unwrap_or(Path::new("")), &next.trigger.query);
             }
             Kind::Path => {
@@ -495,8 +546,30 @@ impl App {
         task
     }
 
+    /// The rows of the list after `/` for the thread in sight.
+    fn command_rows(&mut self, m: &Mention) -> Vec<Item> {
+        let Some(thread) = self.active_thread.as_deref().and_then(|id| self.thread(id)) else { return vec![] };
+        let (id, provider, plans) = (thread.id.clone(), thread.provider, self.plan_offered(thread));
+        let dir = self.project(&thread.project_id).map(|p| self.checkout_path(p).clone()).unwrap_or_default();
+        let own = if m.line == 0 && m.trigger.start == 0 { self.own_commands(&id) } else { vec![] };
+        let alone = self.editor.text().trim().strip_prefix('/') == Some(m.trigger.query.as_str()) && self.attachments.is_empty() && self.quotes.is_empty() && self.remarks.is_empty();
+        commands(&m.trigger.query, Shelf { plans, compacts: polaris_core::compaction::offered(provider), alone, own: &own, skills: skills(&m.pool, provider, &dir, "") })
+    }
+
+    /// Makes the rows of the open list after `/` anew: its agent told its commands. A row that was
+    /// moved to stays the lit one.
+    pub(crate) fn refill_commands(&mut self) {
+        let Some(mut m) = self.mention.take_if(|m| m.trigger.kind == Kind::Command) else { return };
+        let lit = m.items.get(m.active).filter(|_| m.active > 0).map(|i| i.pick.clone());
+        m.items = self.command_rows(&m);
+        m.first = 0;
+        m.light(lit.and_then(|pick| m.items.iter().position(|i| i.pick == pick)).unwrap_or(0));
+        self.mention = Some(m);
+    }
+
     pub fn mention_update(&mut self, msg: MentionMsg) -> Task<Msg> {
         match msg {
+            MentionMsg::Told(agent, folder, list) => self.learn_commands(&agent, &folder, list, true),
             // A search typed past keeps only the newest answer.
             MentionMsg::Found(query, hits) => {
                 if let Some(m) = self.mention.as_mut().filter(|m| m.trigger.kind == Kind::Path && m.trigger.query == query) {
@@ -567,7 +640,8 @@ impl App {
             container(text(m.empty_words()).size(t.s(12.0)).color(t.muted_foreground)).padding(Padding { top: 14.0, right: 20.0, bottom: 28.0, left: 20.0 }).width(Length::Fill).into()
         } else {
             let more = m.items.len() > m.first + ROWS;
-            let rows = m.items.iter().enumerate().skip(m.first).take(ROWS).map(|(i, item)| mention_row(t, item, i, i == m.active, width - 2.0 * PAD - 16.0));
+            let slash = m.trigger.kind == Kind::Command;
+            let rows = m.items.iter().enumerate().skip(m.first).take(ROWS).map(|(i, item)| mention_row(t, item, slash, i, i == m.active, width - 2.0 * PAD - 16.0));
             // With more rows under the last one in sight, the list ends on a row, not on its padding.
             let list = container(Column::with_children(rows)).padding(Padding { top: PAD, right: PAD, bottom: if more { 0.0 } else { PAD }, left: PAD }).width(Length::Fill);
             let list = mouse_area(list).on_scroll(|delta| {
@@ -607,20 +681,23 @@ impl App {
 }
 
 /// A row of the list (`ComposerCommandMenuItem`): what it is, its name, and a quieter word about
-/// it. `room` is the width the words have.
-fn mention_row<'a>(t: Tokens, item: &'a Item, i: usize, lit: bool, room: f32) -> El<'a> {
+/// it. `slash`: the list is the one after `/`, where a skill is told from the commands. `room` is
+/// the width the words have.
+fn mention_row<'a>(t: Tokens, item: &'a Item, slash: bool, i: usize, lit: bool, room: f32) -> El<'a> {
     let mut line = Row::new().spacing(8).align_y(Alignment::Center);
     let mut room = room;
     if let Pick::Entry { is_dir, .. } = &item.pick {
         line = line.push(if *is_dir { icon("folder", t.s(16.0), t.muted_foreground) } else { crate::file_icons::file_icon(t, &item.label, t.s(16.0)) });
         room -= t.s(16.0) + 8.0;
     }
-    let label = container(fit(item.label.as_str(), t.s(12.0)).font(uifont::medium()).color(t.foreground).line(t.s(16.0))).max_width(room * 0.45);
-    line = line.push(label);
+    let label = fit(item.label.as_str(), t.s(12.0)).font(uifont::medium()).color(t.foreground).line(t.s(16.0));
+    let of_skill = (slash && item.source.is_some()).then(|| text("/skill:").size(t.s(12.0)).font(uifont::medium()).color(t.muted_foreground).line_height(iced::Pixels(t.s(16.0))));
+    line = line.push(container(Row::new().push(of_skill).push(label)).max_width(room * 0.45));
     line = line.push(fit(item.note.as_str(), t.s(12.0)).color(t.muted_foreground).line(t.s(16.0)).width(Length::Fill));
     if let Some(source) = item.source {
         let ink = fade(t.foreground, 0.8);
-        let badge = iced::widget::row![icon(source.icon(), t.s(12.0), ink), text(source.word()).size(t.s(12.0)).font(uifont::medium()).color(t.foreground)].spacing(4).align_y(Alignment::Center);
+        let word = if slash { source.word().trim_end_matches(" Skill") } else { source.word() };
+        let badge = iced::widget::row![icon(source.icon(), t.s(12.0), ink), text(word).size(t.s(12.0)).font(uifont::medium()).color(t.foreground)].spacing(4).align_y(Alignment::Center);
         line = line.push(container(badge).center_y(t.s(18.0)).padding([0, 3]).style(move |_| container::Style { background: Some(Background::Color(t.muted)), border: Border { radius: 4.0.into(), ..Default::default() }, ..Default::default() }));
     }
     let bg = if lit { t.accent } else { Color::TRANSPARENT };
@@ -685,28 +762,51 @@ mod tests {
 
     #[test]
     fn commands_answer_by_name_or_by_what_they_do() {
-        let names = |q: &str| commands(q, false, false).into_iter().map(|i| i.label).collect::<Vec<_>>();
+        let names = |q: &str| commands(q, Shelf::default()).into_iter().map(|i| i.label).collect::<Vec<_>>();
         assert_eq!(names(""), ["/model"]);
         assert_eq!(names("mo"), ["/model"]);
         assert_eq!(names("/mdl"), ["/model"], "letters in order");
         assert_eq!(names("switch"), ["/model"], "what it does");
         assert_eq!(names("zzz"), Vec::<String>::new());
-        assert_eq!(commands("", false, false)[0].pick, Pick::Model);
+        assert_eq!(commands("", Shelf::default())[0].pick, Pick::Model);
         assert_eq!(names("plan"), Vec::<String>::new(), "no plan mode, no command for it");
         assert_eq!(names("compact"), Vec::<String>::new(), "nor for what the agent does not do");
-        let compact = &commands("comp", false, true)[0];
+        let compact = &commands("comp", Shelf { compacts: true, alone: true, ..Default::default() })[0];
         assert_eq!((compact.label.as_str(), words_for(&compact.pick).as_str()), ("/compact", "/compact "));
+        assert!(commands("comp", Shelf { compacts: true, ..Default::default() }).is_empty(), "with more in the message it would be a prompt like any other");
+    }
+
+    #[test]
+    fn the_agents_own_commands_and_skills_come_after_ours() {
+        let own = |name: &str, about: &str, hint: &str| Command { name: name.into(), about: about.into(), hint: hint.into() };
+        let own = [own("init", "Write CLAUDE.md", ""), own("Plan", "Its own plan", ""), own("compact", "", ""), own("release", "", ""), own("review", "", "[number]"), own("cost", "", "")];
+        let row = |name: &str, note: &str| Item { pick: Pick::Skill(name.into()), label: title(name), note: note.into(), source: Some(Source::Personal) };
+        let rows = |q: &str, alone: bool, plans: bool| commands(q, Shelf { plans, compacts: true, alone, own: &own, skills: vec![row("release", "Cut a version"), row("code-review", "Look at a change")] });
+        let labels = |q: &str| rows(q, true, true).into_iter().map(|i| i.label).collect::<Vec<_>>();
+        // What has a row already gets no second one.
+        assert_eq!(labels(""), ["/model", "/plan", "/default", "/compact", "/init", "/review", "/cost", "Release", "Code Review"]);
+        let bare = rows("", false, false).into_iter().map(|i| i.label).collect::<Vec<_>>();
+        assert_eq!(bare, ["/model", "/init", "/Plan", "/review", "/cost", "Release", "Code Review"], "its own plan where there is none of ours, and no compaction beside other words");
+        // What it does, else what it takes, else that it is one.
+        let notes = rows("", true, true).into_iter().filter(|i| matches!(i.pick, Pick::Agent(_))).map(|i| i.note).collect::<Vec<_>>();
+        assert_eq!(notes, ["Write CLAUDE.md", "[number]", "Run provider command"]);
+        assert_eq!(labels("re"), ["/review", "Release", "Code Review", "/model", "/plan", "/default", "/compact"], "a start, a word inside, then what they do: response, thread, reduce");
+        assert_eq!(labels("review"), ["/review", "Code Review"]);
+        assert_eq!((labels("skill"), labels("skill:"), labels("skill:rel")), (vec!["Code Review".to_owned(), "Release".into()], vec!["Code Review".into(), "Release".into()], vec!["Release".to_owned()]));
+        assert_eq!(labels("ski"), ["Code Review", "Release"], "the word itself is on its way");
+        assert_eq!((words_for(&rows("init", true, true)[0].pick), words_for(&rows("skill:rel", true, true)[0].pick)), ("/init ".into(), "$release ".into()));
     }
 
     #[test]
     fn plan_mode_brings_its_two_commands() {
-        let names = |q: &str| commands(q, true, false).into_iter().map(|i| i.label).collect::<Vec<_>>();
+        let planning = || Shelf { plans: true, ..Default::default() };
+        let names = |q: &str| commands(q, planning()).into_iter().map(|i| i.label).collect::<Vec<_>>();
         assert_eq!(names(""), ["/model", "/plan", "/default"], "as they are listed");
         assert_eq!(names("pl"), ["/plan"]);
         assert_eq!(names("def"), ["/default"]);
         assert_eq!(names("build"), ["/default"], "what it does");
         assert_eq!(names("switch"), ["/plan", "/model", "/default"], "all three do, the one that says least first");
-        let picks: Vec<Pick> = commands("", true, false).into_iter().map(|i| i.pick).collect();
+        let picks: Vec<Pick> = commands("", planning()).into_iter().map(|i| i.pick).collect();
         assert_eq!(picks, [Pick::Model, Pick::Mode(true), Pick::Mode(false)]);
         // Taking one leaves no words behind: the mode switches instead.
         assert_eq!(words_for(&Pick::Mode(true)), "");

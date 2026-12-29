@@ -14,6 +14,7 @@ pub mod browser;
 pub mod catalog;
 pub mod changed;
 pub mod checkpoint;
+pub mod commands;
 pub mod compaction;
 pub mod context;
 pub mod diff;

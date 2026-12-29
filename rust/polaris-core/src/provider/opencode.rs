@@ -217,6 +217,28 @@ fn family_cost(db: &rusqlite::Connection, session: &str) -> Option<f64> {
     db.query_row(sql, [session], |row| row.get::<_, Option<f64>>(0)).ok().flatten()
 }
 
+/// The tokens a session and those of its subagents have taken in and put out so far.
+fn family_tokens(db: &rusqlite::Connection, session: &str) -> Option<(u64, u64)> {
+    let sql = "with recursive family(id) as (select ?1 union all select s.id from session_v2 s join family f on s.parent_id = f.id) \
+               select sum(tokens_input), sum(tokens_output) from session_v2 where id in (select id from family)";
+    let (input, output) = db.query_row(sql, [session], |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, Option<i64>>(1)?))).ok()?;
+    Some((input? as u64, output? as u64))
+}
+
+/// As [`spent_before`], for the tokens. Those on another machine are not counted this way.
+fn tokens_before(req: &TurnRequest) -> Option<(u64, u64)> {
+    match &req.session_id {
+        None => Some((0, 0)),
+        Some(session) => family_tokens(&records().filter(|_| req.remote.is_none())?, session),
+    }
+}
+
+/// What a turn took in and put out, from what the session had before and has after.
+fn turn_tokens(before: (u64, u64), after: (u64, u64)) -> Option<(u64, u64)> {
+    let grew = (after.0.saturating_sub(before.0), after.1.saturating_sub(before.1));
+    (grew != (0, 0)).then_some(grew)
+}
+
 /// OpenCode tells what a session has cost so far: a turn's cost is what that grew by. Not
 /// known where either end is not.
 fn turn_cost(before: Option<f64>, after: Option<f64>) -> f64 {
@@ -229,30 +251,33 @@ fn turn_cost(before: Option<f64>, after: Option<f64>) -> f64 {
 /// A turn over ACP.
 async fn converse(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>) -> Result<()> {
     let started_at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis() as u64;
-    let before = spent_before(req);
+    let (before, counted) = (spent_before(req), tokens_before(req));
     let mut spec = spec(req.access);
     spec.env = vec![("OPENCODE_CONFIG_CONTENT".into(), permission(req.access.opencode_asking(), req.plan))];
     if req.remote.is_some() {
         spec.family = Some(acp::Family { busy: unread });
     }
     let ended = acp::drive(req, tx, &spec).await?;
-    // A turn that stayed for its sub-agents went on after OpenCode last said what the session
-    // had cost: its records have the rest.
-    let recorded = || records().and_then(|db| family_cost(&db, &ended.session));
-    let spent = if ended.followed && req.remote.is_none() { recorded().or(ended.spent) } else { ended.spent };
+    // A turn that stayed for its sub-agents or for a command went on after OpenCode last said
+    // what it used, if it said so at all: its records have the whole of it.
+    let db = if ended.followed && req.remote.is_none() { records() } else { None };
+    let spent = db.as_ref().and_then(|db| family_cost(db, &ended.session)).or(ended.spent);
+    let tokens = db.as_ref().and_then(|db| turn_tokens(counted?, family_tokens(db, &ended.session)?)).or(ended.tokens);
     if let (Some(total), Ok(mut known)) = (spent, SPENT.lock()) {
         known.insert(ended.session.clone(), total);
     }
     let cost_usd = turn_cost(before, spent);
-    if ended.tokens.is_some() || cost_usd > 0.0 {
-        let (input_tokens, output_tokens) = ended.tokens.unwrap_or_default();
+    if tokens.is_some() || cost_usd > 0.0 {
+        let (input_tokens, output_tokens) = tokens.unwrap_or_default();
         let model = req.model.clone().filter(|m| m != DEFAULT_MODEL).unwrap_or_else(|| "opencode".into());
         let _ = tx.send(AgentEvent::Cost { model, cost_usd, input_tokens, output_tokens });
     }
     // How much of the prompt came from the cache is in OpenCode's records only.
+    let (said, window) = ended.context;
     if req.remote.is_none()
-        && let (Some(used), window) = ended.context
-        && let Some((_, cache_hit)) = session_context(&database(), &ended.session, started_at)
+        && (said.is_some() || ended.followed)
+        && let Some((latest, cache_hit)) = session_context(&database(), &ended.session, started_at)
+        && let Some(used) = step_used(&latest["tokens"]).filter(|_| ended.followed).or(said)
     {
         let _ = tx.send(AgentEvent::OpenCodeContext { used, window, cache_hit });
     }
@@ -454,7 +479,11 @@ fn context_limit(catalog: &Value, model: &Value) -> Option<u64> {
 
 /// Each step reports its own context, including cached tokens. Do not sum steps.
 fn step_context(tokens: &Value) -> Option<AgentEvent> {
-    let used = tokens["total"].as_u64().filter(|&total| total > 0).or_else(|| {
+    Some(AgentEvent::Context { used: Some(step_used(tokens)?), window: None })
+}
+
+fn step_used(tokens: &Value) -> Option<u64> {
+    tokens["total"].as_u64().filter(|&total| total > 0).or_else(|| {
         let input = tokens["input"].as_u64()?;
         Some(
             input.saturating_add(tokens["output"].as_u64().unwrap_or(0))
@@ -462,8 +491,7 @@ fn step_context(tokens: &Value) -> Option<AgentEvent> {
                 .saturating_add(tokens["cache"]["read"].as_u64().unwrap_or(0))
                 .saturating_add(tokens["cache"]["write"].as_u64().unwrap_or(0)),
         )
-    })?;
-    Some(AgentEvent::Context { used: Some(used), window: None })
+    })
 }
 
 /// The agent's list of steps, if this tool call writes it: OpenCode's `todowrite` takes the
@@ -562,9 +590,15 @@ mod tests {
         assert_eq!(family_cost(&db, "missing"), None);
         // OpenCode 1.x keeps no such table.
         assert_eq!(family_cost(&rusqlite::Connection::open_in_memory().unwrap(), "s"), None);
+        // Its tokens the same way, where the records count them.
+        assert_eq!(family_tokens(&db, "s"), None);
+        db.execute_batch("alter table session_v2 add column tokens_input integer not null default 0; alter table session_v2 add column tokens_output integer not null default 0;
+            update session_v2 set tokens_input = 4578, tokens_output = 16 where id = 's'; update session_v2 set tokens_input = 22, tokens_output = 4 where id = 'child';").unwrap();
+        assert_eq!((family_tokens(&db, "s"), family_tokens(&db, "missing")), (Some((4600, 20)), None));
+        assert_eq!((turn_tokens((100, 5), (4600, 20)), turn_tokens((4600, 20), (4600, 20)), turn_tokens((9, 9), (0, 0))), (Some((4500, 15)), None, None));
         // A new session has cost nothing yet.
         let new = super::super::test_request(crate::model::ProviderKind::OpenCode, crate::catalog::Access::Full, false);
-        assert_eq!(spent_before(&new), Some(0.0));
+        assert_eq!((spent_before(&new), tokens_before(&new)), (Some(0.0), Some((0, 0))));
     }
 
     #[test]
@@ -617,7 +651,7 @@ mod tests {
             model: Some("opencode-go/example".into()),
             effort: Some("none".into()),
             service_tier: None,
-            project_dir: ".".into(), prompt: "test".into(), attachments: vec![],
+            project_dir: ".".into(), prompt: "test".into(), command: None, attachments: vec![],
             session_id: None, access: Default::default(), sandbox: false, remote: None, acp: None,
             answers: None, allowed: vec![], plan: false, hold: None, seat: None, mcp: None,
         };

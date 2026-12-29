@@ -244,6 +244,7 @@ pub enum Flag {
     Keywords,
     KeywordOffers,
     InAppNotifications,
+    SlashSkills,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1093,6 +1094,11 @@ pub struct App {
     /// start) whose list Escape put away.
     pub mention: Option<crate::mention::Mention>,
     pub mention_shut: Option<(crate::mention::Kind, usize, usize)>,
+    /// What is known of the agents' own commands.
+    pub(crate) known_commands: crate::own_commands::Known,
+    /// Threads whose running turn is a command that had to go alone, so what their agent has to
+    /// know of the talk before is still untold.
+    untold_turns: HashSet<String>,
     /// Where the composer's card stands, for the list on its top edge.
     pub composer_at: Option<iced::Rectangle>,
     /// The open list of stashed prompts, and the prompt that just went into it.
@@ -1211,6 +1217,8 @@ impl App {
             blocks: Default::default(),
             mention: None,
             mention_shut: None,
+            known_commands: Default::default(),
+            untold_turns: HashSet::new(),
             composer_at: None,
             stash_menu: None,
             stash_pulse: None,
@@ -2709,6 +2717,7 @@ impl App {
                     Flag::Keywords => s.keywords_on = !s.keywords_on,
                     Flag::KeywordOffers => s.keyword_offers = !s.keyword_offers,
                     Flag::InAppNotifications => s.in_app_notifications = !s.in_app_notifications,
+                    Flag::SlashSkills => s.slash_skills = !s.slash_skills,
                 }
                 if matches!(flag, Flag::Keywords | Flag::KeywordOffers) {
                     self.keywords.adding = None;
@@ -4300,27 +4309,26 @@ impl App {
         // the place of, the thread it was forked from, what was said before it went back, what a
         // fork handed back) goes ahead of the prompt, and again with the next one until the agent
         // answered (`apply_event`): a turn that fails before that never took it in.
-        let seed = if compacts { None } else { polaris_core::context::join(thread.seed.as_deref(), polaris_core::lineage::untold(&thread)) };
+        let seed = polaris_core::context::join(thread.seed.as_deref(), polaris_core::lineage::untold(&thread));
         // Steered before the agent said anything, it may not have taken in what was asked: that
         // goes along again (`turns::steered`).
         let (said, files) = if steer { crate::turns::steered(&thread.messages, &prompt, &attachments) } else { (prompt.clone(), attachments.clone()) };
-        // Claude Code runs a skill named as `/skill`; the composer writes `$skill` for every agent.
-        let names_a_skill = thread.provider == ProviderKind::Claude && remote.is_none() && said.split_whitespace().any(|w| w.starts_with(polaris_core::skills::is_currency));
-        let asked = if names_a_skill {
-            let pool = polaris_core::skills::list(&polaris_core::platform::home(), std::slice::from_ref(&project.path));
-            polaris_core::skills::for_claude(&said, &crate::mention::skill_names(&pool, ProviderKind::Claude))
-        } else {
-            said
-        };
-        let mut told = match &seed {
-            Some(s) => format!("{s}\n---\n{asked}"),
-            None => asked,
-        };
-        if let Some(b) = briefing {
-            told = format!("{b}---\n{told}");
-        }
+        let mut ahead = String::new();
         if project.roblox && thread.session_id.is_none() {
-            told = format!("{}---\n{told}", polaris_core::roblox::BRIEFING);
+            ahead += &format!("{}---\n", polaris_core::roblox::BRIEFING);
+        }
+        if let Some(b) = briefing {
+            ahead += &format!("{b}---\n");
+        }
+        if let Some(s) = &seed {
+            ahead += &format!("{s}\n---\n");
+        }
+        let form = if compacts { polaris_core::commands::Form::First(said.clone()) } else { self.form_of(&said, &thread, &project, seed.is_some()) };
+        let sent_as = crate::own_commands::put_together(said, form, &ahead);
+        if sent_as.alone && seed.is_some() {
+            self.untold_turns.insert(thread_id.clone());
+        } else {
+            self.untold_turns.remove(&thread_id);
         }
         // Claude Code takes the server from us; a sandbox would keep it from Studio anyway.
         let studio = project.roblox && thread.provider == ProviderKind::Claude && !project.isolated && remote.is_none();
@@ -4369,7 +4377,8 @@ impl App {
         let req = TurnRequest {
             provider: thread.provider,
             project_dir: remote.as_ref().map_or_else(|| project.path.clone(), |(_, dir)| dir.into()),
-            prompt: told,
+            prompt: sent_as.prompt,
+            command: sent_as.command,
             attachments: files,
             session_id: thread.session_id.clone(),
             model: thread.model.clone().filter(|id| thread.provider != ProviderKind::Codex || id != catalog::CODEX_FALLBACK.id),
@@ -4700,8 +4709,7 @@ impl App {
     /// Folds one agent event into the thread's messages and markdown cache.
     fn apply_event(&mut self, thread_id: &str, ev: AgentEvent) {
         // The agent took its prompt in, and with it what that carried of the talk before.
-        // "/compact" carried nothing.
-        if ev.heard() && let Some(t) = self.store.thread_mut(thread_id).filter(|t| !compaction::is_turn(t)) {
+        if ev.heard() && !self.untold_turns.contains(thread_id) && let Some(t) = self.store.thread_mut(thread_id) {
             t.seed = None;
             polaris_core::lineage::heard(t);
         }
@@ -4754,6 +4762,10 @@ impl App {
                     l.model = Some(m.clone());
                 }
                 self.reported_model.insert(thread_id.to_owned(), m.clone());
+                return;
+            }
+            AgentEvent::Commands(list) => {
+                self.thread_told_commands(thread_id, list.clone());
                 return;
             }
             AgentEvent::OpenCodeContext { used, window, cache_hit } => {
@@ -4878,7 +4890,7 @@ impl App {
                 t.context = compaction::left(t.context, news, now_secs());
             }
             AgentEvent::Done => self.finish_turn(thread_id, false),
-            AgentEvent::Model(_) | AgentEvent::Cost { .. } | AgentEvent::Context { .. } | AgentEvent::OpenCodeContext { .. } | AgentEvent::Ask(_) | AgentEvent::AskGone(_) | AgentEvent::Allowed(_) | AgentEvent::Todo(_) => {}
+            AgentEvent::Model(_) | AgentEvent::Cost { .. } | AgentEvent::Context { .. } | AgentEvent::OpenCodeContext { .. } | AgentEvent::Ask(_) | AgentEvent::AskGone(_) | AgentEvent::Allowed(_) | AgentEvent::Todo(_) | AgentEvent::Commands(_) => {}
         }
     }
 

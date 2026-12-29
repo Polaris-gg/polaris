@@ -162,6 +162,7 @@ impl App {
                         ghost_pick(t, polaris_core::notify::Mode::ALL.to_vec(), Some(st.notification_mode), Msg::SetNotificationMode).into(),
                     ),
                     toggle("In-app notifications", "Show a toast when another thread finishes, fails, or needs input or approval while this app has focus.", st.in_app_notifications, Flag::InAppNotifications),
+                    toggle("Show skills in slash menu", "Also include skills in the / command menu. Skills always appear when you type $.", st.slash_skills, Flag::SlashSkills),
                 ]
             ),
             self.keywords_card(t),
@@ -621,6 +622,7 @@ const SEARCHABLE: &[(&str, Section)] = &[
     ("Keyword shortcuts", Section::General),
     ("Thread notifications", Section::General),
     ("In-app notifications", Section::General),
+    ("Show skills in slash menu", Section::General),
     ("Settle quiet threads", Section::General),
     ("Open last thread on launch", Section::General),
     ("Confirm before deleting a project", Section::General),

@@ -95,6 +95,9 @@ fn plan_value(options: &Value, mode: PlanMode, plan: bool) -> std::result::Resul
 /// the end of that. So the turn stays until the agent's own records say that nothing is left
 /// ([`Conn::follow`]), and a stop reaches each of them ([`settle`]): telling only the prompt
 /// leaves them at work, and they wake the session again.
+///
+/// The same goes for a command of its own: OpenCode answers the prompt as soon as it has taken
+/// the command, and the session works on it after that ([`only_taken`]).
 #[derive(Clone, Copy, Debug)]
 pub struct Family {
     /// Which of `sessions` (the turn's own, then those of the sub-agents the agent told of)
@@ -161,8 +164,8 @@ pub struct Ended {
     pub spent: Option<f64>,
     /// The context window: the tokens in it and its size, as far as the agent said.
     pub context: (Option<u64>, Option<u64>),
-    /// The turn stayed for its sub-agents ([`Family`]): what they and the session did after
-    /// the prompt's answer is in neither count above.
+    /// The turn stayed for its sub-agents, or for a command ([`Family`]): what they and the
+    /// session did after the prompt's answer is in none of the counts above.
     pub followed: bool,
 }
 
@@ -272,11 +275,15 @@ pub async fn drive(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>, spec: &A
     if req.compacts() {
         let _ = tx.send(AgentEvent::Compaction(Compaction::Running));
     }
-    let result = conn.call("session/prompt", json!({"sessionId": session_id, "prompt": prompt_blocks(req)?}), &mut turn).await;
-    // Sub-agents it left at work go on, and the turn with them ([`Family`]). Where the user
-    // ended the turn, they end too.
+    let prompt = prompt_blocks(req)?;
+    // From here on: a stop that comes before the answer has to reach the command's work too.
+    conn.commanded = is_command(req);
+    let result = conn.call("session/prompt", json!({"sessionId": session_id, "prompt": prompt}), &mut turn).await;
+    conn.commanded &= result.as_ref().is_ok_and(only_taken);
+    // Sub-agents it left at work go on, and so does a command it only took, and the turn with
+    // them ([`Family`]). Where the user ended the turn, they end too.
     let followed = match (&result, spec.family) {
-        (Ok(answer), Some(family)) if !conn.kids.seen.is_empty() => match answer["stopReason"] == "cancelled" {
+        (Ok(answer), Some(family)) if conn.commanded || !conn.kids.seen.is_empty() => match answer["stopReason"] == "cancelled" {
             true => {
                 settle(conn).await;
                 Ok(false)
@@ -340,6 +347,18 @@ async fn sign_in(conn: &mut Conn, turn: &mut Turn<'_>, spec: &AcpSpec, init: &Va
 
 fn needs_auth(error: &str) -> bool {
     error.to_ascii_lowercase().contains("authentication required")
+}
+
+/// Whether the prompt is a command of the agent's. Summing the talk up is no such one: OpenCode
+/// answers that when it is done.
+fn is_command(req: &TurnRequest) -> bool {
+    req.prompt.trim_start().starts_with('/') && !req.compacts()
+}
+
+/// Whether an agent that answered a command has only taken it, and works on it now: it has no
+/// tokens to count yet (OpenCode 2.6.7).
+fn only_taken(answer: &Value) -> bool {
+    matches!(answer["stopReason"].as_str(), Some("end_turn" | "cancelled")) && usage_of(answer).is_none()
 }
 
 /// Starts the agent only to ask it something, with no session: what it says of itself
@@ -491,6 +510,8 @@ struct Conn {
     asked: Vec<(Value, Value)>,
     /// The sub-agents the agent told of, where it has a [`Family`].
     kids: Kids,
+    /// The prompt is a command, which the agent may work on after its answer ([`only_taken`]).
+    commanded: bool,
     /// The family, the turn's session and when the turn began, once the session is open: what
     /// a stop needs to reach the sub-agents ([`settle`]).
     family: Option<(Family, String, u64)>,
@@ -682,14 +703,14 @@ const SETTLE_LIMIT: Duration = Duration::from_secs(5);
 const SETTLE_TICK: Duration = Duration::from_millis(100);
 const SETTLE_AGAIN: Duration = Duration::from_millis(600);
 
-/// Stops what a turn's sub-agents still do, and what its own session does when they report
-/// ([`Family`]): each session that works is told to close, which interrupts it, until the
-/// agent's records say that nothing is left. Telling the sub-agents is not enough: one that
+/// Stops what a turn's sub-agents still do, and what its own session does when they report, or
+/// for a command ([`Family`]): each session that works is told to close, which interrupts it,
+/// until the agent's records say that nothing is left. Telling the sub-agents is not enough: one that
 /// is interrupted reports to the session that started it, which wakes that one (OpenCode
 /// 2.6.7 then started another sub-agent). Where the records cannot be read, the sub-agents
 /// the agent has not said to be over are told, and then, twice, the turn's own session.
 async fn settle(conn: &mut Conn) {
-    let Some((family, session, since)) = conn.family.clone().filter(|_| !conn.kids.seen.is_empty()) else { return };
+    let Some((family, session, since)) = conn.family.clone().filter(|_| conn.commanded || !conn.kids.seen.is_empty()) else { return };
     let until = tokio::time::Instant::now() + SETTLE_LIMIT;
     // When each session was last told, and how often.
     let mut told: HashMap<String, (tokio::time::Instant, u32)> = HashMap::new();
@@ -1044,6 +1065,7 @@ impl Conn {
             prompt: None,
             asked: vec![],
             kids: Kids::default(),
+            commanded: false,
             family: None,
         })
     }
@@ -1149,9 +1171,10 @@ impl Conn {
         self.send(reply).await
     }
 
-    /// Stays with a prompt that was answered while sub-agents it started still work
-    /// ([`Family`]): what the session says goes on as the turn's output and what is asked is
-    /// answered, until the agent's records say that nothing is left, with nothing arriving.
+    /// Stays with a prompt that was answered while sub-agents it started still work, or before
+    /// the command it is was worked on ([`Family`]): what the session says goes on as the turn's
+    /// output and what is asked is answered, until the agent's records say that nothing is left,
+    /// with nothing arriving.
     /// Where the records stay unread the line alone is gone by: the sub-agents are over, no
     /// call is open, nothing came for a while; what the session may still be at is stopped
     /// then ([`settle`]), since the line cannot tell.
@@ -1160,7 +1183,7 @@ impl Conn {
         let _ = turn.tx.send(AgentEvent::Said);
         let mut heard = tokio::time::Instant::now();
         let mut idle: Option<tokio::time::Instant> = None;
-        let (mut unread, mut waited) = (0, false);
+        let (mut unread, mut waited) = (0, self.commanded);
         loop {
             let line = tokio::select! {
                 line = tokio::time::timeout(FOLLOW_TICK, self.lines.next_line()) => match line {
@@ -1537,10 +1560,18 @@ fn notification(msg: &Value, turn: &mut Turn<'_>) {
         }
         return;
     }
-    if msg["method"] != "session/update" || turn.replaying || !turn.is_ours(&msg["params"]) {
+    if msg["method"] != "session/update" || !turn.is_ours(&msg["params"]) {
         return;
     }
     let update = &msg["params"]["update"];
+    // The commands it has are told once, maybe while it plays back the talk so far.
+    if update["sessionUpdate"] == "available_commands_update" {
+        let _ = turn.tx.send(AgentEvent::Commands(crate::commands::listed(&update["availableCommands"])));
+        return;
+    }
+    if turn.replaying {
+        return;
+    }
     // A subagent's words are not the reply. (They come this way only to a client that did
     // not ask to be told of subagents apart, which this one does: `opencode::spec`.)
     if !update["_meta"][CHILD_SESSION].is_null() {
@@ -2193,6 +2224,21 @@ done"#;
     }
 
     #[test]
+    fn an_agent_tells_its_commands_even_while_it_plays_back() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut turn = Turn::new(&tx, Access::Full);
+        (turn.session, turn.replaying) = (Some("s".into()), true);
+        let update = |session: &str, update: Value| json!({"method": "session/update", "params": {"sessionId": session, "update": update}});
+        let commands = json!({"sessionUpdate":"available_commands_update","availableCommands":[{"name":"init","description":"Write AGENTS.md"},{"name":"review","description":"Review changes","input":{"hint":"[commit|branch|pr]"}}]});
+        notification(&update("s", json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"said before"}})), &mut turn);
+        notification(&update("another", commands.clone()), &mut turn);
+        notification(&update("s", commands), &mut turn);
+        let Ok(AgentEvent::Commands(list)) = rx.try_recv() else { panic!("no commands") };
+        assert_eq!(list.iter().map(|c| (c.name.as_str(), c.about.as_str(), c.hint.as_str())).collect::<Vec<_>>(), [("init", "Write AGENTS.md", ""), ("review", "Review changes", "[commit|branch|pr]")]);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
     fn a_subagents_words_stay_out_and_the_sessions_cost_is_kept() {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let mut turn = Turn::new(&tx, Access::Full);
@@ -2459,6 +2505,50 @@ cat > /dev/null"#;
         assert!(began.elapsed() >= Duration::from_millis(900) + FOLLOW_SETTLE, "{:?}", began.elapsed());
         let told: Vec<AgentEvent> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
         assert_eq!(told, [AgentEvent::Text("I will say what it finds.".into()), AgentEvent::Said, AgentEvent::Text("\n\nIt found the line.".into())]);
+    }
+
+    /// The "agent" takes a command and answers, as OpenCode does, and works on it then.
+    #[tokio::test]
+    async fn a_turn_stays_for_the_command_that_its_prompt_is() {
+        if no_sh() {
+            return;
+        }
+        let script = r#"say() { printf '%s\n' "$1"; }
+read -r line; say '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{}}}'
+read -r line; say '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"command-session"}}'
+read -r line; [ -z "$WORKS" ] || touch "$1/command-session"
+say "$ANSWER"
+if [ -n "$WORKS" ]; then sleep 0.5; say "$SAYS"; rm -f "$1/command-session"; fi
+cat > /dev/null"#;
+        let turned = async |prompt: &str, works: &str, answer: &str| {
+            let mut req = super::super::test_request(crate::model::ProviderKind::OpenCode, Access::Full, false);
+            req.prompt = prompt.into();
+            // Only a talk that is under way can be summed up.
+            req.session_id = Some("command-session".into());
+            let says = says("command-session", "agent_message_chunk", "m1", "Pier seven is free.").to_string();
+            let spec = AcpSpec {
+                command: Some("sh".into()),
+                args: ["-c", script, "sh"].into_iter().map(OsString::from).chain([marks().into_os_string()]).collect(),
+                env: vec![("WORKS".into(), works.into()), ("ANSWER".into(), format!(r#"{{"jsonrpc":"2.0","id":3,"result":{answer}}}"#)), ("SAYS".into(), says)],
+                family: Some(Family { busy: marked }),
+                ..super::super::opencode::spec(Access::Full)
+            };
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let ended = tokio::time::timeout(Duration::from_secs(30), drive(&req, &tx, &spec)).await.expect("the turn ends").unwrap();
+            let said = std::iter::from_fn(|| rx.try_recv().ok()).filter_map(|event| match event {
+                AgentEvent::Text(text) => Some(text),
+                _ => None,
+            });
+            (ended.followed, said.collect::<String>())
+        };
+        const TAKEN: &str = r#"{"stopReason":"end_turn","_meta":{}}"#;
+        assert_eq!(turned("/harbor seven", "yes", TAKEN).await, (true, "Pier seven is free.".to_owned()));
+        // One that was over with its answer, and one that counted its tokens then.
+        assert_eq!(turned("/harbor seven", "", TAKEN).await, (true, String::new()));
+        assert_eq!(turned("/harbor seven", "", r#"{"stopReason":"end_turn","usage":{"inputTokens":5398,"outputTokens":229}}"#).await, (false, String::new()));
+        // Anything else is over when it is answered.
+        assert_eq!(turned("Is a pier free?", "", TAKEN).await, (false, String::new()));
+        assert_eq!(turned(crate::compaction::COMMAND, "", TAKEN).await, (false, String::new()));
     }
 
     /// Without records to go by, the turn is over when the sub-agents are and nothing has come

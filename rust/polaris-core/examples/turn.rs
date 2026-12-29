@@ -21,6 +21,7 @@ async fn main() {
         project_dir: a[1].clone().into(),
         sandbox: a[2] == "1",
         prompt: a[3].clone(),
+        command: None,
         attachments: vec![],
         // POLARIS_REMOTE=user@host runs the turn there; <dir> is then a folder on it.
         remote: std::env::var("POLARIS_REMOTE").ok().map(|target| polaris_core::remote::Remote { target, port: None }),

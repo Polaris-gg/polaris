@@ -29,6 +29,7 @@ mod leave;
 mod link;
 mod notes;
 mod orb;
+mod own_commands;
 mod orb_view;
 mod pace;
 mod page_keys;

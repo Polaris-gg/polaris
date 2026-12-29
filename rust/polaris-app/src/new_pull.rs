@@ -186,6 +186,7 @@ impl App {
             provider,
             project_dir: dir.clone(),
             prompt: String::new(),
+            command: None,
             attachments: vec![],
             session_id: None,
             model: Some(model.id.to_owned()).filter(|id| provider != polaris_core::model::ProviderKind::Codex || *id != polaris_core::catalog::CODEX_FALLBACK.id),
