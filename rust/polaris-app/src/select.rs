@@ -191,6 +191,10 @@ fn covered(texts: &[&str], quote: &str) -> Vec<Option<(usize, usize)>> {
     let exact: String = quote.chars().filter(|c| seen(*c)).collect();
     let ends = find(texts, &exact, seen).or_else(|| find(texts, &polaris_core::context::bare(quote), char::is_alphanumeric));
     let Some(((first, from), (last, to))) = ends else { return vec![None; texts.len()] };
+    // With a chip's letters goes the room around them.
+    let edge = ['\u{a0}', crate::named::JOIN];
+    let from = texts[first][..from].trim_end_matches(edge).len();
+    let to = texts[last].len() - texts[last][to..].trim_start_matches(edge).len();
     let part = |k: usize, text: &str| ((first..=last).contains(&k)).then(|| (if k == first { from } else { 0 }, if k == last { to } else { text.len() })).filter(|(a, b)| a < b);
     texts.iter().enumerate().map(|(k, text)| part(k, text)).collect()
 }
@@ -1312,7 +1316,7 @@ mod tests {
         assert_eq!(covered(&texts, "lat"), [Some((4, 7)), None], "a part of a word when there is nothing else");
         assert_eq!(covered(&texts, "tests"), [None, None]);
         assert_eq!(covered(&["a => b"], "=>"), [Some((2, 4))], "signs");
-        assert_eq!(covered(&["caf\u{e9} \u{a0}au\u{a0} lait"], "caf\u{e9} au"), [Some((0, 10))], "the blanks that pad code are not in a selection");
+        assert_eq!(covered(&["caf\u{e9} \u{a0}au\u{a0} lait"], "caf\u{e9} au"), [Some((0, 12))], "the blanks that pad code are not in a selection, but marked with it");
         assert!(covered(&[], "a").is_empty() && covered(&["a"], " ") == [None]);
     }
 

@@ -3,24 +3,33 @@
 //! its HTML becomes Markdown, as far as that says the same.
 
 use crate::named::Span;
-use pulldown_cmark::{Event, Options, Parser, Tag};
+use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use std::borrow::Cow;
 
 /// A line's end inside of a paragraph, a heading or a cell, for which Markdown has no sign that
 /// could stand in all of them: Unicode's own. [`broken`] breaks the line there.
 pub const BREAK: char = '\u{2028}';
 
-/// A text without its HTML.
+/// A text without its HTML, and with a break between a picture and the words beside it.
 pub fn read(text: &str) -> Cow<'_, str> {
-    if !text.contains('<') {
-        return text.into();
+    let text = if text.contains('<') { without_html(text) } else { text.into() };
+    match pictures_apart(&text) {
+        Some(apart) => apart.into(),
+        None => text,
     }
-    // As iced reads it.
+}
+
+/// What a text is made of, and where that stands in it, as iced reads it.
+fn events(text: &str) -> impl Iterator<Item = (Event<'_>, std::ops::Range<usize>)> {
     let options = Options::ENABLE_YAML_STYLE_METADATA_BLOCKS | Options::ENABLE_PLUSES_DELIMITED_METADATA_BLOCKS | Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
+    Parser::new_ext(text, options).into_offset_iter()
+}
+
+fn without_html(text: &str) -> Cow<'_, str> {
     let mut block = Block::default();
     let mut out = String::new();
     let mut done = 0;
-    for (event, at) in Parser::new_ext(text, options).into_offset_iter() {
+    for (event, at) in events(text) {
         let words = match event {
             Event::Start(Tag::HtmlBlock) => {
                 block = Block::default();
@@ -39,6 +48,69 @@ pub fn read(text: &str) -> Cow<'_, str> {
         done = at.end;
     }
     if done == 0 { text.into() } else { (out + &text[done..]).into() }
+}
+
+/// iced ends a paragraph at a picture, and takes the words before it there for the picture's name:
+/// a break tells the two apart ([`before_picture`]). After a picture it leaves no empty line.
+/// `None`: nothing has to change.
+fn pictures_apart(text: &str) -> Option<String> {
+    if !text.contains("![") {
+        return None;
+    }
+    let mut out = String::new();
+    let mut done = 0;
+    // Whether there were words since the paragraph began or since its last picture, where that
+    // picture ends if there were none, and whether this is a picture's own name.
+    let (mut said, mut after, mut name) = (false, None, false);
+    for (event, at) in events(text) {
+        // Up to where the text stays as it is, and what comes there.
+        let (keep, words, next) = match event {
+            Event::Start(Tag::Image { .. }) => {
+                name = true;
+                if !said {
+                    continue;
+                }
+                (at.start, BREAK.to_string(), at.start)
+            }
+            Event::End(TagEnd::Image) => {
+                (said, after, name) = (false, Some(at.end), false);
+                continue;
+            }
+            Event::Text(words) | Event::Code(words) => {
+                if name || words.chars().all(|c| c == BREAK || c.is_whitespace()) {
+                    continue;
+                }
+                said = true;
+                let Some(end) = after.take() else { continue };
+                (end, BREAK.to_string(), end)
+            }
+            Event::End(TagEnd::Paragraph | TagEnd::Heading(_) | TagEnd::Item | TagEnd::TableCell) => {
+                said = false;
+                let Some(end) = after.take().filter(|end| text[*end..at.end].contains(BREAK)) else { continue };
+                (end, text[end..at.end].replace(BREAK, ""), at.end)
+            }
+            _ => continue,
+        };
+        out.push_str(&text[done..keep]);
+        out.push_str(&words);
+        done = next;
+    }
+    (done > 0).then(|| out + &text[done..])
+}
+
+/// The words that stand before a picture in its paragraph, and its name: iced takes both for the
+/// name.
+pub fn before_picture(mut spans: Vec<Span>) -> (Vec<Span>, Vec<Span>) {
+    let Some(k) = spans.iter().rposition(|span| span.text.contains(BREAK)) else { return (vec![], spans) };
+    let mut name = spans.split_off(k);
+    let (words, first) = name[0].text.rsplit_once(BREAK).map(|(a, b)| (a.to_owned(), b.to_owned())).unwrap_or_default();
+    spans.push(Span { text: words.into(), ..name[0].clone() });
+    name[0].text = first.into();
+    name.retain(|span| !span.text.is_empty());
+    let said = |span: &Span| span.text.contains(|c: char| c != BREAK && c != crate::named::JOIN && !c.is_whitespace());
+    let mut words = if spans.iter().any(said) { broken(spans) } else { vec![] };
+    trim_end(&mut words);
+    (words, name)
 }
 
 /// What is known of a block of HTML while its lines are read.
@@ -91,9 +163,12 @@ impl Block {
                 _ => {}
             }
         }
-        let words = out.trim_matches([' ', '\t']);
+        let words = out.trim_matches(BLANK);
         let first = !self.said && words.contains(|c| c != BREAK);
-        self.said |= first;
+        if !self.said && !first {
+            return end.to_owned();
+        }
+        self.said = true;
         // Without an empty line between them, a paragraph before the block would go on with it.
         let apart = first && !["#", "- ", "* * *"].iter().any(|s| words.starts_with(s));
         format!("{}{words}{end}", if apart { String::from(BREAK) } else { String::new() })
@@ -129,8 +204,10 @@ fn attribute<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
     }
 }
 
-/// Breaks the lines of a text where [`BREAK`] says so. Blanks at the beginning of a line are none
-/// of it, and neither are breaks at the ends of the text.
+const BLANK: [char; 2] = [' ', '\t'];
+
+/// Breaks the lines of a text where [`BREAK`] says so. Blanks at the ends of a line are none of it,
+/// and neither are breaks at the ends of the text.
 pub fn broken(spans: Vec<Span>) -> Vec<Span> {
     if !spans.iter().any(|span| span.text.contains(BREAK)) {
         return spans;
@@ -142,11 +219,17 @@ pub fn broken(spans: Vec<Span>) -> Vec<Span> {
         let mut words = String::new();
         for (k, part) in span.text.split(BREAK).enumerate() {
             breaks += usize::from(k > 0);
-            let part = if (breaks > 0 || !said) && span.highlight.is_none() { part.trim_start_matches([' ', '\t']) } else { part };
+            let part = if (breaks > 0 || !said) && span.highlight.is_none() { part.trim_start_matches(BLANK) } else { part };
             if part.is_empty() {
                 continue;
             }
-            if said {
+            if said && breaks > 0 {
+                if span.highlight.is_none() {
+                    words.truncate(words.trim_end_matches(BLANK).len());
+                }
+                if words.is_empty() {
+                    trim_end(&mut out);
+                }
                 // No more than one empty line.
                 words.extend(std::iter::repeat_n('\n', breaks.min(2)));
             }
@@ -158,7 +241,22 @@ pub fn broken(spans: Vec<Span>) -> Vec<Span> {
             out.push(span);
         }
     }
+    if breaks > 0 {
+        trim_end(&mut out);
+    }
     out
+}
+
+/// Takes the blanks from the end of a text, but not from code.
+fn trim_end(spans: &mut Vec<Span>) {
+    while let Some(last) = spans.last_mut().filter(|last| last.highlight.is_none()) {
+        let words = last.text.trim_end_matches(BLANK).to_owned();
+        if !words.is_empty() {
+            last.text = words.into();
+            return;
+        }
+        spans.pop();
+    }
 }
 
 #[cfg(test)]
@@ -177,7 +275,12 @@ mod tests {
                         each(items, out);
                     }),
                     Item::Quote(items) => each(items, out),
-                    Item::Image { url, .. } => out.push(format!("picture {url}")),
+                    Item::Image { url, alt, .. } => {
+                        let words = |spans: Vec<Span>| spans.iter().map(|span| span.text.as_ref()).collect::<String>();
+                        let (before, name) = before_picture(alt.spans(Style::from(&iced::Theme::Dark)).to_vec());
+                        out.extend((!before.is_empty()).then(|| words(before)));
+                        out.push(format!("picture {url} {}", words(name)));
+                    }
                     Item::CodeBlock { code, .. } => out.push(format!("code {code}")),
                     _ => {}
                 }
@@ -190,7 +293,7 @@ mod tests {
 
     #[test]
     fn a_br_breaks_the_line() {
-        assert_eq!(shown("one<br>two <BR/> three<br />\nfour"), ["one\ntwo \nthree\nfour"]);
+        assert_eq!(shown("one<br>two <BR/> three<br />\nfour"), ["one\ntwo\nthree\nfour"]);
         // Also where Markdown would begin something else on a new line, and in a heading.
         assert_eq!(shown("one<br>- two"), ["one\n- two"]);
         assert_eq!(shown("# one<br>two\n\n> three<br>four"), ["one\ntwo", "three\nfour"]);
@@ -204,19 +307,30 @@ mod tests {
     #[test]
     fn a_block_of_html_keeps_its_words() {
         assert_eq!(shown("<details>\n<summary>Logs</summary>\n\nAll **fine**.\n\n</details>"), ["Logs", "All fine."]);
-        assert_eq!(shown("Before\n<p align=\"center\">\n    Harbor<br>\n    at night\n</p>\nafter"), ["Before\nHarbor\nat night\nafter"]);
+        assert_eq!(shown("Before\n<p align=\"center\">\n    Harbor<br>\n    at night\n</p>\nafter"), ["Before", "Harbor\nat night\nafter"]);
         assert_eq!(shown("<h2>Boats</h2>\n<ul>\n    <li>One</li>\n    <li>Two</li>\n</ul>"), ["Boats", "One", "Two"]);
         assert_eq!(shown("> <div>quoted</div>\n> more"), ["quoted\nmore"]);
+        assert_eq!(shown("One\n<div>two</div>\n\n<br>\n\n<div>\n</div>\n\nthree"), ["One\ntwo", "three"], "and nothing for one without any");
         // What a page does not show either.
         assert_eq!(shown("<!-- a note\nover two lines --> seen\n\n<style>\np { color: red }\n</style>\n\n<div\n  class=\"x\">words</div>"), ["seen", "words"]);
     }
 
     #[test]
     fn a_picture_is_markdowns_own() {
-        assert_eq!(shown("<p>\n  <img alt=\"The [pier]\" src=\"docs/pier 1.png\" width=300>\n</p>"), ["picture docs/pier 1.png"]);
+        assert_eq!(shown("<p>\n  <img alt=\"The [pier]\" src=\"docs/pier 1.png\" width=300>\n</p>"), ["picture docs/pier 1.png The pier"]);
         assert_eq!(picture("<img src='a.png' alt=pier>"), "![pier](<a.png>)");
         assert_eq!(attribute("img data-src=\"x\" SRC = y>", "src"), Some("y"));
         assert_eq!(picture("img alt=\"none\""), "");
+    }
+
+    #[test]
+    fn words_beside_a_picture_are_no_part_of_its_name() {
+        assert_eq!(shown("The **pier** at `7`: ![Pier 7](a.png) and\n![](b.png)"), ["The pier at 7:", "picture a.png Pier 7", "and", "picture b.png "]);
+        assert_eq!(shown("- one ![x](a.png)<br>\n- [![y](b.png)](https://polaris.example)<br> two"), ["one", "picture a.png x", "picture b.png y", "two"]);
+        // Where nothing stands beside it, nothing changes.
+        let alone = "Look:\n\n![Pier 7](a.png)\n\n`![x](y)` it is.\n";
+        assert!(matches!(read(alone), Cow::Borrowed(_)));
+        assert_eq!(shown(alone), ["Look:", "picture a.png Pier 7", "![x](y) it is."]);
     }
 
     #[test]

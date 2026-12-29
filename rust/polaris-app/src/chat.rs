@@ -2418,13 +2418,27 @@ impl<'a, 'b: 'a> markdown::Viewer<'a, Msg> for CopyViewer<'b> {
     /// Pictures on this machine are shown; anything remote stays a link, so
     /// reading a reply never fetches from the network.
     fn image(&self, settings: markdown::Settings, url: &'a markdown::Uri, _title: &'a str, alt: &markdown::Text) -> El<'a> {
-        if let Some(picture) = crate::viewer::Picture::of_url(url, &crate::viewer::words(alt), self.folder.as_deref()) {
-            let shown = container(iced::widget::image(iced::widget::image::Handle::from_path(&picture.path)).border_radius(10.0)).max_height(420).max_width(640);
-            return iced::widget::mouse_area(shown).on_press(Msg::Viewer(crate::viewer::ViewerMsg::OpenIn(picture, self.source))).interaction(iced::mouse::Interaction::ZoomIn).into();
+        let (mut words, mut name) = crate::html::before_picture(alt.spans(settings.style).to_vec());
+        let Some(picture) = crate::viewer::Picture::of_url(url, &crate::viewer::joined(&name), self.folder.as_deref()) else {
+            if name.is_empty() {
+                name.push(Span::new(url.clone()));
+            }
+            for span in name.iter_mut().filter(|span| span.link.is_none()) {
+                span.link = Some(url.clone());
+                span.color = Some(settings.style.link_color);
+            }
+            if !words.is_empty() {
+                words.push(Span::new(" "));
+            }
+            words.extend(name);
+            return self.words(settings, words);
+        };
+        let shown = container(iced::widget::image(iced::widget::image::Handle::from_path(&picture.path)).border_radius(10.0)).max_height(420).max_width(640);
+        let shown = iced::widget::mouse_area(shown).on_press(Msg::Viewer(crate::viewer::ViewerMsg::OpenIn(picture, self.source))).interaction(iced::mouse::Interaction::ZoomIn);
+        match words.is_empty() {
+            true => shown.into(),
+            false => column![self.words(settings, words), shown].spacing(settings.spacing).into(),
         }
-        let link = url.clone();
-        let words = iced::widget::rich_text(alt.spans(settings.style)).on_link_click(Self::on_link_click);
-        iced::widget::mouse_area(container(words).padding(8)).on_press(Msg::LinkClicked(link)).into()
     }
 
     /// A code block (`MarkdownCodeBlock`): its file or its language at the top left, line wrap and

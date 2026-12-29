@@ -98,27 +98,29 @@ fn file_size(path: &Path) -> Option<Size> {
     image::ImageReader::open(path).ok()?.with_guessed_format().ok()?.into_dimensions().ok().map(|(w, h)| Size::new(w as f32, h as f32))
 }
 
-/// The pictures among `items` that can be shown, in reading order.
-fn pictures(items: &[markdown::Item], out: &mut Vec<Picture>) {
+/// The pictures among `items` that can be shown, in reading order. `folder`: see [`Picture::of_url`].
+fn pictures(items: &[markdown::Item], folder: Option<&Path>, out: &mut Vec<Picture>) {
     for item in items {
         match item {
-            markdown::Item::Image { url, alt, .. } => out.extend(Picture::of_url(url, &words(alt), None)),
+            markdown::Item::Image { url, alt, .. } => {
+                let (_, name) = crate::html::before_picture(alt.spans(markdown::Style::from(iced::Theme::Dark)).to_vec());
+                out.extend(Picture::of_url(url, &joined(&name), folder));
+            }
             markdown::Item::List { bullets, .. } => {
                 for bullet in bullets {
                     let (markdown::Bullet::Point { items } | markdown::Bullet::Task { items, .. }) = bullet;
-                    pictures(items, out);
+                    pictures(items, folder, out);
                 }
             }
-            markdown::Item::Quote(items) => pictures(items, out),
+            markdown::Item::Quote(items) => pictures(items, folder, out),
             _ => {}
         }
     }
 }
 
-/// The plain words of a piece of Markdown.
-pub fn words(text: &markdown::Text) -> String {
-    let style = markdown::Style::from(iced::Theme::Dark);
-    text.spans(style).iter().map(|s| s.text.as_ref()).collect()
+/// The plain words of a text.
+pub fn joined(spans: &[crate::named::Span]) -> String {
+    spans.iter().map(|s| s.text.as_ref()).collect()
 }
 
 /// How much room a picture has in a window (`--media-width`, `--media-height`): the steps keep
@@ -135,7 +137,8 @@ impl App {
                 let mut all = Vec::new();
                 let shown = self.active_thread.as_ref().and_then(|id| self.md.get(id)).zip(reply).and_then(|(replies, i)| replies.get(i as usize)?.as_ref());
                 if let Some(reply) = shown {
-                    pictures(reply.content.items(), &mut all);
+                    let folder = self.active_thread.as_ref().and_then(|id| self.thread_dir(id));
+                    pictures(reply.content.items(), folder.as_deref(), &mut all);
                 }
                 self.viewer = match all.iter().position(|p| *p == picture) {
                     Some(at) => Viewer::new(all, at),
@@ -548,9 +551,10 @@ mod tests {
             path.to_string_lossy().replace('\\', "/")
         };
         let (a, b) = (file("a.png"), file("b.png"));
-        let text = format!("Before\n\n![The map]({a})\n\n![](https://example.com/far.png)\n\n![gone]({a}.png)\n\n> ![]({b})\n");
+        let text = format!("Before: ![The map]({a})\n\n![](https://example.com/far.png)\n\n![gone]({a}.png)\n\n> ![](b.png)\n");
         let mut found = Vec::new();
-        pictures(markdown::Content::parse(&text).items(), &mut found);
+        pictures(markdown::Content::parse(&crate::html::read(&text)).items(), Some(&dir), &mut found);
+        assert_eq!(found[1].path, polaris_core::files::linked(&b, None).unwrap());
         assert_eq!(found.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["The map", "b.png"], "neither the remote one nor the missing one");
 
         let mut v = Viewer::new(found, 1).unwrap();
