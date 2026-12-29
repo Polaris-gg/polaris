@@ -391,6 +391,9 @@ impl App {
         if let Some(menu) = self.term_menu_layer(t) {
             layers = layers.push(menu);
         }
+        if let Some(list) = self.page_list_layer(t) {
+            layers = layers.push(list);
+        }
         if self.filter_open {
             layers = layers.push(self.filter_overlay(t));
         }

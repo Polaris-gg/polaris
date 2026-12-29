@@ -104,6 +104,14 @@ fn drawing(name: &str) -> Option<&'static str> {
         "git-commit" => r#"<circle cx="12" cy="12" r="3"/><line x1="3" x2="9" y1="12" y2="12"/><line x1="15" x2="21" y1="12" y2="12"/>"#,
         "git-fork" => r#"<circle cx="12" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><circle cx="18" cy="6" r="3"/><path d="M18 9v2c0 .6-.4 1-1 1H7c-.6 0-1-.4-1-1V9"/><path d="M12 12v3"/>"#,
         "git-pull-request" => r#"<circle cx="18" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><path d="M13 6h3a2 2 0 0 1 2 2v7"/><line x1="6" x2="6" y1="9" y2="21"/>"#,
+        "radio-tower" => r#"<path d="M4.9 16.1C1 12.2 1 5.8 4.9 1.9"/><path d="M7.8 4.7a6.14 6.14 0 0 0-.8 7.5"/><circle cx="12" cy="9" r="2"/><path d="M16.2 4.8c2 2 2.26 5.11.8 7.47"/><path d="M19.1 1.9a9.96 9.96 0 0 1 0 14.1"/><path d="M9.5 18h5"/><path d="m8 22 4-11 4 11"/>"#,
+        "unlink-2" => r#"<path d="M15 7h2a5 5 0 0 1 0 10h-2m-6 0H7A5 5 0 0 1 7 7h2"/>"#,
+        // The Electron app's own (`ScreenRotationIcon.tsx`, `PreviewUnreachable.tsx`).
+        "screen-rotation" => r#"<rect x="7.25" y="7.25" width="9.5" height="9.5" rx="1.4" transform="rotate(-45 12 12)"/><path d="M12.5 2a10 10 0 0 1 8.4 5.4"/><path d="M20.8 3.5v4h-4"/><path d="M11.5 22a10 10 0 0 1-8.4-5.4"/><path d="M3.2 20.5v-4h4"/>"#,
+        "page-broken" => r#"<g transform="scale(.375)" stroke-width="2.5"><path stroke-linejoin="miter" d="M16 12H48V52H16Z"/><path d="M22 22H42M22 30H36M22 38H40"/><path d="M52 8 12 56"/></g>"#,
+        // The lower corners of a page that can be pulled.
+        "corner-left" => r#"<path d="M2 6 18 22"/><path d="M2 14 10 22"/>"#,
+        "corner-right" => r#"<path d="M22 6 6 22"/><path d="M22 14 14 22"/>"#,
         "globe" => r#"<circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/>"#,
         "hard-drive" => r#"<path d="M10 16h.01"/><path d="M2.212 11.577a2 2 0 0 0-.212.896V18a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-5.527a2 2 0 0 0-.212-.896L18.55 5.11A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/><path d="M21.946 12.013H2.054"/><path d="M6 16h.01"/>"#,
         "history" => r#"<path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/>"#,

@@ -112,6 +112,102 @@ pub fn editor<'a, M: 'a>(
     Element::new(Undo { content: field.into(), key: key.to_owned(), value: content.text(), set: Box::new(set), input: false })
 }
 
+/// Tells when what is in `field` gets the focus, and when it loses that. A click is over by then:
+/// what is selected on hearing of it stays selected.
+pub fn heeded<'a, M: 'a>(field: impl Into<Element<'a, M>>, on: impl Fn(bool) -> M + 'a) -> Element<'a, M> {
+    Element::new(Heeded { content: field.into(), on: Box::new(on) })
+}
+
+struct Heeded<'a, M> {
+    content: Element<'a, M>,
+    on: Box<dyn Fn(bool) -> M + 'a>,
+}
+
+#[derive(Debug, Default)]
+struct Heed {
+    /// It was told that the field has the focus.
+    had: bool,
+    /// The mouse button is down.
+    pressed: bool,
+}
+
+impl Heed {
+    /// What is to be told after this event, if anything is.
+    fn after(&mut self, event: &Event, has: bool) -> Option<bool> {
+        match event {
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => self.pressed = true,
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => self.pressed = false,
+            _ => {}
+        }
+        let news = has != self.had && !(has && self.pressed);
+        news.then(|| {
+            self.had = has;
+            has
+        })
+    }
+}
+
+impl<M> Widget<M, Theme, Renderer> for Heeded<'_, M> {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<Heed>()
+    }
+    fn state(&self) -> tree::State {
+        tree::State::new(Heed::default())
+    }
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.content)]
+    }
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_ref(&self.content));
+    }
+    fn size(&self) -> Size<Length> {
+        self.content.as_widget().size()
+    }
+    fn size_hint(&self) -> Size<Length> {
+        self.content.as_widget().size_hint()
+    }
+    fn layout(&mut self, tree: &mut Tree, renderer: &Renderer, limits: &layout::Limits) -> layout::Node {
+        self.content.as_widget_mut().layout(&mut tree.children[0], renderer, limits)
+    }
+    fn operate(&mut self, tree: &mut Tree, layout: Layout<'_>, renderer: &Renderer, op: &mut dyn Operation) {
+        self.content.as_widget_mut().operate(&mut tree.children[0], layout, renderer, op);
+    }
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, M>,
+        viewport: &Rectangle,
+    ) {
+        self.content.as_widget_mut().update(&mut tree.children[0], event, layout, cursor, renderer, clipboard, shell, viewport);
+        let mut focused = AnyFocused(false);
+        self.content.as_widget_mut().operate(&mut tree.children[0], layout, renderer, &mut focused);
+        if let Some(has) = tree.state.downcast_mut::<Heed>().after(event, focused.0) {
+            shell.publish((self.on)(has));
+        }
+    }
+    fn mouse_interaction(&self, tree: &Tree, layout: Layout<'_>, cursor: mouse::Cursor, viewport: &Rectangle, renderer: &Renderer) -> mouse::Interaction {
+        self.content.as_widget().mouse_interaction(&tree.children[0], layout, cursor, viewport, renderer)
+    }
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, M, Theme, Renderer>> {
+        self.content.as_widget_mut().overlay(&mut tree.children[0], layout, renderer, viewport, translation)
+    }
+    fn draw(&self, tree: &Tree, renderer: &mut Renderer, theme: &Theme, style: &renderer::Style, layout: Layout<'_>, cursor: mouse::Cursor, viewport: &Rectangle) {
+        self.content.as_widget().draw(&tree.children[0], renderer, theme, style, layout, cursor, viewport);
+    }
+}
+
 struct Undo<'a, M> {
     content: Element<'a, M>,
     key: String,
@@ -388,6 +484,16 @@ mod tests {
         assert_eq!(h.redo().as_deref(), Some("hi"));
         assert_eq!(h.redo().as_deref(), Some("hi th"));
         assert_eq!(h.redo(), None);
+    }
+
+    #[test]
+    fn the_focus_is_told_once_the_click_is_over() {
+        let (down, up) = (Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)), Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)));
+        let other = Event::Mouse(mouse::Event::CursorEntered);
+        let mut heed = Heed::default();
+        assert_eq!([heed.after(&down, true), heed.after(&other, true), heed.after(&up, true), heed.after(&other, true)], [None, None, Some(true), None]);
+        // Lost with a click elsewhere, it is told at once; and so is one that was given without a click.
+        assert_eq!([heed.after(&down, false), heed.after(&up, false), heed.after(&other, true), heed.after(&other, false)], [Some(false), None, Some(true), Some(false)]);
     }
 
     #[test]

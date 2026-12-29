@@ -61,8 +61,8 @@ pub enum ScriptMsg {
     /// "Delete action?", or never mind.
     Doubt(bool),
     Delete,
-    /// Something answers at an action's page, or nothing did.
-    Page(String, bool),
+    /// Something answers at the page of an action that was run in this thread, or nothing did.
+    Page(Option<String>, String, bool),
     /// The setup action of a thread's worktree printed a line, or came to its end.
     Line(String, String),
     Done(String, Result<(), String>),
@@ -250,8 +250,10 @@ impl App {
                     e.trouble = clash;
                 }
             }
-            ScriptMsg::Page(url, true) => polaris_core::platform::open_url(&url),
-            ScriptMsg::Page(url, false) => self.say(crate::notes::Tone::Warn, "The page was not opened", format!("Nothing answers at {url} yet.")),
+            // Beside the chat it was run from, as the Electron app does it, if that is still in sight.
+            ScriptMsg::Page(thread, url, true) if thread.as_deref() == self.term_thread() && thread.is_some() && self.web_works() => return self.web_open(url),
+            ScriptMsg::Page(_, url, true) => polaris_core::platform::open_url(&url),
+            ScriptMsg::Page(_, url, false) => self.say(crate::notes::Tone::Warn, "The page was not opened", format!("Nothing answers at {url} yet.")),
             ScriptMsg::Line(thread, line) => {
                 if let Some(s) = self.scripts.setting_up.get_mut(&thread).filter(|s| s.failed.is_none()) {
                     s.lines.push_back(line);
@@ -369,8 +371,8 @@ impl App {
         match script.url.filter(|_| script.open_url) {
             // The server it starts takes a moment to be there.
             Some(url) => {
-                let at = url.clone();
-                let page = Task::perform(async move { tokio::task::spawn_blocking(move || rules::answers(&at, PAGE_WAIT)).await.unwrap_or(false) }, move |up| Msg::Script(ScriptMsg::Page(url.clone(), up)));
+                let (at, thread) = (url.clone(), self.term_thread().map(str::to_owned));
+                let page = Task::perform(async move { tokio::task::spawn_blocking(move || rules::answers(&at, PAGE_WAIT)).await.unwrap_or(false) }, move |up| Msg::Script(ScriptMsg::Page(thread.clone(), url.clone(), up)));
                 Task::batch([run, page])
             }
             None => run,
