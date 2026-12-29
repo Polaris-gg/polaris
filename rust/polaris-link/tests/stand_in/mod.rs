@@ -8,9 +8,14 @@ use polaris_link::book::Device;
 use polaris_link::host::{Host, HostEvent};
 use polaris_link::wire::*;
 use std::collections::VecDeque;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const OVER: &str = "That request was answered already, or the agent no longer waits for it.";
 const GONE: &str = "That thread is not there any more.";
+
+fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
 
 #[derive(Default)]
 pub struct Thread {
@@ -23,7 +28,7 @@ pub struct Thread {
 
 impl Thread {
     pub fn new(id: &str, title: &str) -> Thread {
-        let info = ThreadInfo { id: id.into(), project: "p".into(), title: title.into(), agent: "Stand-in".into(), access: "supervised".into(), ..Default::default() };
+        let info = ThreadInfo { id: id.into(), project: "p".into(), title: title.into(), agent: "Stand-in".into(), access: "supervised".into(), updated_at: now(), ..Default::default() };
         Thread { info, ..Default::default() }
     }
 
@@ -70,7 +75,6 @@ pub struct App {
     pub threads: Vec<Thread>,
     /// Every command that came through.
     pub did: Vec<Command>,
-    clock: u64,
 }
 
 impl App {
@@ -88,8 +92,7 @@ impl App {
         for t in &mut self.threads {
             let Some(word) = t.left.pop_front() else { continue };
             wrote = true;
-            self.clock += 1;
-            t.info.updated_at = self.clock;
+            t.info.updated_at = now();
             if let Some(Message::Assistant { text }) = t.messages.last_mut() {
                 text.push_str(&word);
             }
