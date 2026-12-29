@@ -18,12 +18,19 @@ impl Who {
     pub fn of(thread: &Thread) -> Who {
         Who { provider: thread.provider, model: thread.model.clone() }
     }
+
+    /// The same agent, on whatever model. One that speaks ACP has its name where others have the
+    /// model.
+    pub fn same(&self, other: &Who) -> bool {
+        self.provider == other.provider && (self.provider != ProviderKind::Acp || self.model == other.model)
+    }
 }
 
 /// A point of a thread where its agent is handed a talk it did not have itself.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Handoff {
-    /// The fork that had the talk.
+    /// The fork that had the talk. Nothing: another agent had this very thread (`takeover.rs`).
+    /// What was said is all here then, so the handoff has no text of its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<String>,
     /// How many messages the thread had then. The line that tells of it stands ahead of the next
@@ -108,8 +115,15 @@ pub fn heard(thread: &mut Thread) {
         return;
     }
     let Some(prompt) = thread.messages.iter().rposition(|m| matches!(m, Message::User { .. })) else { return };
+    let mut took_over = false;
     for h in thread.handoffs.iter_mut().filter(|h| h.at <= prompt) {
+        took_over |= h.from.is_none() && !h.heard;
         h.heard = true;
+    }
+    if took_over {
+        // It has the thread again: its session is the thread's own.
+        let me = Who::of(thread);
+        thread.parts.retain(|p| !p.who.same(&me));
     }
 }
 

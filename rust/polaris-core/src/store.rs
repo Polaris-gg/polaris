@@ -366,8 +366,9 @@ impl Store {
         // So does the summary the source began with: the fork's agent knows as much as its own.
         t.base = src.base.clone();
         t.seed = crate::context::join(t.base.as_deref(), Some(crate::context::carry(&src.title, &t.messages, &t.plans, &t.answered)));
-        // And what forks of the source handed back up to there. The fork's agent was told none of it.
-        t.handoffs = src.handoffs.iter().filter(|h| h.at < end).map(|h| Handoff { heard: false, ..h.clone() }).collect();
+        // And what forks of the source handed back up to there. The fork's agent was told none of
+        // it. What another agent said there came along with the messages.
+        t.handoffs = src.handoffs.iter().filter(|h| h.at < end).map(|h| Handoff { heard: h.from.is_none(), ..h.clone() }).collect();
         t.fork = Some(Fork { from: src.id.clone(), at: end, detached: false });
         let id = t.id.clone();
         self.state.threads.push(t);
@@ -418,7 +419,8 @@ impl Store {
         t.seed = crate::context::join(t.base.as_deref(), crate::context::rewound(&t.messages, &t.plans, &t.answered, files_kept));
         // What was handed over before that point stays, and the new session is told of it again.
         t.handoffs.retain(|h| h.at <= at);
-        t.handoffs.iter_mut().for_each(|h| h.heard = false);
+        t.handoffs.iter_mut().filter(|h| h.from.is_some()).for_each(|h| h.heard = false);
+        crate::takeover::cut(t, files_kept);
         // What came along from another thread ends where this one now ends, at the latest.
         if let Some(fork) = &mut t.fork {
             fork.at = fork.at.min(at);
@@ -720,6 +722,44 @@ mod tests {
         assert_eq!(raw.matches("\"handoffs\"").count(), 1, "only the late fork has the field");
         s.merge_back(&fork, false).unwrap();
         assert_eq!(of(&Store::open(dir.join("s.json")).unwrap(), &src).handoffs, of(&s, &src).handoffs);
+    }
+
+    #[test]
+    fn a_thread_that_changed_hands_forks_and_goes_back() {
+        use crate::{lineage::heard, takeover};
+        let dir = tmp("hands");
+        let proj = tmp("hands-proj");
+        let mut s = Store::open(dir.join("s.json")).unwrap();
+        let p = s.add_project(&proj).unwrap();
+        let id = s.add_thread(&p, ProviderKind::Claude).unwrap();
+        let user = |text: &str, at: u64| Message::User { text: text.into(), attachments: vec![], at: Some(at), steer: false };
+        let reply = |text: &str| Message::Assistant { text: text.into(), at: None };
+        let of = |s: &Store, id: &str| s.state.threads.iter().find(|t| t.id == id).unwrap().clone();
+        let t = s.thread_mut(&id).unwrap();
+        let claude = Who::of(t);
+        (t.messages, t.session_id) = (vec![user("fix it", 1), reply("fixed")], Some("c1".into()));
+        takeover::give(t, Who { provider: ProviderKind::Codex, model: None }, false);
+        takeover::take_over(t);
+        t.messages.push(user("and the test", 2));
+        (t.session_id, t.seed) = (Some("x1".into()), None);
+        heard(t);
+        t.messages.push(reply("done"));
+
+        // A fork is told all of it once, whoever said it, and has no session of either agent.
+        let fork = s.fork_thread(&id, 3).unwrap();
+        let t = of(&s, &fork);
+        assert_eq!((t.provider, t.session_id.as_deref(), t.parts.len(), t.handoffs.len(), takeover::given(&t)), (ProviderKind::Codex, None, 0, 1, false));
+        assert!(t.seed.as_deref().is_some_and(|s| s.contains("fix it") && s.contains("and the test")));
+
+        // Back to the prompt that went to Codex: Codex begins anew, Claude would just go on.
+        s.rewind_thread(&id, 2, false).unwrap();
+        let t = of(&s, &id);
+        assert_eq!((t.provider, t.session_id.as_deref(), t.parts.len()), (ProviderKind::Codex, None, 1));
+        assert_eq!(t.handoffs.iter().map(|h| (h.at, h.heard)).collect::<Vec<_>>(), [(2, true)]);
+        assert!(t.seed.as_deref().is_some_and(|s| s.contains("fix it") && !s.contains("and the test")));
+        takeover::give(s.thread_mut(&id).unwrap(), claude, false);
+        let t = of(&s, &id);
+        assert_eq!((t.session_id.as_deref(), t.seed.as_deref(), t.handoffs.len(), t.parts.len()), (Some("c1"), None, 0, 0));
     }
 
     #[test]

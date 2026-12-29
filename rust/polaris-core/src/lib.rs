@@ -67,6 +67,7 @@ pub mod store;
 pub mod streaming;
 pub mod subagent;
 pub mod table;
+pub mod takeover;
 pub mod team;
 pub mod terminal;
 pub mod themes;

@@ -109,6 +109,17 @@ pub fn merged(title: &str, messages: &[Message], plans: &[Plan], answered: &[Ans
     told(intro, messages, plans, answered)
 }
 
+/// What an agent that takes a thread over is told of `messages`: all that was said there, or
+/// `again`, what was said since it had the thread last. `by`: who had it until now.
+pub fn handed(by: &str, again: bool, messages: &[Message], plans: &[Plan], answered: &[Answered]) -> String {
+    let intro = if again {
+        format!("Another agent ({by}) had this chat since your last reply in it. What was said since then follows, oldest first. It is background; the request after it is new.\n")
+    } else {
+        format!("Another agent ({by}) had this chat until now, and you take it over. What was said so far follows, oldest first. It is background; the request after it is new.\n")
+    };
+    told(intro, messages, plans, answered)
+}
+
 /// Two pieces of carried context as one, the older first, parted the way a piece is parted
 /// from the prompt it goes ahead of.
 pub fn join(older: Option<&str>, newer: Option<String>) -> Option<String> {
