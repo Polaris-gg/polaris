@@ -1,0 +1,12 @@
+# Made by build-link.sh
+/PolarisLink/polaris_link.xcframework/
+/PolarisLink/Sources/PolarisLink/polaris_link.swift
+/PolarisLink/.build/
+/PolarisLink/.swiftpm/
+
+# Your own team and bundle id
+/Local.xcconfig
+
+/build/
+xcuserdata/
+*.xcuserstate

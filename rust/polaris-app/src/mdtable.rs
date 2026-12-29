@@ -80,20 +80,22 @@ pub fn tables(text: &str, old: Vec<Table>) -> Vec<Table> {
 
 /// The words of Markdown items, without their marks.
 pub fn plain(items: &[markdown::Item]) -> String {
-    let style = markdown::Style::from_palette(iced::Theme::Dark.palette());
-    let mut out = String::new();
-    for item in items {
-        match item {
-            markdown::Item::Paragraph(text) | markdown::Item::Heading(_, text) => {
-                for span in text.spans(style).iter() {
-                    out.push_str(&span.text);
-                }
+    fn read(items: &[markdown::Item], out: &mut Vec<String>) {
+        use markdown::{Bullet, Item};
+        let style = markdown::Style::from_palette(iced::Theme::Dark.palette());
+        for item in items {
+            match item {
+                Item::Paragraph(text) | Item::Heading(_, text) => out.push(text.spans(style).iter().map(|span| span.text.as_ref()).collect()),
+                Item::CodeBlock { code, .. } => out.push(code.clone()),
+                Item::Quote(items) => read(items, out),
+                Item::List { bullets, .. } => bullets.iter().for_each(|(Bullet::Point { items } | Bullet::Task { items, .. })| read(items, out)),
+                _ => {}
             }
-            markdown::Item::CodeBlock { code, .. } => out.push_str(code),
-            _ => {}
         }
     }
-    out.trim_start_matches(LEAD).trim().to_owned()
+    let mut out = vec![];
+    read(items, &mut out);
+    out.join(" ").trim_start_matches(LEAD).trim().to_owned()
 }
 
 /// A cell's words without the marks of emphasis, code and links: close to what is shown.
