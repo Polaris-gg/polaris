@@ -90,7 +90,7 @@ pub const SHORTCUTS: &[Shortcut] = &[
     on("7", Action::Model(6), "Switch to the seventh model"),
     on("8", Action::Model(7), "Switch to the eighth model"),
     on("9", Action::Model(8), "Switch to the ninth model"),
-    on("j", Action::Terminal, "Open a terminal in the thread's folder"),
+    on("j", Action::Terminal, "Show or hide the terminals"),
     alt("b", Action::RightPanel, "Show or hide the right panel"),
     on("w", Action::CloseRightPanel, "Close the right panel"),
     on("d", Action::Diff, "Show or hide the changes"),

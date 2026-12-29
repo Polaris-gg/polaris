@@ -11,7 +11,7 @@ Polaris is an open-source hard fork of [T3 Code](https://github.com/pingdotgg/t3
 >
 > - **Agents:** Claude Code, Codex, Antigravity, OpenCode, Grok Build, Cursor, Pi and configurable ACP agents. You pick an access level per thread, and where it says so the agent asks before a tool call; Pi and OpenCode 1.x cannot ask.
 > - **Workspace:** plain-text documents only. No Excalidraw whiteboards, rich-text docs or skill editing.
-> - **Coding tools:** system terminal, _Open in_ your editor (VS Code, Cursor, Zed, JetBrains and more), Git worktrees, a _Diff_ tab beside the chat (the branch, what is not committed, a turn or a commit), _Edit from here_ on a prompt (the files go back only in a thread's own worktree) and manual checkpoint restore. Pull requests work on GitHub and on Forgejo servers ([setup](docs/forgejo.md)); Forgejo support is new and lightly tested.
+> - **Coding tools:** terminals under the chat or beside it, _Open in_ your editor (VS Code, Cursor, Zed, JetBrains and more), Git worktrees, a _Diff_ tab beside the chat (the branch, what is not committed, a turn or a commit), _Edit from here_ on a prompt (the files go back only in a thread's own worktree) and manual checkpoint restore. Pull requests work on GitHub and on Forgejo servers ([setup](docs/forgejo.md)); Forgejo support is new and lightly tested.
 > - **Remote:** SSH projects, with no git panel or attachments. No T3 Connect; instead, other devices of yours can be paired to follow and steer threads over your own network (off by default). The [app for iPhone and iPad](ios/README.md) is new, has to be built with Xcode, and has not run on a real device yet.
 > - **Look and extras:** no voice input, video backgrounds, keyword flames, gooey effects or dashboard customizing. Calm mode stops the decorative motion, but not the Electron app's warm palette and shorter wording. SnapShots carry no app text.
 >
@@ -146,6 +146,7 @@ Found a vulnerability? Please open a private security advisory on GitHub rather 
 - **[Lucide](https://lucide.dev)** (ISC): icons.
 - **[@pierre/trees](https://www.npmjs.com/package/@pierre/trees)** (Apache-2.0): the icons of files. See [`NOTICE.md`](./rust/polaris-app/assets/files/NOTICE.md).
 - **[merman](https://github.com/Latias94/merman)** (MIT or Apache-2.0): draws the Mermaid diagrams.
+- **[alacritty_terminal](https://github.com/alacritty/alacritty)** (Apache-2.0): keeps the screens of the terminals.
 - **border-beam** (MIT): the origin of the composer beam. See [`border-beam-NOTICE.md`](./rust/polaris-app/assets/border-beam-NOTICE.md).
 
 ## Contributing

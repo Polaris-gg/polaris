@@ -17,6 +17,7 @@ use crate::mdtable::Align;
 use crate::named::{Apart, Span};
 use crate::orb::Orb;
 use crate::select::Sep;
+use crate::terminals::TermMsg;
 use crate::theme::Tokens;
 use crate::ui::{self, IconBtn, Position, fade};
 use crate::uifont::{self, Wrapping, text};
@@ -368,21 +369,25 @@ impl App {
                 body = body.push(strip);
             }
             let composer = container(place(self.composer(t, thread, project, running, width, true))).padding(Padding { top: 8.0, bottom: 19.0, ..Padding::ZERO });
-            crate::minimap::minimap(t, body.push(feed).push(composer).into(), thread, key_of(&thread.id), left, self.window, !self.covered())
+            let room = iced::Size { height: self.window.height - self.drawer_room(), ..self.window };
+            crate::minimap::minimap(t, body.push(feed).push(composer).into(), thread, key_of(&thread.id), left, room, !self.covered())
+        };
+        // The terminals are under the chat, over its whole width.
+        let page = |top: El<'a>| {
+            let page = column![top, self.under_details(t, project, main)];
+            if let Some(drawer) = self.drawer(t) { page.push(drawer) } else { page }
         };
         let crumbs = self.crumbs(t, thread, project, running);
         let Some(p) = project.filter(|_| self.settings().show_right_panel) else {
-            let top = self.bar(t, crumbs, self.bar_toggles(t, thread, project, false));
-            return column![top, self.under_details(t, project, main)].into();
+            return page(self.bar(t, crumbs, self.bar_toggles(t, project, false))).into();
         };
         // The right panel is as tall as the window: the end of the title bar is its own, with its
         // tabs, the layout switches and the window's buttons. The chat keeps the details switch.
-        let pane = self.right_panel(t, p, thread, self.bar_toggles(t, thread, project, true));
+        let pane = self.right_panel(t, p, thread, self.bar_toggles(t, project, true));
         if self.panel.maximized {
             return pane;
         }
-        let top = self.bar_line(t, crumbs, self.details_toggle(t), false);
-        let chat = column![top, self.under_details(t, project, main)].width(Length::Fill);
+        let chat = page(self.bar_line(t, crumbs, self.details_toggle(t), false)).width(Length::Fill);
         let width = self.panel_width() + EDGE + 1.0;
         let split = row![chat, container(pane).width(width).height(Length::Fill)];
         // The handle lies over the panel's left line, 4 px to each side of it.
@@ -396,7 +401,7 @@ impl App {
     }
 
     /// The chat's room as the Electron app counts it: the main area without the right panel.
-    fn chat_room(&self) -> f32 {
+    pub(crate) fn chat_room(&self) -> f32 {
         let with_project = self.active_thread.as_deref().and_then(|id| self.thread(id)).is_some_and(|th| self.project(&th.project_id).is_some());
         let panel = if self.panel_beside(with_project) { self.panel_width() } else { 0.0 };
         (self.main_row() - panel).max(0.0)
@@ -482,9 +487,9 @@ impl App {
         crate::anim::probe(bar_toggle(t, "square-menu", "Toggle thread details", None, on, Msg::Toggle(Flag::Details)), |r| Msg::PillAt(PopupKind::Details, r))
     }
 
-    /// The title bar's right side: thread details, a terminal, and the right panel. In the
-    /// panel's own bar the first is the switch that lets the panel fill the main area.
-    fn bar_toggles<'a>(&'a self, t: Tokens, thread: &'a Thread, project: Option<&'a Project>, in_panel: bool) -> El<'a> {
+    /// The title bar's right side: the switches for thread details, the terminals, and the right
+    /// panel. In the panel's own bar the first lets the panel fill the main area.
+    fn bar_toggles<'a>(&'a self, t: Tokens, project: Option<&'a Project>, in_panel: bool) -> El<'a> {
         let st = self.settings();
         let mut line = Row::new().spacing(4).align_y(Alignment::Center);
         if in_panel {
@@ -493,9 +498,8 @@ impl App {
         } else if project.is_some() {
             line = line.push(self.details_toggle(t));
         }
-        // The Electron app opens its terminal drawer here; this app opens a terminal window.
         if project.is_some_and(|p| p.remote.is_none()) {
-            line = line.push(bar_toggle(t, "panel-bottom", "Open a terminal here", keys::hint(Action::Terminal), false, Msg::Terminal(thread.id.clone())));
+            line = line.push(bar_toggle(t, "panel-bottom", "Toggle terminal drawer", keys::hint(Action::Terminal), self.drawer_open(), Msg::Term(TermMsg::Flip)));
         }
         if project.is_some() {
             line = line.push(bar_toggle(t, "panel-right", "Toggle right panel", keys::hint(Action::RightPanel), st.show_right_panel, Msg::Toggle(Flag::RightPanel)));

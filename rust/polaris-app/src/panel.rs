@@ -2,8 +2,8 @@
 //! docked at the window's right, as tall as the window, with a row of tabs on top, one per open
 //! surface. With none open it lists the surfaces to open, each with its letter key.
 //!
-//! The surfaces are what changed (`diff_tab.rs`), the files that are open (`file_tab.rs`), and this
-//! app's own: the project's files (a tree and a search), git (switch branch, each uncommitted file,
+//! The surfaces are what changed (`diff_tab.rs`), the files that are open (`file_tab.rs`),
+//! terminals (`terminals.rs`), and this app's own: the project's files (a tree and a search), git (switch branch, each uncommitted file,
 //! recent commits), the agents of the thread and of the project, the thread's context and, live,
 //! every command the agent runs.
 
@@ -88,15 +88,20 @@ pub enum Surface {
     Tests,
     /// A file, by its number (`file_tab.rs`). It is opened from where files are listed.
     File(u32),
+    /// Terminals that stand together, by the number of their group (`terminals.rs`); 0 is one
+    /// more. They end with the app, so their tabs are not kept either.
+    Terminal(u32),
 }
 
 impl Surface {
     /// In the order the launcher lists them.
     pub const ALL: [Surface; 7] = [Surface::Project, Surface::Diff, Surface::Files, Surface::Git, Surface::Agents, Surface::Context, Surface::Activity];
 
-    /// What the launcher lists: all of them, and the test windows where there can be any.
+    /// What the launcher lists: all of them with a new terminal after the files, and the test
+    /// windows where there can be any.
     fn listed() -> impl Iterator<Item = Surface> {
-        Self::ALL.into_iter().chain(cfg!(target_os = "linux").then_some(Surface::Tests))
+        let (first, rest) = Self::ALL.split_at(3);
+        first.iter().copied().chain([Surface::Terminal(0)]).chain(rest.iter().copied()).chain(cfg!(target_os = "linux").then_some(Surface::Tests))
     }
 
     /// The name kept in the saved layout.
@@ -112,6 +117,7 @@ impl Surface {
             Surface::Subagent => "subagent",
             Surface::Tests => "tests",
             Surface::File(_) => "file",
+            Surface::Terminal(_) => "terminal",
         }
     }
 
@@ -131,6 +137,7 @@ impl Surface {
             Surface::Subagent => "Subagent",
             Surface::Tests => "Tests",
             Surface::File(_) => "File",
+            Surface::Terminal(_) => "Terminal",
         }
     }
 
@@ -146,6 +153,7 @@ impl Surface {
             Surface::Subagent => "bot",
             Surface::Tests => "app-window",
             Surface::File(_) => "file",
+            Surface::Terminal(_) => "square-terminal",
         }
     }
 
@@ -161,7 +169,8 @@ impl Surface {
             Surface::Activity => 'V',
             // Not in the launcher: no key opens them.
             Surface::Subagent | Surface::File(_) => ' ',
-            Surface::Tests => 'T',
+            Surface::Terminal(_) => 'T',
+            Surface::Tests => 'W',
         }
     }
 
@@ -491,24 +500,28 @@ impl App {
         match s {
             Surface::Diff if p.remote.is_some() => Some("Changes are not read on other machines."),
             Surface::Diff if !self.git.contains_key(&p.id) => Some("This project is not a git repository."),
-            Surface::Files if p.remote.is_some() => Some("The folder is on another machine."),
+            Surface::Files | Surface::Terminal(_) if p.remote.is_some() => Some("The folder is on another machine."),
             Surface::Git if p.remote.is_some() => Some("Git is not read on other machines."),
             _ => None,
         }
     }
 
-    /// Closes these tabs, and with the last one the panel.
-    fn close_tabs(&mut self, closed: Vec<Surface>) {
+    /// Closes these tabs, and with the last one the panel. `then`: the tab in view after that.
+    pub(crate) fn close_tabs(&mut self, closed: Vec<Surface>, then: Option<Surface>) {
         for s in closed {
             self.panel.close(s);
             match s {
                 Surface::Diff => self.diffs.close(),
                 Surface::File(id) => self.files.close(id),
+                Surface::Terminal(group) => self.term_group_end(group),
                 _ => {}
             }
             if self.panel.tab_hover == Some(s) {
                 self.panel.tab_hover = None;
             }
+        }
+        if let Some(s) = then {
+            self.panel.open(s);
         }
         if self.panel.tabs.is_empty() {
             (self.panel.maximized, self.panel.dragging) = (false, false);
@@ -548,29 +561,32 @@ impl App {
                 if s == Surface::Diff && !self.panel.tabs.contains(&s) {
                     self.diff_opened();
                 }
-                self.panel.open(s);
                 if self.popup.as_ref().is_some_and(|p| p.kind == PopupKind::Surfaces) {
                     self.popup = None;
                 }
+                if let Surface::Terminal(group) = s {
+                    return self.term_open(group);
+                }
+                self.panel.open(s);
             }
-            PanelMsg::Close(s) => self.close_tabs(vec![s]),
-            PanelMsg::CloseOthers(s) => {
-                self.close_tabs(self.panel.tabs.iter().copied().filter(|o| *o != s).collect());
-                self.panel.show_alone(s);
-            }
+            PanelMsg::Close(s) => return self.close_asking(vec![s], None),
+            PanelMsg::CloseOthers(s) => return self.close_asking(self.panel.tabs.iter().copied().filter(|o| *o != s).collect(), Some(s)),
             PanelMsg::CloseRight(s) => {
                 let active = self.panel.active;
                 let closed: Vec<Surface> = self.panel.tabs.iter().copied().skip_while(|o| *o != s).skip(1).collect();
                 let in_view = active.is_some_and(|a| closed.contains(&a));
-                self.close_tabs(closed);
-                if in_view {
-                    self.panel.open(s);
-                }
+                return self.close_asking(closed, in_view.then_some(s));
             }
-            PanelMsg::CloseAll => self.close_tabs(self.panel.tabs.clone()),
+            PanelMsg::CloseAll => return self.close_asking(self.panel.tabs.clone(), None),
             PanelMsg::CopyPath(path) => return self.copy(path),
             PanelMsg::Maximize => self.panel.maximized = !self.panel.maximized,
-            PanelMsg::Drag(held) => self.panel.dragging = held,
+            PanelMsg::Drag(held) => {
+                self.panel.dragging = held;
+                // The same button lets go of the terminals' edge.
+                if !held {
+                    self.terms.let_go();
+                }
+            }
             PanelMsg::DragTo(x) => {
                 if self.panel.dragging {
                     self.panel.width = fitted_width(self.window.width - 2.0 - EDGE - x, self.window.width, self.main_row());
@@ -777,6 +793,7 @@ impl App {
         let name = match s {
             Surface::File(id) => self.files.get(id).map(|file| Cow::Owned(file.name())),
             Surface::Subagent => self.sub_shown().map(|(_, sub)| Cow::Borrowed(sub.title.as_str())),
+            Surface::Terminal(group) => self.terms.title(group).map(Cow::Owned),
             _ => None,
         };
         match (s, name) {
@@ -932,6 +949,7 @@ impl App {
             Surface::Subagent => listed(self.subagent_view(t, thread)),
             Surface::Tests => self.tests_view(t, thread),
             Surface::File(id) => self.file_page(t, id, p, fits),
+            Surface::Terminal(group) => self.term_tab(t, group, fits),
         }
     }
 
@@ -1630,9 +1648,12 @@ mod tests {
         assert_eq!(Surface::for_letter(&Surface::Subagent.letter().to_string()), None);
         // Neither is a file's, which is kept with its file.
         assert_eq!((Surface::from_key(Surface::File(1).key()), Surface::for_letter(&Surface::File(1).letter().to_string())), (None, None));
+        // A new terminal has its letter; an open one ends with Polaris, so it is not kept.
+        assert_eq!(Surface::for_letter("t"), Some(Surface::Terminal(0)));
+        assert_eq!(Surface::from_key(Surface::Terminal(0).key()), None);
         // The test windows are listed, on Linux, and not kept either.
-        assert_eq!(Surface::for_letter("t"), cfg!(target_os = "linux").then_some(Surface::Tests));
-        assert!(!letters.contains(&Surface::Tests.letter()));
+        assert_eq!(Surface::for_letter("w"), cfg!(target_os = "linux").then_some(Surface::Tests));
+        assert!([Surface::Terminal(0), Surface::Tests].iter().all(|s| !letters.contains(&s.letter())));
         assert_eq!(Surface::from_key(Surface::Tests.key()), None);
     }
 }

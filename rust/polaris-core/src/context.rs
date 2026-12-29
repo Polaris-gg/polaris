@@ -216,8 +216,10 @@ impl Quote {
 
 impl From<String> for Quote {
     fn from(kept: String) -> Self {
-        if let Some((quote, "")) = remark::read(&kept) {
-            return quote;
+        if let Some((mut quotes, "")) = remark::read(&kept)
+            && quotes.len() == 1
+        {
+            return quotes.remove(0);
         }
         match kept.rsplit_once(&format!("\n\n{COMMENT}")) {
             Some((text, comment)) => Quote { text: text.to_owned(), comment: comment.to_owned(), lines: None },
@@ -234,8 +236,8 @@ impl From<&str> for Quote {
 
 impl From<Quote> for String {
     fn from(q: Quote) -> Self {
-        match &q.lines {
-            Some(lines) => remark::write(&q, lines),
+        match q.lines {
+            Some(_) => remark::write(&[q]),
             None if q.comment.is_empty() => q.text,
             None => format!("{}\n\n{COMMENT}{}", q.text, q.comment),
         }
@@ -274,12 +276,11 @@ pub fn with_quotes(quotes: &[Quote], typed: &str) -> String {
     }
     out.push_str(typed);
     out.truncate(out.trim_end().len());
-    for (quote, lines) in quotes.iter().filter_map(|q| Some((q, q.lines.as_ref()?))) {
-        if !out.is_empty() {
-            out.push_str("\n\n");
-        }
-        out.push_str(&remark::write(quote, lines));
+    let about = remark::write(quotes);
+    if !out.is_empty() && !about.is_empty() {
+        out.push_str("\n\n");
     }
+    out.push_str(&about);
     out
 }
 
@@ -306,14 +307,17 @@ pub fn split_quotes(text: &str) -> (Vec<Quote>, &str) {
     (quotes, words)
 }
 
-/// A prompt as a person reads it where there is only text: of a comment on lines it says which
-/// lines, and leaves the code out.
+/// A prompt as a person reads it where there is only text: of what is about lines it says which
+/// lines, and leaves them out.
 pub fn readable(prompt: &str) -> Cow<'_, str> {
     let (comments, words) = remark::split(prompt);
     if comments.is_empty() {
         return prompt.into();
     }
-    let said = comments.iter().filter_map(|q| Some(format!("{}: {}", q.lines.as_ref()?.label(), q.comment)));
+    let said = comments.iter().filter_map(|q| {
+        let lines = q.lines.as_ref()?.label();
+        Some(if q.comment.is_empty() { lines } else { format!("{lines}: {}", q.comment) })
+    });
     Some(words.to_owned()).filter(|w| !w.is_empty()).into_iter().chain(said).collect::<Vec<_>>().join("\n\n").into()
 }
 
@@ -322,6 +326,7 @@ pub fn readable(prompt: &str) -> Cow<'_, str> {
 pub fn headline(prompt: &str) -> Cow<'_, str> {
     let (quotes, words) = split_quotes(prompt);
     match quotes.first().filter(|_| words.trim().is_empty()) {
+        Some(Quote { lines: Some(lines), .. }) if lines.in_terminal() => lines.label().into(),
         Some(Quote { lines: Some(lines), .. }) => format!("Review: {}", lines.label()).into(),
         Some(quote) => quote.label().to_owned().into(),
         None => words.into(),
@@ -492,6 +497,8 @@ mod tests {
         assert_eq!((readable("Just words."), headline(&sent)), ("Just words.".into(), "Look at these.".into()));
         assert_eq!(headline(&with_quotes(&comments, "")), "Review: queue.ts L1 to L2");
         assert_eq!(headline(&with_quotes(&["the plan".into()], "")), "the plan");
+        let excerpt = with_quotes(&[remark::on_terminal("Terminal 1", "1 failed", (7, 7))], "");
+        assert_eq!((headline(&excerpt), readable(&excerpt)), ("Terminal 1 line 7".into(), "Terminal 1 line 7".into()));
         assert!(compact(&Thread { messages: vec![user(&sent, false)], ..Thread::new("t".into(), "p".into(), crate::model::ProviderKind::Claude, "T".into(), 0) }).contains("- Asked: Look at these. queue.ts L1 to L2: Why two? queue.ts L3: Name it.\n"));
     }
 

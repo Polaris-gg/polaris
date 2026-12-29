@@ -3,8 +3,8 @@
 //! the branches are), the dialog that adds or edits one (`projectScriptEditor.tsx`), and what
 //! the setup action of a new worktree is doing, over the composer (`WorktreeSetupCard.tsx`).
 //!
-//! The Electron app runs them in its own terminal. This one has none: an action gets a terminal
-//! window, and the setup action runs out of sight with its last lines shown.
+//! The Electron app runs them in its own terminal. Here an action gets a terminal window of its
+//! own, and the setup action runs out of sight with its last lines shown.
 
 use crate::app::*;
 use crate::details::{label, more, press};
@@ -176,7 +176,7 @@ fn put(scripts: &mut Vec<Script>, id: Option<&str>, mut script: Script) {
 
 impl App {
     /// Where a project's actions run now: in the open thread's worktree, if it has one.
-    fn script_place(&self, p: &Project) -> Place {
+    pub(crate) fn script_place(&self, p: &Project) -> Place {
         let dir = self.checkout_path(p);
         Place { root: p.path.clone(), worktree: (*dir != p.path).then(|| dir.clone()) }
     }

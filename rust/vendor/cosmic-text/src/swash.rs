@@ -3,14 +3,49 @@
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
 use core::fmt;
-use swash::scale::{image::Content, ScaleContext};
+use swash::scale::{image::Content, ScaleContext, Scaler};
 use swash::scale::{Render, Source, StrikeWith};
-use swash::zeno::{Format, Vector};
+use swash::zeno::{Format, Point, Vector, Verb};
 
 use crate::{CacheKey, CacheKeyFlags, Color, FontSystem, HashMap};
 
 pub use swash::scale::image::{Content as SwashContent, Image as SwashImage};
 pub use swash::zeno::{Angle, Command, Placement, Transform};
+
+/// Polaris patch: whether swash would thin this glyph where it is to be thickened. To find out on
+/// which side of its outline the ink is, swash goes around all of its points as if they were one
+/// line. In a letter of several parts ("ü") that line jumps between them, and can end up the other
+/// way around than the parts go themselves.
+fn is_turned(scaler: &mut Scaler<'_>, glyph_id: u16) -> bool {
+    let Some(outline) = scaler.scale_outline(glyph_id) else {
+        return false;
+    };
+    let area = |points: &[Point]| {
+        let mut before = points.last().copied().unwrap_or_default();
+        let mut area = 0.0;
+        for point in points {
+            area += (point.y - before.y) * (point.x + before.x);
+            before = *point;
+        }
+        area
+    };
+    let points = outline.points();
+    let (mut parts, mut start, mut end) = (0.0, 0, 0);
+    for verb in outline.verbs() {
+        match verb {
+            Verb::MoveTo | Verb::Close => {
+                parts += area(points.get(start..end).unwrap_or_default());
+                start = end;
+                end += usize::from(*verb == Verb::MoveTo);
+            }
+            Verb::LineTo => end += 1,
+            Verb::QuadTo => end += 2,
+            Verb::CurveTo => end += 3,
+        }
+    }
+    parts += area(points.get(start..end).unwrap_or_default());
+    (area(points) > 0.0) != (parts > 0.0)
+}
 
 fn swash_image(
     font_system: &mut FontSystem,
@@ -52,6 +87,12 @@ fn swash_image(
         Vector::new(cache_key.x_bin.as_float(), cache_key.y_bin.as_float())
     };
 
+    // Polaris: thicken outlines the way macOS font smoothing does (see `set_smoothing`).
+    let mut strength = crate::smoothing_strength(f32::from_bits(cache_key.font_size_bits));
+    if strength != 0.0 && is_turned(&mut scaler, cache_key.glyph_id) {
+        strength = -strength;
+    }
+
     // Select our source order
     Render::new(&[
         // Color outline with the first palette
@@ -63,8 +104,7 @@ fn swash_image(
     ])
     // Select a subpixel format
     .format(Format::Alpha)
-    // Polaris: thicken outlines the way macOS font smoothing does (see `set_smoothing`).
-    .embolden(crate::smoothing_strength(f32::from_bits(cache_key.font_size_bits)))
+    .embolden(strength)
     // Apply the fractional offset
     .offset(offset)
     .transform(if cache_key.flags.contains(CacheKeyFlags::FAKE_ITALIC) {

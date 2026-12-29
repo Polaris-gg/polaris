@@ -388,6 +388,9 @@ impl App {
         if let Some(menu) = &self.file_menu {
             layers = layers.push(self.file_menu_overlay(t, menu));
         }
+        if let Some(menu) = self.term_menu_layer(t) {
+            layers = layers.push(menu);
+        }
         if self.filter_open {
             layers = layers.push(self.filter_overlay(t));
         }
@@ -412,6 +415,9 @@ impl App {
         }
         if let Some(r) = self.rewind.as_ref().filter(|_| !capturing) {
             layers = layers.push(self.rewind_overlay(t, r));
+        }
+        if let Some(closing) = self.terms.asked.as_ref().filter(|_| !capturing) {
+            layers = layers.push(self.term_close_overlay(t, closing));
         }
         if let Some(g) = self.roblox.as_ref().filter(|_| !capturing) {
             layers = layers.push(self.roblox_overlay(t, g));

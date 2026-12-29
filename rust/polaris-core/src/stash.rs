@@ -2,6 +2,7 @@
 //! `promptStashStore.ts`). They belong to no thread and no agent, newest first.
 
 use crate::attachment::Attachment;
+use crate::remark::Lines;
 use serde::{Deserialize, Serialize};
 
 /// The stash holds this many; one more drops the oldest (`MAX_STASH_ENTRIES`).
@@ -41,7 +42,8 @@ impl Stashed {
         let images = self.attachments.iter().filter(|a| a.is_image()).count();
         let (n, what) = match (self.attachments.len(), images) {
             (0, _) if self.quotes.is_empty() => return "(empty)".to_owned(),
-            (0, _) if self.quotes.iter().all(|q| q.lines.is_some()) => (self.quotes.len(), "comment"),
+            (0, _) if self.quotes.iter().all(|q| q.lines.as_ref().is_some_and(Lines::in_terminal)) => (self.quotes.len(), "terminal excerpt"),
+            (0, _) if self.quotes.iter().all(|q| q.lines.as_ref().is_some_and(|lines| !lines.in_terminal())) => (self.quotes.len(), "comment"),
             (0, _) => (self.quotes.len(), "quote"),
             (n, i) if n == i => (n, "image"),
             (n, 0) => (n, "file"),
@@ -104,7 +106,10 @@ mod tests {
         assert_eq!(holding(vec![file("text/plain"), file("image/png")], vec!["q".into()]), "(2 attachments)");
         assert_eq!(holding(vec![], vec!["q".into()]), "(1 quote)");
         let comment = crate::remark::on_file("a.rs", &crate::diff::FileDiff::whole("a.rs".into(), "one\n"), 1, 1, "Why?");
-        assert_eq!(holding(vec![], vec![comment.clone(), comment]), "(2 comments)");
+        assert_eq!(holding(vec![], vec![comment.clone(), comment.clone()]), "(2 comments)");
+        let excerpt = crate::remark::on_terminal("Terminal 1", "done", (2, 2));
+        assert_eq!(holding(vec![], vec![excerpt.clone()]), "(1 terminal excerpt)");
+        assert_eq!(holding(vec![], vec![excerpt, comment]), "(2 quotes)");
         assert_eq!(holding(vec![], vec![]), "(empty)");
     }
 
