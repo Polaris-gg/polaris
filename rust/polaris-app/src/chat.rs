@@ -2127,13 +2127,19 @@ pub struct Reply {
 
 impl Reply {
     pub fn parse(text: &str) -> Self {
-        let mut reply = Self { content: markdown::Content::parse(text), tables: crate::mdtable::tables(text, Vec::new()), apart: Apart::new() };
+        let text = crate::html::read(text);
+        let mut reply = Self { content: markdown::Content::parse(&text), tables: crate::mdtable::tables(&text, Vec::new()), apart: Apart::new() };
         reply.tell_apart();
         reply
     }
 
     /// More of the reply arrived: `chunk`, which made it `whole`.
     pub fn push_str(&mut self, chunk: &str, whole: &str) {
+        // What a tag is depends on all that is around it.
+        if let std::borrow::Cow::Owned(_) = crate::html::read(whole) {
+            *self = Self::parse(whole);
+            return;
+        }
         self.content.push_str(chunk);
         self.tables = crate::mdtable::tables(whole, std::mem::take(&mut self.tables));
         // The end of a piece of code, or of a link.
@@ -2233,6 +2239,8 @@ pub(crate) struct CopyViewer<'b> {
     depth: Cell<(usize, usize)>,
     /// The text being drawn is a table's cell: (semibold, wrapping, the first of its row).
     cell: Cell<Option<(bool, bool, bool)>>,
+    /// The text being drawn is a quote's.
+    quoted: Cell<bool>,
     /// The reply the text is part of (its place in the thread), for citing a selection.
     source: Option<u64>,
     /// The folder that the text names files from, if they are on this computer.
@@ -2242,7 +2250,7 @@ pub(crate) struct CopyViewer<'b> {
 
 impl<'b> CopyViewer<'b> {
     pub(crate) fn new(t: Tokens, copied: Option<&'b str>) -> Self {
-        Self { t, copied, blocks: None, writing: false, runs: false, tables: &[], drawn: Cell::new(0), width: LANE - 8.0, indent: Cell::new(0.0), depth: Cell::new((0, 0)), cell: Cell::new(None), source: None, folder: None, apart: None }
+        Self { t, copied, blocks: None, writing: false, runs: false, tables: &[], drawn: Cell::new(0), width: LANE - 8.0, indent: Cell::new(0.0), depth: Cell::new((0, 0)), cell: Cell::new(None), quoted: Cell::new(false), source: None, folder: None, apart: None }
     }
 
     /// For a reply in the chat: its blocks can be switched, its tables are laid out to `width`.
@@ -2277,13 +2285,48 @@ impl<'b> CopyViewer<'b> {
         self
     }
 
-    /// The files that a text names as chips. `at`: its size, and the height of its lines.
-    fn named(&self, text: &markdown::Text, settings: markdown::Settings, at: (f32, f32)) -> (Vec<Span>, Vec<crate::chips::Chip<'static, Msg>>) {
-        let spans = text.spans(settings.style).to_vec();
-        match (&self.folder, self.apart) {
-            (Some(folder), Some(apart)) => crate::named::chips(self.t, at, spans, folder, apart),
-            _ => (spans, Vec::new()),
+    /// The files that a text names, and its links to the web, as chips. `at`: its size, and the
+    /// height of its lines.
+    fn named(&self, spans: Vec<Span>, at: (f32, f32)) -> (Vec<Span>, Vec<crate::chips::Chip<'static, Msg>>) {
+        let spans = crate::web_links::found(crate::html::broken(spans), self.t.primary_text);
+        crate::named::chips(self.t, at, spans, self.folder.as_deref().zip(self.apart))
+    }
+
+    /// Body text at 80 %; inline `code` copies itself when clicked (just that text). In a table
+    /// it is a cell: semibold in the header, on one line where cells are cut.
+    fn words<'a>(&self, settings: markdown::Settings, spans: Vec<Span>) -> El<'a>
+    where
+        'b: 'a,
+    {
+        let size = settings.text_size.0;
+        let line = size * BODY_LINE;
+        let (spans, chips) = self.named(spans, (size, line));
+        let mut spans = weighted(copyable_spans(spans, self.t.foreground, self.t.s(12.0), line));
+        let cell = self.cell.get();
+        let (strong, wraps, _) = cell.unwrap_or((false, true, true));
+        if strong {
+            for (_, s) in spans.iter_mut().enumerate().filter(|(k, s)| s.highlight.is_none() && !chips.iter().any(|chip| chip.spans.start == *k)) {
+                s.font = Some(uifont::semibold());
+            }
         }
+        // Copied, a cell follows the one before it in its row, and a list's item the line above.
+        let sep = match cell {
+            Some((_, _, false)) => Sep::Cell,
+            Some(_) => Sep::Line,
+            None if self.depth.get() != (0, 0) => Sep::Line,
+            None => Sep::Block,
+        };
+        crate::select::rich(spans, mark(self.t))
+            .size(size)
+            .line_height(BODY_LINE)
+            .color(if self.quoted.get() { self.t.muted_foreground } else { fade(self.t.foreground, 0.8) })
+            .wrapping(if wraps { Wrapping::WordOrGlyph } else { Wrapping::None })
+            .sep(sep)
+            .beside(cell.is_some())
+            .source(self.source)
+            .on_link_click(<Self as markdown::Viewer<'a, Msg>>::on_link_click)
+            .chips(chips)
+            .into()
     }
 
     /// The items of a list, each behind its mark in a gutter (`mark` gets the item's place, and
@@ -2347,38 +2390,8 @@ impl<'a, 'b: 'a> markdown::Viewer<'a, Msg> for CopyViewer<'b> {
         }
     }
 
-    /// Body text at 80 %; inline `code` copies itself when clicked (just that text). In a table
-    /// it is a cell: semibold in the header, on one line where cells are cut.
     fn paragraph(&self, settings: markdown::Settings, text: &markdown::Text) -> El<'a> {
-        let size = settings.text_size.0;
-        let line = size * BODY_LINE;
-        let (spans, chips) = self.named(text, settings, (size, line));
-        let mut spans = weighted(copyable_spans(spans, self.t.foreground, self.t.s(12.0), line));
-        let cell = self.cell.get();
-        let (strong, wraps, _) = cell.unwrap_or((false, true, true));
-        if strong {
-            for (_, s) in spans.iter_mut().enumerate().filter(|(k, s)| s.highlight.is_none() && !chips.iter().any(|chip| chip.span == *k)) {
-                s.font = Some(uifont::semibold());
-            }
-        }
-        // Copied, a cell follows the one before it in its row, and a list's item the line above.
-        let sep = match cell {
-            Some((_, _, false)) => Sep::Cell,
-            Some(_) => Sep::Line,
-            None if self.depth.get() != (0, 0) => Sep::Line,
-            None => Sep::Block,
-        };
-        crate::select::rich(spans, mark(self.t))
-            .size(size)
-            .line_height(BODY_LINE)
-            .color(fade(self.t.foreground, 0.8))
-            .wrapping(if wraps { Wrapping::WordOrGlyph } else { Wrapping::None })
-            .sep(sep)
-            .beside(cell.is_some())
-            .source(self.source)
-            .on_link_click(Self::on_link_click)
-            .chips(chips)
-            .into()
+        self.words(settings, text.spans(settings.style).to_vec())
     }
 
     /// Headings are semibold, in the full text color, 20 px after what came before.
@@ -2393,8 +2406,8 @@ impl<'a, 'b: 'a> markdown::Viewer<'a, Msg> for CopyViewer<'b> {
             H::H6 => settings.h6_size,
         };
         let ink = if matches!(level, H::H6) { self.t.muted_foreground } else { self.t.foreground };
-        let (mut spans, chips) = self.named(text, settings, (size.0, size.0 * 1.3));
-        for (_, s) in spans.iter_mut().enumerate().filter(|(k, s)| s.highlight.is_none() && !chips.iter().any(|chip| chip.span == *k)) {
+        let (mut spans, chips) = self.named(text.spans(settings.style).to_vec(), (size.0, size.0 * 1.3));
+        for (_, s) in spans.iter_mut().enumerate().filter(|(k, s)| s.highlight.is_none() && !chips.iter().any(|chip| chip.spans.start == *k)) {
             s.font = Some(uifont::semibold());
         }
         container(crate::select::rich(spans, mark(self.t)).size(size).line_height(1.3).color(ink).source(self.source).on_link_click(Self::on_link_click).chips(chips))
@@ -2506,14 +2519,32 @@ impl<'a, 'b: 'a> markdown::Viewer<'a, Msg> for CopyViewer<'b> {
         list
     }
 
-    /// A quote: a 2 px line at its left, its words quieter.
+    /// A quote: a 2 px line at its left, its words quieter. Or an alert, whose line has the color
+    /// of its kind, with a title and words like any others.
     fn quote(&self, settings: markdown::Settings, contents: &'a [markdown::Item]) -> El<'a> {
         let t = self.t;
-        let bar = container(space().width(2)).height(Length::Fill).style(move |_| surface(t.border, Color::TRANSPARENT, 0.0));
-        self.indent.set(self.indent.get() + 14.8);
-        let body = Column::with_children(contents.iter().enumerate().map(|(i, c)| markdown::item(self, settings, c, i))).spacing(settings.spacing.0);
-        self.indent.set(self.indent.get() - 14.8);
-        row![bar, body].spacing(12.8).height(Length::Shrink).into()
+        let first = if let Some(markdown::Item::Paragraph(text)) = contents.first() { text.spans(settings.style).to_vec() } else { vec![] };
+        let alert = crate::alerts::of(&first);
+        let (line, gap) = alert.map_or((t.border, 12.8), |(alert, _)| (alert.inks(t).1, 12.0));
+        let bar = container(space().width(2)).height(Length::Fill).style(move |_| surface(line, Color::TRANSPARENT, 0.0));
+        let before = (self.indent.get(), self.quoted.get());
+        self.indent.set(before.0 + 2.0 + gap);
+        self.quoted.set(alert.is_none());
+        let mut body = Column::new().spacing(settings.spacing.0);
+        if let Some((alert, mark)) = alert {
+            let ink = alert.inks(t).0;
+            let title = crate::select::plain(alert.title(), self::mark(t)).size(settings.text_size).line_height(BODY_LINE).font(uifont::medium()).color(ink).source(self.source);
+            body = body.push(row![icon(alert.icon(), t.s(14.0), ink), title].spacing(t.s(6.0)).align_y(Alignment::Center));
+            if first.len() > mark {
+                body = body.push(self.words(settings, first[mark..].to_vec()));
+            }
+        }
+        // An alert's mark is in its first paragraph.
+        let rest = contents.iter().enumerate().skip(usize::from(alert.is_some()));
+        let body = body.extend(rest.map(|(i, c)| markdown::item(self, settings, c, i)));
+        self.indent.set(before.0);
+        self.quoted.set(before.1);
+        row![bar, body].spacing(gap).height(Length::Shrink).into()
     }
 
     fn rule(&self, _settings: markdown::Settings) -> El<'a> {
@@ -2561,7 +2592,7 @@ impl<'a, 'b: 'a> markdown::Viewer<'a, Msg> for CopyViewer<'b> {
         if self.blocks.is_some() {
             foot = foot.push(press_mini(t, if whole { "minimize-2" } else { "maximize-2" }, if whole { "Collapse table cells" } else { "Expand table cells" }, whole, Msg::ToggleCells(key)));
         }
-        foot = foot.push(space::horizontal()).push(copy_mini(t, &table.source, self.copied, "Copy table"));
+        foot = foot.push(space::horizontal()).push(copy_mini(t, &table.source.replace(crate::html::BREAK, "<br>"), self.copied, "Copy table"));
         column![sheet, foot].spacing(2).into()
     }
 }

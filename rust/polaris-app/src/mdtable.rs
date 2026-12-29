@@ -95,7 +95,7 @@ pub fn plain(items: &[markdown::Item]) -> String {
     }
     let mut out = vec![];
     read(items, &mut out);
-    out.join(" ").trim_start_matches(LEAD).trim().to_owned()
+    out.join(" ").replace(crate::html::BREAK, "\n").trim_start_matches(LEAD).trim().to_owned()
 }
 
 /// A cell's words without the marks of emphasis, code and links: close to what is shown.

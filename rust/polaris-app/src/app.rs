@@ -752,6 +752,8 @@ pub enum Msg {
     Changes(crate::changes::ChangesMsg),
     /// The menu of a file.
     File(crate::file_menu::FileMsg),
+    /// The menu of a link to the web.
+    WebLink(crate::web_links::WebLinkMsg),
     /// A file that a text names.
     Named(crate::named::NamedMsg),
     Lineage(crate::lineage::LineageMsg),
@@ -991,6 +993,7 @@ pub struct App {
     pub changed_folders: HashMap<(String, usize), HashSet<String>>,
     /// The menu of the file that was right-clicked.
     pub file_menu: Option<crate::file_menu::FileMenu>,
+    pub link_menu: Option<crate::web_links::LinkMenu>,
     pub lineage: crate::lineage::Lineage,
     pub panel: crate::panel::Panel,
     last_save: Instant,
@@ -1252,6 +1255,7 @@ impl App {
             expanded: HashSet::new(),
             changed_folders: HashMap::new(),
             file_menu: None,
+            link_menu: None,
             lineage: Default::default(),
             last_save: Instant::now(),
             limits: HashMap::new(),
@@ -1727,7 +1731,7 @@ impl App {
 
     /// Reads what the shown subagent said as Markdown again: its steps changed.
     pub fn sub_md_refresh(&mut self) {
-        let parsed = self.sub_shown().map(|(_, sub)| sub.steps.iter().map(|m| if let Message::Assistant { text, .. } = m { Some(iced::widget::markdown::Content::parse(text)) } else { None }).collect());
+        let parsed = self.sub_shown().map(|(_, sub)| sub.steps.iter().map(|m| if let Message::Assistant { text, .. } = m { Some(iced::widget::markdown::Content::parse(&crate::html::read(text))) } else { None }).collect());
         self.sub_md = parsed.unwrap_or_default();
     }
 
@@ -1881,6 +1885,7 @@ impl App {
             // A thread's menu or that of a tab of the panel: a click beside one closes it, so never both.
             Layer::ThreadMenu => self.thread_menu.is_some() || self.panel.tab_menu.is_some(),
             Layer::FileMenu => self.file_menu.is_some(),
+            Layer::LinkMenu => self.link_menu.is_some(),
             Layer::TermMenu => self.terms.menu_open(),
             Layer::PageList => self.web.listing().is_some(),
             Layer::ProjectMenu => self.menu.is_some(),
@@ -1935,6 +1940,7 @@ impl App {
             Layer::ThreadMenu if self.panel.tab_menu.is_some() => Msg::Panel(crate::panel::PanelMsg::CloseTabMenu),
             Layer::ThreadMenu => Msg::CloseThreadMenu,
             Layer::FileMenu => Msg::File(crate::file_menu::FileMsg::Close),
+            Layer::LinkMenu => Msg::WebLink(crate::web_links::WebLinkMsg::Close),
             Layer::TermMenu => Msg::Term(TermMsg::CloseMenu),
             Layer::PageList => Msg::Web(WebMsg::Choose(None)),
             Layer::PageAsk => Msg::Web(WebMsg::Answer(self.web.asking()?, false)),
@@ -3236,6 +3242,7 @@ impl App {
             Msg::OpenIn(msg) => return self.open_in_update(msg),
             Msg::Changes(msg) => return self.changes_update(msg),
             Msg::File(msg) => return self.file_update(msg),
+            Msg::WebLink(msg) => return self.web_link_update(msg),
             Msg::Named(msg) => return self.named_update(msg),
             Msg::Lineage(msg) => return self.lineage_update(msg),
             Msg::SetFollowUp(how) => {
@@ -5123,6 +5130,7 @@ enum Layer {
     Filter,
     /// The menu of a file.
     FileMenu,
+    LinkMenu,
     /// That of a terminal.
     TermMenu,
     /// The list of a web page's field.
@@ -5145,7 +5153,7 @@ enum Layer {
 /// closes.
 fn topmost(open: impl Fn(Layer) -> bool) -> Option<Layer> {
     use Layer::*;
-    [KeywordListen, ScriptListen, Palette, Viewer, Fresh, ModelMenu, Popup, Script, Roblox, TermClose, Rewind, PlanSave, NewPull, Add, PlanMenu, Filter, PageList, TermMenu, FileMenu, ThreadMenu, ProjectMenu, KeywordMenu, Comment, Stash, PageAsk, KeywordField].into_iter().find(|layer| open(*layer))
+    [KeywordListen, ScriptListen, Palette, Viewer, Fresh, ModelMenu, Popup, Script, Roblox, TermClose, Rewind, PlanSave, NewPull, Add, PlanMenu, Filter, PageList, TermMenu, FileMenu, LinkMenu, ThreadMenu, ProjectMenu, KeywordMenu, Comment, Stash, PageAsk, KeywordField].into_iter().find(|layer| open(*layer))
 }
 
 #[cfg(test)]

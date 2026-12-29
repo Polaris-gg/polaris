@@ -157,8 +157,8 @@ impl App {
             PrMsg::Detail(url, result) => {
                 if self.prs.pick.as_deref() == Some(&url) {
                     self.prs.shown = Some(result.map(|detail| Shown {
-                        body: markdown::Content::parse(if detail.body.trim().is_empty() { "*No description.*" } else { &detail.body }),
-                        notes: detail.notes.iter().map(|n| markdown::Content::parse(&n.body)).collect(),
+                        body: markdown::Content::parse(&crate::html::read(if detail.body.trim().is_empty() { "*No description.*" } else { &detail.body })),
+                        notes: detail.notes.iter().map(|n| markdown::Content::parse(&crate::html::read(&n.body))).collect(),
                         detail,
                     }));
                 }

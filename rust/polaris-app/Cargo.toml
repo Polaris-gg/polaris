@@ -19,6 +19,9 @@ cosmic-text = { version = "0.15", default-features = false }
 # How many cells a sign takes, to measure code without shaping it (grid.rs).
 unicode-width = "0.2"
 iced = { version = "0.14", features = ["tokio", "markdown", "advanced", "svg", "canvas", "lazy", "image"] }
+# The Markdown reader inside of iced, of the same version: it finds the HTML that iced leaves out
+# (html.rs).
+pulldown-cmark = { version = "0.12", default-features = false }
 # iced's own parts, for running the app without a window (headless.rs).
 iced_runtime = "0.14"
 image = { version = "0.25", default-features = false, features = ["webp", "png", "jpeg", "gif", "ico"] }

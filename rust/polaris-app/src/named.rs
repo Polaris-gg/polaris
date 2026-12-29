@@ -69,7 +69,7 @@ pub fn apart<'a>(content: &'a markdown::Content, cells: impl Iterator<Item = &'a
 }
 
 /// How wide a no-break space is: the room for a chip's edges and picture is made of them.
-fn blank(font: Font, size: f32) -> f32 {
+pub(crate) fn blank(font: Font, size: f32) -> f32 {
     thread_local! {
         static KNOWN: RefCell<HashMap<(Font, u32), f32>> = RefCell::default();
     }
@@ -97,7 +97,7 @@ fn whole(label: &str) -> String {
 }
 
 /// A word joiner: no width, and no place to break the line at.
-const JOIN: char = '\u{2060}';
+pub(crate) const JOIN: char = '\u{2060}';
 
 /// `a` over `b`, `amount` of the one and the rest of the other (`color-mix`), which may be
 /// see-through.
@@ -135,37 +135,50 @@ fn chip<'a>(t: Tokens, (size, line): (f32, f32), named: Named, copy: String, fol
     let tip = text(format!("{full}{place}")).size(t.s(12.0)).font(uifont::code_font()).color(t.foreground).wrapping(Wrapping::WordOrGlyph);
     let (icon, folder) = (file_icon(t, &named.path, em * 1.17), folder.to_owned());
     let chip = Chip {
-        span,
+        spans: span..span + 1,
         icon,
         side: em * 1.17,
         inset: em * 0.5,
         height: em * 1.41,
-        faces: [face(0.11, 0.34), face(0.17, 0.48)],
-        copy,
+        faces: Some([face(0.11, 0.34), face(0.17, 0.48)]),
+        copy: Some(copy),
         tip: ui::bubble(t, tip.into(), 640.0),
         on_press: Box::new(move |press| Msg::Named(NamedMsg::Press(press, named.clone(), folder.clone()))),
     };
     (words, chip)
 }
 
-/// The spans of a text with a chip for every file that they name. `at`: the size of the text and
-/// the height of its lines; `folder`: where its paths begin.
-pub fn chips<'a>(t: Tokens, at: (f32, f32), spans: Vec<Span>, folder: &Path, apart: &Apart) -> (Vec<Span>, Vec<Chip<'a, Msg>>) {
+/// The spans of a text with a chip for every file that they name, and for every link to the web.
+/// `at`: the size of the text and the height of its lines; `files`: the folder where its paths
+/// begin, unless there is none to look in.
+pub fn chips<'a>(t: Tokens, at: (f32, f32), spans: Vec<Span>, files: Option<(&Path, &Apart)>) -> (Vec<Span>, Vec<Chip<'a, Msg>>) {
     let mut out: Vec<Span> = Vec::with_capacity(spans.len());
     let mut chips = vec![];
     let mut rest = spans.into_iter().peekable();
     while let Some(span) = rest.next() {
-        let Some(named) = of(&span) else {
+        let file = files.and_then(|files| Some((of(&span)?, files)));
+        let web = span.link.clone().filter(|link| file.is_none() && !polaris_core::browser::host(link).is_empty());
+        if file.is_none() && web.is_none() {
             out.push(span);
             continue;
-        };
+        }
         let mut copy = span.text.to_string();
-        if span.link.is_some() {
+        let linked = span.link.is_some();
+        let mut words = vec![span];
+        if linked {
             // All that the link is around.
-            let mut words = vec![span];
             while let Some(more) = rest.next_if(|next| next.link == words[0].link) {
                 words.push(more);
             }
+        }
+        if let Some(url) = web {
+            let (room, chip) = crate::web_links::chip(t, at, url, out.len(), words.len());
+            out.push(room);
+            out.append(&mut words);
+            chips.push(chip);
+        }
+        let Some((named, (folder, apart))) = file else { continue };
+        if linked {
             copy = named.written();
             if !named.is_named(&words.iter().map(|s| s.text.as_ref()).collect::<String>()) {
                 // They say something of their own: the chip follows them.
@@ -216,9 +229,9 @@ mod tests {
         let apart = apart(&content, std::iter::empty());
         let mut spans = vec![];
         each_text(content.items(), &mut |text| spans.extend(text.spans(crate::chat::md_style(t)).iter().cloned()));
-        let (spans, chips) = chips(t, (14.0, 22.75), spans, Path::new("/w/p"), &apart);
+        let (spans, chips) = chips(t, (14.0, 22.75), spans, Some((Path::new("/w/p"), &apart)));
         let seen = |s: &Span| s.text.replace(JOIN, "").split_whitespace().collect::<Vec<_>>().join(" ");
-        (spans.iter().enumerate().map(|(i, s)| (seen(s), chips.iter().any(|c| c.span == i))).collect(), chips.into_iter().map(|c| c.copy).collect())
+        (spans.iter().enumerate().map(|(i, s)| (seen(s), chips.iter().any(|c| c.spans.contains(&i)))).collect(), chips.into_iter().filter_map(|c| c.copy).collect())
     }
 
     fn one(text: &str) -> Vec<(String, bool)> {
@@ -237,8 +250,21 @@ mod tests {
         assert_eq!(one("[queue.ts](src/queue.ts)"), [("queue.ts".into(), true)]);
         assert_eq!(one("[the **queue**](src/queue.ts#L3)"), [("the".into(), false), ("queue".into(), false), ("".into(), false), ("queue.ts · L3".into(), true)]);
         assert_eq!(all("[queue.ts](src/queue.ts)").1, ["src/queue.ts"]);
-        // The web stays the web.
-        assert_eq!(one("[docs](https://harbor.dev/a.html)"), [("docs".into(), false)]);
+    }
+
+    #[test]
+    fn a_link_to_the_web_has_a_picture_before_its_words() {
+        let all = |text: &str| all(text);
+        // The room for the picture is a span of its own, and nothing is copied for it.
+        assert_eq!(all("[the **docs**](https://harbor.dev/a.html) say"), (vec![("".into(), true), ("the".into(), true), ("docs".into(), true), ("say".into(), false)], vec![]));
+        // Without a folder there are no files, but links there are.
+        let spans = vec![Span::new("queue").link("src/queue.ts".to_owned()), Span::new("docs").link("https://harbor.dev".to_owned()), Span::new("mail").link("mailto:pier@harbor.dev".to_owned())];
+        let (spans, chips) = chips(Tokens::dark(), (14.0, 22.75), spans, None);
+        assert_eq!((spans.len(), chips.len(), chips[0].spans.clone()), (4, 1, 1..3));
+        // The room is as wide as the picture with its margins.
+        let room = &spans[1];
+        let wide = room.text.chars().filter(|c| *c == '\u{a0}').count() as f32 * blank(uifont::current(), 14.0) * room.size.unwrap().0 / 14.0;
+        assert!((wide - 20.3).abs() < 0.01, "{wide}");
     }
 
     #[test]

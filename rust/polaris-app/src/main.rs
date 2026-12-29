@@ -9,6 +9,7 @@ mod pet;
 mod connections;
 mod activity;
 mod add_project;
+mod alerts;
 mod anim;
 mod app;
 mod beam;
@@ -64,6 +65,7 @@ mod fx;
 mod grid;
 mod headed;
 mod headless;
+mod html;
 mod hubs;
 mod icons;
 mod lineage;
@@ -107,6 +109,7 @@ mod usage_charts;
 mod usage_view;
 mod view;
 mod viewer;
+mod web_links;
 mod winter;
 
 /// The vendored winit receives dropped files on Wayland (see `vendor/winit`), so native
