@@ -3,6 +3,8 @@
 //! - [`wire`]: what the two sides say to each other.
 //! - [`host`]: the computer the agents run on. It lets in only devices it was paired with.
 //! - [`client`]: the other device.
+//! - [`line`]: the same for an app with a screen: a connection that is kept up.
+//! - `phone` (a feature): [`line`] for apps in other languages.
 //! - [`book`]: the paired devices, and this computer's own key.
 //! - [`ticket`]: the link in the QR code that starts a pairing.
 //!
@@ -12,12 +14,18 @@
 pub mod book;
 pub mod client;
 pub mod host;
+pub mod line;
+#[cfg(feature = "phone")]
+pub mod phone;
 pub mod ticket;
 pub mod wire;
 
 use anyhow::{Context, Result};
 use iroh::endpoint::{BindOpts, Connection, Endpoint, PortmapperConfig, presets};
 use iroh::{RelayMode, SecretKey};
+
+#[cfg(feature = "phone")]
+uniffi::setup_scaffolding!();
 
 /// Names the protocol in the connection's handshake. Another number: the two cannot talk.
 const ALPN: &[u8] = b"polaris/link/1";

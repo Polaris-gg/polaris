@@ -2282,6 +2282,7 @@ impl App {
             }
             Msg::ResizeEdge(dir) => return iced::window::latest().and_then(move |id| iced::window::drag_resize(id, dir)),
             Msg::ToggleWork(id, idx) => {
+                self.read_thoughts(&id, idx);
                 let key = (id, idx);
                 if !self.expanded.remove(&key) {
                     self.expanded.insert(key);
@@ -4744,7 +4745,13 @@ impl App {
             }
             AgentEvent::Said => {}
             AgentEvent::Thinking(s) => match t.messages.last_mut() {
-                Some(Message::Thinking { text }) => text.push_str(&s),
+                Some(Message::Thinking { text }) => {
+                    text.push_str(&s);
+                    // It is open, or was.
+                    if let Some(md) = cache.last_mut().and_then(Option::as_mut) {
+                        md.push_str(&s, text);
+                    }
+                }
                 _ => {
                     t.messages.push(Message::Thinking { text: s });
                     cache.push(None);

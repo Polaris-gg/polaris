@@ -151,7 +151,7 @@ fn message(m: &Message) -> wire::Message {
             wire::Message::Tool { id: id.clone(), name: name.clone(), summary: some(summary), output: output.as_deref().map(some), is_error: *is_error }
         }
         Message::Error { text } => wire::Message::Error { text: some(text) },
-        Message::Changes { files } => wire::Message::Changes { files: files.iter().map(|f| wire::File { path: f.path.clone(), added: f.added, removed: f.removed }).collect(), more: 0 },
+        Message::Changes { files } => wire::Message::Changes { files: files.iter().map(|f| wire::File { path: f.path.clone(), added: f.added as u32, removed: f.removed as u32 }).collect(), more: 0 },
         Message::Worked { secs, stopped } => wire::Message::Worked { secs: *secs, stopped: *stopped },
     }
 }
