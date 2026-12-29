@@ -754,7 +754,41 @@ pub fn shell_is_busy(shell: u32, line: &std::fs::File) -> bool {
 /// The same on Windows, where a shell has nothing but the programs it started.
 #[cfg(windows)]
 pub fn shell_is_busy(shell: u32) -> bool {
-    processes().iter().any(|p| p.parent == shell)
+    !programs_of(shell, began(shell)).is_empty()
+}
+
+/// The programs that `parent` started, which began at `since`. Windows gives the number of a
+/// process that is gone to a later one: a program that names it as its parent, but is older, was
+/// started by the one before.
+#[cfg(windows)]
+fn programs_of(parent: u32, since: Option<u64>) -> Vec<u32> {
+    let named = processes().into_iter().filter(|p| p.parent == parent).map(|p| p.id);
+    named.filter(|&id| began(id).is_some_and(|at| since.is_none_or(|since| at >= since))).collect()
+}
+
+/// When a process began, in the system's own count. `None`: it is gone.
+#[cfg(windows)]
+fn began(process: u32) -> Option<u64> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, process: u32) -> isize;
+        fn GetProcessTimes(process: isize, began: *mut u64, ended: *mut u64, kernel: *mut u64, user: *mut u64) -> i32;
+        fn CloseHandle(handle: isize) -> i32;
+    }
+    /// `PROCESS_QUERY_LIMITED_INFORMATION`, which any program of the user's may have.
+    const ASK: u32 = 0x1000;
+    let (mut at, mut ended, mut kernel, mut user) = (0, 0, 0, 0);
+    // SAFETY: the process is open until it is closed here, and the call only fills the four
+    // counts, each a `FILETIME` of eight bytes.
+    unsafe {
+        let open = OpenProcess(ASK, 0, process);
+        if open == 0 {
+            return None;
+        }
+        let known = GetProcessTimes(open, &mut at, &mut ended, &mut kernel, &mut user) != 0;
+        CloseHandle(open);
+        known.then_some(at)
+    }
 }
 
 #[cfg(windows)]
@@ -1074,6 +1108,21 @@ mod tests {
     #[test]
     fn the_file_manager_has_the_systems_name() {
         assert_eq!([file_manager("windows"), file_manager("macos"), file_manager("linux")], ["File Explorer", "Finder", "Files"]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_program_from_before_a_shell_is_not_its_own() {
+        let mut child = cmd("ping").args(["-n", "100", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
+        let (us, its) = (std::process::id(), child.id());
+        assert!(began(its) >= began(us) && began(us).is_some());
+        assert!(programs_of(us, began(us)).contains(&its));
+        // The number of what started it may be a later program's by now.
+        assert!(!programs_of(us, began(its).map(|at| at + 1)).contains(&its));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        // It is held here, and over all the same.
+        assert!(!programs_of(us, began(us)).contains(&its));
     }
 
     #[test]
