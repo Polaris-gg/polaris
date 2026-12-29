@@ -8,11 +8,13 @@
 //! alone, without a thread: an agent's sign-in in the settings (`providers_view.rs`).
 
 use crate::app::*;
+use crate::browser_tab::is_page;
 use crate::chat::quiet;
 use crate::file_tab::Away;
 use crate::fit::fit;
 use crate::icons::icon;
 use crate::notes::Tone;
+use crate::pace::paced;
 use crate::panel::{Panel, Surface};
 use crate::providers_view::SetupMsg;
 use crate::term_keys::{self, Own};
@@ -21,8 +23,6 @@ use crate::theme::Tokens;
 use crate::ui::{self, Position, fade};
 use crate::uifont::{self, text};
 use crate::view::*;
-use iced::futures::SinkExt;
-use iced::futures::channel::mpsc::Sender;
 use iced::widget::operation::focus;
 use iced::widget::{Column, Row, column, container, mouse_area, row, space, stack};
 use iced::{Alignment, Border, Color, Length, Padding, Point, Shadow, Size, Task, Vector, mouse};
@@ -50,8 +50,6 @@ const ALONE: f32 = 256.0;
 const GAP: f32 = 6.0;
 /// The rows of the list's bar and of its heads.
 const HEAD: f32 = 22.0;
-/// What programs write is drawn no more often than this.
-const FRAME: Duration = Duration::from_millis(16);
 /// A shell that ends within this did not start as it should.
 const SOON: Duration = Duration::from_secs(1);
 /// The same command within this is the second click of a double one.
@@ -267,51 +265,24 @@ fn fitted(wanted: f32, window: f32) -> f32 {
 
 // ------------------------------------------------------------------- the shells
 
-/// What stands between a shell that writes and the window that draws it.
-#[derive(Default)]
-struct Feed {
-    /// It is in sight. Else there is nothing to draw.
-    seen: AtomicBool,
-    /// The window is told, and has not drawn it yet.
-    due: AtomicBool,
-}
-
 struct Shell {
     terminal: Terminal,
-    feed: Arc<Feed>,
+    /// It is in sight. Else there is nothing to draw.
+    seen: Arc<AtomicBool>,
     began: Instant,
 }
 
-/// Brings what a shell has to tell to the window: at once, and then once a frame, however fast its
-/// programs write.
-fn feed(id: u32) -> (Arc<Feed>, impl Fn(News) + Send + Sync + 'static, Task<Msg>) {
-    let feed = Arc::new(Feed::default());
-    let (out, mut news) = tokio::sync::mpsc::unbounded_channel();
-    let ours = feed.clone();
+/// Brings what a shell has to tell to the window. The first of the three: whether it is in sight.
+fn feed(id: u32) -> (Arc<AtomicBool>, impl Fn(News) + Send + Sync + 'static, Task<Msg>) {
+    let (pace, news) = paced(|what| *what == News::Fresh, move |what| Msg::Term(TermMsg::News(id, what)));
+    let seen = Arc::new(AtomicBool::new(false));
+    let ours = seen.clone();
     let tell = move |what: News| {
-        if what == News::Fresh && (!ours.seen.load(Ordering::Relaxed) || ours.due.swap(true, Ordering::Relaxed)) {
-            return;
+        if what != News::Fresh || ours.load(Ordering::Relaxed) {
+            pace.say(what);
         }
-        let _ = out.send(what);
     };
-    let theirs = feed.clone();
-    let stream = iced::stream::channel(4, async move |mut to: Sender<Msg>| {
-        let mut told: Option<Instant> = None;
-        while let Some(what) = news.recv().await {
-            if what == News::Fresh {
-                let wait = told.map_or(Duration::ZERO, |at| FRAME.saturating_sub(at.elapsed()));
-                if !wait.is_zero() {
-                    tokio::time::sleep(wait).await;
-                }
-                told = Some(Instant::now());
-                theirs.due.store(false, Ordering::Relaxed);
-            }
-            if to.send(Msg::Term(TermMsg::News(id, what))).await.is_err() {
-                break;
-            }
-        }
-    });
-    (feed, tell, Task::run(stream, |msg| msg))
+    (seen, tell, news)
 }
 
 /// The menu of a terminal, at a point of the window.
@@ -363,13 +334,13 @@ impl Terms {
         self.places.group(group).map(|g| self.places.name(g.active))
     }
 
-    /// The tabs of terminals are to be this thread's: those of the one before are put away. Says
-    /// whether it is another one. `active`: the tab that was in view.
+    /// The tabs of terminals and of web pages are to be this thread's: those of the one before are
+    /// put away. Says whether it is another one. `active`: the tab that was in view.
     pub(crate) fn leave(&mut self, thread: Option<&str>, panel: &mut Panel, active: Option<Surface>) -> bool {
         if self.thread.as_deref() == thread {
             return false;
         }
-        let put_away = Away::take(panel, is_terminal, active);
+        let put_away = Away::take(panel, |s| is_terminal(s) || is_page(s), active);
         if let Some(before) = std::mem::replace(&mut self.thread, thread.map(str::to_owned)).filter(|_| !put_away.is_empty()) {
             self.away.insert(before, put_away);
         }
@@ -382,6 +353,11 @@ impl Terms {
             back.put_back(panel);
         }
     }
+
+    /// The tabs put away among which this one is, with those of a thread that is not on screen.
+    pub(crate) fn away_with(&mut self, tab: Surface) -> Option<&mut Away> {
+        self.away.values_mut().find(|away| away.has(tab))
+    }
 }
 
 fn is_terminal(s: &Surface) -> bool {
@@ -389,13 +365,14 @@ fn is_terminal(s: &Surface) -> bool {
 }
 
 /// Takes the keys from whatever has them: nothing has this name.
-fn nowhere() -> Task<Msg> {
+pub(crate) fn nowhere() -> Task<Msg> {
     focus("nowhere")
 }
 
 impl App {
-    /// The first of the agents that work together in the thread on screen: the terminals are its.
-    fn term_thread(&self) -> Option<&str> {
+    /// The first of the agents that work together in the thread on screen: the terminals are its,
+    /// and so are the web pages.
+    pub(crate) fn term_thread(&self) -> Option<&str> {
         self.active_lead().filter(|_| self.page == Page::Chat)
     }
 
@@ -438,7 +415,7 @@ impl App {
         let place = self.script_place(p);
         let Some(id) = self.terms.places.add(&thread, to) else { return Task::none() };
         let t = self.tokens();
-        let (feed, tell, news) = feed(id);
+        let (seen, tell, news) = feed(id);
         match Terminal::start(place.dir(), &place.env(), term_view::fits(t, self.term_room(t, id)), term_view::palette(t), tell) {
             Ok(terminal) => {
                 if let Some((command, action)) = run {
@@ -447,7 +424,7 @@ impl App {
                         self.terms.places.call(id, action);
                     }
                 }
-                self.terms.shells.insert(id, Shell { terminal, feed, began: Instant::now() });
+                self.terms.shells.insert(id, Shell { terminal, seen, began: Instant::now() });
             }
             Err(why) => {
                 self.terms.places.remove(id);
@@ -521,11 +498,11 @@ impl App {
         let t = self.tokens();
         self.terms.places.count += 1;
         let id = self.terms.places.count;
-        let (feed, tell, news) = feed(id);
+        let (seen, tell, news) = feed(id);
         let path = polaris_core::sandbox::path_for(&program.0);
         let size = term_view::fits(t, Size::new(t.s(600.0), t.s(ALONE)));
         let terminal = Terminal::of(vec![program], &polaris_core::platform::home(), &[("PATH", Path::new(&path))], size, term_view::palette(t), tell)?;
-        self.terms.shells.insert(id, Shell { terminal, feed, began: Instant::now() });
+        self.terms.shells.insert(id, Shell { terminal, seen, began: Instant::now() });
         self.terms.alone = Some(id);
         Ok(Task::batch([ended, news, focus(term_view::id(id))]))
     }
@@ -552,9 +529,7 @@ impl App {
         let Some(group) = self.terms.places.of(id).map(|g| (g.id, g.docked)) else { return Task::none() };
         let next = self.terms.places.remove(id);
         if let ((group, true), None) = (group, next) {
-            let tab = Surface::Terminal(group);
-            self.terms.away.values_mut().for_each(|away| away.forget(tab));
-            self.close_tabs(vec![tab], None);
+            self.close_anywhere(Surface::Terminal(group));
         }
         // The rest stands in another place now, and what stood there had the keys.
         match (had, next) {
@@ -668,7 +643,8 @@ impl App {
             Act::Press => self.terms.places.pick(id),
             Act::Selected(at) => self.terms.menu = Some(Menu { id, at, whole: false }),
             Act::Menu(at) => self.terms.menu = Some(Menu { id, at, whole: true }),
-            Act::Open(Target::Web(link)) => return self.update_inner(Msg::LinkClicked(link)),
+            // The key that is held says that it is to be opened at all, not where.
+            Act::Open(Target::Web(link)) => return self.open_link(link, false),
             // There is no panel for a file beside the settings.
             Act::Open(Target::Path(_)) if self.terms.alone == Some(id) => {}
             Act::Open(Target::Path(path)) => {
@@ -720,11 +696,11 @@ impl App {
         for group in &self.terms.places.groups {
             let seen = if group.docked { panel.contains(&Surface::Terminal(group.id)) } else { drawer == Some(group.id) };
             for shell in group.panes.iter().filter_map(|pane| self.terms.shells.get(&pane.id)) {
-                shell.feed.seen.store(seen, Ordering::Relaxed);
+                shell.seen.store(seen, Ordering::Relaxed);
             }
         }
         if let Some(shell) = self.terms.alone.and_then(|id| self.terms.shells.get(&id)) {
-            shell.feed.seen.store(self.page == Page::Settings(Section::Providers), Ordering::Relaxed);
+            shell.seen.store(self.page == Page::Settings(Section::Providers), Ordering::Relaxed);
         }
         let palette = term_view::palette(self.tokens());
         if self.terms.palette.replace(palette) != Some(palette) {
@@ -998,32 +974,18 @@ mod tests {
     }
 
     #[test]
-    fn a_shell_that_writes_fast_is_drawn_once_a_frame() {
+    fn a_shell_out_of_sight_only_tells_of_its_end() {
         use iced::futures::StreamExt;
-        let (state, tell, task) = feed(7);
-        tell(News::Fresh);
-        assert!(!state.due.load(Ordering::Relaxed), "nobody sees it");
-        state.seen.store(true, Ordering::Relaxed);
-        let mut news = iced_runtime::task::into_stream(task).unwrap();
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
-        runtime.block_on(async {
-            let writes = std::thread::spawn(move || {
-                let begun = Instant::now();
-                while begun.elapsed() < Duration::from_millis(200) {
-                    tell(News::Fresh);
-                }
-                tell(News::Ended);
-            });
-            let mut told = vec![];
-            while let Some(action) = news.next().await {
-                if let iced_runtime::Action::Output(Msg::Term(TermMsg::News(7, what))) = action {
-                    told.push(what);
-                }
-            }
-            writes.join().unwrap();
-            assert_eq!(told.pop(), Some(News::Ended));
-            assert!((2..=14).contains(&told.len()), "{} times", told.len());
-        });
+        let told = |in_sight: bool| {
+            let (seen, tell, task) = feed(7);
+            seen.store(in_sight, Ordering::Relaxed);
+            tell(News::Fresh);
+            tell(News::Ended);
+            drop(tell);
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+            runtime.block_on(iced_runtime::task::into_stream(task).unwrap().collect::<Vec<_>>()).into_iter().filter_map(|action| if let iced_runtime::Action::Output(Msg::Term(TermMsg::News(7, what))) = action { Some(what) } else { None }).collect::<Vec<_>>()
+        };
+        assert_eq!((told(true), told(false)), (vec![News::Fresh, News::Ended], vec![News::Ended]));
     }
 
     #[test]
