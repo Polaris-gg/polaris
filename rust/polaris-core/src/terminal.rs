@@ -668,17 +668,17 @@ mod tests {
 
     #[test]
     fn a_program_in_the_way_is_noticed() {
+        let (terminal, _news) = shell(&std::env::temp_dir());
         // What is so only while a line is being drawn does not count.
         let becomes = |what: &str, is: &dyn Fn() -> bool| {
             let until = Instant::now() + Duration::from_secs(60);
             let mut since = None;
             while since.is_none_or(|since: Instant| since.elapsed() < Duration::from_millis(300)) {
-                assert!(Instant::now() < until, "{what}");
+                assert!(Instant::now() < until, "{what}; something runs: {}, in:\n{}", terminal.runs(), text(&terminal));
                 std::thread::sleep(Duration::from_millis(20));
                 since = is().then(|| since.unwrap_or_else(Instant::now));
             }
         };
-        let (terminal, _news) = shell(&std::env::temp_dir());
         // A command can be lost: the shell hears of the Ctrl+C for a program too, on a busy
         // computer only when it is at the next command, which it then gives up.
         let answers = |word: &str| {
