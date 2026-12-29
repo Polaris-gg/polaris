@@ -45,7 +45,8 @@ impl std::str::FromStr for Ticket {
             match part.split_once('=') {
                 Some(("id", v)) => id = Some(v.to_owned()),
                 Some(("code", v)) => code = Some(v.to_owned()),
-                Some(("at", v)) => at.extend(v.parse::<SocketAddr>().ok()),
+                // iOS writes the brackets of an address as signs of a link when it hands one over.
+                Some(("at", v)) => at.extend(v.replace("%5B", "[").replace("%5D", "]").parse::<SocketAddr>().ok()),
                 // A newer Polaris may say more.
                 _ => {}
             }
@@ -65,6 +66,8 @@ mod tests {
         let id = iroh::SecretKey::generate().public().to_string();
         let t = Ticket { place: Place { id, at: vec!["192.168.1.5:47811".parse().unwrap(), "[fd00::1]:9".parse().unwrap()] }, code: "c0de".into() };
         assert_eq!(format!(" {t}&new=1\n").parse::<Ticket>().unwrap(), t);
+        let escaped = t.to_string().replace('[', "%5B").replace(']', "%5D");
+        assert_eq!(escaped.parse::<Ticket>().unwrap(), t);
         for bad in ["", "https://example.com", "polaris://pair?id=zz&code=1", "polaris://pair?code=1"] {
             assert!(bad.parse::<Ticket>().is_err(), "{bad}");
         }

@@ -11,6 +11,19 @@ use tokio::sync::mpsc;
 /// How long to look for the host.
 const FIND: Duration = Duration::from_secs(15);
 
+/// The host answered, and does not let this device in: it was removed there, or declined. Trying
+/// again does not help. Every other error of [`Client::connect`] may pass.
+#[derive(Debug)]
+pub struct Refused(String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
 /// A connection to a host that let this device in.
 pub struct Client {
     pub host: String,
@@ -37,10 +50,12 @@ impl Client {
 
     async fn open(key: &Key, place: &Place, hello: Hello, waiting: impl FnOnce(&str)) -> Result<(Client, mpsc::Receiver<ToDevice>)> {
         let endpoint = crate::endpoint(key.0.clone(), 0, false).await?;
+        let mut leaving = Leaving(Some(endpoint.clone()));
         let opened = Self::greet(&endpoint, place, hello, waiting).await;
         if opened.is_err() {
             endpoint.close().await;
         }
+        leaving.0 = None;
         opened
     }
 
@@ -56,7 +71,7 @@ impl Client {
         let (host, level, at) = loop {
             match wire::read(&mut rx, LONGEST).await? {
                 ToDevice::Welcome { host, level, at } => break (host, level, at),
-                ToDevice::Refused { why } => bail!("{why}"),
+                ToDevice::Refused { why } => bail!(Refused(why)),
                 ToDevice::Sealed { seal } if sealed.is_none() => {
                     sealed = Some(seal);
                     wire::write(&mut tx, &Nonce { nonce: own }).await?;
@@ -92,6 +107,11 @@ impl Client {
         Ok(id)
     }
 
+    /// Whether the connection is over. If not, a request that failed was never sent.
+    pub fn is_lost(&self) -> bool {
+        self.connection.close_reason().is_some()
+    }
+
     pub async fn close(self) {
         self.connection.close(0u32.into(), b"bye");
         self.endpoint.close().await;
@@ -102,6 +122,18 @@ impl Drop for Client {
     fn drop(&mut self) {
         // The task that reads would keep it open.
         self.connection.close(0u32.into(), b"bye");
+    }
+}
+
+/// Says goodbye when nobody waits for the connection any more. Without it the computer would go on
+/// asking whether to allow the device, until it has heard nothing for a while.
+struct Leaving(Option<Endpoint>);
+
+impl Drop for Leaving {
+    fn drop(&mut self) {
+        if let (Some(endpoint), Ok(here)) = (self.0.take(), tokio::runtime::Handle::try_current()) {
+            here.spawn(async move { endpoint.close().await });
+        }
     }
 }
 
