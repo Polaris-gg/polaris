@@ -21,6 +21,28 @@ lto = "thin"
 codegen-units = 1
 strip = true
 
+# Drawing diagrams is a lot of code that runs rarely: it is made small, and all cores build it.
+[profile.release.package]
+merman = { opt-level = "s", codegen-units = 16 }
+merman-core = { opt-level = "s", codegen-units = 16 }
+merman-core-flow = { opt-level = "s", codegen-units = 16 }
+merman-core-graph = { opt-level = "s", codegen-units = 16 }
+merman-core-preprocess = { opt-level = "s", codegen-units = 16 }
+merman-core-sequence = { opt-level = "s", codegen-units = 16 }
+merman-core-structured = { opt-level = "s", codegen-units = 16 }
+merman-layout-shoal = { opt-level = "s", codegen-units = 16 }
+merman-markup = { opt-level = "s", codegen-units = 16 }
+merman-model = { opt-level = "s", codegen-units = 16 }
+merman-render = { opt-level = "s", codegen-units = 16 }
+merman-render-charts = { opt-level = "s", codegen-units = 16 }
+merman-render-core = { opt-level = "s", codegen-units = 16 }
+merman-render-flow = { opt-level = "s", codegen-units = 16 }
+merman-render-graph = { opt-level = "s", codegen-units = 16 }
+merman-render-sequence = { opt-level = "s", codegen-units = 16 }
+merman-render-structured = { opt-level = "s", codegen-units = 16 }
+merman-theme-contract = { opt-level = "s", codegen-units = 16 }
+merman-unicode-linebreak = { opt-level = "s", codegen-units = 16 }
+
 # The frog bakes its studio lighting on the CPU at start-up: slow unoptimised, so tests and dev runs
 # get an optimised copy of it and of the maths it leans on.
 [profile.dev.package.polaris-frog]

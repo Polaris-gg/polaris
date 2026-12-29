@@ -18,6 +18,7 @@ mod chips;
 mod citations;
 mod code;
 mod details;
+mod diagrams;
 mod diff_page;
 mod diff_tab;
 mod diff_view;

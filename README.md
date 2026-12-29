@@ -30,7 +30,7 @@ Captured from the native Rust app with synthetic demo data. Above is the **home 
 | [![Polaris scheduled tasks](docs/screenshots/tasks.webp)](docs/screenshots/tasks.webp) | [![Polaris appearance settings](docs/screenshots/appearance.webp)](docs/screenshots/appearance.webp) |
 | **Scheduled tasks.** Prompts that run in a project at fixed times or intervals while Polaris is open. | **Appearance.** Calm mode, mascots, color scheme, themes, and your own font and background. |
 
-More in the app: a composer beam in the colours of the reasoning level while the agent works (and a faint preview of it while you type), steering a running turn by sending a message while it works, Discord Rich Presence, several agents in one thread as tabs, a project panel with branch, changed files and context, files found by name (Ctrl+P) and text in all of them (Ctrl+Shift+F), imports from the Electron Polaris, T3 Code or OpenCode, isolated projects, pull requests, SnapShots, Calm mode, your own themes and backgrounds, and your own font.
+More in the app: a composer beam in the colours of the reasoning level while the agent works (and a faint preview of it while you type), steering a running turn by sending a message while it works, Discord Rich Presence, several agents in one thread as tabs, a project panel with branch, changed files and context, files found by name (Ctrl+P) and text in all of them (Ctrl+Shift+F), Mermaid diagrams drawn in replies, imports from the Electron Polaris, T3 Code or OpenCode, isolated projects, pull requests, SnapShots, Calm mode, your own themes and backgrounds, and your own font.
 
 ## Downloads
 
@@ -61,7 +61,7 @@ What differs outside Linux: no isolation; no pasting images or files from the cl
 
 ## Build it yourself (Linux)
 
-Polaris builds from source into one binary, `polaris`. Checked on Arch (CachyOS) with Rust 1.99; Rust 1.91 or later works.
+Polaris builds from source into one binary, `polaris`. Checked on Arch (CachyOS) with Rust 1.99; Rust 1.95 or later works.
 
 **1. Build tools and libraries**
 
@@ -145,6 +145,7 @@ Found a vulnerability? Please open a private security advisory on GitHub rather 
 - **[claude-rpc](https://github.com/rar-file/claude-rpc)** (MIT): the idea and the Discord application behind Rich Presence.
 - **[Lucide](https://lucide.dev)** (ISC): icons.
 - **[@pierre/trees](https://www.npmjs.com/package/@pierre/trees)** (Apache-2.0): the icons of files. See [`NOTICE.md`](./rust/polaris-app/assets/files/NOTICE.md).
+- **[merman](https://github.com/Latias94/merman)** (MIT or Apache-2.0): draws the Mermaid diagrams.
 - **border-beam** (MIT): the origin of the composer beam. See [`border-beam-NOTICE.md`](./rust/polaris-app/assets/border-beam-NOTICE.md).
 
 ## Contributing

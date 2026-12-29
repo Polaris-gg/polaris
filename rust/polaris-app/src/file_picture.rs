@@ -1,12 +1,15 @@
-//! Pictures in a project's files, for the tabs that show them (`file_tab.rs`): taken apart and
-//! scaled off the window's thread, and drawn from the size that is next to their place.
+//! Pictures in a project's files, for the tabs that show them (`file_tab.rs`), and diagrams seen
+//! large (`diagrams.rs`): taken apart and scaled off the window's thread, and drawn from the size
+//! that is next to their place.
 
 use ::image::{DynamicImage, ImageDecoder, ImageReader, Limits, Rgba, RgbaImage};
+use crate::uifont;
 use iced::Size;
+use iced::advanced::graphics::text::font_system;
 use iced::widget::image::Handle;
 use std::io::Cursor;
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 /// No side of one is kept longer than this, in pixels.
 const LARGEST: u32 = 2560;
@@ -39,9 +42,24 @@ impl Picture {
         if ending(path) == "svg" { drawn(bytes) } else { taken(bytes) }
     }
 
-    fn new(size: Size, mut pixels: RgbaImage) -> Picture {
+    /// One in vectors, with `scale` pixels for one of its own, but no more than `largest` along a side.
+    pub fn vector(svg: &[u8], scale: f32, largest: u32) -> Option<Picture> {
+        use resvg::{tiny_skia, usvg};
+        let tree = usvg::Tree::from_data(svg, &options(svg.windows(4).any(|w| w == b"text"))).ok()?;
+        let size = Size::new(tree.size().width(), tree.size().height());
+        let scale = (largest as f32 / size.width.max(size.height)).min(scale);
+        let side = |length: f32| ((length * scale).round() as u32).max(1);
+        let mut pixels = tiny_skia::Pixmap::new(side(size.width), side(size.height))?;
+        resvg::render(&tree, tiny_skia::Transform::from_scale(scale, scale), &mut pixels.as_mut());
+        let (width, height) = (pixels.width(), pixels.height());
+        let mut pixels = pixels.take();
+        pixels.chunks_exact_mut(4).for_each(crate::icons::straight);
+        Some(Picture::new(size, RgbaImage::from_raw(width, height, pixels)?, largest))
+    }
+
+    fn new(size: Size, mut pixels: RgbaImage, largest: u32) -> Picture {
         let long = |p: &RgbaImage| p.width().max(p.height());
-        while long(&pixels) > LARGEST {
+        while long(&pixels) > largest {
             pixels = half(&pixels);
         }
         let mut copies = vec![];
@@ -89,44 +107,40 @@ fn taken(bytes: &[u8]) -> Option<Picture> {
     let mut picture = DynamicImage::from_decoder(decoder).ok()?;
     picture.apply_orientation(held);
     let pixels = picture.into_rgba8();
-    Some(Picture::new(Size::new(pixels.width() as f32, pixels.height() as f32), pixels))
+    Some(Picture::new(Size::new(pixels.width() as f32, pixels.height() as f32), pixels, LARGEST))
 }
 
 /// A vector picture, at twice its size.
 fn drawn(bytes: &[u8]) -> Option<Picture> {
-    use resvg::{tiny_skia, usvg};
     // Packed, it could be of any size.
-    if bytes.starts_with(&[0x1f, 0x8b]) {
-        return None;
-    }
-    let mut options = usvg::Options::default();
+    if bytes.starts_with(&[0x1f, 0x8b]) { None } else { Picture::vector(bytes, 2.0, LARGEST) }
+}
+
+/// How a vector picture is read, and one that has `words` in it.
+pub fn options(words: bool) -> resvg::usvg::Options<'static> {
+    let mut options = resvg::usvg::Options::default();
     // What it refers to outside of itself stays out: looking at a picture reads no other files,
     // and asks no other computer for any.
     options.image_href_resolver.resolve_string = Box::new(|_, _| None);
-    if bytes.windows(4).any(|w| w == b"text") {
-        options.fontdb = fonts();
+    if words {
+        options.font_family = uifont::family().to_owned();
+        options.fontdb = Arc::new(fonts());
     }
-    let tree = usvg::Tree::from_data(bytes, &options).ok()?;
-    let size = Size::new(tree.size().width(), tree.size().height());
-    let scale = (LARGEST as f32 / size.width.max(size.height)).min(2.0);
-    let side = |length: f32| ((length * scale).round() as u32).max(1);
-    let mut pixels = tiny_skia::Pixmap::new(side(size.width), side(size.height))?;
-    resvg::render(&tree, tiny_skia::Transform::from_scale(scale, scale), &mut pixels.as_mut());
-    let (width, height) = (pixels.width(), pixels.height());
-    let mut pixels = pixels.take();
-    pixels.chunks_exact_mut(4).for_each(crate::icons::straight);
-    Some(Picture::new(size, RgbaImage::from_raw(width, height, pixels)?))
+    options
 }
 
-/// The fonts of this computer, looked for once and only when a picture has words in it.
-fn fonts() -> Arc<resvg::usvg::fontdb::Database> {
-    static FONTS: OnceLock<Arc<resvg::usvg::fontdb::Database>> = OnceLock::new();
-    let find = || {
-        let mut found = resvg::usvg::fontdb::Database::new();
-        found.load_system_fonts();
-        Arc::new(found)
-    };
-    FONTS.get_or_init(find).clone()
+/// The fonts that the window has, which are those of this computer and our own. Where a picture
+/// asks only for a kind of font, it gets one that the window wears.
+fn fonts() -> resvg::usvg::fontdb::Database {
+    let mut fonts = font_system().write().expect("the font list").raw().db().clone();
+    fonts.set_sans_serif_family(uifont::family());
+    let serif = ["Times New Roman", "Times", "Liberation Serif", "DejaVu Serif", "Noto Serif"];
+    let serif = serif.into_iter().find(|name| fonts.faces().any(|face| face.families.iter().any(|(family, _)| family == name)));
+    fonts.set_serif_family(serif.unwrap_or(uifont::family()));
+    if let iced::font::Family::Name(code) = uifont::code_font().family {
+        fonts.set_monospace_family(code);
+    }
+    fonts
 }
 
 #[cfg(test)]

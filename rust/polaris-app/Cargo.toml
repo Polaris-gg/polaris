@@ -24,8 +24,16 @@ iced_runtime = "0.14"
 image = { version = "0.25", default-features = false, features = ["webp", "png", "jpeg", "gif", "ico"] }
 # The pairing code of Polaris Link. Only the squares: `link.rs` draws them.
 qrcode = { version = "0.14", default-features = false }
+# Mermaid's diagrams (diagrams.rs), of the kinds that replies have in them. Without its default
+# features: no other output than vectors, and no command line.
+merman = { version = "0.14.0", default-features = false, features = [
+    "svg", "native-compact", "parity-svg", "layout-shoal",
+    "diagram-flowchart", "diagram-sequence", "diagram-class", "diagram-state", "diagram-er", "diagram-gantt", "diagram-pie",
+    "diagram-mindmap", "diagram-git-graph", "diagram-journey", "diagram-timeline", "diagram-xychart", "diagram-quadrant-chart",
+] }
 # The rasterizer iced draws vector pictures with, for the ones with gradients (icons.rs) and those
 # in files (file_picture.rs).
 resvg = { version = "0.45", default-features = false, features = ["text", "system-fonts", "raster-images"] }
 tokio.workspace = true
 anyhow.workspace = true
+serde_json.workspace = true
