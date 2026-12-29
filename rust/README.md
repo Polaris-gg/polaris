@@ -338,7 +338,7 @@ When the thread's limit is at 0 % or its last turn ended on a limit error, a bar
 
 ## Not ported yet
 
-Excalidraw boards and rich-text docs, skills studio (editing), voice, video backgrounds, keyword flames shader, liquid-gooey, Calm mode's palette and shorter wording (Calm mode here only stops the decorative motion), T3 Connect (_Polaris Link_ is this app's own way to use other devices), SnapShot accessibility text, forges other than GitHub, Forgejo and Gitea, customizing the dashboard, embedded terminal, the browser preview beside the chat, and in an open file: writing in it and comments on its lines.
+Excalidraw boards and rich-text docs, skills studio (editing), voice, video backgrounds, keyword flames shader, liquid-gooey, Calm mode's palette and shorter wording (Calm mode here only stops the decorative motion), T3 Connect (_Polaris Link_ is this app's own way to use other devices), SnapShot accessibility text, forges other than GitHub, Forgejo and Gitea, customizing the dashboard, embedded terminal, the browser preview beside the chat, writing in an open file.
 
 ## Project actions
 
