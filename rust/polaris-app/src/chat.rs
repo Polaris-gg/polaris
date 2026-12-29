@@ -1115,7 +1115,7 @@ impl App {
                 let md = self.md.get(thread_id).and_then(|c| c.get(idx)).and_then(|c| c.as_ref());
                 let body: El<'a> = match md {
                     Some(r) => {
-                        let viewer = CopyViewer::new(t, self.copied.as_deref()).reply(&self.blocks, r, width - 8.0, idx).within(self.thread_dir(thread_id)).writing(streaming);
+                        let viewer = CopyViewer::new(t, self.copied.as_deref()).reply(&self.blocks, r, width - 8.0, idx).within(self.thread_dir(thread_id)).writing(streaming).runs(self.term_takes());
                         let settings = md_settings(t);
                         // A block that lands while the reply is written fades in
                         // (`.chat-markdown[data-streaming] > *`), unless motion is not wanted. One
@@ -2221,6 +2221,8 @@ pub(crate) struct CopyViewer<'b> {
     blocks: Option<&'b Blocks>,
     /// More of the text is still to come: its diagrams wait until it is whole.
     writing: bool,
+    /// A click runs a command that stands by itself in a block of code.
+    runs: bool,
     /// The reply's tables, and how many of them are drawn.
     tables: &'b [crate::mdtable::Table],
     drawn: Cell<usize>,
@@ -2240,7 +2242,7 @@ pub(crate) struct CopyViewer<'b> {
 
 impl<'b> CopyViewer<'b> {
     pub(crate) fn new(t: Tokens, copied: Option<&'b str>) -> Self {
-        Self { t, copied, blocks: None, writing: false, tables: &[], drawn: Cell::new(0), width: LANE - 8.0, indent: Cell::new(0.0), depth: Cell::new((0, 0)), cell: Cell::new(None), source: None, folder: None, apart: None }
+        Self { t, copied, blocks: None, writing: false, runs: false, tables: &[], drawn: Cell::new(0), width: LANE - 8.0, indent: Cell::new(0.0), depth: Cell::new((0, 0)), cell: Cell::new(None), source: None, folder: None, apart: None }
     }
 
     /// For a reply in the chat: its blocks can be switched, its tables are laid out to `width`.
@@ -2260,6 +2262,12 @@ impl<'b> CopyViewer<'b> {
 
     pub(crate) fn writing(mut self, writing: bool) -> Self {
         self.writing = writing;
+        self
+    }
+
+    /// Its commands can be run in a terminal under the chat.
+    pub(crate) fn runs(mut self, runs: bool) -> Self {
+        self.runs = runs;
         self
     }
 
@@ -2424,6 +2432,9 @@ impl<'a, 'b: 'a> markdown::Viewer<'a, Msg> for CopyViewer<'b> {
         }
         if self.blocks.is_some() {
             tools = tools.push(press_mini(t, "text-wrap", if wraps { "Disable line wrap" } else { "Wrap lines" }, wraps, Msg::ToggleWrap(key)));
+        }
+        if let Some(command) = polaris_core::terminal::command_in(language, code).filter(|_| self.runs && !self.writing) {
+            tools = tools.push(mini(t, "play", "Run in terminal", t.muted_foreground, Msg::Term(crate::terminals::TermMsg::Run(command.to_owned()))));
         }
         tools = tools.push(copy_mini(t, source, self.copied, "Copy code"));
         // A language with an icon of its own is told by that alone (`MarkdownCodeBlockTitleContent`).

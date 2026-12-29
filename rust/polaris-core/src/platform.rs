@@ -24,10 +24,13 @@ pub fn cmd(program: impl AsRef<OsStr>) -> Command {
     #[cfg(windows)]
     {
         std::os::windows::process::CommandExt::creation_flags(&mut c, NO_WINDOW);
-        console::hear_ctrl_c();
+        hear_ctrl_c();
     }
     c
 }
+
+#[cfg(windows)]
+pub(crate) use console::hear_ctrl_c;
 
 /// Windows: asking a program to stop as Ctrl+C does. There is no SIGTERM there, and a program
 /// can send Ctrl+C only to the console it is attached to; each program [`cmd`] starts has one
@@ -646,6 +649,63 @@ pub fn local_offset() -> i64 {
 #[cfg(not(windows))]
 pub fn local_offset() -> i64 {
     cmd("date").arg("+%z").output().ok().and_then(|o| crate::settle::parse_offset(String::from_utf8_lossy(&o.stdout).trim())).unwrap_or(0)
+}
+
+/// Whether a shell in a terminal runs a program, which then gets what is typed. `line`: the
+/// window's end of the terminal.
+#[cfg(not(windows))]
+pub fn shell_is_busy(shell: u32, line: &std::fs::File) -> bool {
+    use std::os::fd::AsRawFd;
+    unsafe extern "C" {
+        fn tcgetpgrp(line: std::ffi::c_int) -> std::ffi::c_int;
+    }
+    // SAFETY: it takes a number, that of a file which is open meanwhile.
+    let front = unsafe { tcgetpgrp(line.as_raw_fd()) };
+    // Such a shell gives everything it runs a group of its own.
+    front > 0 && front as u32 != shell
+}
+
+/// The same on Windows, where a shell has nothing but the programs it started.
+#[cfg(windows)]
+pub fn shell_is_busy(shell: u32) -> bool {
+    /// `PROCESSENTRY32W`.
+    #[repr(C)]
+    struct Entry {
+        size: u32,
+        usage: u32,
+        id: u32,
+        heap: usize,
+        module: u32,
+        threads: u32,
+        parent: u32,
+        priority: i32,
+        flags: u32,
+        name: [u16; 260],
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateToolhelp32Snapshot(what: u32, process: u32) -> isize;
+        fn Process32FirstW(list: isize, entry: *mut Entry) -> i32;
+        fn Process32NextW(list: isize, entry: *mut Entry) -> i32;
+        fn CloseHandle(handle: isize) -> i32;
+    }
+    const PROCESSES: u32 = 0x2;
+    const NONE: isize = -1;
+    let mut entry = Entry { size: size_of::<Entry>() as u32, usage: 0, id: 0, heap: 0, module: 0, threads: 0, parent: 0, priority: 0, flags: 0, name: [0; 260] };
+    // SAFETY: the list is open until it is closed here, and the calls only fill the struct they
+    // are given, whose size is in it.
+    unsafe {
+        let list = CreateToolhelp32Snapshot(PROCESSES, 0);
+        if list == NONE {
+            return false;
+        }
+        let mut more = Process32FirstW(list, &mut entry) != 0;
+        while more && entry.parent != shell {
+            more = Process32NextW(list, &mut entry) != 0;
+        }
+        CloseHandle(list);
+        more
+    }
 }
 
 /// The flag for the folder, for terminals whose windows are opened by an already running process

@@ -6,8 +6,10 @@
 //! file runs, or is kept, until the user takes it into the project.
 
 use crate::keywords::Combo;
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use tokio::sync::mpsc::UnboundedSender;
 
 /// The file a repository offers its actions in.
@@ -125,6 +127,12 @@ pub fn next_id(name: &str, taken: &[Script]) -> String {
 /// setting up a worktree.
 pub fn primary<'a>(scripts: &'a [Script], last: Option<&str>) -> Option<&'a Script> {
     scripts.iter().find(|s| Some(s.id.as_str()) == last).or_else(|| scripts.iter().find(|s| !s.setup)).or_else(|| scripts.first())
+}
+
+/// Whether a command can leave the shell in another folder than it began in.
+pub fn moves(command: &str) -> bool {
+    static MOVE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(?:cd|chdir|pushd|popd|sl|(?:set|push|pop)-location)\b").unwrap());
+    MOVE.is_match(command)
 }
 
 /// The action that sets a new worktree up.
@@ -625,6 +633,16 @@ mod tests {
         }
         assert!(still, "nothing it started writes any more");
         std::fs::remove_dir_all(place.root.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn a_command_that_goes_elsewhere_is_known() {
+        for command in ["cd web && npm run dev", "npm ci\ncd web", "Set-Location web; npm start", "(pushd web)"] {
+            assert!(moves(command), "{command}");
+        }
+        for command in ["npm run dev", "cargo test -p abcd", "make slides"] {
+            assert!(!moves(command), "{command}");
+        }
     }
 
     #[test]
