@@ -76,7 +76,8 @@ pub fn remote_repo(url: &str, hosts: &[String]) -> Option<(String, String)> {
     Some((host, format!("{owner}/{name}")))
 }
 
-fn valid(s: &str) -> bool {
+/// Whether `s` can be the name of an owner or a repository.
+pub(crate) fn valid(s: &str) -> bool {
     !s.is_empty() && s.len() <= 100 && s != "." && s != ".." && s.chars().all(|c| c.is_ascii_alphanumeric() || "-._".contains(c))
 }
 

@@ -112,7 +112,7 @@ cargo test
 ## Security and privacy
 
 - State is one file, `~/.polaris/rust-state.json` (override with `POLARIS_HOME`), readable only by you.
-- Polaris itself goes online for: your Claude and OpenCode Go usage limits (token over stdin, never on a command line), a public model price list, GitHub through your `gh` sign-in, the SSH hosts you add, and an agent installer or updater when you ask for it. Your agents talk to their own providers.
+- Polaris itself goes online for: your Claude and OpenCode Go usage limits (token over stdin, never on a command line), a public model price list, GitHub through your `gh` sign-in, the server of an organization whose repositories you clone, the SSH hosts you add, and an agent installer or updater when you ask for it. Your agents talk to their own providers.
 - Prompts go to the agent over stdin or a protocol, except OpenCode 1.x, which takes them as an argument.
 - **Your devices** (Settings → Connections) is off by default. Switched on, Polaris listens on one UDP port, 47811. Only devices you allowed get in, each by a key of its own; connections are encrypted from end to end and go directly from device to device, or through a [relay](relay/README.md) on a server of your own if you set one up, which cannot read them. A device with _Reply and approve_ can approve commands that then run on this computer.
 - Links in agent output open only if they are `http`, `https` or `mailto`.
