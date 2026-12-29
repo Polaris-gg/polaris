@@ -64,9 +64,13 @@ impl Thread {
             },
             AgentEvent::Thinking(text) => sub.steps.push(Message::Thinking { text }),
             AgentEvent::ToolUse { id, name, summary } => sub.steps.push(Message::Tool { id, name, summary, output: None, is_error: false }),
+            AgentEvent::ToolAbout { id, summary: words } => {
+                if let Some(Message::Tool { summary, .. }) = step(&mut sub.steps, &id) {
+                    *summary = words;
+                }
+            }
             AgentEvent::ToolResult { id, output, is_error } => {
-                let step = sub.steps.iter_mut().rev().find(|m| matches!(m, Message::Tool { id: step, .. } if *step == id));
-                if let Some(Message::Tool { output: out, is_error: failed, .. }) = step {
+                if let Some(Message::Tool { output: out, is_error: failed, .. }) = step(&mut sub.steps, &id) {
                     (*out, *failed) = (Some(output), is_error);
                 }
             }
@@ -92,6 +96,11 @@ impl Thread {
             sub.ended_at = Some(now);
         }
     }
+}
+
+/// The last step among `messages` that goes by the id.
+pub fn step<'a>(messages: &'a mut [Message], id: &str) -> Option<&'a mut Message> {
+    messages.iter_mut().rev().find(|m| matches!(m, Message::Tool { id: step, .. } if step == id))
 }
 
 /// The app has started and no turn runs: an agent that was still at work when the app closed
@@ -171,13 +180,17 @@ mod tests {
         assert!(t.sub_event("call1", AgentEvent::Thinking("look first".into())));
         assert!(t.sub_event("call1", AgentEvent::ToolUse { id: "c1".into(), name: "Read".into(), summary: "src/math.ts".into() }));
         assert!(t.sub_event("call1", AgentEvent::ToolResult { id: "c1".into(), output: "export const add".into(), is_error: false }));
+        // What a step is about may be known only later (a web search of Codex's).
+        assert!(t.sub_event("call1", AgentEvent::ToolUse { id: "c2".into(), name: "WebSearch".into(), summary: String::new() }));
+        assert!(t.sub_event("call1", AgentEvent::ToolAbout { id: "c2".into(), summary: "ticket prices".into() }));
         assert!(t.sub_event("call1", AgentEvent::Text("One bug.".into())));
         assert!(t.sub_event("call1", AgentEvent::Text("Fixed it.".into())));
         assert!(!t.sub_event("nobody", AgentEvent::Text("lost".into())), "no such subagent");
         let sub = t.subagent("call1").unwrap();
-        assert_eq!(sub.steps.len(), 3);
+        assert_eq!(sub.steps.len(), 4);
         assert!(matches!(&sub.steps[1], Message::Tool { name, output: Some(out), is_error: false, .. } if name == "Read" && out == "export const add"));
-        assert!(matches!(&sub.steps[2], Message::Assistant { text, .. } if text == "One bug.\n\nFixed it."));
+        assert!(matches!(&sub.steps[2], Message::Tool { name, summary, .. } if name == "WebSearch" && summary == "ticket prices"));
+        assert!(matches!(&sub.steps[3], Message::Assistant { text, .. } if text == "One bug.\n\nFixed it."));
         // Nothing of it went into the thread's own messages.
         assert!(t.messages.is_empty());
     }

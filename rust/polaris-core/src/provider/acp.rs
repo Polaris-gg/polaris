@@ -1291,7 +1291,7 @@ fn needs_user(kind: Option<&str>, access: Access, asks: Asks) -> bool {
 
 /// The rules that "always allow this session" leaves start with this. An agent's process lasts
 /// one turn here, so the app keeps them for the thread's later turns, as it does for Codex
-/// (`codex::RULE`). A command is allowed by its exact words and a change by its files; for
+/// (`codex_asks::RULE`). A command is allowed by its exact words and a change by its files; for
 /// Grok, whose one session-long answer is for all edits, changes are allowed as a kind.
 pub(crate) const RULE: &str = "acp-";
 
@@ -1325,7 +1325,7 @@ fn command_of(call: &Value) -> Option<String> {
 fn option_of(params: &Value, decision: Decision, asks: Asks) -> Option<String> {
     let kind = match decision {
         Decision::Approve => "allow_once",
-        Decision::ApproveForSession => "allow_always",
+        Decision::ApproveForSession | Decision::AlwaysAllow => "allow_always",
         Decision::Decline => "reject_once",
         Decision::Cancel => return None,
     };

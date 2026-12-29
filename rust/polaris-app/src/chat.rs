@@ -1676,12 +1676,21 @@ impl App {
         // Answered, and the agent has not gone on yet: the buttons rest.
         let resting = self.is_answered(&thread.id, &ask.id);
         let say = |decision: Decision| (!resting).then(|| Msg::Answer(thread.id.clone(), ask.id.clone(), decision));
-        let mut head = row![text(ask.kind.label()).size(t.s(11.0)).font(uifont::medium()).color(t.warning_text)].align_y(Alignment::Center);
+        let mut head = row![text(ask.kind.label()).size(t.s(11.0)).font(uifont::medium()).color(t.warning_text)].spacing(8).align_y(Alignment::Center);
+        // An app is asked for in words, and by its name.
+        let app = ask.kind == AskKind::App;
+        if app {
+            head = head.push(fit(ask.tool.clone(), t.s(11.0)).color(t.muted_foreground).width(Length::Fill));
+        } else if waiting > 1 {
+            head = head.push(space::horizontal());
+        }
         if waiting > 1 {
-            head = head.push(space::horizontal()).push(text(format!("1/{waiting}")).size(t.s(11.0)).color(t.muted_foreground));
+            head = head.push(text(format!("1/{waiting}")).size(t.s(11.0)).color(t.muted_foreground));
         }
         // The thing itself, whole: it scrolls rather than being cut (`max-h-20`).
-        let detail = text(ask.detail.as_str()).size(t.s(12.0)).font(uifont::code_font()).color(t.foreground).wrapping(Wrapping::WordOrGlyph);
+        let detail = if ask.detail.is_empty() { ask.kind.label() } else { ask.detail.as_str() };
+        let detail = text(detail).size(t.s(12.0)).color(t.foreground).wrapping(Wrapping::WordOrGlyph);
+        let detail = if app { detail } else { detail.font(uifont::code_font()) };
         let detail = container(smooth_fit(t, detail, key_of(&("approval", &ask.id)))).max_height(t.s(80.0));
         let words = column![head, detail].spacing(4).width(Length::Fill);
         let open = self.popup.as_ref().is_some_and(|p| p.kind == PopupKind::Approval);
