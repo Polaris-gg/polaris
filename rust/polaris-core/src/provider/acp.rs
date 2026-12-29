@@ -20,7 +20,7 @@ mod plans;
 
 use self::own::{Own, Whose};
 pub use self::plans::{PlanMode, Plans};
-use super::{ASKED, AgentEvent, Answer, Ask, AskKind, Choice, Decision, GIVEN, Offer, Question, SubState, TurnRequest, doing, next_answer, short, whole};
+use super::{ASKED, AgentEvent, Answer, Ask, AskKind, Choice, Decision, GIVEN, Offer, Question, SubState, TurnRequest, doing, next_answer, session_gone, short, whole};
 use crate::catalog::Access;
 use crate::compaction::Compaction;
 use crate::model::{Planning, SubStatus};
@@ -191,22 +191,28 @@ pub async fn drive(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>, spec: &A
     if let (Some(held), Some(session)) = (&link.held, &req.session_id) {
         held.alone_in(session, SESSION_LIMIT).await;
     }
-    let cwd = req.project_dir.to_string_lossy().into_owned();
+    let new = json!({"cwd": req.project_dir.to_string_lossy(), "mcpServers": []});
     let caps = &init["agentCapabilities"];
-    let (method, mut params) = match (&req.session_id, session_resume_method(caps)) {
-        (Some(id), Some(m)) => (m, json!({"sessionId": id})),
-        _ => ("session/new", json!({})),
-    };
-    params["cwd"] = json!(cwd);
-    params["mcpServers"] = json!([]);
+    let (method, mut params) = (session_resume_method(caps).filter(|_| req.session_id.is_some()).unwrap_or("session/new"), new.clone());
+    if let Some(id) = req.session_id.as_ref().filter(|_| method != "session/new") {
+        params["sessionId"] = json!(id);
+    }
     // `session/load` replays the whole conversation as updates: those are not new output.
     turn.replaying = method == "session/load";
-    let started = conn.call_within(method, params, &mut turn).await.with_context(|| format!("{} would not open the session", spec.name));
-    let mut started = match started {
+    let mut started = conn.call_within(method, params, &mut turn).await;
+    turn.replaying = false;
+    // It cannot go on with a session at all, or does not have this one any more: it is told the
+    // talk in a new one.
+    let gone = started.as_ref().is_err_and(|e| session_gone(&format!("{e:#}")));
+    let anew = req.begun_anew().filter(|_| gone || method == "session/new");
+    if gone && anew.is_some() {
+        started = conn.call_within("session/new", new, &mut turn).await;
+    }
+    let req = anew.as_ref().unwrap_or(req);
+    let mut started = match started.with_context(|| format!("{} would not open the session", spec.name)) {
         Err(e) if needs_auth(&format!("{e:#}")) => bail!("{} is not signed in. {}", spec.name, spec.sign_in_hint),
         other => other?,
     };
-    turn.replaying = false;
 
     let session_id = started["sessionId"].as_str().or(req.session_id.as_deref()).context("the agent returned no session id")?.to_owned();
     let _ = tx.send(AgentEvent::Session(session_id.clone()));
@@ -3088,6 +3094,58 @@ done"#;
         assert_eq!(turned("Build it.", false, None, without.clone(), NOT, cursor()).await, (Ok(()), said(&["agent", "Build it."]), None));
         let (ended, noted, _) = turned("Look first.", true, None, without, NOT, cursor()).await;
         assert_eq!((ended, noted), (refused("Cursor"), said(&["plan"])));
+        let _ = std::fs::remove_file(&log);
+    }
+
+    /// The "agent" says to `session/load` what it is told to, and notes what it was asked.
+    #[tokio::test]
+    async fn a_session_that_is_gone_is_begun_anew() {
+        if no_sh() {
+            return;
+        }
+        let script = r#"n=0
+while read -r line; do
+  n=$((n + 1)); printf '%s\n' "$line" >> "$1"
+  case "$line" in
+    *'"initialize"'*) answer="\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":$LOADS}}";;
+    *'"session/load"'*) answer=$LOADED;;
+    *'"session/new"'*) answer='"result":{"sessionId":"new"}';;
+    *) answer='"result":{"stopReason":"end_turn"}';;
+  esac
+  printf '{"jsonrpc":"2.0","id":%s,%s}\n' "$n" "$answer"
+done"#;
+        let log = std::env::temp_dir().join(format!("polaris-acp-anew-{}", std::process::id()));
+        let turned = async |loads: bool, loaded: &str, anew: Option<&str>| {
+            let _ = std::fs::remove_file(&log);
+            let mut req = super::super::test_request(crate::model::ProviderKind::Acp, Access::Full, false);
+            (req.session_id, req.anew) = (Some("pier".into()), anew.map(str::to_owned));
+            let harbor = crate::model::AcpAgent { id: "harbor".into(), name: "Harbor".into(), command: "harbor".into(), args: vec![], env: vec![], version: String::new(), source: "custom".into() };
+            let spec = AcpSpec {
+                command: Some("sh".into()),
+                args: ["-c", script, "sh"].into_iter().map(OsString::from).chain([log.clone().into_os_string()]).collect(),
+                env: vec![("LOADS".into(), loads.to_string()), ("LOADED".into(), loaded.into())],
+                ..super::super::acp_agent::spec(&harbor)
+            };
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let ended = tokio::time::timeout(Duration::from_secs(30), drive(&req, &tx, &spec)).await.expect("the turn ends");
+            let session = std::iter::from_fn(|| rx.try_recv().ok()).find_map(|event| if let AgentEvent::Session(id) = event { Some(id) } else { None });
+            let asked = std::fs::read_to_string(&log).unwrap_or_default();
+            let asked = asked.lines().map(|line| serde_json::from_str::<Value>(line).unwrap()).filter(|asked| asked["method"] != "initialize");
+            let asked = asked.map(|asked| asked["params"]["prompt"][0]["text"].as_str().or(asked["method"].as_str()).unwrap().to_owned()).collect::<Vec<_>>();
+            (ended.map(drop).map_err(|e| format!("{e:#}")), session, asked)
+        };
+        let said = |all: &[&str]| all.iter().map(|&one| one.to_owned()).collect::<Vec<_>>();
+        const HERE: &str = r#""result":{}"#;
+        const GONE: &str = r#""error":{"code":-32602,"message":"Session not found: pier"}"#;
+        const TOLD: Option<&str> = Some("The talk so far.\n---\nhi");
+        assert_eq!(turned(true, HERE, TOLD).await, (Ok(()), Some("pier".into()), said(&["session/load", "hi"])));
+        assert_eq!(turned(true, GONE, TOLD).await, (Ok(()), Some("new".into()), said(&["session/load", "session/new", TOLD.unwrap()])));
+        // One that cannot go on with a session begins one with every turn.
+        assert_eq!(turned(false, HERE, TOLD).await, (Ok(()), Some("new".into()), said(&["session/new", TOLD.unwrap()])));
+        // Without the talk, or when something else is wrong, the user has to know.
+        assert_eq!(turned(true, GONE, None).await, (Err("Harbor would not open the session: Session not found: pier".into()), None, said(&["session/load"])));
+        let full = r#""error":{"code":-32603,"message":"the disk is full"}"#;
+        assert_eq!(turned(true, full, TOLD).await, (Err("Harbor would not open the session: the disk is full".into()), None, said(&["session/load"])));
         let _ = std::fs::remove_file(&log);
     }
 

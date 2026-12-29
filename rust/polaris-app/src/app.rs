@@ -13,6 +13,7 @@ use polaris_core::catalog::{self, Access};
 use polaris_core::compaction;
 use polaris_core::context::Quote;
 use polaris_core::lineage::Who;
+use polaris_core::marks;
 use polaris_core::model::*;
 use polaris_core::provider::{self, AgentEvent, TurnRequest};
 use polaris_core::store::Store;
@@ -4480,28 +4481,37 @@ impl App {
             self.shared_turns.insert(other);
             self.shared_turns.insert(thread_id.clone());
         }
-        // What the agent's session does not know of the talk before it (the chat this one took
-        // the place of, the thread it was forked from, what was said before it went back or to
-        // another agent, what a fork handed back) goes ahead of the prompt, and again with the
-        // next one until the agent answered (`apply_event`): a turn that fails before that never
-        // took it in.
-        let seed = polaris_core::context::join(thread.seed.as_deref(), polaris_core::lineage::untold(&thread));
+        // What the agent's session does not know of the talk before it goes ahead of the prompt,
+        // and again with the next one until the agent answered (`apply_event`): a turn that fails
+        // before that never took it in. After "Edit from here" and in a fork, it goes on from an
+        // earlier point, if it can.
+        let next = marks::next(&thread);
+        if next.from.is_none() && let Some(t) = self.store.thread_mut(&thread_id) {
+            t.back = None;
+        }
         // Steered before the agent said anything, it may not have taken in what was asked: that
         // goes along again (`turns::steered`).
         let (said, files) = if steer { crate::turns::steered(&thread.messages, &prompt, &attachments) } else { (prompt.clone(), attachments.clone()) };
-        let mut ahead = String::new();
-        if project.roblox && thread.session_id.is_none() {
-            ahead += &format!("{}---\n", polaris_core::roblox::BRIEFING);
-        }
-        if let Some(b) = briefing {
-            ahead += &format!("{b}---\n");
-        }
-        if let Some(s) = &seed {
-            ahead += &format!("{s}\n---\n");
-        }
-        let form = if compacts { polaris_core::commands::Form::First(said.clone()) } else { self.form_of(&said, &thread, &project, seed.is_some()) };
-        let sent_as = crate::own_commands::put_together(said, form, &ahead);
-        if sent_as.alone && seed.is_some() {
+        let ahead = |new: bool, talk: Option<&String>| {
+            let mut ahead = String::new();
+            if new && project.roblox {
+                ahead += &format!("{}---\n", polaris_core::roblox::BRIEFING);
+            }
+            if let Some(b) = &briefing {
+                ahead += &format!("{b}---\n");
+            }
+            if let Some(s) = talk {
+                ahead += &format!("{s}\n---\n");
+            }
+            ahead
+        };
+        let form = if compacts { polaris_core::commands::Form::First(said.clone()) } else { self.form_of(&said, &thread, &project, next.untold.is_some()) };
+        // The session can turn out to be gone, and then a new one is told what was said.
+        let anew = next.anew.as_ref().map(|talk| crate::own_commands::put_together(said.clone(), form.clone(), &ahead(true, Some(talk))));
+        let anew = anew.filter(|sent| !sent.alone).map(|sent| sent.prompt);
+        let new = thread.session_id.is_none() && next.from.is_none();
+        let sent_as = crate::own_commands::put_together(said, form, &ahead(new, next.untold.as_ref()));
+        if sent_as.alone && next.untold.is_some() {
             self.untold_turns.insert(thread_id.clone());
         } else {
             self.untold_turns.remove(&thread_id);
@@ -4549,6 +4559,8 @@ impl App {
             command: sent_as.command,
             attachments: files,
             session_id: thread.session_id.clone(),
+            from: next.from,
+            anew,
             model: thread.model.clone().filter(|id| thread.provider != ProviderKind::Codex || id != catalog::CODEX_FALLBACK.id),
             effort: (thread.effort.is_some() || thread.provider == ProviderKind::Codex)
                 .then(|| thread.level().to_owned()),
@@ -4758,10 +4770,15 @@ impl App {
         self.forget_asks(thread_id);
         // A subagent still at work went with the turn, and so did a compaction.
         let mut failed = false;
+        let told = !self.untold_turns.contains(thread_id);
         if let Some(t) = self.store.thread_mut(thread_id) {
             t.subs_stop(now_secs());
             failed = matches!(t.messages.last(), Some(Message::Error { .. }));
             polaris_core::compaction::settle(t, !stopped && !failed, now_secs());
+            // It may have come to its end without a word: room was made in the copy it was given.
+            if !stopped && !failed {
+                marks::copied(t, told);
+            }
         }
         if let Some(start) = self.started.remove(thread_id) {
             let secs = start.elapsed().as_secs();
@@ -4921,11 +4938,28 @@ impl App {
     /// Folds one agent event into the thread's messages and markdown cache.
     fn apply_event(&mut self, thread_id: &str, ev: AgentEvent) {
         // The agent took its prompt in, and with it what that carried of the talk before.
-        if ev.heard() && !self.untold_turns.contains(thread_id) && let Some(t) = self.store.thread_mut(thread_id) {
-            t.seed = None;
-            polaris_core::lineage::heard(t);
+        let told = !self.untold_turns.contains(thread_id);
+        if ev.heard() && let Some(t) = self.store.thread_mut(thread_id) {
+            marks::copied(t, told);
+            if told {
+                t.seed = None;
+                polaris_core::lineage::heard(t);
+            }
         }
         match &ev {
+            // How far it came in its session is noted beside the conversation, for "Edit from here"
+            // and for forks. Not where it was not told all: a copy that ends there would not know
+            // it either.
+            AgentEvent::Mark(point) => {
+                let who = self.live.get(thread_id).map(|l| l.who.provider);
+                if let Some(t) = self.store.thread_mut(thread_id) {
+                    marks::copied(t, told);
+                    if told {
+                        marks::note(t, who.unwrap_or(t.provider), point.clone());
+                    }
+                }
+                return;
+            }
             // What the agent asks is not part of the conversation: it stands over the composer
             // until it is answered.
             AgentEvent::Ask(ask) => {
@@ -5143,7 +5177,7 @@ impl App {
             }
             AgentEvent::Planning(planning) => t.planning = planning,
             AgentEvent::Done => self.finish_turn(thread_id, false),
-            AgentEvent::Model(_) | AgentEvent::Cost { .. } | AgentEvent::Context { .. } | AgentEvent::OpenCodeContext { .. } | AgentEvent::Ask(_) | AgentEvent::AskGone(_) | AgentEvent::Allowed(_) | AgentEvent::Todo(_) | AgentEvent::Commands(_) => {}
+            AgentEvent::Model(_) | AgentEvent::Cost { .. } | AgentEvent::Context { .. } | AgentEvent::OpenCodeContext { .. } | AgentEvent::Ask(_) | AgentEvent::AskGone(_) | AgentEvent::Allowed(_) | AgentEvent::Todo(_) | AgentEvent::Commands(_) | AgentEvent::Mark(_) => {}
         }
     }
 

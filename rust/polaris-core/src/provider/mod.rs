@@ -24,6 +24,8 @@ use tokio::sync::mpsc::UnboundedSender;
 pub enum AgentEvent {
     /// The provider's own session id (save it to resume later).
     Session(String),
+    /// So far the agent came in its session (`marks.rs`): a copy of that can end here.
+    Mark(crate::marks::Point),
     Text(String),
     /// The agent finished the piece of text it was writing, or the thought, which more may
     /// follow: what it wrote shows whole from here (`crate::streaming`). Not every agent tells;
@@ -335,6 +337,12 @@ pub struct TurnRequest {
     pub command: Option<String>,
     pub attachments: Vec<crate::attachment::Attachment>,
     pub session_id: Option<String>,
+    /// The turn goes on from this point of a session, in a copy that ends there (`marks.rs`):
+    /// Claude Code and Codex can do that. `session_id` does not count then.
+    pub from: Option<crate::marks::Point>,
+    /// The prompt for a new session, with the talk so far ahead of it. The turn begins one if the
+    /// session to go on with is gone. `None`: it fails then.
+    pub anew: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
     /// Codex service tier override for the turn.
@@ -376,9 +384,16 @@ impl TurnRequest {
         }
     }
 
+    /// The same turn in a session that begins anew, as the one to go on with is gone. `None`: the
+    /// agent would not know what is talked about.
+    fn begun_anew(&self) -> Option<TurnRequest> {
+        let prompt = self.anew.clone()?;
+        Some(TurnRequest { prompt, session_id: None, from: None, anew: None, ..self.clone() })
+    }
+
     /// The turn only makes room in the agent's context window (`compaction.rs`).
     pub fn compacts(&self) -> bool {
-        self.session_id.is_some() && crate::compaction::offered(self.provider) && crate::compaction::asked(&self.prompt, self.attachments.len())
+        (self.session_id.is_some() || self.from.is_some()) && crate::compaction::offered(self.provider) && crate::compaction::asked(&self.prompt, self.attachments.len())
     }
 
     /// The agent can turn to the user while it works: for leave to act, or with questions of
@@ -415,6 +430,8 @@ pub(crate) fn test_request(provider: ProviderKind, access: crate::catalog::Acces
         command: None,
         attachments: vec![],
         session_id: None,
+        from: None,
+        anew: None,
         model: None,
         effort: None,
         service_tier: None,
@@ -431,6 +448,15 @@ pub(crate) fn test_request(provider: ProviderKind, access: crate::catalog::Acces
         seat: None,
         mcp: None,
     }
+}
+
+/// Whether an agent's error says that it does not have the session it was asked for (any more).
+fn session_gone(why: &str) -> bool {
+    let why = why.to_lowercase();
+    let says = |words: &[&str]| words.iter().any(|w| why.contains(w));
+    // "No conversation found with session ID: …", "no rollout found for thread id …",
+    // "Session not found: …".
+    says(&["session", "thread", "conversation"]) && (says(&["not found", "no such", "does not exist", "unknown"]) || (says(&["no "]) && says(&[" found"])))
 }
 
 /// What "always allow this session" left for an agent whose process ends with its turn is
@@ -640,5 +666,20 @@ mod bin_tests {
         let at = |v: &str| dirs.iter().position(|d| d.ends_with(format!(".nvm/versions/node/{v}/bin"))).unwrap();
         assert!(at("v24.2.0") < at("v9.1.0"));
         std::fs::remove_dir_all(home).ok();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_session_is_gone_when_its_agent_says_so() {
+        for why in ["No conversation found with session ID: 1a", "no rollout found for thread id 1a", "thread not found: 1a", "Session not found: ses_1a", r#"Session "1a" not found"#, "Unknown session 1a"] {
+            assert!(session_gone(why), "{why}");
+        }
+        for why in ["the disk is full", "model not found", "session s is archived", "no answer to `session/load` in 60 s", "error: unknown option '--effort'", "You are not signed in."] {
+            assert!(!session_gone(why), "{why}");
+        }
     }
 }

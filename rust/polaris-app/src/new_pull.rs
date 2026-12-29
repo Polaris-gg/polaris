@@ -157,6 +157,8 @@ pub(crate) fn writing_turn(model: ModelInfo, project_dir: PathBuf, sandbox: bool
         command: None,
         attachments: vec![],
         session_id: None,
+        from: None,
+        anew: None,
         model: Some(model.id.to_owned()).filter(|id| provider != polaris_core::model::ProviderKind::Codex || *id != polaris_core::catalog::CODEX_FALLBACK.id),
         effort: None,
         service_tier: (provider == polaris_core::model::ProviderKind::Codex).then(|| "default".to_owned()),

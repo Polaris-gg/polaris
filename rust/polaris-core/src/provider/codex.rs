@@ -1,5 +1,6 @@
 //! Codex: `codex app-server`, JSON-RPC (one JSON object per line) over stdio.
-//! One process per turn; the conversation continues with `thread/resume`.
+//! One process per turn; the conversation continues with `thread/resume`, or from an earlier turn
+//! of it in a copy (`thread/fork`; see `marks.rs`).
 //!
 //! Where the user can be asked, Codex asks before it acts as the access mode says: the
 //! app-server then sends requests of its own (`codex_asks.rs`), which wait over the composer until
@@ -10,9 +11,10 @@ use super::codex_agents::Agents;
 use super::codex_asks::{Pending, ask_of, at_once, later, ours, reply};
 use super::codex_items::{COMPACTION, tool_item, tool_result};
 use super::codex_steer::{Aside, Stage, input};
-use super::{AgentEvent, Answer, Decision, TurnRequest, next_answer, next_steer, short};
+use super::{AgentEvent, Answer, Decision, TurnRequest, next_answer, next_steer, session_gone, short};
 use crate::catalog::Access;
 use crate::compaction::Compaction;
+use crate::marks::Point;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -101,6 +103,7 @@ impl Turn {
             "turn/started" => {
                 self.id = p["turn"]["id"].as_str().map(str::to_owned);
                 self.over = false;
+                out.extend(self.id.clone().map(|last| AgentEvent::Mark(Point { session: self.own.clone(), last })));
             }
             // After each call of the model, and once for the turns before when a thread is resumed.
             "thread/tokenUsage/updated" => {
@@ -255,7 +258,7 @@ fn hello() -> Value {
 /// mode, so when one goes on, the usual one is named too. `model`: what the thread runs, which a
 /// mode has to name. `None`: nothing has to be said, or without a model nothing can be.
 fn mode(req: &TurnRequest, model: &Value, effort: &Value) -> Option<Value> {
-    let model = model.as_str().or(req.model.as_deref()).filter(|_| req.plan || req.session_id.is_some())?;
+    let model = model.as_str().or(req.model.as_deref()).filter(|_| req.plan || req.session_id.is_some() || req.from.is_some())?;
     // Codex has instructions of its own for either.
     let settings = json!({"model": model, "reasoning_effort": effort, "developer_instructions": null});
     Some(json!({"mode": if req.plan { "plan" } else { "default" }, "settings": settings}))
@@ -288,11 +291,21 @@ struct Talk<'a, W> {
     aside: Aside,
     /// What the turn was asked for with. What comes too late for it gets one of the same kind.
     start: Value,
+    /// The thread that it was to go on with is gone: it goes to a new one.
+    anew: bool,
+    /// That thread was put away, and was asked for again.
+    unarchived: bool,
 }
+
+/// The requests of ours that something hangs on, by name. The turn itself is 3, and what the user
+/// says to it is named from 10 on (`codex_steer.rs`).
+const HELLO: u64 = 1;
+const THREAD: u64 = 2;
+const UNARCHIVE: u64 = 4;
 
 impl<'a, W: AsyncWrite + Unpin> Talk<'a, W> {
     fn new(req: &'a TurnRequest, tx: &'a UnboundedSender<AgentEvent>, stdin: W) -> Self {
-        Talk { req, tx, stdin, turn: Turn::default(), asked: HashMap::new(), aside: Aside::default(), start: json!({}) }
+        Talk { req, tx, stdin, turn: Turn::default(), asked: HashMap::new(), aside: Aside::default(), start: json!({}), anew: false, unarchived: false }
     }
 
     async fn send(&mut self, v: Value) -> Result<()> {
@@ -390,11 +403,19 @@ impl<'a, W: AsyncWrite + Unpin> Talk<'a, W> {
             return Ok(());
         }
         if let Some(err) = error {
-            bail!("codex: {}", err["message"].as_str().unwrap_or("request failed"));
+            let why = err["message"].as_str().unwrap_or("request failed");
+            if name == Some(THREAD) && self.other_way(why).await? {
+                return Ok(());
+            }
+            bail!("codex: {why}");
         }
         match name {
-            Some(1) => return self.open().await,
-            Some(2) => return self.begin(&msg["result"]).await,
+            Some(HELLO) => {
+                self.send(json!({"method":"initialized"})).await?;
+                return self.open().await;
+            }
+            Some(UNARCHIVE) => return self.open().await,
+            Some(THREAD) => return self.begin(&msg["result"]).await,
             _ => {}
         }
         let (Some(method), p) = (msg["method"].as_str(), &msg["params"]) else { return Ok(()) };
@@ -431,10 +452,27 @@ impl<'a, W: AsyncWrite + Unpin> Talk<'a, W> {
         Ok(())
     }
 
+    /// The thread could not be had. `true`: it is tried another way.
+    async fn other_way(&mut self, why: &str) -> Result<bool> {
+        let req = self.req;
+        // Put away in Codex itself: it is taken out again, as the Electron app does it.
+        let thread = req.from.as_ref().map(|from| &from.session).or(req.session_id.as_ref());
+        if let Some(thread) = thread.filter(|_| !self.unarchived && (why.contains("is archived") || why.contains("codex unarchive"))) {
+            self.unarchived = true;
+            self.send(json!({"id":UNARCHIVE,"method":"thread/unarchive","params":{"threadId":thread}})).await?;
+            return Ok(true);
+        }
+        // It is gone, or has no such turn: a new one is told the talk.
+        self.anew = !self.anew && req.anew.is_some() && (req.from.is_some() || session_gone(why));
+        if self.anew {
+            self.open().await?;
+        }
+        Ok(self.anew)
+    }
+
     /// The server is there: a thread of Codex's begins, or goes on.
     async fn open(&mut self) -> Result<()> {
         let req = self.req;
-        self.send(json!({"method":"initialized"})).await?;
         // Codex's own sandbox cannot nest inside ours, so inside bubblewrap it runs
         // unrestricted; outside, it keeps its workspace-write sandbox.
         let sandbox_mode = req.access.codex_sandbox(req.sandbox);
@@ -449,14 +487,23 @@ impl<'a, W: AsyncWrite + Unpin> Talk<'a, W> {
         if let Some(m) = &req.model {
             params["model"] = json!(m);
         }
-        let method = match &req.session_id {
-            Some(id) => {
+        let method = match (&req.from, &req.session_id) {
+            _ if self.anew => "thread/start",
+            (Some(from), _) => {
+                (params["threadId"], params["lastTurnId"]) = (json!(from.session), json!(from.last));
+                "thread/fork"
+            }
+            (None, Some(id)) => {
                 params["threadId"] = json!(id);
                 "thread/resume"
             }
-            None => "thread/start",
+            (None, None) => "thread/start",
         };
-        self.send(json!({"id":2,"method":method,"params":params})).await
+        // Its turns are here already.
+        if params.get("threadId").is_some() {
+            params["excludeTurns"] = json!(true);
+        }
+        self.send(json!({"id":THREAD,"method":method,"params":params})).await
     }
 
     /// The thread is there: its turn begins.
@@ -485,7 +532,8 @@ impl<'a, W: AsyncWrite + Unpin> Talk<'a, W> {
             None => {}
         }
         self.start = start.clone();
-        start["input"] = json!(input(&req.prompt, &req.attachments));
+        let prompt = req.anew.as_ref().filter(|_| self.anew).unwrap_or(&req.prompt);
+        start["input"] = json!(input(prompt, &req.attachments));
         if let Some(k) = keyword {
             start["input"][0]["text"] = json!(format!("{k}\n\n{}", start["input"][0]["text"].as_str().unwrap_or_default()));
         }
@@ -618,7 +666,7 @@ mod tests {
         let answer = |result: Value| json!({"id": msg["id"], "result": result});
         match msg["method"].as_str() {
             Some("initialize") => vec![answer(json!({}))],
-            Some("thread/start" | "thread/resume") => vec![answer(json!({"thread": {"id": "t"}, "model": "m"}))],
+            Some("thread/start" | "thread/resume" | "thread/fork") => vec![answer(json!({"thread": {"id": "t"}, "model": "m"}))],
             Some("turn/start") => {
                 *turns += 1;
                 let turn = json!({"id": format!("u{turns}"), "status": "inProgress"});
@@ -754,6 +802,62 @@ mod tests {
         ended.unwrap();
         assert_eq!(asked(&got).iter().filter(|(method, _)| *method == "turn/start").count(), 1);
         assert_eq!(told.iter().filter(|e| matches!(e, AgentEvent::Error(_))).count(), 1);
+    }
+
+    /// What a request opens its thread with, after the greeting, and what the turn is asked then.
+    /// `refused`: what the app-server says to the first, if it says no.
+    async fn opened(req: &TurnRequest, refused: Option<&str>) -> (Vec<(String, Value)>, Result<()>, Vec<AgentEvent>) {
+        let (mut turns, mut refused) = (0, refused);
+        let (got, ended, told) = talk(req, |msg| {
+            let method = msg["method"].as_str().unwrap_or_default();
+            if let Some(why) = refused.take_if(|_| method.starts_with("thread/")) {
+                return vec![json!({"id": msg["id"], "error": {"code": -32600, "message": why}})];
+            }
+            let mut out = usual(msg, &mut turns);
+            match method {
+                "turn/start" => out.push(over(1, "completed")),
+                "thread/unarchive" => out.push(json!({"id": msg["id"], "result": {"thread": {"id": msg["params"]["threadId"]}}})),
+                _ => {}
+            }
+            out
+        })
+        .await;
+        let named = |p: &Value| json!([p["threadId"], p["lastTurnId"], p["input"][0]["text"]]);
+        (got[2..].iter().map(|msg| (msg["method"].as_str().unwrap().to_owned(), named(&msg["params"]))).collect(), ended, told)
+    }
+
+    #[tokio::test]
+    async fn a_turn_goes_on_from_an_earlier_one_in_a_copy_of_the_thread() {
+        let from = Point { session: "s".into(), last: "s3".into() };
+        let req = TurnRequest { from: Some(from), session_id: Some("s".into()), anew: Some("The talk so far. hi".into()), ..request(Access::Full, true) };
+        let (asked, ended, told) = opened(&req, None).await;
+        ended.unwrap();
+        assert_eq!(asked, [("thread/fork".to_owned(), json!(["s", "s3", null])), ("turn/start".to_owned(), json!(["t", null, "hi"]))]);
+        assert!(told.contains(&AgentEvent::Session("t".into())) && told.contains(&AgentEvent::Mark(Point { session: "t".into(), last: "u1".into() })));
+        // Whatever is in the way, a new one can be told.
+        let (asked, ended, _) = opened(&req, Some("turn s3 is not part of the thread")).await;
+        ended.unwrap();
+        assert_eq!(asked[1..], [("thread/start".to_owned(), json!([null, null, null])), ("turn/start".to_owned(), json!(["t", null, "The talk so far. hi"]))]);
+    }
+
+    #[tokio::test]
+    async fn a_thread_that_is_gone_or_put_away_is_no_end_of_the_talk() {
+        let req = TurnRequest { session_id: Some("s".into()), anew: Some("The talk so far. hi".into()), ..request(Access::Full, true) };
+        let resumed = || ("thread/resume".to_owned(), json!(["s", null, null]));
+        let goes_on = || ("turn/start".to_owned(), json!(["t", null, "hi"]));
+        assert_eq!(opened(&req, None).await.0, [resumed(), goes_on()]);
+        let (asked, ended, told) = opened(&req, Some("no rollout found for thread id s")).await;
+        ended.unwrap();
+        assert_eq!(asked, [resumed(), ("thread/start".to_owned(), json!([null, null, null])), ("turn/start".to_owned(), json!(["t", null, "The talk so far. hi"]))]);
+        assert!(!told.iter().any(|e| matches!(e, AgentEvent::Error(_))));
+        // Put away in Codex, it is taken out again.
+        let (asked, ended, _) = opened(&req, Some("session s is archived. Run `codex unarchive s` first.")).await;
+        ended.unwrap();
+        assert_eq!(asked, [resumed(), ("thread/unarchive".to_owned(), json!(["s", null, null])), resumed(), goes_on()]);
+        // Anything else the user has to know, and so when there is no talk to tell.
+        let (asked, ended, _) = opened(&req, Some("the model is not available")).await;
+        assert_eq!((asked, ended.unwrap_err().to_string()), (vec![resumed()], "codex: the model is not available".to_owned()));
+        assert!(opened(&TurnRequest { anew: None, ..req }, Some("no rollout found for thread id s")).await.1.is_err());
     }
 
     #[test]
