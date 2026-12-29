@@ -12,7 +12,7 @@
 //! it: the CLI's own description of its input says that "initialize is optional", and that
 //! "closing the stream tells the CLI to finish the current turn and exit".
 
-use super::{ASKED, AgentEvent, Ask, AskKind, Choice, Decision, GIVEN, Question, SubState, TurnRequest, next_answer, short, whole};
+use super::{ASKED, AgentEvent, Ask, AskKind, Choice, Decision, GIVEN, PLAN_CAPTURED, Question, SubState, TurnRequest, next_answer, short, whole};
 use crate::catalog::Access;
 use crate::compaction::Compaction;
 use crate::model::SubStatus;
@@ -87,9 +87,6 @@ const QUESTION_TOOL: &str = "AskUserQuestion";
 
 /// The tool Claude Code hands in a plan with, to leave plan mode and build.
 const PLAN_TOOL: &str = "ExitPlanMode";
-
-/// What the agent is told once its plan is with the user (the Electron app's words).
-const PLAN_CAPTURED: &str = "The client captured your proposed plan. Stop here and wait for the user's feedback or implementation request in a later turn.";
 
 /// What the agent is told when its plan cannot be shown.
 const NO_PLAN: &str = "The plan could not be read. Give your plan in your reply instead, and end your turn there.";
