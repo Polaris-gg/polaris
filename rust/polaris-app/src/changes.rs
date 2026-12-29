@@ -97,7 +97,7 @@ impl App {
             } else {
                 // Its icon stands under those of the folders.
                 let line = if nested { line.push(space().width(t.s(14.0))) } else { line };
-                line.push(small(crate::panel::file_icon(&r.node.name), 0.7)).push(name(&r.node.name, t.s(12.0), t.s(16.0), fade(t.foreground, 0.85)))
+                line.push(crate::file_icons::file_icon(t, &r.node.name, t.s(14.0))).push(name(&r.node.name, t.s(12.0), t.s(16.0), fade(t.foreground, 0.85)))
             };
             let line = if r.node.inside.is_none() || r.node.added + r.node.removed > 0 {
                 line.push(row![cell(t, '+', r.node.added), cell(t, '-', r.node.removed)].spacing(8))

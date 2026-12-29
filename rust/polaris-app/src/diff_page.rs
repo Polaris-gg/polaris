@@ -8,7 +8,7 @@ use crate::diff_tab::{DiffMsg, Scope, Shown, Why};
 use crate::diff_view::{color_of, diff_view};
 use crate::fit::fit;
 use crate::icons::{self, icon};
-use crate::panel::file_icon;
+use crate::file_icons::file_icon;
 use crate::theme::Tokens;
 use crate::ui::{self, IconBtn, Position, fade};
 use crate::uifont::{self, Wrapping, text};
@@ -169,13 +169,14 @@ impl App {
         let mut list = Column::new();
         for r in rows.iter().take(TREE_ROWS) {
             let folder = r.node.inside.is_some();
-            let (glyph, ink) = if folder {
-                (if r.open { "chevron-down" } else { "chevron-right" }, t.foreground)
+            // Its name says what became of the file, its icon what it is.
+            let (mark, ink) = if folder {
+                (icon(if r.open { "chevron-down" } else { "chevron-right" }, t.s(14.0), t.muted_foreground), t.foreground)
             } else {
                 let kind = shown.place(&r.node.path).map_or(Kind::Changed, |i| shown.files()[i].kind);
-                (file_icon(&r.node.name), color_of(kind, t.dark))
+                (file_icon(t, &r.node.name, t.s(16.0)), color_of(kind, t.dark))
             };
-            let mark = container(icon(glyph, t.s(14.0), if folder { t.muted_foreground } else { ink })).center(t.s(16.0));
+            let mark = container(mark).center(t.s(16.0));
             let line = row![space().width(r.depth as f32 * 14.0), mark, space().width(5), fit(r.node.name.clone(), t.s(12.0)).color(ink).width(Length::Fill)].align_y(Alignment::Center);
             let msg = if folder { DiffMsg::Folder(r.node.path.clone()) } else { DiffMsg::File(r.node.path.clone()) };
             let on = !folder && self.diffs.picked.as_deref() == Some(r.node.path.as_str());

@@ -196,6 +196,36 @@ struct Carry {
 
 type Runs = Vec<(usize, usize, Kind)>;
 
+/// What stands after the marks a code block starts with: its language, and the name of the file it
+/// is from, where one is given (`extractFenceTitle`): ` ```ts title="queue.ts" `, ` ```ts src/queue.ts `.
+pub fn fence(info: &str) -> (&str, Option<&str>) {
+    let info = info.trim();
+    let language = info.split([' ', '\t', ',', '{', ':']).next().unwrap_or_default();
+    let more = info.split_once(char::is_whitespace).map_or("", |(_, more)| more);
+    let named = |word: &str| {
+        let good = |c: char| c.is_alphanumeric() || matches!(c, '_' | '@' | '.' | '/' | '-');
+        let ending = word.rsplit_once('.').map_or("", |(_, ending)| ending);
+        word.starts_with(|c: char| good(c) && !matches!(c, '.' | '/' | '-')) && word.chars().all(good) && !ending.is_empty() && ending.chars().all(|c| c.is_ascii_alphanumeric())
+    };
+    (language, attribute(more).or_else(|| more.split_whitespace().find(|word| named(word))))
+}
+
+/// The value of `title=`, `file=` or `filename=`, with or without quotes around it.
+fn attribute(more: &str) -> Option<&str> {
+    let mut from = 0;
+    while let Some(at) = more[from..].find('=').map(|at| from + at) {
+        from = at + 1;
+        let word = more[..at].rsplit(char::is_whitespace).next().unwrap_or_default();
+        if !["title", "file", "filename"].iter().any(|known| word.eq_ignore_ascii_case(known)) {
+            continue;
+        }
+        let value = &more[from..];
+        let quoted = value.chars().next().filter(|c| matches!(c, '"' | '\'')).and_then(|quote| value[1..].split_once(quote)).map(|(inside, _)| inside);
+        return quoted.or_else(|| value.split_whitespace().next()).filter(|value| !value.is_empty());
+    }
+    None
+}
+
 /// The language of a file, by its name: something [`lines`] knows, or a word that it does not.
 pub fn language_of(path: &str) -> &str {
     let name = path.rsplit('/').next().unwrap_or(path);
@@ -892,6 +922,25 @@ mod tests {
     fn same(got: Vec<(Text, Kind)>, want: &[(&str, Kind)]) {
         let got: Vec<(&str, Kind)> = got.iter().map(|(s, k)| (s.as_str(), *k)).collect();
         assert_eq!(got, want);
+    }
+
+    #[test]
+    fn a_block_can_name_its_file() {
+        for (info, language, file) in [
+            ("ts", "ts", None),
+            ("", "", None),
+            ("ts title=\"src/my queue.ts\"", "ts", Some("src/my queue.ts")),
+            ("ts showLines File='a.ts' x", "ts", Some("a.ts")),
+            ("json filename=package.json", "json", Some("package.json")),
+            ("rust src/main.rs", "rust", Some("src/main.rs")),
+            ("rust {1,3} @scope/a-b.rs", "rust", Some("@scope/a-b.rs")),
+            ("ts{1,3}", "ts", None),
+            ("sh copy=no ./run.sh", "sh", None),
+            ("ts subtitle=x.y", "ts", None),
+            ("ts title=\"\"", "ts", None),
+        ] {
+            assert_eq!(fence(info), (language, file), "{info}");
+        }
     }
 
     #[test]

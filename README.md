@@ -143,6 +143,7 @@ Found a vulnerability? Please open a private security advisory on GitHub rather 
 - **bot-avatars** by Jakub Antalik (MIT): Orbie and the project bots.
 - **[claude-rpc](https://github.com/rar-file/claude-rpc)** (MIT): the idea and the Discord application behind Rich Presence.
 - **[Lucide](https://lucide.dev)** (ISC): icons.
+- **[@pierre/trees](https://www.npmjs.com/package/@pierre/trees)** (Apache-2.0): the icons of files. See [`NOTICE.md`](./rust/polaris-app/assets/files/NOTICE.md).
 - **border-beam** (MIT): the origin of the composer beam. See [`border-beam-NOTICE.md`](./rust/polaris-app/assets/border-beam-NOTICE.md).
 
 ## Contributing
