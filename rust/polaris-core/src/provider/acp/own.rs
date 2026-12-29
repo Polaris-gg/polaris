@@ -5,7 +5,7 @@
 //! plan becomes the thread's card, and the agent is told to stop there: what is to become of it
 //! goes to the agent with the next message, as with Claude Code.
 
-use super::picked_of;
+use super::{picked_of, words};
 use crate::provider::{Ask, AskKind, Choice, PLAN_CAPTURED, Question, short};
 use crate::todo::{Op, Status, Todo};
 use serde_json::{Map, Value, json};
@@ -43,10 +43,6 @@ pub(super) fn request<'a>(method: &str, params: &'a Value) -> Option<(Own, &'a V
 
 fn plain(method: &str) -> &str {
     method.strip_prefix('_').unwrap_or(method)
-}
-
-fn words(value: &Value) -> Option<&str> {
-    value.as_str().map(str::trim).filter(|s| !s.is_empty())
 }
 
 /// The questions of a request that can be answered, each with its options: what the agent takes
