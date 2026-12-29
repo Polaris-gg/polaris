@@ -10,6 +10,8 @@ mod connections;
 mod activity;
 mod add_project;
 mod alerts;
+#[cfg(test)]
+mod alone;
 mod anim;
 mod app;
 mod beam;

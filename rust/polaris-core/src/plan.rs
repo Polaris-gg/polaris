@@ -93,10 +93,39 @@ pub fn preview(markdown: &str, max_lines: usize) -> String {
     lines.join("\n")
 }
 
-/// The agents that can be told to plan first. Claude Code and Codex have a mode for it, OpenCode
-/// an agent of its own; the plan modes of the others are not driven from here yet.
+/// The agents that can be told to plan first. Claude Code, Codex and Cursor have a mode for it,
+/// OpenCode an agent of its own; an added agent has what its sessions offer, or is told in words
+/// (`provider/acp/plans.rs`). As in the Electron app, Grok, Antigravity and Pi are not told: Grok
+/// proposes a plan when it sees fit.
 pub fn offered(provider: ProviderKind) -> bool {
-    matches!(provider, ProviderKind::Claude | ProviderKind::Codex | ProviderKind::OpenCode)
+    matches!(provider, ProviderKind::Claude | ProviderKind::Codex | ProviderKind::OpenCode | ProviderKind::Cursor | ProviderKind::Acp)
+}
+
+/// What an agent without a plan mode is told with every message while its thread plans.
+const PLAN_WORDS: &str = "\
+This thread is set to planning. Look into the request without changing anything: read, search, and run only \
+commands that leave everything as it is. Find out yourself what can be found out, and ask the user what only they \
+can decide. Then answer with a concrete plan of the work and stop there: do not begin with it. This holds until you \
+are told that the thread builds again.";
+
+/// What it is told once when its thread builds again.
+const BUILD_WORDS: &str = "\
+This thread is set to building again, the planning is over. Carry out what is asked for: you may change files and run \
+commands.";
+
+/// A prompt that is a command of the agent's own: it has to stand first.
+pub fn bare(prompt: &str) -> bool {
+    prompt.trim_start().starts_with('/')
+}
+
+/// A prompt with what its agent has to hear of the thread's mode, apart from the user's words
+/// (the Electron app's `t3AcpPromptWithInstructions`).
+pub fn in_words(prompt: &str, plans: bool) -> String {
+    if bare(prompt) {
+        return prompt.to_owned();
+    }
+    let told = if plans { PLAN_WORDS } else { BUILD_WORDS };
+    format!("<polaris_instructions>\n{told}\n</polaris_instructions>\n\n<user_request>\n{prompt}\n</user_request>")
 }
 
 /// Plan mode is on for a thread (`resolveComposerInteractionMode`): the setting allows it, the
@@ -206,7 +235,7 @@ mod tests {
     fn the_plans_of_a_cut_conversation_stand_as_they_did_then() {
         let user = |text: &str| Message::User { text: text.into(), attachments: vec![], at: None, steer: false };
         let step = |id: &str| Message::Tool { id: id.into(), name: "ExitPlanMode".into(), summary: String::new(), output: None, is_error: false };
-        let plan = |id: &str, status| Plan { id: id.into(), markdown: format!("# {id}"), status };
+        let plan = |id: &str, status| Plan { id: id.into(), markdown: format!("# {id}"), status, unfinished: false };
         let all = [user("plan it"), step("a"), Message::Worked { secs: 1, stopped: false }, user("carry it out"), Message::Worked { secs: 5, stopped: false }, user("plan more"), step("b"), user("no, again"), step("c")];
         let plans = [plan("a", PlanStatus::Completed), plan("b", PlanStatus::Superseded), plan("c", PlanStatus::Active)];
         let at = |end: usize| standing(&all[..end], &plans).into_iter().map(|p| (p.id, p.status)).collect::<Vec<_>>();
@@ -252,6 +281,16 @@ mod tests {
     }
 
     #[test]
+    fn an_agent_without_a_plan_mode_is_told_in_words() {
+        let told = in_words("Paint the pier.", true);
+        assert!(told.starts_with("<polaris_instructions>\nThis thread is set to planning. Look into"), "{told}");
+        assert!(told.ends_with("builds again.\n</polaris_instructions>\n\n<user_request>\nPaint the pier.\n</user_request>"), "{told}");
+        assert!(in_words("Go on.", false).contains("the planning is over") && !told.contains("  "));
+        // A command is one only at the beginning of a prompt.
+        assert_eq!((in_words("/review the pier", true), bare("  /review"), bare("a/b")), ("/review the pier".to_owned(), true, false));
+    }
+
+    #[test]
     fn nothing_typed_asks_for_the_plan_and_words_refine_it() {
         assert_eq!(follow_up("  \n", "  # P\n\nDo it.\n\n"), ("PLEASE IMPLEMENT THIS PLAN:\n# P\n\nDo it.".to_owned(), false));
         assert_eq!(follow_up(" Use dayjs instead. ", PLAN), ("Use dayjs instead.".to_owned(), true));
@@ -287,6 +326,19 @@ mod tests {
         assert!(t.open_plan().is_none());
         t.propose("c", "# Third".into());
         assert_eq!(t.plans.iter().map(|p| p.status).collect::<Vec<_>>(), [PlanStatus::Superseded, PlanStatus::Completed, PlanStatus::Active]);
+        // One that is still being written takes the place of it from its first line on, but waits
+        // for nobody until it is there whole.
+        t.propose_so_far("d", "# Fourth".into());
+        assert_eq!((t.plans[2].status, t.plans.len()), (PlanStatus::Superseded, 4));
+        assert!(t.open_plan().is_none());
+        t.propose_so_far("d", "# Fourth\n\n1. Sweep.".into());
+        assert!(t.open_plan().is_none());
+        let json = serde_json::to_string(&t).unwrap();
+        assert_eq!(json.matches("\"unfinished\":true").count(), 1);
+        assert_eq!(serde_json::from_str::<Thread>(&json).unwrap().plans, t.plans);
+        t.propose("d", "# Fourth\n\n1. Sweep.\n2. Paint.".into());
+        assert_eq!(t.open_plan().map(|p| p.markdown.lines().count()), Some(4));
+        assert!(!serde_json::to_string(&t).unwrap().contains("unfinished"));
         // A thread without plans writes nothing about them, and reads without the field.
         let bare = Thread::new("t".into(), "p".into(), ProviderKind::Claude, "T".into(), 0);
         let json = serde_json::to_string(&bare).unwrap();
@@ -308,10 +360,10 @@ mod tests {
         t.carried_out("a");
         assert_eq!(t.plans[0].status, crate::model::PlanStatus::Completed);
         assert!(ready(true, &t).is_none());
-        // The others are not told to plan first so far.
-        t.provider = ProviderKind::Cursor;
-        assert!(!on(true, &t) && !offered(ProviderKind::Cursor));
-        assert!([ProviderKind::Claude, ProviderKind::Codex, ProviderKind::OpenCode].into_iter().all(offered));
+        // Some agents are not told to plan first.
+        t.provider = ProviderKind::Grok;
+        assert!(!on(true, &t) && ![ProviderKind::Grok, ProviderKind::Antigravity, ProviderKind::Pi].into_iter().any(offered));
+        assert!([ProviderKind::Claude, ProviderKind::Codex, ProviderKind::OpenCode, ProviderKind::Cursor, ProviderKind::Acp].into_iter().all(offered));
         // The switch is written only where it is on, and an older file reads as "build".
         let json = serde_json::to_string(&t).unwrap();
         assert!(json.contains("\"plan_mode\":true"));

@@ -26,6 +26,8 @@ async fn main() {
         // POLARIS_REMOTE=user@host runs the turn there; <dir> is then a folder on it.
         remote: std::env::var("POLARIS_REMOTE").ok().map(|target| polaris_core::remote::Remote { target, port: None }),
         session_id: None,
+        from: None,
+        anew: None,
         model: a.get(4).cloned(),
         effort: a.get(5).cloned(),
         service_tier: a.get(6).cloned(),
@@ -33,8 +35,10 @@ async fn main() {
         acp: None,
         // Nobody answers what the agent asks here.
         answers: None,
+        steers: None,
         allowed: vec![],
         plan: false,
+        planning: None,
         hold: None,
         seat: None,
         mcp: None,

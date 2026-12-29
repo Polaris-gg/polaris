@@ -82,6 +82,11 @@ pub struct Notes {
 }
 
 impl Notes {
+    /// This thread's question is known: it was open before Polaris closed.
+    pub fn asked_before(&mut self, thread_id: &str) {
+        self.waits.insert(thread_id.to_owned(), News::Input);
+    }
+
     /// A wait that is over is forgotten, so the next one is news again.
     pub fn forget_waits(&mut self, still: impl Fn(&str) -> bool) {
         self.waits.retain(|thread, _| still(thread));

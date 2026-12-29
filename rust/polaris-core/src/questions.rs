@@ -3,7 +3,8 @@
 //! `pendingUserInput.ts`. The answers given stay with the thread ([`note`]).
 
 use crate::model::{Answered, Message, Thread};
-use crate::provider::{Ask, Question};
+use crate::provider::{Ask, AskKind, Question};
+use serde::{Deserialize, Serialize};
 
 /// Answers in the making to the questions of one request.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -130,13 +131,36 @@ pub fn carry(draft: &str, displaced: &str) -> String {
 /// here have it too.
 pub const TOOL: &str = "AskUserQuestion";
 
+/// The questions of an agent that goes on without the answer ([`Ask::later`]): they wait in the
+/// thread when its turn is over, and while Polaris is closed.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Open {
+    /// The step that asked.
+    pub id: String,
+    #[serde(default)]
+    pub questions: Vec<Question>,
+}
+
+impl Open {
+    pub fn ask(&self) -> Ask {
+        Ask { id: self.id.clone(), kind: AskKind::Questions, tool: TOOL.to_owned(), questions: self.questions.clone(), later: true, ..Default::default() }
+    }
+}
+
+/// What is said to an agent that does not wait for the answers: each under its question
+/// (`dispatchRuntimeRequestRespond` in the Electron app).
+pub fn message(pairs: &[(String, String)]) -> String {
+    pairs.iter().map(|(question, answer)| format!("{question}\n{}", answer.trim())).collect::<Vec<_>>().join("\n\n")
+}
+
 /// Keeps what the user answered to `ask` with the step that asked: the one under the request's
 /// own id, or one that put questions and has neither a result nor an answer yet (Claude Code
 /// names a call and the request for its answer differently), the one with this question before
 /// any other. An agent that tells of no step for its questions gets one here. True: a step was
 /// added.
 pub fn note(thread: &mut Thread, ask: &Ask, pairs: Vec<(String, String)>) -> bool {
-    let from = thread.messages.iter().rposition(Message::starts_turn).map_or(0, |at| at + 1);
+    // One that did not wait may have asked turns ago.
+    let from = if ask.later { 0 } else { thread.messages.iter().rposition(Message::starts_turn).map_or(0, |at| at + 1) };
     let steps = || thread.messages[from..].iter().rev();
     let named = steps().find_map(|m| if let Message::Tool { id, .. } = m { (*id == ask.id).then_some(id) } else { None });
     let open = |m| match m {
@@ -155,7 +179,7 @@ pub fn note(thread: &mut Thread, ask: &Ask, pairs: Vec<(String, String)>) -> boo
     // Some agents count their requests anew in every turn.
     let taken = |id: &str| thread.messages.iter().any(|m| matches!(m, Message::Tool { id: step, .. } if step == id));
     let id = if taken(&ask.id) { format!("{}-{}", ask.id, thread.messages.len()) } else { ask.id.clone() };
-    let output = pairs.iter().map(|(question, answer)| format!("{question}\n{answer}")).collect::<Vec<_>>().join("\n\n");
+    let output = message(&pairs);
     let summary = pairs.first().map(|(question, _)| question.clone()).unwrap_or_default();
     thread.messages.push(Message::Tool { id: id.clone(), name: TOOL.to_owned(), summary, output: Some(output), is_error: false });
     thread.answered.push(Answered { id, pairs });
@@ -201,7 +225,7 @@ mod tests {
     }
 
     fn ask(id: &str, questions: &[&str]) -> Ask {
-        Ask { id: id.into(), kind: crate::provider::AskKind::Questions, tool: "question".into(), detail: String::new(), questions: questions.iter().map(|q| question(q, &[], false)).collect(), offers: vec![] }
+        Ask { id: id.into(), kind: crate::provider::AskKind::Questions, tool: "question".into(), questions: questions.iter().map(|q| question(q, &[], false)).collect(), ..Default::default() }
     }
 
     #[test]
@@ -249,6 +273,28 @@ mod tests {
         assert!(!json.contains("answered"));
         assert!(serde_json::from_str::<Thread>(&json).unwrap().answered.is_empty());
         assert_eq!(serde_json::from_str::<Thread>(&serde_json::to_string(&t).unwrap()).unwrap().answered, t.answered);
+    }
+
+    #[test]
+    fn a_question_nobody_waits_on_is_answered_in_a_message() {
+        let mut t = Thread::new("t".into(), "p".into(), crate::model::ProviderKind::Codex, "T".into(), 1);
+        let user = || Message::User { text: "go".into(), attachments: vec![], at: None, steer: false };
+        let step = Message::Tool { id: "m_1".into(), name: TOOL.into(), summary: "Which one?".into(), output: Some(String::new()), is_error: false };
+        t.open_questions = vec![Open { id: "m_1".into(), questions: vec![question("Which one?", &["this", "that"], false)] }];
+        // It is kept with the thread, and a thread without any does not name them.
+        let json = serde_json::to_string(&t).unwrap();
+        let again: Thread = serde_json::from_str(&json).unwrap();
+        assert_eq!(again.open_questions, t.open_questions);
+        let ask = again.open_questions[0].ask();
+        assert_eq!((ask.id.as_str(), ask.kind, ask.later, ask.questions.len()), ("m_1", AskKind::Questions, true, 1));
+        t.open_questions.clear();
+        assert!(!serde_json::to_string(&t).unwrap().contains("open_questions"));
+        // The answer stays with the step that asked, however many turns ago that was.
+        t.messages = vec![user(), step, user(), user()];
+        let pairs = vec![("Which one?".to_owned(), " that\n".to_owned()), ("And why?".to_owned(), "because".to_owned())];
+        assert_eq!(message(&pairs), "Which one?\nthat\n\nAnd why?\nbecause");
+        assert!(!note(&mut t, &ask, pairs.clone()));
+        assert_eq!((t.messages.len(), t.answered.clone()), (4, vec![Answered { id: "m_1".into(), pairs }]));
     }
 
     #[test]

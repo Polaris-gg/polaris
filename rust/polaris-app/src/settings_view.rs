@@ -210,7 +210,7 @@ impl App {
         let mut all = column![head].spacing(10).width(Length::Fill);
         if open {
             // The Electron app's words, and the agents that are told to plan so far.
-            let plan = setting_row(t, LEGACY[0], "Restore Build/Plan, /plan, /default, and Shift+Tab. Off uses build mode. Claude, Codex and OpenCode threads only for now.", sw(t, self.settings().plan_mode, |_| Msg::Toggle(Flag::PlanMode)));
+            let plan = setting_row(t, LEGACY[0], "Restore Build/Plan, /plan, /default, and Shift+Tab. Off uses build mode. Antigravity, Grok and Pi threads have no such switch.", sw(t, self.settings().plan_mode, |_| Msg::Toggle(Flag::PlanMode)));
             let context = setting_row(t, LEGACY[1], "Shows context window usage as a circular indicator in the composer.", sw(t, self.settings().context_meter, |_| Msg::Toggle(Flag::ContextMeter)));
             all = all.push(card(t, None, vec![plan, context]));
         }

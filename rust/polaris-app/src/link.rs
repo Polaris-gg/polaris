@@ -225,11 +225,12 @@ fn decision(d: Decision) -> Option<wire::Decision> {
     }
 }
 
-fn ask(a: &Ask, answered: bool) -> wire::Ask {
+/// `by`: the helper of the thread's agent that asks, if it is one.
+fn ask(a: &Ask, by: Option<&str>, answered: bool) -> wire::Ask {
     let questions = a.kind == AskKind::Questions;
     wire::Ask {
         id: a.id.clone(),
-        title: a.kind.label().into(),
+        title: by.map_or_else(|| a.kind.label().to_owned(), |by| format!("{} · {by}", a.kind.label())),
         tool: a.tool.clone(),
         // As here: signs that nobody sees are written out.
         detail: some(&polaris_core::unseen::written_out(&a.detail)),
@@ -543,16 +544,21 @@ impl App {
             Command::Answer { thread, ask, decision: given } => {
                 let Some(waits) = self.asks.get(&thread).and_then(|l| l.iter().find(|a| a.id == ask && a.kind != AskKind::Questions)) else { return no(OVER) };
                 let Some(offer) = waits.offered().into_iter().find(|o| decision(o.decision) == Some(given)) else { return no("The agent does not take that answer.") };
-                if self.answer_ask(&thread, &ask, offer.decision, vec![]) { ok(Task::none()) } else { no(OVER) }
+                let (task, went) = self.answer_ask(&thread, &ask, offer.decision, vec![]);
+                if went { ok(task) } else { no(OVER) }
             }
             Command::Questions { thread, ask, answers: given } => {
                 // Leave to act comes first here, too.
                 let Some((waits, _)) = self.question_of(&thread).filter(|(a, _)| a.id == ask) else { return no(OVER) };
+                let later = waits.later;
                 match answers(waits, &given) {
                     Err(e) => no(&e),
-                    Ok(a) => {
-                        if self.answer_ask(&thread, &ask, Decision::Approve, a) { ok(Task::none()) } else { no(OVER) }
-                    }
+                    Ok(a) => match self.answer_ask(&thread, &ask, Decision::Approve, a) {
+                        (task, true) => ok(task),
+                        // The message that such an answer makes was not taken.
+                        (task, false) if later => (Err(self.link_why(before)), task),
+                        _ => no(OVER),
+                    },
                 }
             }
             Command::Implement { thread, plan } => {
@@ -642,7 +648,7 @@ impl App {
             queued: t.queued.iter().map(|q| some(&q.text)).collect(),
             more_queued: 0,
             held: t.queue_waits(),
-            asks: self.asks.get(&t.id).into_iter().flatten().map(|a| ask(a, self.is_answered(&t.id, &a.id))).collect(),
+            asks: self.asks.get(&t.id).into_iter().flatten().map(|a| ask(a, t.asked_by(a), self.is_answered(&t.id, &a.id))).collect(),
         }
     }
 
@@ -864,7 +870,7 @@ mod tests {
 
     #[test]
     fn answers_follow_the_rules_of_the_questions() {
-        let a = Ask { id: "1".into(), kind: AskKind::Questions, tool: String::new(), detail: String::new(), questions: vec![question("One?", false, true), question("Many?", true, false)], offers: vec![] };
+        let a = Ask { id: "1".into(), kind: AskKind::Questions, tool: String::new(), questions: vec![question("One?", false, true), question("Many?", true, false)], ..Default::default() };
         let give = |one: &[&str], many: &[&str]| {
             let picked = |question: &str, l: &[&str]| wire::Picked { question: question.into(), answers: l.iter().map(|s| (*s).to_owned()).collect() };
             answers(&a, &[picked("One?", one), picked("Many?", many)])
@@ -879,14 +885,15 @@ mod tests {
     #[test]
     fn leave_for_good_is_given_at_the_computer_only() {
         let offers = [Decision::Decline, Decision::ApproveForSession, Decision::AlwaysAllow, Decision::Approve].map(Offer::of).into();
-        let sent = ask(&Ask { id: "1".into(), kind: AskKind::App, tool: "Safari".into(), detail: "Allow ChatGPT to use Safari?".into(), questions: vec![], offers }, false);
+        let sent = ask(&Ask { id: "1".into(), kind: AskKind::App, tool: "Safari".into(), detail: "Allow ChatGPT to use Safari?".into(), offers, ..Default::default() }, None, false);
         assert_eq!(sent.offers.iter().map(|o| o.decision).collect::<Vec<_>>(), [wire::Decision::Decline, wire::Decision::ApproveForSession, wire::Decision::Approve]);
     }
 
     #[test]
     fn a_device_is_asked_for_all_of_a_command_and_shows_its_step_on_a_line() {
         let command = format!("cd build\n{}\nrm -rf old \u{202e}cod.", "echo pier\n".repeat(60));
-        let sent = ask(&Ask { id: "1".into(), kind: AskKind::Command, tool: "Bash".into(), detail: command.clone(), questions: vec![], offers: vec![] }, false);
+        let sent = ask(&Ask { id: "1".into(), kind: AskKind::Command, tool: "Bash".into(), detail: command.clone(), ..Default::default() }, Some("Sweep the pier"), false);
+        assert_eq!(sent.title, "Command approval · Sweep the pier", "a helper asks");
         assert_eq!(sent.detail, command.replace('\u{202e}', "\\u{202e}"));
         let step = message(&Message::Tool { id: "1".into(), name: "Bash".into(), summary: command, output: None, is_error: false });
         let wire::Message::Tool { summary, .. } = step else { panic!("not a step") };

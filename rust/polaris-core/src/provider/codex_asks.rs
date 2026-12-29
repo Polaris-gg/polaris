@@ -58,6 +58,27 @@ pub(super) enum Asked {
     Questions(Vec<(String, String)>),
 }
 
+/// What `v` says, if it says anything.
+fn words(v: &Value) -> Option<String> {
+    v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
+}
+
+/// The questions in a message of Codex's that it does not wait on: it goes on with what it does,
+/// and the answer is a message like any other. The message is an item that is there whole.
+pub(super) fn later(item: &Value) -> Option<Ask> {
+    let id = words(&item["id"]).filter(|_| item["delivery"] == "async")?;
+    let questions: Vec<Question> = item["questions"]
+        .as_array()?
+        .iter()
+        .filter_map(|q| {
+            let options = q["options"].as_array().into_iter().flatten().filter_map(words);
+            let options = options.map(|label| Choice { label, description: String::new() }).collect();
+            Some(Question { header: "Question".into(), question: words(&q["title"])?, options, ..Default::default() })
+        })
+        .collect();
+    (!questions.is_empty()).then(|| Ask { id, kind: AskKind::Questions, tool: crate::questions::TOOL.into(), questions, later: true, ..Default::default() })
+}
+
 /// The answer to a request that nobody needs to be asked, as leave could not be given here: a
 /// form of an MCP server's to fill in, or one that does not belong to a turn.
 pub(super) fn at_once(method: &str, p: &Value) -> Option<Value> {
@@ -69,8 +90,7 @@ pub(super) fn at_once(method: &str, p: &Value) -> Option<Value> {
 /// is to be worded, and the rules that allow the like of it (see [`RULE`]). `rpc`: the name of
 /// the request itself. `files`: the files of the changes announced so far, by the item.
 pub(super) fn ask_of(method: &str, rpc: &Value, p: &Value, files: &HashMap<String, Vec<String>>) -> Option<(Ask, Asked, Vec<String>)> {
-    let words = |v: &Value| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
-    let leave = |id: String, kind: AskKind, tool: &str, detail: Option<String>| Ask { id, kind, tool: tool.to_owned(), detail: whole(&detail.unwrap_or_default(), ASKED), questions: vec![], offers: vec![] };
+    let leave = |id: String, kind: AskKind, tool: &str, detail: Option<String>| Ask { id, kind, tool: tool.to_owned(), detail: whole(&detail.unwrap_or_default(), ASKED), ..Default::default() };
     Some(match method {
         "item/commandExecution/requestApproval" => {
             let id = words(&p["approvalId"]).or_else(|| words(&p["itemId"]))?;
@@ -126,7 +146,7 @@ pub(super) fn ask_of(method: &str, rpc: &Value, p: &Value, files: &HashMap<Strin
             if questions.is_empty() {
                 return None;
             }
-            (Ask { id, kind: AskKind::Questions, tool: "request_user_input".into(), detail: String::new(), questions, offers: vec![] }, Asked::Questions(ids), vec![])
+            (Ask { id, kind: AskKind::Questions, tool: "request_user_input".into(), questions, ..Default::default() }, Asked::Questions(ids), vec![])
         }
         _ => return None,
     })
@@ -221,7 +241,7 @@ mod tests {
         let none = HashMap::new();
         let p = json!({"threadId":"t","turnId":"u","itemId":"call_1","approvalId":null,"command":"npm test -- checkout","cwd":"/p","reason":"Run the tests outside the sandbox?","startedAtMs":1});
         let (ask, kind, rules) = ask_of("item/commandExecution/requestApproval", &json!(7), &p, &none).unwrap();
-        assert_eq!(ask, Ask { id: "call_1".into(), kind: AskKind::Command, tool: "Bash".into(), detail: "npm test -- checkout".into(), questions: vec![], offers: vec![] });
+        assert_eq!(ask, Ask { id: "call_1".into(), kind: AskKind::Command, tool: "Bash".into(), detail: "npm test -- checkout".into(), ..Default::default() });
         assert_eq!(kind, Asked::Approval);
         assert_eq!(rules, ["codex-command:npm test -- checkout"]);
         // A request of its own name is answered under that; without a command the reason says
@@ -245,7 +265,7 @@ mod tests {
         let files = HashMap::from([("fc_1".to_owned(), vec!["src/a.rs".to_owned(), "src/b.rs".to_owned()])]);
         let p = json!({"threadId":"t","turnId":"u","itemId":"fc_1","reason":null,"startedAtMs":1});
         let (ask, kind, rules) = ask_of("item/fileChange/requestApproval", &json!(7), &p, &files).unwrap();
-        assert_eq!(ask, Ask { id: "fc_1".into(), kind: AskKind::FileChange, tool: "Edit".into(), detail: "src/a.rs\nsrc/b.rs".into(), questions: vec![], offers: vec![] });
+        assert_eq!(ask, Ask { id: "fc_1".into(), kind: AskKind::FileChange, tool: "Edit".into(), detail: "src/a.rs\nsrc/b.rs".into(), ..Default::default() });
         assert_eq!((kind, rules), (Asked::Approval, vec!["codex-file:src/a.rs".to_owned(), "codex-file:src/b.rs".to_owned()]));
         // A change whose files are not known says why it asks, and is asked each time.
         let unknown = json!({"itemId":"fc_9","reason":"Write outside the workspace","grantRoot":"/etc"});
@@ -317,6 +337,23 @@ mod tests {
         assert_eq!(reply(&kind, &answer(Decision::Decline)), json!({"answers": {}}));
         assert!(ask_of("item/tool/requestUserInput", &json!(7), &json!({"itemId":"q_2","questions":[]}), &HashMap::new()).is_none());
     }
+
+    /// `keeps an asynchronous Codex question actionable after the turn completes` among the
+    /// Electron app's tests.
+    #[test]
+    fn a_question_codex_does_not_wait_on_is_one_all_the_same() {
+        let item = json!({"type": "agentMessage", "id": "m_1", "text": "Which branch?", "delivery": "async", "questions": [
+            {"title": "Which branch?", "options": ["main", "dev", " "]}, {"title": "Anything else?", "options": null}, {"title": ""}]});
+        let ask = later(&item).unwrap();
+        assert_eq!((ask.id.as_str(), ask.kind, ask.later), ("m_1", AskKind::Questions, true));
+        let said: Vec<_> = ask.questions.iter().map(|q| (q.header.as_str(), q.question.as_str(), q.options.iter().map(|o| o.label.as_str()).collect::<Vec<_>>())).collect();
+        assert_eq!(said, [("Question", "Which branch?", vec!["main", "dev"]), ("Question", "Anything else?", vec![])]);
+        assert!(!ask.questions[0].multi && !ask.questions[0].choices_only);
+        // A message like any other, and one whose questions say nothing.
+        assert!(later(&json!({"type": "agentMessage", "id": "m_2", "text": "Done.", "delivery": null, "questions": null})).is_none());
+        assert!(later(&json!({"type": "agentMessage", "id": "m_3", "text": "?", "delivery": "async", "questions": []})).is_none());
+    }
+
     #[test]
     fn wider_permissions_are_asked_for_by_name() {
         let ask = |p: Value| ask_of("item/permissions/requestApproval", &json!(7), &p, &HashMap::new()).unwrap();

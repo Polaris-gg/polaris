@@ -158,6 +158,7 @@ impl App {
         self.plan_md.remove(thread_id);
         self.markdown_for(thread_id);
         self.todos.remove(thread_id);
+        self.reopen_questions(thread_id);
         self.expanded.retain(|(id, _)| id != thread_id);
         self.changed_folders.retain(|(id, _), _| id != thread_id);
         self.recall = None;
@@ -199,9 +200,13 @@ impl App {
                 held_files.push(file);
             }
         }
-        if !on_screen {
+        // While a question waits there, the composer takes the answer to it: what goes into it
+        // waits with what was put by.
+        let asked = self.questions.contains_key(thread_id);
+        if !on_screen || asked {
             if let Some(t) = self.store.thread_mut(thread_id) {
-                t.draft = joined(&t.draft, words);
+                let text = if asked { &mut t.put_by } else { &mut t.draft };
+                *text = joined(text, words);
             }
             self.persist();
             return Task::none();
@@ -249,6 +254,84 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use polaris_core::compaction::Compaction;
+    use polaris_core::marks::Point;
+    use polaris_core::model::ProviderKind;
+    use polaris_core::provider::AgentEvent;
+
+    #[test]
+    fn an_agent_goes_on_in_a_copy_of_its_session() {
+        crate::alone::run("rewind::tests::in_a_copy");
+    }
+
+    #[ignore = "an_agent_goes_on_in_a_copy_of_its_session runs it, as a process of its own"]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn in_a_copy() {
+        let Some(dir) = crate::alone::folder() else { return };
+        let work = dir.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let (mut app, _) = App::new();
+        let project = app.store.add_project(&work).unwrap();
+        let id = app.store.add_thread(&project, ProviderKind::Claude).unwrap();
+        // A turn with what the agent tells of it. Turns count from one.
+        let mut turn = 0;
+        let mut go = |app: &mut App, prompt: &str, told: Vec<AgentEvent>| {
+            drop(app.start_turn(id.clone(), prompt.into(), vec![]));
+            turn += 1;
+            for event in told {
+                drop(app.update(Msg::Agent(id.clone(), turn, event)));
+            }
+        };
+        let session = |s: &str| AgentEvent::Session(s.into());
+        let mark = |s: &str, last: &str| AgentEvent::Mark(Point { session: s.into(), last: last.into() });
+        let said = || AgentEvent::Text("Done.".into());
+        let of = |app: &App| app.thread(&id).unwrap().clone();
+        let marks = |app: &App| of(app).marks.iter().map(|m| (m.at, m.point.session.clone(), m.point.last.clone())).collect::<Vec<_>>();
+        let named = |at: usize, s: &str, last: &str| (at, s.to_owned(), last.to_owned());
+        // Where the thread's prompts stand, counted from nought.
+        let prompt = |app: &App, n: usize| of(app).messages.iter().enumerate().filter(|(_, m)| m.starts_turn()).nth(n).unwrap().0;
+        let go_back = |app: &mut App| {
+            let at = prompt(app, 1);
+            drop(app.rewound(&id, at, None));
+            assert_eq!(of(app).back.map(|b| b.to.point.last).as_deref(), Some("b"));
+        };
+
+        // Each turn is marked where the agent came last with it.
+        go(&mut app, "read it", vec![session("s1"), mark("s1", "a"), mark("s1", "b"), said(), AgentEvent::Done]);
+        go(&mut app, "paint it", vec![session("s1"), mark("s1", "c"), said(), AgentEvent::Done]);
+        assert_eq!(marks(&app), [named(0, "s1", "b"), named(prompt(&app, 1), "s1", "c")]);
+
+        // Back to before the second. The turn that goes on from there is stopped before the agent
+        // took anything in: the next one begins at the same point again.
+        go_back(&mut app);
+        go(&mut app, "paint it red", vec![session("s2")]);
+        drop(app.stop_turn(&id));
+        let t = of(&app);
+        assert_eq!((t.session_id.as_deref(), t.back.map(|b| b.to.point.last), t.seed.is_some()), (Some("s2"), Some("b".into()), true));
+        // This time the copy is there, and the thread goes on with it.
+        go(&mut app, "paint it green", vec![session("s3"), mark("s3", "d"), said(), AgentEvent::Done]);
+        let t = of(&app);
+        assert_eq!((t.session_id.as_deref(), &t.back, &t.seed), (Some("s3"), &None, &None));
+        assert_eq!(marks(&app), [named(0, "s1", "b"), named(prompt(&app, 2), "s3", "d")]);
+
+        // Room is made in a copy, where the agent says nothing. That the files hold what was done
+        // since then could not go along: the next prompt tells it.
+        go_back(&mut app);
+        go(&mut app, "/compact", vec![session("s4"), mark("s4", "e"), AgentEvent::Compaction(Compaction::Running), AgentEvent::Compaction(Compaction::Done { before: None, after: None }), AgentEvent::Done]);
+        let t = of(&app);
+        assert_eq!((t.session_id.as_deref(), &t.back, t.seed.as_deref()), (Some("s4"), &None, Some(polaris_core::context::FILES_KEPT)));
+        assert_eq!(marks(&app), [named(0, "s1", "b")], "a copy that ends there would not know it either");
+        go(&mut app, "and now", vec![session("s4"), mark("s4", "f"), said(), AgentEvent::Done]);
+        assert_eq!((of(&app).seed, marks(&app).len()), (None, 2));
+        // The same for an agent that names nothing in such a turn.
+        go_back(&mut app);
+        go(&mut app, "/compact", vec![session("s5"), AgentEvent::Compaction(Compaction::Done { before: None, after: None }), AgentEvent::Done]);
+        assert_eq!((of(&app).session_id.as_deref(), of(&app).back), (Some("s5"), None));
+        // One that failed has made no room anywhere.
+        go_back(&mut app);
+        go(&mut app, "/compact", vec![session("s6"), AgentEvent::Error("not signed in".into()), AgentEvent::Done]);
+        assert!(of(&app).back.is_some());
+    }
 
     #[test]
     fn a_prompt_returns_to_the_composer_after_what_is_typed_there() {

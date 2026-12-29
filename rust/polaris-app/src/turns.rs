@@ -59,6 +59,15 @@ pub fn steered(earlier: &[Message], prompt: &str, attachments: &[Attachment]) ->
     (words.join("\n\n"), files)
 }
 
+/// Which of a thread's messages the agent's next words belong to, of a `kind` they can go on
+/// with: the last one, or the one it was `writing` when the user said something to it. `None`:
+/// they begin a message of their own.
+pub fn goes_on(messages: &[Message], writing: Option<usize>, kind: fn(&Message) -> bool) -> Option<usize> {
+    let said = messages.iter().rev().take_while(|m| matches!(m, Message::User { steer: true, .. })).count();
+    let at = messages.len().checked_sub(said + 1)?;
+    (kind(&messages[at]) && (said == 0 || writing == Some(at))).then_some(at)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -79,6 +88,26 @@ mod tests {
         assert!(!turns.current("a", second) && turns.current("b", other));
         let third = turns.begin("a");
         assert!(third > second && turns.current("a", third) && !turns.current("a", second));
+    }
+
+    #[test]
+    fn a_sentence_is_finished_where_it_was_begun() {
+        let user = |steer: bool| Message::User { text: "go".into(), attachments: vec![], at: None, steer };
+        let reply = || Message::Assistant { text: "The queue dr".into(), at: None };
+        let on = |talk: &[Message], writing| goes_on(talk, writing, |m| matches!(m, Message::Assistant { .. }));
+        assert_eq!((on(&[], None), on(&[user(false)], None)), (None, None));
+        assert_eq!(on(&[user(false), reply()], None), Some(1));
+        // The user said something meanwhile, twice.
+        let talk = [user(false), reply(), user(true), user(true)];
+        assert_eq!(on(&talk, Some(1)), Some(1));
+        // It had finished that message: what comes now is an answer.
+        assert_eq!(on(&talk, None), None);
+        // A new turn's words are not the last one's, and neither are those after a step.
+        assert_eq!(on(&[user(false), reply(), user(false)], Some(1)), None);
+        let step = Message::Tool { id: "1".into(), name: "Bash".into(), summary: String::new(), output: None, is_error: false };
+        assert_eq!(on(&[user(false), reply(), step, user(true)], Some(1)), None);
+        // Words are no part of a thought.
+        assert_eq!(on(&[user(false), Message::Thinking { text: "It dr".into() }, user(true)], Some(1)), None);
     }
 
     #[test]

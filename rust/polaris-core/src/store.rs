@@ -351,8 +351,9 @@ impl Store {
 
     /// "Fork from this response": a new thread that starts as `thread_id` stood at the end of the
     /// turn message `at` is part of. It has the same project, agent, settings and checkout and
-    /// the messages up to there; its agent is told them with the first prompt
-    /// (`context::carry`), since it starts a session of its own.
+    /// the messages up to there. Its agent goes on in a copy of the session that ends there
+    /// (`marks.rs`), or starts one of its own and is told them with the first prompt
+    /// (`context::carry`).
     pub fn fork_thread(&mut self, thread_id: &str, at: usize) -> Result<String> {
         let src = self.state.threads.iter().find(|t| t.id == thread_id).context("That thread no longer exists.")?;
         let end = crate::context::turn_end(&src.messages, at);
@@ -370,6 +371,10 @@ impl Store {
         // it. What another agent said there came along with the messages.
         t.handoffs = src.handoffs.iter().filter(|h| h.at < end).map(|h| Handoff { heard: h.from.is_none(), ..h.clone() }).collect();
         t.fork = Some(Fork { from: src.id.clone(), at: end, detached: false });
+        t.marks = src.marks.iter().filter(|m| m.at < end).cloned().collect();
+        // Both work with the same files, which the source has gone on with.
+        let changed = src.messages[end..].iter().any(|m| matches!(m, Message::Changes { files } if !files.is_empty()));
+        t.back = crate::marks::back(&t, changed);
         let id = t.id.clone();
         self.state.threads.push(t);
         self.save()?;
@@ -402,8 +407,9 @@ impl Store {
     /// "Edit from here": `thread_id` goes back to before the prompt at `at`, which began a turn.
     /// That prompt and everything after it leave the conversation, with the plans and subagents
     /// of those turns, and what the composer and the checkpoints need of them is handed back.
-    /// The agent starts a session of its own again, told what was said up to there
-    /// (`context::rewound`). `files_kept`: the files stay as they are.
+    /// The agent goes on in a copy of its session that ends there (`marks.rs`), or starts one of
+    /// its own again and is told what was said up to there (`context::rewound`). `files_kept`: the
+    /// files stay as they are.
     pub fn rewind_thread(&mut self, thread_id: &str, at: usize, files_kept: bool) -> Result<Rewound> {
         let t = self.thread_mut(thread_id).context("That thread no longer exists.")?;
         if !t.messages.get(at).is_some_and(Message::starts_turn) {
@@ -415,12 +421,15 @@ impl Store {
         t.answered = crate::questions::kept(&t.messages, &t.answered);
         let steps: std::collections::HashSet<&str> = t.messages.iter().filter_map(|m| if let Message::Tool { id, .. } = m { Some(id.as_str()) } else { None }).collect();
         t.subagents.retain(|s| steps.contains(s.id.as_str()));
+        t.open_questions.retain(|q| steps.contains(q.id.as_str()));
         (t.session_id, t.context) = (None, None);
         t.seed = crate::context::join(t.base.as_deref(), crate::context::rewound(&t.messages, &t.plans, &t.answered, files_kept));
         // What was handed over before that point stays, and the new session is told of it again.
         t.handoffs.retain(|h| h.at <= at);
         t.handoffs.iter_mut().filter(|h| h.from.is_some()).for_each(|h| h.heard = false);
         crate::takeover::cut(t, files_kept);
+        t.marks.retain(|m| m.at < at);
+        t.back = crate::marks::back(t, files_kept).filter(|_| t.session_id.is_none());
         // What came along from another thread ends where this one now ends, at the latest.
         if let Some(fork) = &mut t.fork {
             fork.at = fork.at.min(at);
@@ -571,7 +580,7 @@ mod tests {
         let fork = s.fork_thread(&src, 1).unwrap();
         let t = s.state.threads.iter().find(|t| t.id == fork).unwrap();
         // The second plan stayed behind, so the first one waits for an answer again.
-        assert_eq!(t.plans, [Plan { id: "a".into(), markdown: "# First".into(), status: PlanStatus::Active }]);
+        assert_eq!(t.plans, [Plan { id: "a".into(), markdown: "# First".into(), status: PlanStatus::Active, unfinished: false }]);
         // Saved with the thread, and read back.
         let again = Store::open(dir.join("s.json")).unwrap();
         let source = again.state.threads.iter().find(|t| t.id == src).unwrap();
@@ -609,6 +618,8 @@ mod tests {
                 reply("Tests pass."),
             ];
             t.subagents = vec![sub("s1"), sub("s2")];
+            // Two steps left a question open, one in each of the first two turns.
+            t.open_questions = ["s1", "s2"].map(|id| crate::questions::Open { id: id.into(), questions: vec![] }).into();
             t.propose("p1", "# Plan".into());
             t.carried_out("p1");
         }
@@ -617,6 +628,7 @@ mod tests {
         let late = s.fork_thread(&id, 8).unwrap();
         let fork_of = |s: &Store, id: &str| s.state.threads.iter().find(|t| t.id == id).unwrap().fork.clone().unwrap();
         assert_eq!((fork_of(&s, &early).at, fork_of(&s, &late).at), (5, 9));
+        assert!(s.state.threads.iter().all(|t| t.id == id || t.open_questions.is_empty()), "a question is answered where it was put");
 
         // Only a prompt that began a turn can be gone back to.
         for at in [3, 7, 99] {
@@ -634,6 +646,7 @@ mod tests {
         assert!(seed.starts_with("This chat went back to an earlier point:") && seed.contains("The files were left as they are now"), "{seed}");
         assert!(seed.contains("User: fix the form") && seed.contains("Here is the plan.") && !seed.contains("carry it out") && !seed.contains("Tests pass"), "{seed}");
         assert_eq!(t.subagents.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["s1"], "the subagents of the turns that are gone went with them");
+        assert_eq!(t.open_questions.iter().map(|q| q.id.as_str()).collect::<Vec<_>>(), ["s1"], "and so did their questions");
         assert_eq!(t.plans.iter().map(|p| p.status).collect::<Vec<_>>(), [PlanStatus::Active], "the plan waits for the user's word again");
         // The fork made before that point keeps its mark here; the later one has none any more.
         assert_eq!((fork_of(&s, &early).detached, fork_of(&s, &late).detached), (false, true));
@@ -757,9 +770,66 @@ mod tests {
         assert_eq!((t.provider, t.session_id.as_deref(), t.parts.len()), (ProviderKind::Codex, None, 1));
         assert_eq!(t.handoffs.iter().map(|h| (h.at, h.heard)).collect::<Vec<_>>(), [(2, true)]);
         assert!(t.seed.as_deref().is_some_and(|s| s.contains("fix it") && !s.contains("and the test")));
+        assert_eq!(t.back, None, "the turn it goes back to was Claude's");
         takeover::give(s.thread_mut(&id).unwrap(), claude, false);
         let t = of(&s, &id);
         assert_eq!((t.session_id.as_deref(), t.seed.as_deref(), t.handoffs.len(), t.parts.len()), (Some("c1"), None, 0, 0));
+    }
+
+    #[test]
+    fn a_thread_goes_on_in_a_copy_of_its_agents_session() {
+        use crate::marks::{Back, Mark, Point, next};
+        let dir = tmp("marks");
+        let proj = tmp("marks-proj");
+        let mut s = Store::open(dir.join("s.json")).unwrap();
+        let p = s.add_project(&proj).unwrap();
+        let id = s.add_thread(&p, ProviderKind::Claude).unwrap();
+        let user = |text: &str, at: u64| Message::User { text: text.into(), attachments: vec![], at: Some(at), steer: false };
+        let reply = |text: &str| Message::Assistant { text: text.into(), at: None };
+        let changes = |paths: &[&str]| Message::Changes { files: paths.iter().map(|p| FileChange { path: (*p).into(), added: 1, removed: 0 }).collect() };
+        let mark = |at: usize, last: &str| Mark { at, provider: ProviderKind::Claude, point: Point { session: "c1".into(), last: last.into() } };
+        let of = |s: &Store, id: &str| s.state.threads.iter().find(|t| t.id == id).unwrap().clone();
+        let t = s.thread_mut(&id).unwrap();
+        t.session_id = Some("c1".into());
+        t.messages = vec![user("look at it", 1), reply("I did"), changes(&[]), user("fix it", 2), reply("fixed"), changes(&["a.rs"]), user("thanks", 3), reply("sure")];
+        t.marks = vec![mark(0, "a"), mark(3, "b"), mark(6, "c")];
+
+        // A fork goes on where the turn it was made at ended. It knows the files as they were
+        // then, and is told if they changed since.
+        let forks = [1, 4, 7].map(|at| s.fork_thread(&id, at).unwrap());
+        let [first, second, last] = [0, 1, 2].map(|k| of(&s, &forks[k]));
+        assert_eq!(first.back, Some(Back { to: mark(0, "a"), files_kept: true }));
+        assert_eq!((second.back.clone(), second.marks.len()), (Some(Back { to: mark(3, "b"), files_kept: false }), 2));
+        assert_eq!(last.back, Some(Back { to: mark(6, "c"), files_kept: false }));
+        assert!(forks.iter().all(|f| of(&s, f).session_id.is_none()), "the session itself is the other thread's");
+        let out = next(&first);
+        assert_eq!((out.from, out.untold.as_deref()), (Some(mark(0, "a").point), Some(crate::context::FILES_KEPT)));
+        assert!(out.anew.unwrap().contains("look at it"), "should it be gone, the talk is told in words");
+        // So does a fork of a fork that said nothing yet.
+        let again = s.fork_thread(&forks[1], 1).unwrap();
+        assert_eq!(of(&s, &again).back, Some(Back { to: mark(0, "a"), files_kept: true }));
+
+        // Back to an earlier prompt, with the files as they are, and with them put back.
+        s.rewind_thread(&id, 6, true).unwrap();
+        let t = of(&s, &id);
+        assert_eq!((t.session_id.as_ref(), &t.back), (None, &Some(Back { to: mark(3, "b"), files_kept: true })));
+        assert_eq!(Store::open(dir.join("s.json")).map(|s| of(&s, &id)).unwrap().back, t.back, "kept across a restart");
+        s.rewind_thread(&id, 3, false).unwrap();
+        let t = of(&s, &id);
+        assert_eq!((&t.back, &t.marks), (&Some(Back { to: mark(0, "a"), files_kept: false }), &vec![mark(0, "a")]));
+        // Before the first prompt there is nothing to go on from.
+        s.rewind_thread(&id, 0, false).unwrap();
+        let t = of(&s, &id);
+        assert_eq!((t.back, t.marks.len(), t.seed), (None, 0, None));
+
+        // A turn that nobody marked: the talk is told in words, as an earlier version did it.
+        let t = s.thread_mut(&id).unwrap();
+        (t.messages, t.session_id) = (vec![user("look at it", 1), reply("I did"), user("fix it", 2)], Some("c1".into()));
+        s.rewind_thread(&id, 2, true).unwrap();
+        assert!(of(&s, &id).back.is_none() && of(&s, &id).seed.is_some());
+        s.save().unwrap();
+        let raw = std::fs::read_to_string(dir.join("s.json")).unwrap();
+        assert_eq!((raw.matches("\"marks\"").count(), raw.matches("\"back\"").count()), (4, 4), "the forks alone write of it");
     }
 
     #[test]

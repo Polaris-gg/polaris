@@ -15,10 +15,15 @@
 //! while they are at a turn ([`left`]): a turn that goes on in a session waits for the agent of
 //! the turn before, and an app that closes waits for them all.
 
-use super::{ASKED, AgentEvent, Answer, Ask, AskKind, Choice, Decision, GIVEN, Offer, Question, SubState, TurnRequest, doing, next_answer, short, whole};
+mod own;
+mod plans;
+
+use self::own::{Own, Whose};
+pub use self::plans::{PlanMode, Plans};
+use super::{ASKED, AgentEvent, Answer, Ask, AskKind, Choice, Decision, GIVEN, Offer, Question, SubState, TurnRequest, doing, next_answer, session_gone, short, whole};
 use crate::catalog::Access;
 use crate::compaction::Compaction;
-use crate::model::SubStatus;
+use crate::model::{Planning, SubStatus};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -62,31 +67,8 @@ pub struct AcpSpec {
     /// Its sub-agents work in sessions of their own that can outlast the prompt (OpenCode):
     /// how the turn keeps up with them.
     pub family: Option<Family>,
-    /// The option of its sessions that has it plan first, where the app drives that.
-    pub plan: Option<PlanMode>,
-}
-
-/// A select option of a session with a value for planning (`TurnRequest::plan`) and one for
-/// building.
-#[derive(Clone, Copy, Debug)]
-pub struct PlanMode {
-    pub option: &'static str,
-    pub plan: &'static str,
-    pub build: &'static str,
-}
-
-/// What the plan option is to be set to for a turn: nothing where it is right already, and so
-/// too where it is on something else than planning, which the user's own settings chose.
-/// `Err`: the turn is to plan and cannot.
-fn plan_value(options: &Value, mode: PlanMode, plan: bool) -> std::result::Result<Option<&'static str>, ()> {
-    let option = options.as_array().into_iter().flatten().find(|o| o["id"] == mode.option);
-    let now = option.and_then(|o| o["currentValue"].as_str());
-    match (plan, now == Some(mode.plan)) {
-        (true, true) | (false, false) => Ok(None),
-        (false, true) => Ok(Some(mode.build)),
-        (true, false) if option.is_some_and(|o| option_values(o).into_iter().any(|value| value == mode.plan)) => Ok(Some(mode.plan)),
-        (true, false) => Err(()),
-    }
+    /// How it is told to plan first.
+    pub plan: Plans,
 }
 
 /// An agent whose sub-agents work in the background. OpenCode's tool that starts one returns
@@ -197,6 +179,7 @@ pub async fn drive(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>, spec: &A
     let mut turn = Turn::of(tx, req, spec.asks);
     turn.tools = Tools::new(spec.calls);
     turn.paragraphs = spec.family.is_some();
+    turn.plans = spec.plan;
     let began = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_millis() as u64);
 
     let init = hello(conn, &mut turn, spec).await?;
@@ -208,22 +191,28 @@ pub async fn drive(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>, spec: &A
     if let (Some(held), Some(session)) = (&link.held, &req.session_id) {
         held.alone_in(session, SESSION_LIMIT).await;
     }
-    let cwd = req.project_dir.to_string_lossy().into_owned();
+    let new = json!({"cwd": req.project_dir.to_string_lossy(), "mcpServers": []});
     let caps = &init["agentCapabilities"];
-    let (method, mut params) = match (&req.session_id, session_resume_method(caps)) {
-        (Some(id), Some(m)) => (m, json!({"sessionId": id})),
-        _ => ("session/new", json!({})),
-    };
-    params["cwd"] = json!(cwd);
-    params["mcpServers"] = json!([]);
+    let (method, mut params) = (session_resume_method(caps).filter(|_| req.session_id.is_some()).unwrap_or("session/new"), new.clone());
+    if let Some(id) = req.session_id.as_ref().filter(|_| method != "session/new") {
+        params["sessionId"] = json!(id);
+    }
     // `session/load` replays the whole conversation as updates: those are not new output.
     turn.replaying = method == "session/load";
-    let started = conn.call_within(method, params, &mut turn).await.with_context(|| format!("{} would not open the session", spec.name));
-    let mut started = match started {
+    let mut started = conn.call_within(method, params, &mut turn).await;
+    turn.replaying = false;
+    // It cannot go on with a session at all, or does not have this one any more: it is told the
+    // talk in a new one.
+    let gone = started.as_ref().is_err_and(|e| session_gone(&format!("{e:#}")));
+    let anew = req.begun_anew().filter(|_| gone || method == "session/new");
+    if gone && anew.is_some() {
+        started = conn.call_within("session/new", new, &mut turn).await;
+    }
+    let req = anew.as_ref().unwrap_or(req);
+    let mut started = match started.with_context(|| format!("{} would not open the session", spec.name)) {
         Err(e) if needs_auth(&format!("{e:#}")) => bail!("{} is not signed in. {}", spec.name, spec.sign_in_hint),
         other => other?,
     };
-    turn.replaying = false;
 
     let session_id = started["sessionId"].as_str().or(req.session_id.as_deref()).context("the agent returned no session id")?.to_owned();
     let _ = tx.send(AgentEvent::Session(session_id.clone()));
@@ -235,8 +224,9 @@ pub async fn drive(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>, spec: &A
 
     // Before the model: the session keeps its mode from the turn before, and a mode may bring
     // a model of its own.
-    if let Some(mode) = spec.plan {
-        match plan_value(&started["configOptions"], mode, req.plan) {
+    let mut told = None;
+    match spec.plan {
+        Plans::Option(mode) => match plans::plan_value(&started["configOptions"], mode, req.plan) {
             Ok(None) => {}
             Ok(Some(value)) => {
                 let answer = conn.call_within("session/set_config_option", json!({"sessionId": session_id, "configId": mode.option, "value": value}), &mut turn).await?;
@@ -245,8 +235,10 @@ pub async fn drive(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>, spec: &A
                 }
             }
             // Going on would build what was only to be planned.
-            Err(()) => bail!("{} offers no plan mode here. Switch the thread to Build to go on.", spec.name),
-        }
+            Err(()) => bail!("{} offers no plan mode here. {TO_BUILD}", spec.name),
+        },
+        Plans::Found => told = switch(conn, &mut turn, &session_id, &mut started, req).await.map_err(|e| not_planning(spec, &e))?,
+        Plans::Not | Plans::Mode(_) => {}
     }
     if let Some(model) = req.model.as_deref().filter(|m| !matches!(*m, "default" | "Default")) {
         let meta = match (spec.effort, req.effort.as_deref()) {
@@ -264,9 +256,17 @@ pub async fn drive(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>, spec: &A
     {
         conn.call_within("session/set_config_option", json!({"sessionId": session_id, "configId": id, "value": value}), &mut turn).await?;
     }
-    if let Some(mode) = (spec.mode_for)(req.access) {
+    let planning = match spec.plan {
+        Plans::Mode(mode) if req.plan => Some(mode),
+        _ => None,
+    };
+    if let Some(mode) = planning.or((spec.mode_for)(req.access)) {
         // A mode the agent lacks is not a failure: permission requests are answered anyway.
-        let _ = conn.call_within("session/set_mode", json!({"sessionId": session_id, "modeId": mode}), &mut turn).await;
+        // Only planning it could not do without: it would build.
+        let set = conn.call_within("session/set_mode", json!({"sessionId": session_id, "modeId": mode}), &mut turn).await;
+        if let (Err(e), Some(_)) = (set, planning) {
+            return Err(not_planning(spec, &e));
+        }
     }
 
     req.ready().await;
@@ -275,10 +275,16 @@ pub async fn drive(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>, spec: &A
     if req.compacts() {
         let _ = tx.send(AgentEvent::Compaction(Compaction::Running));
     }
-    let prompt = prompt_blocks(req)?;
+    let prompt = prompt_blocks(req, told)?;
     // From here on: a stop that comes before the answer has to reach the command's work too.
     conn.commanded = is_command(req);
-    let result = conn.call("session/prompt", json!({"sessionId": session_id, "prompt": prompt}), &mut turn).await;
+    let mut params = json!({"sessionId": session_id, "prompt": prompt});
+    if spec.asks == Asks::Grok {
+        // The name by which it says that the prompt is over ([`completed`]).
+        let name = format!("polaris-{began}");
+        params["_meta"] = json!({"promptId": name, "requestId": name});
+    }
+    let result = conn.call("session/prompt", params, &mut turn).await;
     conn.commanded &= result.as_ref().is_ok_and(only_taken);
     // Sub-agents it left at work go on, and so does a command it only took, and the turn with
     // them ([`Family`]). Where the user ended the turn, they end too.
@@ -305,6 +311,48 @@ pub async fn drive(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>, spec: &A
     let ended = Ended { session: session_id, tokens: usage_of(&result), spent: turn.spent, context: turn.context, followed };
     link.close().await;
     Ok(ended)
+}
+
+const TO_BUILD: &str = "Switch the thread to Build to go on.";
+
+fn not_planning(spec: &AcpSpec, why: &anyhow::Error) -> anyhow::Error {
+    let why = format!("{why:#}");
+    anyhow::anyhow!("{} would not go into its plan mode: {}. {TO_BUILD}", spec.name, why.trim_end_matches('.'))
+}
+
+/// Puts the session of an agent that is not known here into plan mode, or out of it again
+/// ([`Plans::Found`]). What it was on before stays with the thread, for the way back. Where the
+/// session has nothing for it, what the agent is to hear in words comes back: whether it plans.
+async fn switch(conn: &mut Conn, turn: &mut Turn<'_>, session: &str, started: &mut Value, req: &TurnRequest) -> Result<Option<bool>> {
+    let places = plans::places(started);
+    let known = req.planning.as_ref().filter(|known| known.session == session);
+    let (set, before) = match req.plan {
+        true => plans::into_plan(&places),
+        false => (plans::out_of_plan(&places, known.map_or(&[], |known| &known.before)), vec![]),
+    };
+    // A command of the agent's own goes without words: the next prompt brings them.
+    let mut kept = !req.plan && places.is_empty() && crate::plan::bare(&req.prompt);
+    for (option, value) in set {
+        let (method, params) = match option {
+            Some(id) => ("session/set_config_option", json!({"sessionId": session, "configId": id, "value": value})),
+            None => ("session/set_mode", json!({"sessionId": session, "modeId": value})),
+        };
+        match conn.call_within(method, params, turn).await {
+            Ok(answer) if answer["configOptions"].is_array() => started["configOptions"] = answer["configOptions"].clone(),
+            Ok(_) => {}
+            // Going on would build what was only to be planned.
+            Err(e) if req.plan => return Err(e),
+            // It plans on, and changes nothing. The next turn tries again.
+            Err(_) => kept = true,
+        }
+    }
+    // It may plan for several turns: what it was on before the first of them counts.
+    if req.plan && (known.is_none() || !before.is_empty()) {
+        let _ = turn.tx.send(AgentEvent::Planning(Some(Planning { session: session.to_owned(), before })));
+    } else if !req.plan && known.is_some() && !kept {
+        let _ = turn.tx.send(AgentEvent::Planning(None));
+    }
+    Ok((places.is_empty() && (req.plan || known.is_some())).then_some(req.plan))
 }
 
 async fn hello(conn: &mut Conn, turn: &mut Turn<'_>, spec: &AcpSpec) -> Result<Value> {
@@ -429,8 +477,11 @@ fn effort_option(options: &Value, level: &str) -> Option<(String, String)> {
 }
 
 /// What an ACP prompt carries: the text (attachments named by path) and each inline image.
-fn prompt_blocks(req: &TurnRequest) -> Result<Value> {
-    let mut blocks = vec![json!({"type": "text", "text": crate::attachment::prompt_with_paths(&req.prompt, &req.attachments)})];
+/// `told`: the agent has to hear with it that it is to plan, or no longer.
+fn prompt_blocks(req: &TurnRequest, told: Option<bool>) -> Result<Value> {
+    let text = crate::attachment::prompt_with_paths(&req.prompt, &req.attachments);
+    let text = told.map_or(text.clone(), |plan| crate::plan::in_words(&text, plan));
+    let mut blocks = vec![json!({"type": "text", "text": text})];
     for a in req.attachments.iter().filter(|a| a.inline_image()) {
         blocks.push(json!({"type": "image", "data": a.base64()?, "mimeType": a.mime}));
     }
@@ -690,11 +741,19 @@ async fn wind_down(mut conn: Conn, child: tokio::process::Child) {
 /// The answer to what an agent asks once its turn is over: leave is not given.
 fn refusal(msg: &Value) -> Option<Value> {
     let id = msg.get("id").filter(|_| msg["method"].is_string())?;
-    Some(match msg["method"].as_str() {
-        Some("session/request_permission") => json!({"jsonrpc": "2.0", "id": id, "result": settled(None)}),
-        Some("elicitation/create") => json!({"jsonrpc": "2.0", "id": id, "result": form_refused()}),
-        _ => json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": "not supported"}}),
-    })
+    let method = msg["method"].as_str().unwrap_or_default();
+    let result = match (method, own::request(method, &msg["params"])) {
+        ("session/request_permission", _) => settled(None),
+        ("elicitation/create", _) => form_refused(),
+        (_, Some((Own::Questions(whose), _))) => own::stopped(whose),
+        (_, Some((Own::Plan(whose), _))) => own::plan_kept(whose),
+        _ => return Some(not_supported(id)),
+    };
+    Some(json!({"jsonrpc": "2.0", "id": id, "result": result}))
+}
+
+fn not_supported(id: &Value) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": "not supported"}})
 }
 
 /// How long the sessions of a turn that is over may take to stop, how long each look at the
@@ -779,6 +838,10 @@ pub struct Tools {
     held: HashMap<String, Value>,
     /// Calls the agent has not said to be over.
     running: HashSet<String>,
+    /// What kind each call is of, as the agent said: its request for leave may not say it again.
+    kinds: HashMap<String, String>,
+    /// Calls that handed in a plan: they are over with it, whatever is still said of them.
+    planned: HashSet<String>,
     calls: Calls,
 }
 
@@ -814,6 +877,14 @@ struct Turn<'a> {
     writing: Option<String>,
     /// What the agent's sub-agents do ([`Family`]).
     subs: Subs,
+    /// How the agent is told to plan, for a turn that does.
+    plans: Plans,
+    /// It handed its plan in: the prompt is to end there.
+    handed_in: bool,
+    /// The plan that Grok wrote into its file and has not put to anybody yet.
+    written: Option<own::Written>,
+    /// Cursor's list of steps, by their ids.
+    todos: Vec<(String, crate::todo::Todo)>,
 }
 
 /// The sub-agents of a turn, as the thread is told of them (`subagent.rs`): the call that
@@ -940,13 +1011,34 @@ struct Pending {
     /// The request as it came: the answer picks one of its options.
     params: Value,
     ask: Ask,
+    how: How,
     /// What "always allow this session" allows (see [`RULE`]).
     rules: Vec<String>,
 }
 
+/// What the answer to a request is made of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum How {
+    /// One of the options it came with.
+    Option,
+    /// The fields of a form.
+    Form,
+    /// What a request of the agent's own takes.
+    Own(Whose),
+}
+
+/// All of the plan that Grok wrote: a call may have changed only a part of the file. On another
+/// machine there is what the call said, and so for an isolated agent, for which no file is read
+/// that it could not read itself.
+fn whole_plan(req: &TurnRequest, written: &own::Written) -> String {
+    let ours = req.remote.is_none() && !req.sandbox;
+    let file = ours.then(|| std::fs::read_to_string(&written.path).ok()).flatten();
+    file.filter(|plan| !plan.trim().is_empty()).unwrap_or_else(|| written.text.clone())
+}
+
 impl<'a> Turn<'a> {
     fn new(tx: &'a UnboundedSender<AgentEvent>, access: Access) -> Turn<'a> {
-        Turn { tx, access, tools: Tools::default(), spent: None, context: (None, None), replaying: false, session: None, req: None, asks: Asks::Plain, asked: HashMap::new(), answering: false, paragraphs: false, writing: None, subs: Subs { tools: Tools::new(Calls::InputLater), ..Default::default() } }
+        Turn { tx, access, tools: Tools::default(), spent: None, context: (None, None), replaying: false, session: None, req: None, asks: Asks::Plain, asked: HashMap::new(), answering: false, paragraphs: false, writing: None, subs: Subs { tools: Tools::new(Calls::InputLater), ..Default::default() }, plans: Plans::Not, handed_in: false, written: None, todos: vec![] }
     }
 
     /// A thread's turn: the user may be there to answer what the agent asks.
@@ -969,17 +1061,48 @@ impl<'a> Turn<'a> {
         // A question of the agent's own comes the same way.
         if is_question(params) {
             return match req.filter(|req| req.two_way()).and_then(|_| question_of(params)) {
-                Some(ask) => self.wait(ask, params, rpc, vec![]),
+                Some(ask) => self.wait(ask, params, rpc, How::Option, vec![]),
                 None => Some(settled(None)),
             };
         }
-        let Some(req) = req.filter(|req| req.can_ask()) else { return Some(permission_outcome(params, self.access)) };
+        let call = params["toolCall"]["toolCallId"].as_str().unwrap_or_default();
+        let known = self.tools.kinds.get(call).filter(|_| params["toolCall"]["kind"].is_null());
+        let known = known.map(|kind| {
+            let mut whole = params.clone();
+            whole["toolCall"]["kind"] = json!(kind);
+            whole
+        });
+        let params = known.as_ref().unwrap_or(params);
+        let kind = params["toolCall"]["kind"].as_str();
+        let early = self.beyond_planning(kind);
+        // It wants to leave its plan mode and build: its plan is kept for the user, who has the
+        // word on that, and the prompt ends.
+        if early && kind == Some("switch_mode") && let Some(plan) = plans::handed_in(&params["toolCall"]) {
+            self.propose(call, plan);
+            self.handed_in = true;
+            return Some(settled(pick(params, false)));
+        }
+        let Some(req) = req.filter(|req| req.can_ask() || early && req.two_way()) else {
+            return Some(if early { settled(pick(params, false)) } else { permission_outcome(params, self.access) });
+        };
         let rules = rules_of(params, self.asks);
         let allowed = !rules.is_empty() && rules.iter().all(|rule| req.allowed.contains(rule));
-        match needs_user(params["toolCall"]["kind"].as_str(), self.access, self.asks) && !allowed {
-            true => self.wait(ask_of(params, rpc, self.asks), params, rpc, rules),
+        match early || needs_user(kind, self.access, self.asks) && !allowed {
+            true => self.wait(ask_of(params, rpc, self.asks), params, rpc, How::Option, rules),
             false => Some(settled(pick(params, true))),
         }
+    }
+
+    /// What a turn that only plans does not do unasked, whatever the access level: change files
+    /// or leave the planning. Of an agent that is not known here neither may what it does not
+    /// say the kind of, which can be its way out of the planning.
+    fn beyond_planning(&self, kind: Option<&str>) -> bool {
+        self.req.is_some_and(|req| req.plan)
+            && match kind {
+                Some("switch_mode") => true,
+                Some("other") | None => self.plans == Plans::Found,
+                kind => changes_files(kind),
+            }
     }
 
     /// A form of the agent's (`elicitation/create`): its questions go to the user where somebody
@@ -987,19 +1110,46 @@ impl<'a> Turn<'a> {
     fn form(&mut self, params: &Value, rpc: &Value) -> Option<Value> {
         let somebody = self.req.is_some_and(|req| self.answering && req.two_way());
         match form_of(params, rpc).filter(|_| somebody) {
-            Some(ask) => self.wait(ask, params, rpc, vec![]),
+            Some(ask) => self.wait(ask, params, rpc, How::Form, vec![]),
             None => Some(form_refused()),
         }
     }
 
+    /// Questions that came in a request of the agent's own: as with a form.
+    fn questions(&mut self, whose: Whose, params: &Value, rpc: &Value) -> Option<Value> {
+        let somebody = self.req.is_some_and(|req| self.answering && req.two_way());
+        match own::ask_of(whose, params, rpc).filter(|_| somebody) {
+            Some(ask) => self.wait(ask, params, rpc, How::Own(whose), vec![]),
+            None => Some(own::unanswered(whose)),
+        }
+    }
+
+    /// The agent ends its planning: the plan is kept for the user, and the agent is told so.
+    fn planned(&mut self, whose: Whose, params: &Value) -> Value {
+        let written = self.written.take().zip(self.req).map(|(written, req)| whole_plan(req, &written));
+        let plan = own::plan_of(whose, params, written.as_deref());
+        self.propose(params["toolCallId"].as_str().unwrap_or_default(), plan);
+        own::plan_kept(whose)
+    }
+
+    /// The plan stands in the thread where the call `id` stands, which is over with it.
+    fn propose(&mut self, id: &str, markdown: String) {
+        self.tools.seen.insert(id.to_owned());
+        self.tools.running.remove(id);
+        self.tools.planned.insert(id.to_owned());
+        for event in proposed(id, markdown) {
+            let _ = self.tx.send(event);
+        }
+    }
+
     /// Puts a request to the user.
-    fn wait(&mut self, mut ask: Ask, params: &Value, rpc: &Value, rules: Vec<String>) -> Option<Value> {
+    fn wait(&mut self, mut ask: Ask, params: &Value, rpc: &Value, how: How, rules: Vec<String>) -> Option<Value> {
         // Two requests for one tool call are two requests.
         if self.asked.contains_key(&ask.id) {
             ask.id = format!("{}#{rpc}", ask.id);
         }
         let _ = self.tx.send(AgentEvent::Ask(ask.clone()));
-        self.asked.insert(ask.id.clone(), Pending { rpc: rpc.clone(), params: params.clone(), ask, rules });
+        self.asked.insert(ask.id.clone(), Pending { rpc: rpc.clone(), params: params.clone(), ask, how, rules });
         None
     }
 
@@ -1091,6 +1241,7 @@ impl Conn {
     }
 
     async fn exchange(&mut self, id: u64, method: &str, params: Value, turn: &mut Turn<'_>) -> Result<Value> {
+        let prompt = params["_meta"]["promptId"].clone();
         self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})).await?;
         // Some Grok builds announce the end of a prompt and never answer the request itself.
         let mut complete: Option<(tokio::time::Instant, Value)> = None;
@@ -1115,13 +1266,18 @@ impl Conn {
             let Some(line) = line else { break };
             let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
             if msg["method"].is_string() {
-                if msg.get("id").is_none() && method == "session/prompt" && msg["method"].as_str().is_some_and(|m| m.ends_with("x.ai/session/prompt_complete")) && turn.is_ours(&msg["params"]) {
-                    complete.get_or_insert((tokio::time::Instant::now() + COMPLETE_GRACE, json!({"stopReason": msg["params"]["stopReason"]})));
+                if method == "session/prompt" && turn.is_ours(&msg["params"]) && let Some(result) = completed(&msg, &prompt) {
+                    complete.get_or_insert((tokio::time::Instant::now() + COMPLETE_GRACE, result));
                 }
                 self.hear(&msg, turn).await?;
             } else if msg["id"] == id {
                 if let Some(e) = msg.get("error").filter(|e| !e.is_null()) {
-                    bail!("{}", short(e["message"].as_str().unwrap_or("the agent reported an error"), 400));
+                    let why = short(e["message"].as_str().unwrap_or("the agent reported an error"), 400);
+                    // Its message does not always say so by itself.
+                    match turn.asks == Asks::Grok && e["code"] == GROK_LIMIT {
+                        true if !why.to_ascii_lowercase().contains("limit") => bail!("Usage limit reached: {why}"),
+                        _ => bail!("{why}"),
+                    }
                 }
                 return Ok(msg["result"].clone());
             }
@@ -1150,25 +1306,28 @@ impl Conn {
             notification(msg, turn);
             return Ok(());
         };
-        let reply = match msg["method"].as_str() {
-            Some("session/request_permission") => match turn.permission(&msg["params"], req_id) {
-                Some(result) => json!({"jsonrpc": "2.0", "id": req_id, "result": result}),
-                // The user answers it.
-                None => {
-                    self.asked.push((req_id.clone(), settled(None)));
-                    return Ok(());
-                }
-            },
-            Some("elicitation/create") => match turn.form(&msg["params"], req_id) {
-                Some(result) => json!({"jsonrpc": "2.0", "id": req_id, "result": result}),
-                None => {
-                    self.asked.push((req_id.clone(), form_refused()));
-                    return Ok(());
-                }
-            },
-            _ => json!({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": "not supported"}}),
+        let (method, params) = (msg["method"].as_str().unwrap_or_default(), &msg["params"]);
+        // `Err`: the user answers it, and this is said when the turn is stopped before that.
+        let answer = match (method, own::request(method, params)) {
+            ("session/request_permission", _) => turn.permission(params, req_id).ok_or_else(|| settled(None)),
+            ("elicitation/create", _) => turn.form(params, req_id).ok_or_else(form_refused),
+            (_, Some((Own::Questions(whose), params))) => turn.questions(whose, params, req_id).ok_or_else(|| own::stopped(whose)),
+            (_, Some((Own::Plan(whose), params))) => Ok(turn.planned(whose, params)),
+            _ => return self.send(not_supported(req_id)).await,
         };
-        self.send(reply).await
+        match answer {
+            Ok(result) => {
+                self.send(json!({"jsonrpc": "2.0", "id": req_id, "result": result})).await?;
+                if !std::mem::take(&mut turn.handed_in) {
+                    return Ok(());
+                }
+                self.send(json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": turn.session}})).await
+            }
+            Err(stopped) => {
+                self.asked.push((req_id.clone(), stopped));
+                Ok(())
+            }
+        }
     }
 
     /// Stays with a prompt that was answered while sub-agents it started still work, or before
@@ -1241,6 +1400,29 @@ impl Conn {
             Ok(r) => r,
             Err(_) => bail!("no answer to `{method}` in {} s", SETUP_LIMIT.as_secs()),
         }
+    }
+}
+
+/// The code of Grok's error when the account has used up what it may use (the Electron app's
+/// `xAiRateLimitedErrorCode`).
+const GROK_LIMIT: i64 = -32003;
+
+/// The answer to a prompt, from a message that says the prompt is over: some builds of Grok send
+/// that and never answer. It is a message of its own, or news of the session that names the
+/// prompt; Grok also ends turns that way which nobody asked for, when a command it left running
+/// is done.
+fn completed(msg: &Value, prompt: &Value) -> Option<Value> {
+    let (method, params) = (msg["method"].as_str()?, &msg["params"]);
+    let either = |one: &Value, other: &Value| if one.is_null() { other.clone() } else { one.clone() };
+    match method.strip_prefix('_').unwrap_or(method) {
+        _ if msg.get("id").is_some() => None,
+        "x.ai/session/prompt_complete" => Some(json!({"stopReason": params["stopReason"]})),
+        "x.ai/session_notification" | "x.ai/session/update" => {
+            let news = &params["update"];
+            let named = either(&news["prompt_id"], &news["promptId"]);
+            (news["sessionUpdate"] == "turn_completed" && named.is_string() && named == *prompt).then(|| json!({"stopReason": either(&news["stop_reason"], &news["stopReason"])}))
+        }
+        _ => None,
     }
 }
 
@@ -1392,7 +1574,7 @@ fn ask_of(params: &Value, rpc: &Value, asks: Asks) -> Ask {
         _ => AskKind::Command,
     };
     let id = call["toolCallId"].as_str().filter(|id| !id.is_empty()).map_or_else(|| format!("permission-{rpc}"), str::to_owned);
-    Ask { id, kind, tool: tool_name(call), detail: whole(&asked_for(call), ASKED), questions: vec![], offers: offers_of(params, asks) }
+    Ask { id, kind, tool: tool_name(call), detail: whole(&asked_for(call), ASKED), offers: offers_of(params, asks), ..Default::default() }
 }
 
 /// What leave is asked for: a command; else what the agent calls it and, where that does not say
@@ -1461,7 +1643,7 @@ fn question_of(params: &Value) -> Option<Ask> {
         // The answer goes back as one of the request's options.
         choices_only: true,
     };
-    Some(Ask { id, kind: AskKind::Questions, tool: "question".into(), detail: String::new(), questions: vec![question], offers: vec![] })
+    Some(Ask { id, kind: AskKind::Questions, tool: "question".into(), questions: vec![question], ..Default::default() })
 }
 
 /// The fields of a form that are questions, in the order they were asked. OpenCode names them
@@ -1512,7 +1694,7 @@ fn form_of(params: &Value, rpc: &Value) -> Option<Ask> {
         return None;
     }
     let id = words(&params["toolCallId"]).unwrap_or_else(|| format!("form#{rpc}"));
-    Some(Ask { id, kind: AskKind::Questions, tool: "question".into(), detail: String::new(), questions, offers: vec![] })
+    Some(Ask { id, kind: AskKind::Questions, tool: "question".into(), questions, ..Default::default() })
 }
 
 /// A form that nobody answers, or that the user turned down.
@@ -1565,12 +1747,12 @@ fn outcome_of(pending: &Pending, answer: &Answer, asks: Asks) -> Option<Value> {
     if pending.ask.kind != AskKind::Questions {
         return Some(settled(option_of(&pending.params, answer.decision, asks)));
     }
-    if pending.params["requestedSchema"].is_object() {
+    match pending.how {
         // No answer at all: the form was turned down.
-        if answer.answers.is_empty() {
-            return Some(form_refused());
-        }
-        return Some(json!({"action": "accept", "content": form_content(&pending.params, &answer.answers)?}));
+        How::Form if answer.answers.is_empty() => return Some(form_refused()),
+        How::Form => return Some(json!({"action": "accept", "content": form_content(&pending.params, &answer.answers)?})),
+        How::Own(whose) => return own::answered(whose, &pending.params, &answer.answers),
+        How::Option => {}
     }
     // No answer at all: the question was turned down.
     let Some((_, said)) = answer.answers.first() else { return Some(settled(None)) };
@@ -1596,6 +1778,11 @@ fn notification(msg: &Value, turn: &mut Turn<'_>) {
         }
         return;
     }
+    if msg["method"] == "cursor/update_todos" && !turn.replaying {
+        let list = own::todos(&mut turn.todos, &msg["params"]);
+        let _ = turn.tx.send(AgentEvent::Todo(list));
+        return;
+    }
     if msg["method"] != "session/update" || !turn.is_ours(&msg["params"]) {
         return;
     }
@@ -1618,6 +1805,9 @@ fn notification(msg: &Value, turn: &mut Turn<'_>) {
         turn.context = (update["used"].as_u64().or(turn.context.0), update["size"].as_u64().or(turn.context.1));
     }
     let mut events = map_update(update, &mut turn.tools);
+    if turn.asks == Asks::Grok && let Some(plan) = own::plan_written(update) {
+        turn.written = Some(plan);
+    }
     if turn.paragraphs {
         match (events.first_mut(), update["messageId"].as_str()) {
             (Some(AgentEvent::Text(text)), Some(message)) => {
@@ -1651,7 +1841,17 @@ pub fn map_update(u: &Value, tools: &mut Tools) -> Vec<AgentEvent> {
         // the Electron app (`parseSessionUpdateEvent`).
         Some("plan") if u["entries"].as_array().is_some_and(|e| !e.is_empty()) => vec![AgentEvent::Todo(crate::todo::written(&u["entries"], "content"))],
         // The same under the later names: a plan with an id, which can be taken back.
-        Some("plan_update") if u["plan"]["type"] == "items" => vec![AgentEvent::Todo(crate::todo::written(&u["plan"]["entries"], "content"))],
+        Some("plan_update") => {
+            let (plan, words) = (&u["plan"], |v: &Value| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned));
+            let written = match plan["type"].as_str() {
+                Some("items") => return vec![AgentEvent::Todo(crate::todo::written(&plan["entries"], "content"))],
+                // Not steps but a text: a plan to decide on.
+                Some("markdown") => words(&plan["content"]),
+                Some("file") => words(&plan["uri"]).map(|file| format!("Plan file: {file}")),
+                _ => None,
+            };
+            written.map_or_else(Vec::new, |markdown| proposed(plan["planId"].as_str().unwrap_or_default(), markdown).into())
+        }
         Some("plan_removed") => vec![AgentEvent::Todo(crate::todo::Op::Write(vec![]))],
         // The agent sums the talk up. How much room that made it does not say.
         Some("compaction_update") => vec![AgentEvent::Compaction(match u["status"].as_str() {
@@ -1664,8 +1864,16 @@ pub fn map_update(u: &Value, tools: &mut Tools) -> Vec<AgentEvent> {
     }
 }
 
+/// A plan is a step of the turn that is over with it.
+fn proposed(id: &str, markdown: String) -> [AgentEvent; 2] {
+    [AgentEvent::Plan { id: id.to_owned(), markdown }, AgentEvent::ToolResult { id: id.to_owned(), output: String::new(), is_error: false }]
+}
+
 fn tool_events(u: &Value, tools: &mut Tools) -> Vec<AgentEvent> {
-    let Some(id) = u["toolCallId"].as_str() else { return vec![] };
+    let Some(id) = u["toolCallId"].as_str().filter(|id| !tools.planned.contains(*id)) else { return vec![] };
+    if let Some(kind) = u["kind"].as_str() {
+        tools.kinds.insert(id.to_owned(), kind.to_owned());
+    }
     match u["status"].as_str() {
         Some("pending" | "in_progress") => tools.running.insert(id.to_owned()),
         Some("completed" | "failed") => tools.running.remove(id),
@@ -1833,7 +2041,11 @@ mod tests {
         // The later names: a plan with an id, in one of several shapes, which can be taken back.
         let update = json!({"sessionUpdate":"plan_update","plan":{"planId":"p1","type":"items","entries":plan["entries"]}});
         assert_eq!(map_update(&update, &mut tools()), vec![AgentEvent::Todo(list)]);
-        assert!(map_update(&json!({"sessionUpdate":"plan_update","plan":{"planId":"p1","type":"markdown","content":"# Plan"}}), &mut tools()).is_empty());
+        // A text is a plan to decide on, and no list.
+        let written = |plan: Value| map_update(&json!({"sessionUpdate":"plan_update","plan":plan}), &mut tools());
+        assert_eq!(written(json!({"planId":"p1","type":"markdown","content":"# Plan\n"})), proposed("p1", "# Plan".into()));
+        assert_eq!(written(json!({"planId":"p1","type":"file","uri":"file:///p/plan.md"})), proposed("p1", "Plan file: file:///p/plan.md".into()));
+        assert!(written(json!({"planId":"p1","type":"markdown","content":" "})).is_empty() && written(json!({"planId":"p1","type":"song"})).is_empty());
         assert_eq!(map_update(&json!({"sessionUpdate":"plan_removed","planId":"p1"}), &mut tools()), vec![AgentEvent::Todo(Op::Write(vec![]))]);
     }
 
@@ -2139,6 +2351,162 @@ mod tests {
     }
 
     #[test]
+    fn a_plan_of_groks_becomes_the_card_and_it_is_told_to_stop() {
+        use crate::model::ProviderKind::Grok;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let req = turn_request(Grok, Access::Full, false);
+        let mut turn = Turn::of(&tx, &req, Asks::Grok);
+        // It writes its plan into the file of its session first, which is a step like any other.
+        let path = "/home/ann/.grok/sessions/harbor/0190/plan.md";
+        let write = |id: &str, text: &str| json!({"method":"session/update","params":{"update":{"sessionUpdate":"tool_call","toolCallId":id,"kind":"edit","status":"completed","rawInput":{"file_path":path,"content":text}}}});
+        notification(&write("w1", "# Piers"), &mut turn);
+        notification(&write("w2", "# Piers\n\n1. Count them."), &mut turn);
+        let mut events = vec![];
+        while let Ok(event) = rx.try_recv() {
+            events.push(event);
+        }
+        assert!(!events.iter().any(|e| matches!(e, AgentEvent::Plan { .. })), "it is no plan to decide on yet: {events:?}");
+        // The request may leave the plan out: it is what the file says.
+        let answer = turn.planned(Whose::Grok, &json!({"sessionId":"s","toolCallId":"exit-1","planContent":null}));
+        assert_eq!(answer["outcome"], "abandoned");
+        assert_eq!([rx.try_recv().unwrap(), rx.try_recv().unwrap()], proposed("exit-1", "# Piers\n\n1. Count them.".into()));
+        assert_eq!(turn.written, None, "it is not proposed a second time at the end of the turn");
+        // The call that asked is the card, and is over with it.
+        notification(&json!({"method":"session/update","params":{"update":{"sessionUpdate":"tool_call_update","toolCallId":"exit-1","title":"exit_plan_mode","status":"failed"}}}), &mut turn);
+        assert!(rx.try_recv().is_err());
+        // A call may have written a part of the file: all of it counts, but for an agent that is
+        // kept from files of this computer.
+        let file = std::env::temp_dir().join(format!("polaris-groks-plan-{}.md", std::process::id()));
+        std::fs::write(&file, "# All of it").unwrap();
+        let part = own::Written { path: file.to_string_lossy().into_owned(), text: "part".into() };
+        let isolated = TurnRequest { sandbox: true, ..req.clone() };
+        assert_eq!((whole_plan(&req, &part), whole_plan(&isolated, &part)), ("# All of it".to_owned(), "part".to_owned()));
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(whole_plan(&req, &part), "part");
+        // Another agent's file of that name is none of Grok's.
+        let mut other = Turn::of(&tx, &req, Asks::Plain);
+        notification(&write("w3", "# Mine"), &mut other);
+        assert_eq!(other.written, None);
+    }
+
+    /// As the adapter for Claude Code asks it: "Ready to code?".
+    fn way_out(kind: Option<&str>) -> Value {
+        let options = json!([{"kind":"allow_always","name":"Yes, and auto-accept edits","optionId":"acceptEdits"}, {"kind":"allow_once","name":"Yes, and manually approve edits","optionId":"default"}, {"kind":"reject_once","name":"No, keep planning","optionId":"plan"}]);
+        let mut params = json!({"sessionId":"s","options":options,"toolCall":{"toolCallId":"exit-1","title":"Ready to code?","rawInput":{"plan":"# Piers\n\nCount them.\n"}}});
+        if let Some(kind) = kind {
+            params["toolCall"]["kind"] = json!(kind);
+        }
+        params
+    }
+
+    #[test]
+    fn an_agent_does_not_leave_its_plan_mode_by_itself() {
+        use crate::model::ProviderKind::{Acp, OpenCode};
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut req = turn_request(Acp, Access::Full, false);
+        req.plan = true;
+        fn of<'a>(tx: &'a UnboundedSender<AgentEvent>, req: &'a TurnRequest, plans: Plans) -> Turn<'a> {
+            Turn { plans, ..Turn::of(tx, req, Asks::Plain) }
+        }
+        let refused = Some(json!({"outcome":{"outcome":"selected","optionId":"plan"}}));
+        // Its plan is kept, and it is not let go, whatever the access level and with nobody there.
+        let mut turn = of(&tx, &req, Plans::Found);
+        assert_eq!((turn.permission(&way_out(Some("switch_mode")), &json!(1)), turn.handed_in), (refused.clone(), true));
+        assert_eq!([rx.try_recv().unwrap(), rx.try_recv().unwrap()], proposed("exit-1", "# Piers\n\nCount them.".into()));
+        // The request may not say what it is: the call it is for did.
+        let mut turn = of(&tx, &req, Plans::Found);
+        notification(&json!({"method":"session/update","params":{"update":{"sessionUpdate":"tool_call","toolCallId":"exit-1","kind":"switch_mode","title":"Ready to code?","status":"pending"}}}), &mut turn);
+        assert_eq!((turn.permission(&way_out(None), &json!(1)), turn.handed_in), (refused.clone(), true));
+        assert!(matches!(rx.try_recv(), Ok(AgentEvent::ToolUse { .. })) && matches!(rx.try_recv(), Ok(AgentEvent::Plan { .. })) && rx.try_recv().is_ok());
+        // One that says of nothing what it is, or changes a file, needs the user's leave.
+        assert_eq!(of(&tx, &req, Plans::Found).permission(&way_out(Some("other")), &json!(1)), refused);
+        assert_eq!(of(&tx, &req, Plans::Mode("plan")).permission(&way_out(Some("delete")), &json!(1)), refused);
+        let there = TurnRequest { answers: Some(crate::provider::Answers::channel().1), ..req.clone() };
+        assert_eq!(of(&tx, &there, Plans::Found).permission(&way_out(None), &json!(1)), None);
+        assert!(matches!(rx.try_recv(), Ok(AgentEvent::Ask(ask)) if ask.detail.starts_with("Ready to code?\n# Piers")));
+        // It may still run commands as the access level says, and an agent that is known here
+        // may do what it does not say the kind of.
+        let allowed = Some(json!({"outcome":{"outcome":"selected","optionId":"default"}}));
+        assert_eq!(of(&tx, &req, Plans::Found).permission(&way_out(Some("execute")), &json!(1)), allowed);
+        let known = TurnRequest { provider: OpenCode, ..req.clone() };
+        assert_eq!(of(&tx, &known, Plans::Option(PlanMode { option: "mode", plan: "plan", build: "build" })).permission(&way_out(Some("other")), &json!(1)), allowed);
+        // A turn that builds is as before.
+        let builds = TurnRequest { plan: false, ..req };
+        assert_eq!(of(&tx, &builds, Plans::Found).permission(&way_out(Some("switch_mode")), &json!(1)), allowed);
+        assert!(rx.try_recv().is_err());
+    }
+
+    /// The "agent" notes what it hears after it asked.
+    #[tokio::test]
+    async fn a_plan_that_is_handed_in_ends_the_prompt() {
+        if no_sh() {
+            return;
+        }
+        let log = std::env::temp_dir().join(format!("polaris-acp-way-out-{}", std::process::id()));
+        let _ = std::fs::remove_file(&log);
+        let script = r#"read -r line
+printf '%s\n' "$L1"
+for i in 1 2; do read -r line; printf '%s\n' "$line" >> "$1"; done
+printf '%s\n' "$L2" '{"jsonrpc":"2.0","id":1,"result":{"stopReason":"cancelled"}}'
+cat > /dev/null"#;
+        let lines = [json!({"jsonrpc":"2.0","id":70,"method":"session/request_permission","params":way_out(Some("switch_mode"))}), json!({"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call_update","toolCallId":"exit-1","status":"failed"}}})];
+        let mut agent = scripted(script, lines).arg(&log).spawn().unwrap();
+        let mut conn = Conn::new(&mut agent).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut req = turn_request(crate::model::ProviderKind::Acp, Access::Full, true);
+        req.plan = true;
+        let mut turn = Turn { plans: Plans::Found, session: Some("s".into()), ..Turn::of(&tx, &req, Asks::Plain) };
+        let ended = tokio::time::timeout(Duration::from_secs(30), conn.call("session/prompt", json!({"sessionId": "s"}), &mut turn)).await;
+        assert_eq!(ended.expect("the prompt ends").unwrap()["stopReason"], "cancelled");
+        let told = std::iter::from_fn(|| rx.try_recv().ok()).collect::<Vec<_>>();
+        assert_eq!(told, proposed("exit-1", "# Piers\n\nCount them.".into()));
+        let noted = std::fs::read_to_string(&log).unwrap_or_default();
+        let noted: Vec<Value> = noted.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(noted, [json!({"jsonrpc":"2.0","id":70,"result":{"outcome":{"outcome":"selected","optionId":"plan"}}}), json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"s"}})]);
+        let _ = std::fs::remove_file(&log);
+    }
+
+    #[test]
+    fn questions_in_an_agents_own_words_wait_for_the_user() {
+        use crate::model::ProviderKind::{Cursor, Grok};
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let params = json!({"sessionId":"s","toolCallId":"ask-1","questions":[{"question":"Which pier?","options":[{"label":"North"},{"label":"South"}]}]});
+        let req = turn_request(Grok, Access::Full, true);
+        let mut turn = Turn::of(&tx, &req, Asks::Grok);
+        assert_eq!(turn.questions(Whose::Grok, &params, &json!(8)), None);
+        assert!(matches!(rx.try_recv(), Ok(AgentEvent::Ask(ask)) if ask.id == "ask-1" && ask.kind == AskKind::Questions));
+        let say = |id: &str, words: &str| Answer { id: id.into(), decision: Decision::Approve, answers: vec![("Which pier?".into(), words.into())] };
+        assert_eq!(turn.answered(say("ask-1", "South")), [json!({"jsonrpc":"2.0","id":8,"result":{"outcome":"accepted","answers":{"Which pier?":["South"]}}})]);
+        let alone = turn_request(Grok, Access::Full, false);
+        assert_eq!(Turn::of(&tx, &alone, Asks::Grok).questions(Whose::Grok, &params, &json!(9)), Some(json!({"outcome":"cancelled"})));
+        // Cursor could not take other words than its options': the question is put again.
+        let params = json!({"toolCallId":"ask-2","questions":[{"id":"q","prompt":"Which pier?","options":[{"id":"n","label":"North"},{"id":"s","label":"South"}]}]});
+        let req = turn_request(Cursor, Access::Full, true);
+        let mut turn = Turn::of(&tx, &req, Asks::Plain);
+        assert_eq!(turn.questions(Whose::Cursor, &params, &json!(1)), None);
+        assert!(turn.answered(say("ask-2", "the old one")).is_empty());
+        assert_eq!(turn.answered(say("ask-2", "North")), [json!({"jsonrpc":"2.0","id":1,"result":{"outcome":{"outcome":"answered","answers":[{"questionId":"q","selectedOptionIds":["n"]}]}}})]);
+        // Asked once the turn is over: nothing is taken for an answer.
+        assert_eq!(refusal(&json!({"id":3,"method":"cursor/ask_question","params":params})).unwrap()["result"], json!({"outcome":{"outcome":"cancelled"}}));
+        assert_eq!(refusal(&json!({"id":4,"method":"_x.ai/exit_plan_mode","params":{}})).unwrap()["result"]["outcome"], "abandoned");
+        assert_eq!(refusal(&json!({"id":5,"method":"fs/read_text_file","params":{}})).unwrap()["error"]["code"], -32601);
+    }
+
+    #[test]
+    fn groks_news_of_the_end_names_the_prompt() {
+        let prompt = json!("polaris-1");
+        let news = |update: Value| json!({"method":"_x.ai/session_notification","params":{"sessionId":"s","update":update}});
+        assert_eq!(completed(&news(json!({"sessionUpdate":"turn_completed","prompt_id":"polaris-1","stop_reason":"end_turn"})), &prompt), Some(json!({"stopReason":"end_turn"})));
+        // Grok's own turn once a command it left running is done, and one from before.
+        for other in ["task-completed-7", "polaris-0"] {
+            assert_eq!(completed(&news(json!({"sessionUpdate":"turn_completed","prompt_id":other,"stop_reason":"end_turn"})), &prompt), None);
+        }
+        assert_eq!(completed(&news(json!({"sessionUpdate":"turn_completed","stop_reason":"end_turn"})), &Value::Null), None);
+        assert_eq!(completed(&news(json!({"sessionUpdate":"subagent_finished","prompt_id":"polaris-1"})), &prompt), None);
+        assert_eq!(completed(&json!({"method":"x.ai/session/prompt_complete","params":{"stopReason":"cancelled"}}), &Value::Null), Some(json!({"stopReason":"cancelled"})));
+    }
+
+    #[test]
     fn resume_beats_load_and_models_come_from_either_list() {
         let both = json!({"loadSession":true,"sessionCapabilities":{"resume":{}}});
         assert_eq!(session_resume_method(&both), Some("session/resume"));
@@ -2212,6 +2580,23 @@ mod tests {
         drop(tx);
         assert_eq!((rx.recv().await, rx.recv().await), (Some(AgentEvent::Text("mine".into())), Some(AgentEvent::Text(" too".into()))));
         assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn groks_usage_limit_is_told_as_one() {
+        if no_sh() {
+            return;
+        }
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let failure = async |asks: Asks, code: i64, message: &str| {
+            let mut child = scripted("printf '%s\\n' \"$L1\"; cat > /dev/null", [json!({"jsonrpc": "2.0", "id": 1, "error": {"code": code, "message": message}})]).spawn().unwrap();
+            let mut turn = Turn { asks, ..Turn::new(&tx, Access::Full) };
+            format!("{:#}", Conn::new(&mut child).unwrap().call("session/prompt", json!({}), &mut turn).await.unwrap_err())
+        };
+        assert_eq!(failure(Asks::Grok, GROK_LIMIT, "Try again at 18:00.").await, "Usage limit reached: Try again at 18:00.");
+        assert_eq!(failure(Asks::Grok, GROK_LIMIT, "Rate limit reached").await, "Rate limit reached");
+        assert_eq!(failure(Asks::Grok, -32000, "It broke").await, "It broke");
+        assert_eq!(failure(Asks::Plain, GROK_LIMIT, "Not found").await, "Not found", "the number is Grok's own");
     }
 
     /// The "agent" asks for leave, reads until its request is answered, and ends the prompt
@@ -2629,6 +3014,141 @@ cat > /dev/null"#;
         assert_eq!(turned(crate::compaction::COMMAND, "", TAKEN).await, (false, String::new()));
     }
 
+    /// The "agent" answers each request and notes it. What comes of a turn: the modes the
+    /// session was set to and then its prompt, and what the thread is to keep.
+    #[tokio::test]
+    async fn an_agent_is_told_to_plan_and_later_to_build_again() {
+        if no_sh() {
+            return;
+        }
+        let script = r#"n=0
+while read -r line; do
+  n=$((n + 1)); printf '%s\n' "$line" >> "$1"
+  case "$line" in
+    *'"initialize"'*) answer='"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}';;
+    *'"session/new"'*|*'"session/load"'*) answer="\"result\":$OPENED";;
+    *'"session/set_mode"'*) answer=$SET;;
+    *) answer='"result":{"stopReason":"end_turn"}';;
+  esac
+  printf '{"jsonrpc":"2.0","id":%s,%s}\n' "$n" "$answer"
+done"#;
+        const DONE: &str = r#""result":{}"#;
+        const NOT: &str = r#""error":{"code":-32602,"message":"no such mode"}"#;
+        let log = std::env::temp_dir().join(format!("polaris-acp-plans-{}", std::process::id()));
+        let turned = async |prompt: &str, plan: bool, known: Option<&Planning>, opened: Value, set: &str, spec: AcpSpec| {
+            let _ = std::fs::remove_file(&log);
+            let mut req = super::super::test_request(crate::model::ProviderKind::Acp, Access::Full, false);
+            (req.prompt, req.plan, req.planning) = (prompt.into(), plan, known.cloned());
+            req.session_id = known.map(|known| known.session.clone());
+            let spec = AcpSpec {
+                command: Some("sh".into()),
+                args: ["-c", script, "sh"].into_iter().map(OsString::from).chain([log.clone().into_os_string()]).collect(),
+                env: vec![("OPENED".into(), opened.to_string()), ("SET".into(), set.into())],
+                ..spec
+            };
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let ended = tokio::time::timeout(Duration::from_secs(30), drive(&req, &tx, &spec)).await.expect("the turn ends");
+            let kept = std::iter::from_fn(|| rx.try_recv().ok()).find_map(|event| match event {
+                AgentEvent::Planning(kept) => Some(kept),
+                _ => None,
+            });
+            let noted = std::fs::read_to_string(&log).unwrap_or_default();
+            let noted = noted.lines().map(|line| serde_json::from_str::<Value>(line).unwrap()).filter_map(|asked| match asked["method"].as_str() {
+                Some("session/set_mode") => asked["params"]["modeId"].as_str().map(str::to_owned),
+                Some("session/prompt") => asked["params"]["prompt"][0]["text"].as_str().map(str::to_owned),
+                _ => None,
+            });
+            (ended.map(drop).map_err(|e| format!("{e:#}")), noted.collect::<Vec<_>>(), kept)
+        };
+        let harbor = crate::model::AcpAgent { id: "harbor".into(), name: "Harbor".into(), command: "harbor".into(), args: vec![], env: vec![], version: String::new(), source: "custom".into() };
+        let added = || super::super::acp_agent::spec(&harbor);
+        let opened = |now: &str| json!({"sessionId": "pier", "modes": {"currentModeId": now, "availableModes": [{"id": "auto"}, {"id": "plan"}]}});
+        let known = Planning { session: "pier".into(), before: vec![(None, "auto".into())] };
+        let said = |all: &[&str]| all.iter().map(|&one| one.to_owned()).collect::<Vec<_>>();
+
+        // One with a mode for it is put into that, and back to what it was on.
+        assert_eq!(turned("Look first.", true, None, opened("auto"), DONE, added()).await, (Ok(()), said(&["plan", "Look first."]), Some(Some(known.clone()))));
+        assert_eq!(turned("Go on.", true, Some(&known), opened("plan"), DONE, added()).await, (Ok(()), said(&["Go on."]), None));
+        assert_eq!(turned("Build it.", false, Some(&known), opened("plan"), DONE, added()).await, (Ok(()), said(&["auto", "Build it."]), Some(None)));
+        assert_eq!(turned("Build more.", false, None, opened("auto"), DONE, added()).await, (Ok(()), said(&["Build more."]), None));
+        // It does not build what was only to be planned. Where the way back fails, it plans on,
+        // and the next turn tries again.
+        let (ended, noted, kept) = turned("Look first.", true, None, opened("auto"), NOT, added()).await;
+        let refused = |name: &str| Err(format!("{name} would not go into its plan mode: no such mode. Switch the thread to Build to go on."));
+        assert_eq!((ended, noted, kept), (refused("Harbor"), said(&["plan"]), None));
+        assert_eq!(turned("Build it.", false, Some(&known), opened("plan"), NOT, added()).await, (Ok(()), said(&["auto", "Build it."]), None));
+
+        // One without is told in words, every time it plans and once when it builds again. A
+        // command goes without them, and leaves them to the next prompt.
+        let (without, in_words) = (json!({"sessionId": "pier"}), Planning { session: "pier".into(), before: vec![] });
+        let told = |prompt: &str, plan: bool| vec![crate::plan::in_words(prompt, plan)];
+        assert_eq!(turned("Look first.", true, None, without.clone(), DONE, added()).await, (Ok(()), told("Look first.", true), Some(Some(in_words.clone()))));
+        assert_eq!(turned("Go on.", true, Some(&in_words), without.clone(), DONE, added()).await, (Ok(()), told("Go on.", true), None));
+        assert_eq!(turned("/review", false, Some(&in_words), without.clone(), DONE, added()).await, (Ok(()), said(&["/review"]), None));
+        assert_eq!(turned("Build it.", false, Some(&in_words), without.clone(), DONE, added()).await, (Ok(()), told("Build it.", false), Some(None)));
+        assert_eq!(turned("Build more.", false, None, without.clone(), DONE, added()).await, (Ok(()), said(&["Build more."]), None));
+
+        // Cursor's mode for it is known, and takes the place of the access level's.
+        let cursor = || super::super::cursor::spec(Access::Full);
+        assert_eq!(turned("Look first.", true, None, without.clone(), DONE, cursor()).await, (Ok(()), said(&["plan", "Look first."]), None));
+        assert_eq!(turned("Build it.", false, None, without.clone(), NOT, cursor()).await, (Ok(()), said(&["agent", "Build it."]), None));
+        let (ended, noted, _) = turned("Look first.", true, None, without, NOT, cursor()).await;
+        assert_eq!((ended, noted), (refused("Cursor"), said(&["plan"])));
+        let _ = std::fs::remove_file(&log);
+    }
+
+    /// The "agent" says to `session/load` what it is told to, and notes what it was asked.
+    #[tokio::test]
+    async fn a_session_that_is_gone_is_begun_anew() {
+        if no_sh() {
+            return;
+        }
+        let script = r#"n=0
+while read -r line; do
+  n=$((n + 1)); printf '%s\n' "$line" >> "$1"
+  case "$line" in
+    *'"initialize"'*) answer="\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":$LOADS}}";;
+    *'"session/load"'*) answer=$LOADED;;
+    *'"session/new"'*) answer='"result":{"sessionId":"new"}';;
+    *) answer='"result":{"stopReason":"end_turn"}';;
+  esac
+  printf '{"jsonrpc":"2.0","id":%s,%s}\n' "$n" "$answer"
+done"#;
+        let log = std::env::temp_dir().join(format!("polaris-acp-anew-{}", std::process::id()));
+        let turned = async |loads: bool, loaded: &str, anew: Option<&str>| {
+            let _ = std::fs::remove_file(&log);
+            let mut req = super::super::test_request(crate::model::ProviderKind::Acp, Access::Full, false);
+            (req.session_id, req.anew) = (Some("pier".into()), anew.map(str::to_owned));
+            let harbor = crate::model::AcpAgent { id: "harbor".into(), name: "Harbor".into(), command: "harbor".into(), args: vec![], env: vec![], version: String::new(), source: "custom".into() };
+            let spec = AcpSpec {
+                command: Some("sh".into()),
+                args: ["-c", script, "sh"].into_iter().map(OsString::from).chain([log.clone().into_os_string()]).collect(),
+                env: vec![("LOADS".into(), loads.to_string()), ("LOADED".into(), loaded.into())],
+                ..super::super::acp_agent::spec(&harbor)
+            };
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let ended = tokio::time::timeout(Duration::from_secs(30), drive(&req, &tx, &spec)).await.expect("the turn ends");
+            let session = std::iter::from_fn(|| rx.try_recv().ok()).find_map(|event| if let AgentEvent::Session(id) = event { Some(id) } else { None });
+            let asked = std::fs::read_to_string(&log).unwrap_or_default();
+            let asked = asked.lines().map(|line| serde_json::from_str::<Value>(line).unwrap()).filter(|asked| asked["method"] != "initialize");
+            let asked = asked.map(|asked| asked["params"]["prompt"][0]["text"].as_str().or(asked["method"].as_str()).unwrap().to_owned()).collect::<Vec<_>>();
+            (ended.map(drop).map_err(|e| format!("{e:#}")), session, asked)
+        };
+        let said = |all: &[&str]| all.iter().map(|&one| one.to_owned()).collect::<Vec<_>>();
+        const HERE: &str = r#""result":{}"#;
+        const GONE: &str = r#""error":{"code":-32602,"message":"Session not found: pier"}"#;
+        const TOLD: Option<&str> = Some("The talk so far.\n---\nhi");
+        assert_eq!(turned(true, HERE, TOLD).await, (Ok(()), Some("pier".into()), said(&["session/load", "hi"])));
+        assert_eq!(turned(true, GONE, TOLD).await, (Ok(()), Some("new".into()), said(&["session/load", "session/new", TOLD.unwrap()])));
+        // One that cannot go on with a session begins one with every turn.
+        assert_eq!(turned(false, HERE, TOLD).await, (Ok(()), Some("new".into()), said(&["session/new", TOLD.unwrap()])));
+        // Without the talk, or when something else is wrong, the user has to know.
+        assert_eq!(turned(true, GONE, None).await, (Err("Harbor would not open the session: Session not found: pier".into()), None, said(&["session/load"])));
+        let full = r#""error":{"code":-32603,"message":"the disk is full"}"#;
+        assert_eq!(turned(true, full, TOLD).await, (Err("Harbor would not open the session: the disk is full".into()), None, said(&["session/load"])));
+        let _ = std::fs::remove_file(&log);
+    }
+
     /// Without records to go by, the turn is over when the sub-agents are and nothing has come
     /// for a while, and the session is told to close in case it still writes.
     #[tokio::test]
@@ -2711,19 +3231,6 @@ echo left >> "$2""#;
             tokio::time::sleep(Duration::from_millis(20)).await;
         };
         assert_eq!(noted, "close child\nclose session\nleft\n");
-    }
-
-    #[test]
-    fn a_turn_that_plans_sets_the_mode_and_one_that_builds_takes_it_back() {
-        let mode = PlanMode { option: "mode", plan: "plan", build: "build" };
-        let on = |now: &str| json!([{"id": "model", "currentValue": "plan"}, {"id": "mode", "type": "select", "currentValue": now, "options": [{"value": "build"}, {"value": "plan"}]}]);
-        assert_eq!((plan_value(&on("build"), mode, true), plan_value(&on("plan"), mode, true)), (Ok(Some("plan")), Ok(None)));
-        assert_eq!((plan_value(&on("plan"), mode, false), plan_value(&on("build"), mode, false)), (Ok(Some("build")), Ok(None)));
-        // An agent of the user's own is left alone.
-        assert_eq!(plan_value(&on("reviewer"), mode, false), Ok(None));
-        // It does not build where it was to plan.
-        let without = json!([{"id": "mode", "type": "select", "currentValue": "build", "options": [{"value": "build"}]}]);
-        assert_eq!((plan_value(&without, mode, true), plan_value(&Value::Null, mode, true), plan_value(&Value::Null, mode, false)), (Err(()), Err(()), Ok(None)));
     }
 
     #[test]

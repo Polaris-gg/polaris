@@ -28,7 +28,7 @@ pub fn offered(p: ProviderKind) -> bool {
 
 /// The thread's agent has a talk in its session that can be summed up.
 pub fn possible(t: &Thread) -> bool {
-    offered(t.provider) && t.session_id.is_some() && t.messages.iter().any(|m| matches!(m, Message::User { text, attachments, .. } if !asked(text, attachments.len())))
+    offered(t.provider) && (t.session_id.is_some() || crate::marks::start(t).is_some()) && t.messages.iter().any(|m| matches!(m, Message::User { text, attachments, .. } if !asked(text, attachments.len())))
 }
 
 /// The latest turn of a thread was started to make room.
@@ -183,6 +183,10 @@ mod tests {
         assert!(!possible(&t));
         (t.provider, t.session_id) = (ProviderKind::Claude, None);
         assert!(!possible(&t), "a session of its own has yet to begin");
+        // It goes on in a copy of one, though.
+        t.marks = vec![crate::marks::Mark { at: 1, provider: ProviderKind::Claude, point: crate::marks::Point { session: "s".into(), last: "u7".into() } }];
+        t.back = crate::marks::back(&t, false);
+        assert!(possible(&t));
     }
 
     #[test]

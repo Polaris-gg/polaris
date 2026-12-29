@@ -144,7 +144,7 @@ pub fn spec(access: Access) -> AcpSpec {
         // Its sub-agents work in the background.
         family: Some(acp::Family { busy: family_busy }),
         // Its agents are the modes of a session, and one of them plans.
-        plan: Some(acp::PlanMode { option: "mode", plan: PLANNER, build: "build" }),
+        plan: acp::Plans::Option(acp::PlanMode { option: "mode", plan: PLANNER, build: "build" }),
     }
 }
 
@@ -653,7 +653,9 @@ mod tests {
             service_tier: None,
             project_dir: ".".into(), prompt: "test".into(), command: None, attachments: vec![],
             session_id: None, access: Default::default(), sandbox: false, remote: None, acp: None,
-            answers: None, allowed: vec![], plan: false, hold: None, seat: None, mcp: None,
+            from: None,
+            anew: None,
+            answers: None, steers: None, allowed: vec![], plan: false, planning: None, hold: None, seat: None, mcp: None,
         };
         assert!(args(&req, true).iter().any(|arg| arg == "opencode-go/example#none"));
         assert!(args(&req, false).windows(2).any(|pair| pair[0] == "--variant" && pair[1] == "none"));
