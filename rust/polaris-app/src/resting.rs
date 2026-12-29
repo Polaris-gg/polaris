@@ -516,10 +516,15 @@ mod tests {
         let none: Change = |_| ();
         let model: Change = |t| t.model = Some("small".into());
         let access: Change = |t| t.access = Access::Supervised;
+        desk.app.store.state.settings.plan_mode = true;
         for (agent, change, hears) in [
             (ProviderKind::Grok, none, true),
             (ProviderKind::Grok, model, true),
             (ProviderKind::Grok, access, false),
+            (ProviderKind::OpenCode, none, true),
+            (ProviderKind::OpenCode, model, true),
+            (ProviderKind::OpenCode, access, false),
+            (ProviderKind::OpenCode, |t| t.plan_mode = true, false),
             (ProviderKind::Cursor, none, true),
             (ProviderKind::Cursor, model, false),
         ] {

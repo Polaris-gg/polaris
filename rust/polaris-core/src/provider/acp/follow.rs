@@ -1,6 +1,7 @@
-//! How a turn goes on after its prompt was answered, for an agent whose sub-agents work in
-//! sessions of their own ([`Family`]), and how all of that is stopped.
+//! How a turn goes on after its prompt was answered, for an agent whose records are gone by
+//! ([`Family`]), and how all of that is stopped.
 
+use super::Standing;
 use super::conn::Conn;
 use super::link::refusal;
 use super::turn::CHILD_UPDATE;
@@ -46,10 +47,10 @@ const UNREAD: u32 = 8;
 /// may think that long before its first word. (Tests do not wait that long.)
 const BLIND: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 20 });
 
-/// A turn that stays with a prompt which was answered while sub-agents it started still work, or
-/// before the command it is was worked on: what the session says goes on as the turn's output
-/// and what is asked is answered, until the agent's records say that nothing is left, with
-/// nothing arriving.
+/// A turn that the session works on without an open prompt: its prompt was answered while
+/// sub-agents it started still work, or before the command it is was worked on, or the session has
+/// begun it by itself. What the session says goes on as the turn's output and what is asked is
+/// answered, until the agent's records say that nothing is left, with nothing arriving.
 /// Where the records stay unread the line alone is gone by: the sub-agents are over, no call is
 /// open, nothing came for a while.
 pub(super) struct Follow {
@@ -59,24 +60,28 @@ pub(super) struct Follow {
     /// Since when nothing is left, by the records.
     idle: Option<Instant>,
     unread: u32,
+    /// The session works now, as far as is known. Else it is over with its answer, which is the
+    /// last that the line has of it.
+    works: bool,
     /// There was something to wait for.
     waited: bool,
 }
 
 /// What a look at the records and at the line says of what is left.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub(super) enum Left {
     More,
-    Nothing,
+    /// The turn is over, and this goes on in the background.
+    Nothing(Standing),
     /// The line cannot tell what the session may still be at: that is to be stopped ([`settle`]).
     Unsure,
 }
 
 impl Follow {
-    /// `waited`: for a command, which it may work on now.
-    pub(super) fn new(waited: bool) -> Follow {
+    /// `works`: for a command, or by itself.
+    pub(super) fn new(works: bool) -> Follow {
         let now = Instant::now();
-        Follow { heard: now, next: now + TICK, idle: None, unread: 0, waited }
+        Follow { heard: now, next: now + TICK, idle: None, unread: 0, works, waited: works }
     }
 
     /// The agent said something, or the user did.
@@ -90,20 +95,22 @@ impl Follow {
         self.next
     }
 
-    /// `calls`: a call of the turn's is open.
-    pub(super) fn look(&mut self, conn: &Conn, calls: bool) -> Left {
+    /// `helpers`: the turn waits for the sub-agents too. `asks`: an answer of the user's is waited
+    /// for. `calls`: a call of the turn's is open.
+    pub(super) fn look(&mut self, conn: &Conn, helpers: bool, asks: bool, calls: bool) -> Left {
         self.next = Instant::now() + TICK;
         self.waited |= !conn.kids.open.is_empty();
-        if !conn.asked.is_empty() {
+        if asks {
             self.idle = None;
             return Left::More;
         }
-        match conn.busy_sessions() {
-            Some(busy) if !busy.is_empty() => (self.unread, self.idle) = (0, None),
-            Some(_) => {
+        let quiet = if helpers || self.works { QUIET } else { Duration::ZERO };
+        match conn.standing() {
+            Some(now) if now.busy.iter().any(|one| helpers || conn.session.as_ref() == Some(one)) => (self.unread, self.idle) = (0, None),
+            Some(now) => {
                 self.unread = 0;
-                if self.idle.get_or_insert_with(Instant::now).elapsed() >= QUIET && self.heard.elapsed() >= QUIET {
-                    return Left::Nothing;
+                if self.idle.get_or_insert_with(Instant::now).elapsed() >= quiet && self.heard.elapsed() >= quiet {
+                    return Left::Nothing(now);
                 }
             }
             None => {
@@ -130,15 +137,19 @@ const SETTLE_AGAIN: Duration = Duration::from_millis(600);
 /// interrupted reports to the session that started it, which wakes that one (OpenCode 2.6.7 then
 /// started another sub-agent). Where the records cannot be read, the sub-agents the agent has not
 /// said to be over are told, and then, twice, the turn's own session.
+///
+/// What it only has going in the background ends with its program. Its session is at nothing then,
+/// but may have just gone on.
 pub(super) async fn settle(conn: &mut Conn) {
-    let Some(session) = conn.session.clone().filter(|_| conn.family.is_some() && (conn.commanded || !conn.kids.seen.is_empty())) else { return };
+    let works = conn.commanded || !conn.kids.seen.is_empty();
+    let Some(session) = conn.session.clone().filter(|_| conn.family.is_some() && (works || conn.busy)) else { return };
     let until = Instant::now() + SETTLE_LIMIT;
     // When each session was last told, and how often.
     let mut told: HashMap<String, (Instant, u32)> = HashMap::new();
     let mut quiet: Option<Instant> = None;
     while Instant::now() < until {
-        let busy: Vec<String> = match conn.busy_sessions() {
-            Some(busy) => busy,
+        let busy: Vec<String> = match conn.standing() {
+            Some(now) => now.busy,
             None if !conn.kids.open.is_empty() => conn.kids.open.iter().cloned().collect(),
             None => match told.get(&session) {
                 Some((at, times)) if *times >= 2 && at.elapsed() >= SETTLE_AGAIN => return,
@@ -147,7 +158,7 @@ pub(super) async fn settle(conn: &mut Conn) {
         };
         if !busy.is_empty() {
             quiet = None;
-        } else if quiet.get_or_insert_with(Instant::now).elapsed() >= QUIET {
+        } else if quiet.get_or_insert_with(Instant::now).elapsed() >= if works || !told.is_empty() { QUIET } else { Duration::ZERO } {
             return;
         }
         for id in busy {

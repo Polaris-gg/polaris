@@ -1,16 +1,18 @@
-//! OpenCode. One process per turn; the conversation continues in the same session.
+//! OpenCode. A process runs for a turn, or for as long as it has something going after it; the
+//! conversation continues in the same session.
 //!
 //! 2.x is spoken to over the Agent Client Protocol (`opencode acp`, see `acp.rs`): its text
-//! comes as it is written, it asks before it acts where the access level says so, and it is
-//! told when a turn is stopped. (`POLARIS_OPENCODE_RUN=1` goes back to the way below.)
-//! Its sub-agents work in the background: the prompt is answered while they still work, and
-//! when one reports, the session goes on by itself. A turn stays until OpenCode's own records
-//! say that nothing is left, and a stop reaches each of the turn's sessions that still works
-//! (`acp::Family`).
+//! comes as it is written, it asks before it acts where the access level says so, it hears what
+//! is said while it works, and it is told when a turn is stopped. (`POLARIS_OPENCODE_RUN=1` goes
+//! back to the way below.)
+//! Its sub-agents work in the background, and so do commands that it starts that way: the prompt
+//! is answered while they still work, and when one is over, the session goes on by itself. What
+//! goes on is in OpenCode's own records (`opencode/records.rs`), and a stop reaches each of the
+//! sessions that still works (`acp::Family`). Its commands end with the process.
 //!
 //! 1.x runs as `opencode run --format json`, one JSON event per line on stdout, which hands
-//! text over in whole parts and cannot ask. There a stopped turn is asked to stop (SIGTERM;
-//! Ctrl+C on Windows).
+//! text over in whole parts, cannot ask and hears nothing while it works. There a stopped turn is
+//! asked to stop (SIGTERM; Ctrl+C on Windows).
 //!
 //! Either way a stopped turn is not just killed: OpenCode 2.x marks a session as busy while a
 //! turn is going, takes a turn whose process just died for unfinished work, and goes on with
@@ -20,9 +22,9 @@
 
 mod records;
 
-use self::records::{database, family_busy, family_cost, family_tokens, records, session_context, unread};
+use self::records::{database, failed, family_cost, family_tokens, records, reports, session_context, standing};
 use super::acp::{self, AcpSpec};
-use super::{AgentEvent, GIVEN, TurnRequest, short, whole};
+use super::{AgentEvent, GIVEN, Prompt, TurnRequest, short, whole};
 use crate::catalog::Access;
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
@@ -145,8 +147,7 @@ pub fn spec(access: Access) -> AcpSpec {
         cancel_meta: Value::Null,
         // Its question tool asks with a form.
         forms: true,
-        // Its sub-agents work in the background.
-        family: Some(acp::Family { busy: family_busy }),
+        family: Some(acp::Family { look: standing, reports, failed }),
         // Its agents are the modes of a session, and one of them plans.
         plan: acp::Plans::Option(acp::PlanMode { option: "mode", plan: PLANNER, build: "build" }),
     }
@@ -203,41 +204,74 @@ fn turn_cost(before: Option<f64>, after: Option<f64>) -> f64 {
     }
 }
 
-/// A turn over ACP.
+/// What the turns of one process take, one after the other.
+struct Counter<'a> {
+    tx: &'a UnboundedSender<AgentEvent>,
+    /// Its records are on another machine.
+    remote: bool,
+    /// When the turn began (ms since 1970), and what the session had cost and counted by then.
+    since: u64,
+    cost: Option<f64>,
+    tokens: Option<(u64, u64)>,
+}
+
+impl Counter<'_> {
+    /// A turn is over.
+    fn count(&mut self, ended: &acp::Ended) {
+        let now = acp::millis();
+        // A turn that went on by itself, or after its prompt's answer, did so after OpenCode last
+        // said what it used, if it said so at all: its records have the whole of it.
+        let db = if self.remote { None } else { records() };
+        let whole = db.as_ref().filter(|_| ended.followed);
+        let spent = whole.and_then(|db| family_cost(db, &ended.session)).or(ended.spent);
+        let counted = db.as_ref().and_then(|db| family_tokens(db, &ended.session));
+        let tokens = whole.and_then(|_| turn_tokens(self.tokens?, counted?)).or(ended.tokens);
+        if let (Some(total), Ok(mut known)) = (spent, SPENT.lock()) {
+            known.insert(ended.session.clone(), total);
+        }
+        let cost_usd = turn_cost(self.cost, spent);
+        if tokens.is_some() || cost_usd > 0.0 {
+            let (input_tokens, output_tokens) = tokens.unwrap_or_default();
+            let model = ended.model.clone().filter(|m| m != DEFAULT_MODEL).unwrap_or_else(|| "opencode".into());
+            let _ = self.tx.send(AgentEvent::Cost { model, cost_usd, input_tokens, output_tokens });
+        }
+        // How much of the prompt came from the cache is in OpenCode's records only.
+        let (said, window) = ended.context;
+        if !self.remote
+            && (said.is_some() || ended.followed)
+            && let Some((latest, cache_hit)) = session_context(&database(), &ended.session, self.since)
+            && let Some(used) = step_used(&latest["tokens"]).filter(|_| ended.followed).or(said)
+        {
+            let _ = self.tx.send(AgentEvent::OpenCodeContext { used, window, cache_hit });
+        }
+        (self.since, self.cost, self.tokens) = (now, spent.or(self.cost), counted);
+    }
+}
+
+/// A turn over ACP, and those that come after it in the same process.
 async fn converse(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>) -> Result<()> {
-    let started_at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis() as u64;
-    let (before, counted) = (spent_before(req), tokens_before(req));
+    let mut counter = Counter { tx, remote: req.remote.is_some(), since: acp::millis(), cost: spent_before(req), tokens: tokens_before(req) };
     let mut spec = spec(req.access);
     spec.env = vec![("OPENCODE_CONFIG_CONTENT".into(), permission(req.access.opencode_asking(), req.plan))];
-    if req.remote.is_some() {
-        spec.family = Some(acp::Family { busy: unread });
+    if counter.remote {
+        // Its records are out of reach: what is on the line is gone by.
+        spec.family = Some(acp::Family { look: |_, _| None, reports: |_, _| vec![], failed: |_, _| None });
     }
-    let mut ended = acp::Ended::default();
-    acp::drive(req, tx, &spec, &mut |turn| ended = turn.clone()).await?;
-    // A turn that stayed for its sub-agents or for a command went on after OpenCode last said
-    // what it used, if it said so at all: its records have the whole of it.
-    let db = if ended.followed && req.remote.is_none() { records() } else { None };
-    let spent = db.as_ref().and_then(|db| family_cost(db, &ended.session)).or(ended.spent);
-    let tokens = db.as_ref().and_then(|db| turn_tokens(counted?, family_tokens(db, &ended.session)?)).or(ended.tokens);
-    if let (Some(total), Ok(mut known)) = (spent, SPENT.lock()) {
-        known.insert(ended.session.clone(), total);
+    acp::drive(req, tx, &spec, &mut |ended| counter.count(ended)).await
+}
+
+/// The turn for `opencode run`. Nobody can be asked through that: what needs leave is refused. It
+/// hears nothing while it works either, and whoever has something to say is told so at once. What
+/// was said until then goes along with the prompt.
+fn one_way(req: &TurnRequest) -> TurnRequest {
+    let mut req = TurnRequest { answers: None, ..req.clone() };
+    let inboxes = [req.steers.take(), req.next.take()];
+    let first = Prompt { text: std::mem::take(&mut req.prompt), attachments: std::mem::take(&mut req.attachments), hold: req.hold.take(), ..Default::default() };
+    let said = inboxes.into_iter().flatten().flat_map(|inbox| inbox.close()).fold(first, Prompt::and);
+    if let Some(to) = said.setting {
+        req.takes(to);
     }
-    let cost_usd = turn_cost(before, spent);
-    if tokens.is_some() || cost_usd > 0.0 {
-        let (input_tokens, output_tokens) = tokens.unwrap_or_default();
-        let model = req.model.clone().filter(|m| m != DEFAULT_MODEL).unwrap_or_else(|| "opencode".into());
-        let _ = tx.send(AgentEvent::Cost { model, cost_usd, input_tokens, output_tokens });
-    }
-    // How much of the prompt came from the cache is in OpenCode's records only.
-    let (said, window) = ended.context;
-    if req.remote.is_none()
-        && (said.is_some() || ended.followed)
-        && let Some((latest, cache_hit)) = session_context(&database(), &ended.session, started_at)
-        && let Some(used) = step_used(&latest["tokens"]).filter(|_| ended.followed).or(said)
-    {
-        let _ = tx.send(AgentEvent::OpenCodeContext { used, window, cache_hit });
-    }
-    Ok(())
+    TurnRequest { prompt: said.text, attachments: said.attachments, hold: said.hold, ..req }
 }
 
 pub async fn run(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>) -> Result<()> {
@@ -259,8 +293,7 @@ pub async fn run(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>) -> Result<
     if req.compacts() {
         anyhow::bail!("OpenCode compacts a session from here from version 2.0 on. Update OpenCode, or start a new chat with fresh context.");
     }
-    // Nobody can be asked through `opencode run`: what needs leave is refused.
-    let req = &TurnRequest { answers: None, ..req.clone() };
+    let req = &one_way(req);
     // It takes its prompt as an argument: it may not start before the prompt may go.
     req.ready().await;
     let mut cmd = super::spawn_command(req, &program, &args(req, v2), &[("OPENCODE_CONFIG_CONTENT", permission(req.access.opencode_permission(), req.plan))])?;
@@ -529,6 +562,36 @@ mod tests {
         // A new session has cost nothing yet.
         let new = super::super::test_request(crate::model::ProviderKind::OpenCode, crate::catalog::Access::Full, false);
         assert_eq!((spent_before(&new), tokens_before(&new)), (Some(0.0), Some((0, 0))));
+    }
+
+    /// OpenCode says what the session has come to, and each turn is told by what it adds to that.
+    #[test]
+    fn the_turns_of_one_process_are_counted_one_by_one() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut counter = Counter { tx: &tx, remote: true, since: 0, cost: Some(0.0), tokens: Some((0, 0)) };
+        let turn = |model: Option<&str>, tokens: Option<(u64, u64)>, spent: Option<f64>| acp::Ended { session: "counted".into(), model: model.map(str::to_owned), tokens, spent, ..Default::default() };
+        for ended in [turn(Some("opencode/big-pickle"), Some((40, 2)), Some(0.5)), turn(Some(DEFAULT_MODEL), Some((60, 3)), Some(0.75)), turn(None, None, Some(0.75)), turn(None, Some((1, 1)), None), turn(None, None, Some(1.75))] {
+            counter.count(&ended);
+        }
+        let cost = |model: &str, cost_usd: f64, (input_tokens, output_tokens): (u64, u64)| AgentEvent::Cost { model: model.into(), cost_usd, input_tokens, output_tokens };
+        let told: Vec<AgentEvent> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert_eq!(told, [cost("opencode/big-pickle", 0.5, (40, 2)), cost("opencode", 0.25, (60, 3)), cost("opencode", 0.0, (1, 1)), cost("opencode", 1.0, (0, 0))]);
+        // The next process in that session goes on from there.
+        assert_eq!(SPENT.lock().unwrap().get("counted"), Some(&1.75));
+    }
+
+    /// `opencode run` hears nothing: the app is told so, and what was said before that goes along.
+    #[test]
+    fn what_is_said_before_the_agent_is_known_to_be_deaf_goes_along() {
+        use crate::catalog::Access;
+        use crate::provider::{Prompts, Setting};
+        let ((steers, heard), (next, prompts)) = (Prompts::channel(), Prompts::channel());
+        let setting = Setting { model: Some("opencode/big-pickle".into()), effort: Some("high".into()), service_tier: None, access: Access::Full, plan: true };
+        steers.send(Prompt { text: "and the tests".into(), setting: Some(setting), ..Default::default() }).unwrap();
+        let asked = TurnRequest { prompt: "build it".into(), steers: Some(heard), next: Some(prompts), ..super::super::test_request(crate::model::ProviderKind::OpenCode, Access::Full, true) };
+        let req = one_way(&asked);
+        assert_eq!((req.prompt.as_str(), req.model.as_deref(), req.effort.as_deref(), req.plan), ("build it\n\nand the tests", Some("opencode/big-pickle"), Some("high"), true));
+        assert!(req.answers.is_none() && steers.is_closed() && next.is_closed());
     }
 
     #[test]
