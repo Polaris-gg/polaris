@@ -1433,7 +1433,7 @@ fn needs_user(kind: Option<&str>, access: Access, asks: Asks) -> bool {
 
 /// The rules that "always allow this session" leaves start with this. An agent's process lasts
 /// one turn here, so the app keeps them for the thread's later turns, as it does for Codex
-/// (`codex_asks::RULE`). A command is allowed by its exact words and a change by its files; for
+/// (`codex::RULE`). A command is allowed by its exact words and a change by its files; for
 /// Grok, whose one session-long answer is for all edits, changes are allowed as a kind.
 pub(crate) const RULE: &str = "acp-";
 

@@ -1,8 +1,8 @@
 //! What Codex asks in the middle of a turn: leave to act, or questions. Its app-server sends a
 //! request of its own for each and waits for the answer.
 
-use super::{ASKED, Answer, Ask, AskKind, Choice, Decision, Offer, Question, TurnRequest, elicit, whole};
 use crate::catalog::Access;
+use crate::provider::{ASKED, Answer, Ask, AskKind, Choice, Decision, Offer, Question, TurnRequest, elicit, whole};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
@@ -229,7 +229,7 @@ mod tests {
     use super::*;
 
     fn request(access: Access, somebody_answers: bool) -> TurnRequest {
-        super::super::test_request(crate::model::ProviderKind::Codex, access, somebody_answers)
+        crate::provider::test_request(crate::model::ProviderKind::Codex, access, somebody_answers)
     }
 
     fn answer(decision: Decision) -> Answer {

@@ -5,10 +5,6 @@ pub mod acp_agent;
 pub mod antigravity;
 pub mod claude;
 pub mod codex;
-mod codex_agents;
-mod codex_asks;
-mod codex_items;
-mod codex_steer;
 pub mod cursor;
 mod elicit;
 pub mod grok;
@@ -508,10 +504,10 @@ fn session_gone(why: &str) -> bool {
 }
 
 /// What "always allow this session" left for an agent whose process ends with its turn is
-/// kept in rules of our own wording (see `codex_asks::RULE` and `acp::RULE`). They are not Claude
+/// kept in rules of our own wording (see `codex::RULE` and `acp::RULE`). They are not Claude
 /// Code's, which reads the thread's rules as tool names.
 pub(crate) fn own_rule(rule: &str) -> bool {
-    rule.starts_with(codex_asks::RULE) || rule.starts_with(acp::RULE)
+    rule.starts_with(codex::RULE) || rule.starts_with(acp::RULE)
 }
 
 /// The next answer of the user, or never one where nobody can be asked.

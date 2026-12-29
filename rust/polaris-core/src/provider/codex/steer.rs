@@ -3,8 +3,8 @@
 //! (`turn/steer`). What came too late for that gets a turn of its own right after: nothing that
 //! was said is lost.
 
-use super::{Prompt, Prompts};
 use crate::attachment::Attachment;
+use crate::provider::{Prompt, Prompts};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 

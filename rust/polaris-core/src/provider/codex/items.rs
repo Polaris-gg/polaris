@@ -1,7 +1,7 @@
 //! The items of a Codex turn that are steps of the agent, and how a step is told to the app.
 
-use super::claude::{content_text, tool_summary};
-use super::{AgentEvent, GIVEN, short, whole};
+use crate::provider::claude::{content_text, tool_summary};
+use crate::provider::{AgentEvent, GIVEN, short, whole};
 use serde_json::Value;
 
 /// The item that stands for summing the talk up.

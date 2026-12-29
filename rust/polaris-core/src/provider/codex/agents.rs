@@ -3,10 +3,10 @@
 //! (`subagent.rs`), and the end of its turn is not the end of ours (`CodexAdapterV2.ts` in the
 //! Electron app).
 
-use super::codex::Tally;
-use super::codex_items::{tool_item, tool_result};
-use super::{AgentEvent, SubState, doing, short};
+use super::items::{tool_item, tool_result};
+use super::turn::Tally;
 use crate::model::SubStatus;
+use crate::provider::{AgentEvent, SubState, doing, short};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
@@ -254,7 +254,7 @@ fn title(path: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::super::codex::Turn;
+    use super::super::turn::Turn;
     use super::*;
     use crate::model::{Message, ProviderKind, Thread};
     use serde_json::json;
