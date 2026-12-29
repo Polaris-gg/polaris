@@ -1,0 +1,27 @@
+# A relay for your own devices: /etc/iroh-relay/iroh-relay.toml. The keys are those of
+# iroh-relay 1.7. Change what is marked CHANGE.
+
+# Only who has one of these tokens is served. With none in it the relay does not start.
+access.shared_token = [] # CHANGE
+
+# The relay opens a second port without TLS in any case. All it answers there is "is there
+# internet?", which Polaris does not ask: so it stays on this machine, and off port 80.
+http_bind_addr = "127.0.0.1:3340"
+
+# Tells a device its own address on the internet (UDP port 7842), so that two devices can find a
+# direct way to each other. It answers without a token, but passes nothing on.
+enable_quic_addr_discovery = true
+
+# No numbers for others to read.
+enable_metrics = false
+
+[tls]
+# "[::]" is IPv6 and IPv4. On a machine without IPv6: "0.0.0.0:443" and "0.0.0.0:7842".
+https_bind_addr = "[::]:443"
+quic_bind_addr = "[::]:7842"
+hostname = "relay.example.com" # CHANGE
+# Let's Encrypt checks the name on port 443 itself (TLS-ALPN-01): port 80 is not needed.
+cert_mode = "LetsEncrypt"
+contact = "you@example.com" # CHANGE
+# To be kept: only a few certificates a week are given out for one name.
+cert_dir = "/var/lib/iroh-relay"

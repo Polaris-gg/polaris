@@ -7,9 +7,10 @@
 #[path = "../stand_in/mod.rs"]
 pub mod stand_in;
 
-use polaris_link::book::Key;
+use polaris_link::book::{Book, Key};
 use polaris_link::client::Client;
 use polaris_link::host::{Host, HostEvent, PairAsk};
+use polaris_link::relay::Relay;
 use polaris_link::wire::*;
 use stand_in::App;
 use std::path::PathBuf;
@@ -51,11 +52,16 @@ pub struct Computer {
 
 impl Computer {
     pub async fn new(name: &str) -> Computer {
+        Computer::with(name, None).await
+    }
+
+    pub async fn with(name: &str, relay: Option<Relay>) -> Computer {
         let dir = Dir::new(name);
         // A port of its own: the tests run side by side, and devices are to find it again.
         let port = std::net::UdpSocket::bind("0.0.0.0:0").unwrap().local_addr().unwrap().port();
         std::fs::create_dir_all(&dir.0).unwrap();
         std::fs::write(dir.0.join("devices.json"), format!(r#"{{"port":{port}}}"#)).unwrap();
+        Book::open(&dir.0).unwrap().set_relay(relay).unwrap();
         let mut computer = Computer { on: None, app: Arc::new(Mutex::new(App::new())), asks: unbounded_channel(), gave_up: unbounded_channel(), writing: Arc::new(Mutex::new(true)), dir };
         computer.open().await;
         computer
