@@ -77,7 +77,7 @@ After a change to the settings: `sudo systemctl restart polaris-push`.
 
 ## 6. Polaris
 
-Back under **Settings → Connections → Notifications → Set up**, type `relay.example.com:47812` and the service's public key. On the phone, turn notifications on in Polaris's settings and leave the app. Then press _Test_ on the computer: the phone shows it within seconds, and Polaris says so or what went wrong.
+Back under **Settings → Connections → Notifications → Set up**, type `relay.example.com:47812` and the service's public key. (A name that leads to a Cloudflare tunnel does not lead here, as tunnels carry no UDP: type the server's own address then, as in `203.0.113.7:47812`.) On the phone, turn notifications on in Polaris's settings and leave the app. Then press _Test_ on the computer: the phone shows it within seconds, and Polaris says so or what went wrong.
 
 ## 7. If nothing comes
 
