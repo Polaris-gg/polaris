@@ -41,6 +41,7 @@ impl Stashed {
         let images = self.attachments.iter().filter(|a| a.is_image()).count();
         let (n, what) = match (self.attachments.len(), images) {
             (0, _) if self.quotes.is_empty() => return "(empty)".to_owned(),
+            (0, _) if self.quotes.iter().all(|q| q.lines.is_some()) => (self.quotes.len(), "comment"),
             (0, _) => (self.quotes.len(), "quote"),
             (n, i) if n == i => (n, "image"),
             (n, 0) => (n, "file"),
@@ -71,7 +72,7 @@ mod tests {
     }
 
     fn file(mime: &str) -> Attachment {
-        Attachment { path: "x".into(), name: "x".into(), mime: mime.into() }
+        Attachment { path: "x".into(), name: "x".into(), mime: mime.into(), bytes: 0 }
     }
 
     #[test]
@@ -102,6 +103,8 @@ mod tests {
         assert_eq!(holding(vec![file("text/plain"), file("text/plain")], vec![]), "(2 files)");
         assert_eq!(holding(vec![file("text/plain"), file("image/png")], vec!["q".into()]), "(2 attachments)");
         assert_eq!(holding(vec![], vec!["q".into()]), "(1 quote)");
+        let comment = crate::remark::on_file("a.rs", &crate::diff::FileDiff::whole("a.rs".into(), "one\n"), 1, 1, "Why?");
+        assert_eq!(holding(vec![], vec![comment.clone(), comment]), "(2 comments)");
         assert_eq!(holding(vec![], vec![]), "(empty)");
     }
 

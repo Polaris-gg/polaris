@@ -152,6 +152,11 @@ impl Message {
     pub fn starts_turn(&self) -> bool {
         matches!(self, Message::User { steer: false, .. })
     }
+
+    /// A card that was kept free for the files of a turn that changed none: nothing shows.
+    pub fn is_blank(&self) -> bool {
+        matches!(self, Message::Changes { files } if files.is_empty())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -659,6 +664,54 @@ pub struct Settings {
     /// Your own picture at the top of the sidebar (a file in the data folder), instead of the artwork.
     #[serde(default)]
     pub banner: Option<String>,
+    /// How the Diff tab shows changes.
+    #[serde(default, skip_serializing_if = "DiffLook::is_default")]
+    pub diff: DiffLook,
+    /// How the right panel shows a file.
+    #[serde(default, skip_serializing_if = "FileLook::is_default")]
+    pub file: FileLook,
+}
+
+/// How the Diff tab shows changes. All off at first, as in the Electron app.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DiffLook {
+    /// What was there and what is there now beside each other, not under each other.
+    pub split: bool,
+    /// Long lines go on out of sight instead of breaking.
+    pub straight: bool,
+    /// Changes of nothing but blanks are changes, too.
+    pub blanks: bool,
+    /// Files start open.
+    pub open: bool,
+    /// The files are listed beside the changes.
+    pub tree: bool,
+}
+
+impl DiffLook {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// How the right panel shows a file. All off at first, as in the Electron app.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FileLook {
+    /// Long lines go on out of sight instead of breaking.
+    pub straight: bool,
+    /// Markdown as it reads, not as it is written.
+    pub rendered: bool,
+    /// Tables as they are written, not as tables.
+    pub raw_tables: bool,
+    /// Without the project's files beside it.
+    pub alone: bool,
+}
+
+impl FileLook {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// What one turn cost, per model (Claude reports this; Codex records zero).
@@ -876,6 +929,9 @@ pub struct Layout {
     /// The surfaces shown under each other, from the top; empty while one tab is in view.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub panel_stack: Vec<String>,
+    /// The files that are open there. A tab names one by its number in this list: "file:0".
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub panel_files: Vec<PanelFile>,
     #[serde(default)]
     pub panel_width: f32,
     /// Folders open in the panel's file tree.
@@ -903,6 +959,14 @@ pub struct Layout {
     /// opens it again.
     #[serde(default)]
     pub tool: String,
+}
+
+/// A file that is open in the right panel.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PanelFile {
+    /// The folder it was opened from: its tab is there while a thread works in it.
+    pub dir: PathBuf,
+    pub path: PathBuf,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -993,6 +1057,8 @@ mod layout_tests {
         assert_eq!(back, l);
         let old: State = serde_json::from_str("{}").unwrap();
         assert_eq!(old.layout, Layout::default(), "state files from before keep working");
+        let l = Layout { panel_files: vec![PanelFile { dir: "p".into(), path: "p/a.rs".into() }], panel_tabs: vec!["file:0".into()], ..Default::default() };
+        assert_eq!(serde_json::from_str::<Layout>(&serde_json::to_string(&l).unwrap()).unwrap(), l);
         // A layout from before the panel had tabs: what it does not know is left out.
         let older: Layout = serde_json::from_str(r#"{"panel_closed":["files"],"show_settled":true}"#).unwrap();
         assert!(older.show_settled && older.panel_tabs.is_empty() && older.panel_width == 0.0);

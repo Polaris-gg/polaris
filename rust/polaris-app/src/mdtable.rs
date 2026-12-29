@@ -31,6 +31,7 @@ pub struct Raw {
 }
 
 /// A table of a reply, its cells parsed.
+#[derive(Debug)]
 pub struct Table {
     pub align: Vec<Align>,
     pub head: Vec<markdown::Content>,
@@ -79,20 +80,22 @@ pub fn tables(text: &str, old: Vec<Table>) -> Vec<Table> {
 
 /// The words of Markdown items, without their marks.
 pub fn plain(items: &[markdown::Item]) -> String {
-    let style = markdown::Style::from_palette(iced::Theme::Dark.palette());
-    let mut out = String::new();
-    for item in items {
-        match item {
-            markdown::Item::Paragraph(text) | markdown::Item::Heading(_, text) => {
-                for span in text.spans(style).iter() {
-                    out.push_str(&span.text);
-                }
+    fn read(items: &[markdown::Item], out: &mut Vec<String>) {
+        use markdown::{Bullet, Item};
+        let style = markdown::Style::from_palette(iced::Theme::Dark.palette());
+        for item in items {
+            match item {
+                Item::Paragraph(text) | Item::Heading(_, text) => out.push(text.spans(style).iter().map(|span| span.text.as_ref()).collect()),
+                Item::CodeBlock { code, .. } => out.push(code.clone()),
+                Item::Quote(items) => read(items, out),
+                Item::List { bullets, .. } => bullets.iter().for_each(|(Bullet::Point { items } | Bullet::Task { items, .. })| read(items, out)),
+                _ => {}
             }
-            markdown::Item::CodeBlock { code, .. } => out.push_str(code),
-            _ => {}
         }
     }
-    out.trim_start_matches(LEAD).trim().to_owned()
+    let mut out = vec![];
+    read(items, &mut out);
+    out.join(" ").trim_start_matches(LEAD).trim().to_owned()
 }
 
 /// A cell's words without the marks of emphasis, code and links: close to what is shown.
@@ -217,6 +220,13 @@ pub fn spread(natural: &[f32], width: f32) -> Vec<f32> {
     natural.iter().map(|w| w * width / total).collect()
 }
 
+/// How wide the table is with columns of these widths. Those that share out `width` may come to a
+/// hair more than it, and that is nothing to scroll.
+fn across(columns: &[f32], width: f32) -> f32 {
+    let all: f32 = columns.iter().sum();
+    if (all - width).abs() < 0.5 { width } else { all }
+}
+
 /// Cells in rows of `columns`, each column as wide as its widest cell, a line under every row.
 pub struct Grid<'a, M, T, R> {
     cells: Vec<Element<'a, M, T, R>>,
@@ -268,7 +278,7 @@ impl<M, T, R: iced::advanced::Renderer> Widget<M, T, R> for Grid<'_, M, T, R> {
             }
             y += height + 1.0;
         }
-        layout::Node::with_children(Size::new(widths.iter().sum(), y), nodes)
+        layout::Node::with_children(Size::new(across(&widths, self.width), y), nodes)
     }
     fn operate(&mut self, tree: &mut Tree, layout: Layout<'_>, renderer: &R, op: &mut dyn Operation) {
         op.container(None, layout.bounds());
@@ -359,5 +369,10 @@ mod tests {
         // Too wide: every column keeps what it asked for, and the table scrolls.
         assert_eq!(spread(&[500.0, 500.0], 800.0), [500.0, 500.0]);
         assert_eq!(spread(&[0.0, 0.0], 100.0), [50.0, 50.0]);
+        // As wide as the reply, not a hair wider.
+        for third in 0..200 {
+            assert_eq!(across(&spread(&[64.3, 120.7, third as f32 * 1.37], 728.0), 728.0), 728.0);
+        }
+        assert_eq!(across(&[500.0, 500.0], 800.0), 1000.0);
     }
 }

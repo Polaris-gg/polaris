@@ -1,7 +1,9 @@
-//! The command palette (Ctrl+K): every page, action, project and thread, by name; and its second
-//! view, "New thread in…", which asks for the project (`CommandPalette.tsx`).
+//! The command palette (Ctrl+K): every page, action, project and thread, by name; and its other
+//! views (`CommandPalette.tsx`): "New thread in…", which asks for the project, and the two that look
+//! through the project's files (`finder.rs`).
 
 use crate::app::*;
+use crate::finder::{Finder, FinderMsg};
 use crate::fit::fit;
 use crate::icons::icon;
 use crate::keys::{Action, hint};
@@ -9,7 +11,7 @@ use crate::theme::Tokens;
 use crate::ui::{self, fade};
 use crate::uifont::{self, text};
 use crate::view::*;
-use iced::widget::{Column, Row, button, column, container, mouse_area, opaque, row, space, stack};
+use iced::widget::{Column, Row, button, column, container, mouse_area, row, stack};
 use iced::{Alignment, Background, Border, Length, Padding, Task};
 
 pub const INPUT_ID: &str = "palette";
@@ -26,6 +28,11 @@ const RECENT: usize = 12;
 pub enum PaletteMsg {
     Toggle,
     Close,
+    /// Escape: closes it, or goes back to the commands.
+    Escape,
+    /// Opens the view that looks through the project's files for names or for text, or closes it.
+    Find(View),
+    Finder(FinderMsg),
     /// Opens the list of projects a new thread can go to.
     NewThreadIn,
     /// From that list to the commands.
@@ -41,6 +48,17 @@ pub enum View {
     #[default]
     Root,
     NewThreadIn,
+    /// "Go to file".
+    Files,
+    /// "Search project contents".
+    Text,
+}
+
+impl View {
+    /// It looks through the project's files.
+    pub fn finds(self) -> bool {
+        matches!(self, View::Files | View::Text)
+    }
 }
 
 #[derive(Default)]
@@ -50,6 +68,15 @@ pub struct Palette {
     pub at: usize,
     /// Counts the steps of the arrow keys: with each the list brings the lit row into sight.
     pub steps: u64,
+    /// What the views that look through files hold. `None` there: there is no project.
+    pub finder: Option<Finder>,
+}
+
+impl Palette {
+    /// What letters mean that came before the field could take them.
+    pub fn typed(&self, letters: &str) -> PaletteMsg {
+        PaletteMsg::Query(format!("{}{letters}", self.query))
+    }
 }
 
 struct Command {
@@ -185,6 +212,8 @@ impl App {
         }
         actions.extend([
             c("monitor", "New computer thread", &["no project", "without project", "none", "chat"], Msg::NewComputerThread).keys(Action::NewComputerThread),
+            c("file-search", "Go to file", &["open file", "file picker", "find file", "quick open"], Msg::Palette(PaletteMsg::Find(View::Files))).keys(Action::GoToFile),
+            c("text-search", "Search project contents", &["search project", "find in files", "grep", "content search", "text search"], Msg::Palette(PaletteMsg::Find(View::Text))).keys(Action::FindText),
             c("folder-plus", "Add project", &["folder", "clone", "repository", "import"], Msg::OpenAdd),
             c("layout-dashboard", "Home", &["dashboard", "overview", "today", "activity", "page"], Msg::GoHome),
             c("git-pull-request", "Pull requests", &["pr", "review", "page"], Msg::GoPulls),
@@ -238,10 +267,15 @@ impl App {
         self.groups(p).into_iter().flat_map(|g| g.rows).collect()
     }
 
+    /// How many rows the open list has.
+    fn rows(&self, p: &Palette) -> usize {
+        if p.view.finds() { p.finder.as_ref().map_or(0, |finder| finder.count(p.view)) } else { self.commands(p).len() }
+    }
+
     pub fn palette_update(&mut self, msg: PaletteMsg) -> Task<Msg> {
         match msg {
             PaletteMsg::Toggle => {
-                if self.palette.take().is_some() {
+                if self.palette.take_if(|p| !p.view.finds()).is_some() {
                     return Task::none();
                 }
                 self.palette = Some(Palette::default());
@@ -260,28 +294,47 @@ impl App {
                 return iced::widget::operation::focus(INPUT_ID);
             }
             PaletteMsg::Close => self.palette = None,
+            PaletteMsg::Escape => {
+                let back = self.palette.as_ref().is_some_and(|p| p.view.finds());
+                return self.palette_update(if back { PaletteMsg::Back } else { PaletteMsg::Close });
+            }
+            PaletteMsg::Find(view) => return self.find_in_project(view),
+            PaletteMsg::Finder(msg) => return self.finder_update(msg),
             PaletteMsg::Query(q) => {
                 let Some(p) = &mut self.palette else { return Task::none() };
                 // The field tells of a Backspace even when there is nothing left to take away:
                 // that one goes back to the commands.
-                if q.is_empty() && p.query.is_empty() && p.view != View::Root {
-                    return self.palette_update(PaletteMsg::Back);
+                if q.is_empty() && p.query.is_empty() {
+                    return if p.view == View::NewThreadIn { self.palette_update(PaletteMsg::Back) } else { Task::none() };
                 }
-                (p.query, p.at) = (q, 0);
+                p.query = q;
+                if let Some(finder) = &mut p.finder {
+                    // The row that is lit stays until the new ones come.
+                    return finder.ask(p.view, &p.query, true);
+                }
+                p.at = 0;
             }
             PaletteMsg::Move(by) => {
-                let n = self.palette.as_ref().map_or(0, |p| self.commands(p).len());
+                let n = self.palette.as_ref().map_or(0, |p| self.rows(p));
                 if let Some(p) = &mut self.palette
                     && n > 0
                 {
                     p.at = (p.at as i32 + by).rem_euclid(n as i32) as usize;
                     p.steps += 1;
+                    if let Some(finder) = &mut p.finder {
+                        finder.reach(p.at);
+                    }
                 }
             }
             PaletteMsg::Run => {
-                let at = self.palette.as_ref().map_or(0, |p| p.at);
+                let Some(p) = &mut self.palette else { return Task::none() };
+                let at = p.at;
+                if p.finder.as_mut().is_some_and(|finder| !finder.enter(p.view)) {
+                    return Task::none();
+                }
                 return self.palette_update(PaletteMsg::Pick(at));
             }
+            PaletteMsg::Pick(i) if self.palette.as_ref().is_some_and(|p| p.view.finds()) => return self.finder_pick(i),
             PaletteMsg::Pick(i) => {
                 let Some(c) = self.palette.as_ref().and_then(|p| self.commands(p).into_iter().nth(i)) else { return Task::none() };
                 // Another list takes this one's place; anything else closes it.
@@ -296,9 +349,13 @@ impl App {
     }
 
     pub fn palette_overlay<'a>(&'a self, t: Tokens, p: &'a Palette) -> El<'a> {
-        let sub = p.view != View::Root;
-        let hint = if sub { "Search…" } else { "Search commands, projects, and threads…" };
-        let field = crate::fields::input(hint, &p.query, |q| Msg::Palette(PaletteMsg::Query(q)), |i| {
+        let sub = p.view == View::NewThreadIn;
+        let hint = match p.view {
+            View::Root => "Search commands, projects, and threads…".into(),
+            View::NewThreadIn => "Search…".into(),
+            View::Files | View::Text => self.finder_hint(p),
+        };
+        let field = crate::fields::input(&hint, &p.query, |q| Msg::Palette(PaletteMsg::Query(q)), |i| {
             i.id(INPUT_ID).font(uifont::current()).on_submit(Msg::Palette(PaletteMsg::Run)).size(t.s(14.0)).padding(0).style(move |_, s| ui::bare_style(t, s)).width(Length::Fill)
         });
         let lead: El<'a> = if sub {
@@ -306,8 +363,36 @@ impl App {
         } else {
             icon("search", t.s(16.0), t.muted_foreground).into()
         };
-        let field = container(row![lead, field].spacing(10).align_y(Alignment::Center)).center_y(t.s(FIELD)).padding([0, 17]);
+        let switches = p.finder.as_ref().filter(|_| p.view == View::Text).map(|finder| crate::finder::switches(t, finder));
+        let end = if switches.is_some() { 9.0 } else { 17.0 };
+        let field = container(row![lead, field].push(switches).spacing(10).align_y(Alignment::Center)).center_y(t.s(FIELD)).padding(Padding { top: 0.0, right: end, bottom: 0.0, left: 17.0 });
+        // On a low window the list gives way, not the keys under it.
+        let room = t.s(HEIGHT - FIELD - FOOT).min(self.window.height - self.top_gap() * 2.0 - t.s(FIELD + FOOT)).max(80.0);
+        let body = if p.view.finds() { self.finder_body(t, p, room) } else { self.list_of_commands(t, p, room) };
 
+        let word = |w: &'static str| text(w).size(t.s(14.0)).font(uifont::medium()).color(t.muted_foreground);
+        let pair = |cap: &'static str, w: &'static str| row![cap_of(t, text(cap).size(t.s(12.0)).font(uifont::medium()).color(t.foreground).into()), word(w)].spacing(4).align_y(Alignment::Center);
+        let arrow = |name: &'static str| cap_of(t, icon(name, t.s(12.0), t.foreground).into());
+        let enter = if p.view.finds() { "Open file" } else { "Select" };
+        let mut keys = Row::new().spacing(12).align_y(Alignment::Center).push(row![arrow("arrow-up"), arrow("arrow-down"), word("Navigate")].spacing(4).align_y(Alignment::Center)).push(pair("Enter", enter));
+        if sub {
+            keys = keys.push(pair("Backspace", "Back"));
+        }
+        let foot = container(keys.push(pair("Esc", if p.view.finds() { "Back" } else { "Close" }))).center_y(t.s(FOOT)).padding([0, 16]).width(Length::Fill).style(move |_| container::Style {
+            background: Some(Background::Color(fade(t.foreground, 0.025))),
+            border: Border { radius: iced::border::bottom(15.0), ..Default::default() },
+            ..Default::default()
+        });
+
+        let card = container(column![field, body, foot]).padding(1).width(t.s(WIDTH)).style(move |_| surface(t.card, t.input, 16.0));
+        stack![
+            crate::ui::behind(Msg::Palette(PaletteMsg::Close)),
+            container(crate::anim::reveal(crate::view::solid(card), t.card, 16.0).pop()).center_x(Length::Fill).padding(Padding { top: self.top_gap(), right: 16.0, bottom: 0.0, left: 16.0 })
+        ]
+        .into()
+    }
+
+    fn list_of_commands<'a>(&'a self, t: Tokens, p: &'a Palette, room: f32) -> El<'a> {
         let groups = self.groups(p);
         let mut list = Column::new().width(Length::Fill).padding(8);
         // The place of the lit row among the list's rows and headings, for the scrolling.
@@ -325,35 +410,12 @@ impl App {
                 (i, line) = (i + 1, line + 1);
             }
         }
-        let body: El<'a> = if i == 0 {
-            container(text(if sub { "No matching projects." } else { "No matching commands, projects, or threads." }).size(t.s(14.0)).color(t.muted_foreground)).center_x(Length::Fill).padding([40, 16]).into()
-        } else {
-            // On a low window the list gives way, not the keys under it.
-            let room = t.s(HEIGHT - FIELD - FOOT).min(self.window.height - self.top_gap() * 2.0 - t.s(FIELD + FOOT)).max(80.0);
-            let bar = fade(t.muted_foreground, 0.5);
-            container(crate::anim::smooth_scroll_fit_to(list, key_of(&(p.view, &p.query)), bar, (p.steps, lit))).max_height(room).into()
-        };
-
-        let word = |w: &'static str| text(w).size(t.s(14.0)).font(uifont::medium()).color(t.muted_foreground);
-        let pair = |cap: &'static str, w: &'static str| row![cap_of(t, text(cap).size(t.s(12.0)).font(uifont::medium()).color(t.foreground).into()), word(w)].spacing(4).align_y(Alignment::Center);
-        let arrow = |name: &'static str| cap_of(t, icon(name, t.s(12.0), t.foreground).into());
-        let mut keys = Row::new().spacing(12).align_y(Alignment::Center).push(row![arrow("arrow-up"), arrow("arrow-down"), word("Navigate")].spacing(4).align_y(Alignment::Center)).push(pair("Enter", "Select"));
-        if sub {
-            keys = keys.push(pair("Backspace", "Back"));
+        if i == 0 {
+            let words = if p.view == View::NewThreadIn { "No matching projects." } else { "No matching commands, projects, or threads." };
+            return container(text(words).size(t.s(14.0)).color(t.muted_foreground)).center_x(Length::Fill).padding([40, 16]).into();
         }
-        let foot = container(keys.push(pair("Esc", "Close"))).center_y(t.s(FOOT)).padding([0, 16]).width(Length::Fill).style(move |_| container::Style {
-            background: Some(Background::Color(fade(t.foreground, 0.025))),
-            border: Border { radius: iced::border::bottom(15.0), ..Default::default() },
-            ..Default::default()
-        });
-
-        let card = container(column![field, body, foot]).padding(1).width(t.s(WIDTH)).style(move |_| surface(t.card, t.input, 16.0));
-        stack![
-            // Nothing under it hears of the pointer: the button that opened this keeps no hint.
-            opaque(mouse_area(container(space()).width(Length::Fill).height(Length::Fill)).on_press(Msg::Palette(PaletteMsg::Close))),
-            container(crate::anim::reveal(crate::view::solid(card), t.card, 16.0).pop()).center_x(Length::Fill).padding(Padding { top: self.top_gap(), right: 16.0, bottom: 0.0, left: 16.0 })
-        ]
-        .into()
+        let bar = fade(t.muted_foreground, 0.5);
+        container(crate::anim::smooth_scroll_fit_to(list, key_of(&(p.view, &p.query)), bar, (p.steps, lit))).max_height(room).into()
     }
 
     /// The dialog hangs a tenth of the window from its top (`py-[10vh]`).
@@ -420,6 +482,16 @@ mod tests {
         // After a `>` the actions only.
         assert_eq!(labels(&found(sample(), "> polaris")), [("Actions", vec!["New thread in "])]);
         assert!(found(sample(), "nowhere").is_empty());
+    }
+
+    #[test]
+    fn letters_typed_too_early_are_not_lost() {
+        let mut p = Palette::default();
+        for letter in ["n", "e", "w"] {
+            let PaletteMsg::Query(query) = p.typed(letter) else { panic!("not what is searched for") };
+            p.query = query;
+        }
+        assert_eq!(p.query, "new");
     }
 
     #[test]

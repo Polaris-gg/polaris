@@ -11,7 +11,7 @@ Polaris is an open-source hard fork of [T3 Code](https://github.com/pingdotgg/t3
 >
 > - **Agents:** Claude Code, Codex, Antigravity, OpenCode, Grok Build, Cursor, Pi and configurable ACP agents. You pick an access level per thread, and where it says so the agent asks before a tool call; Pi and OpenCode 1.x cannot ask.
 > - **Workspace:** plain-text documents only. No Excalidraw whiteboards, rich-text docs or skill editing.
-> - **Coding tools:** system terminal, _Open in_ your editor (VS Code, Cursor, Zed, JetBrains and more), Git worktrees, _Edit from here_ on a prompt (the files go back only in a thread's own worktree) and manual checkpoint restore. Pull requests work on GitHub and on Forgejo servers ([setup](docs/forgejo.md)); Forgejo support is new and lightly tested.
+> - **Coding tools:** system terminal, _Open in_ your editor (VS Code, Cursor, Zed, JetBrains and more), Git worktrees, a _Diff_ tab beside the chat (the branch, what is not committed, a turn or a commit), _Edit from here_ on a prompt (the files go back only in a thread's own worktree) and manual checkpoint restore. Pull requests work on GitHub and on Forgejo servers ([setup](docs/forgejo.md)); Forgejo support is new and lightly tested.
 > - **Remote:** SSH projects, with no git panel or attachments. No T3 Connect; instead, other devices of yours can be paired to follow and steer threads over your own network (off by default). The [app for iPhone and iPad](ios/README.md) is new, has to be built with Xcode, and has not run on a real device yet.
 > - **Look and extras:** no voice input, video backgrounds, keyword flames, gooey effects or dashboard customizing. Calm mode stops the decorative motion, but not the Electron app's warm palette and shorter wording. SnapShots carry no app text.
 >
@@ -30,7 +30,7 @@ Captured from the native Rust app with synthetic demo data. Above is the **home 
 | [![Polaris scheduled tasks](docs/screenshots/tasks.webp)](docs/screenshots/tasks.webp) | [![Polaris appearance settings](docs/screenshots/appearance.webp)](docs/screenshots/appearance.webp) |
 | **Scheduled tasks.** Prompts that run in a project at fixed times or intervals while Polaris is open. | **Appearance.** Calm mode, mascots, color scheme, themes, and your own font and background. |
 
-More in the app: a composer beam in the colours of the reasoning level while the agent works (and a faint preview of it while you type), steering a running turn by sending a message while it works, Discord Rich Presence, several agents in one thread as tabs, a project panel with branch, changed files, file search and context, imports from the Electron Polaris, T3 Code or OpenCode, isolated projects, pull requests, SnapShots, Calm mode, your own themes and backgrounds, and your own font.
+More in the app: a composer beam in the colours of the reasoning level while the agent works (and a faint preview of it while you type), steering a running turn by sending a message while it works, Discord Rich Presence, several agents in one thread as tabs, a project panel with branch, changed files and context, files found by name (Ctrl+P) and text in all of them (Ctrl+Shift+F), imports from the Electron Polaris, T3 Code or OpenCode, isolated projects, pull requests, SnapShots, Calm mode, your own themes and backgrounds, and your own font.
 
 ## Downloads
 
@@ -144,6 +144,7 @@ Found a vulnerability? Please open a private security advisory on GitHub rather 
 - **bot-avatars** by Jakub Antalik (MIT): Orbie and the project bots.
 - **[claude-rpc](https://github.com/rar-file/claude-rpc)** (MIT): the idea and the Discord application behind Rich Presence.
 - **[Lucide](https://lucide.dev)** (ISC): icons.
+- **[@pierre/trees](https://www.npmjs.com/package/@pierre/trees)** (Apache-2.0): the icons of files. See [`NOTICE.md`](./rust/polaris-app/assets/files/NOTICE.md).
 - **border-beam** (MIT): the origin of the composer beam. See [`border-beam-NOTICE.md`](./rust/polaris-app/assets/border-beam-NOTICE.md).
 
 ## Contributing

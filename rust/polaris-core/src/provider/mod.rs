@@ -5,7 +5,11 @@ pub mod acp_agent;
 pub mod antigravity;
 pub mod claude;
 pub mod codex;
+mod codex_agents;
+mod codex_asks;
+mod codex_items;
 pub mod cursor;
+mod elicit;
 pub mod grok;
 pub mod opencode;
 pub mod pi;
@@ -25,6 +29,8 @@ pub enum AgentEvent {
     Said,
     Thinking(String),
     ToolUse { id: String, name: String, summary: String },
+    /// What the step `id` is about, where that was not known when it began.
+    ToolAbout { id: String, summary: String },
     ToolResult { id: String, output: String, is_error: bool },
     /// The model the provider actually runs this turn.
     Model(String),
@@ -132,6 +138,8 @@ pub enum AskKind {
     Command,
     FileRead,
     FileChange,
+    /// An MCP server wants to use something of the user's: an app, which [`Ask::tool`] names.
+    App,
     /// Not leave to act: the agent has questions of its own for the user.
     Questions,
 }
@@ -165,6 +173,7 @@ impl AskKind {
             AskKind::Command => "Command approval",
             AskKind::FileRead => "File read approval",
             AskKind::FileChange => "File change approval",
+            AskKind::App => "App access approval",
             AskKind::Questions => "Question",
         }
     }
@@ -176,6 +185,8 @@ pub enum Decision {
     Approve,
     /// Approve, and do not ask again for the like of it in this session.
     ApproveForSession,
+    /// Approve, and never ask again. Only an MCP server offers this, and it is the one to keep it.
+    AlwaysAllow,
     Decline,
     /// Decline, and end the turn.
     Cancel,
@@ -186,6 +197,7 @@ impl Decision {
         match self {
             Decision::Approve => "Approve",
             Decision::ApproveForSession => "Always allow this session",
+            Decision::AlwaysAllow => "Always allow",
             Decision::Decline => "Decline",
             Decision::Cancel => "Cancel",
         }
@@ -352,10 +364,10 @@ pub(crate) fn test_request(provider: ProviderKind, access: crate::catalog::Acces
 }
 
 /// What "always allow this session" left for an agent whose process ends with its turn is
-/// kept in rules of our own wording (see `codex::RULE` and `acp::RULE`). They are not Claude
+/// kept in rules of our own wording (see `codex_asks::RULE` and `acp::RULE`). They are not Claude
 /// Code's, which reads the thread's rules as tool names.
 pub(crate) fn own_rule(rule: &str) -> bool {
-    rule.starts_with(codex::RULE) || rule.starts_with(acp::RULE)
+    rule.starts_with(codex_asks::RULE) || rule.starts_with(acp::RULE)
 }
 
 /// The next answer of the user, or never one where nobody can be asked.
@@ -455,6 +467,20 @@ pub fn locate_name(name: &str) -> Option<PathBuf> {
     }
     let path = crate::platform::join_path(&std::env::var("PATH").unwrap_or_default(), home_bins(&crate::platform::home()));
     crate::sandbox::find_in_path(name, &path)
+}
+
+/// What a sub-agent is at, from the step it began: "Reading README.md".
+fn doing(tool: &str, summary: &str) -> String {
+    let file = || summary.rsplit(['/', '\\']).next().unwrap_or(summary);
+    match tool {
+        "Read" => format!("Reading {}", file()),
+        "Edit" => format!("Editing {}", file()),
+        "Bash" => format!("Running {summary}"),
+        "Grep" | "Glob" => format!("Searching for {summary}"),
+        "WebFetch" => format!("Fetching {summary}"),
+        _ if summary.is_empty() => tool.to_owned(),
+        _ => summary.to_owned(),
+    }
 }
 
 pub(crate) fn short(s: &str, max: usize) -> String {

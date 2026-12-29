@@ -143,7 +143,8 @@ pub fn preview(message: &Queued) -> String {
         return words;
     }
     if let Some(quote) = message.quotes.first() {
-        return format!("Quote: {}", quote.label().split_whitespace().collect::<Vec<_>>().join(" "));
+        let words = quote.label().split_whitespace().collect::<Vec<_>>().join(" ");
+        return format!("{}: {words}", if quote.lines.is_some() { "Comment" } else { "Quote" });
     }
     match message.attachments.as_slice() {
         [] => "Queued message".to_owned(),
@@ -307,6 +308,8 @@ mod tests {
     fn a_row_says_what_the_message_is() {
         assert_eq!(preview(&message("  fix the\n  flaky test ")), "fix the flaky test");
         assert_eq!(preview(&Queued { quotes: vec!["the\nplan".into()], ..Default::default() }), "Quote: the plan");
+        let comment = crate::remark::on_file("a.rs", &crate::diff::FileDiff::whole("a.rs".into(), "one\n"), 1, 1, "Why\nthis?");
+        assert_eq!(preview(&Queued { quotes: vec![comment], ..Default::default() }), "Comment: Why this?");
         assert_eq!(preview(&Queued::default()), "Queued message");
     }
 }

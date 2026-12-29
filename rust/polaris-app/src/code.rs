@@ -7,6 +7,8 @@
 
 use iced::Color;
 
+mod prose;
+
 /// What a run of code is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -71,6 +73,7 @@ enum Family {
     /// The same with `--` comments.
     Dash,
     Markup,
+    Markdown,
     Css,
     Diff,
     /// Nothing to tell apart.
@@ -163,6 +166,7 @@ impl Lang {
             "lua" | "haskell" | "hs" | "elm" | "ada" => lang(F::Dash, D::Other, C_KEYWORDS, C_DECLARES, C_TYPES),
             "rb" | "ruby" | "perl" | "pl" | "r" | "elixir" | "ex" | "exs" | "nim" | "julia" | "jl" | "tcl" | "nix" | "graphql" | "gql" | "terraform" | "tf" | "hcl" => lang(F::Hash, D::Other, C_KEYWORDS, C_DECLARES, C_TYPES),
             "html" | "xml" | "svg" | "vue" | "svelte" | "astro" | "xhtml" | "htm" | "plist" | "xaml" => lang(F::Markup, D::Other, &[], &[], &[]),
+            "md" | "markdown" | "mdx" | "mdc" => lang(F::Markdown, D::Other, &[], &[], &[]),
             "css" | "scss" | "less" | "sass" | "postcss" => lang(F::Css, D::Other, &[], &[], &[]),
             "diff" | "patch" => lang(F::Diff, D::Other, &[], &[], &[]),
             _ => lang(F::Text, D::Other, &[], &[], &[]),
@@ -171,6 +175,17 @@ impl Lang {
 
     fn has(&self, list: &[&str], word: &str) -> bool {
         if self.dialect == Dialect::Sql { list.iter().any(|k| k.eq_ignore_ascii_case(word)) } else { list.contains(&word) }
+    }
+
+    /// Cuts a line of it into runs. Markdown is read by `prose.rs`.
+    fn line(&self, line: &str, carry: &mut Carry, runs: &mut Runs) {
+        match self.family {
+            Family::Text | Family::Markdown => runs.push((0, line.len(), Kind::Plain)),
+            Family::Diff => runs.push((0, line.len(), diff_line(line))),
+            Family::Markup => markup(line, carry, runs),
+            Family::Css => css(line, carry, runs),
+            _ => words(self, line, carry, runs),
+        }
     }
 
     /// Plain names are variables in the grammar, so they take a color; elsewhere they stay plain.
@@ -196,20 +211,64 @@ struct Carry {
 
 type Runs = Vec<(usize, usize, Kind)>;
 
+/// What stands after the marks a code block starts with: its language, and the name of the file it
+/// is from, where one is given (`extractFenceTitle`): ` ```ts title="queue.ts" `, ` ```ts src/queue.ts `.
+pub fn fence(info: &str) -> (&str, Option<&str>) {
+    let info = info.trim();
+    let language = info.split([' ', '\t', ',', '{', ':']).next().unwrap_or_default();
+    let more = info.split_once(char::is_whitespace).map_or("", |(_, more)| more);
+    let named = |word: &str| {
+        let good = |c: char| c.is_alphanumeric() || matches!(c, '_' | '@' | '.' | '/' | '-');
+        let ending = word.rsplit_once('.').map_or("", |(_, ending)| ending);
+        word.starts_with(|c: char| good(c) && !matches!(c, '.' | '/' | '-')) && word.chars().all(good) && !ending.is_empty() && ending.chars().all(|c| c.is_ascii_alphanumeric())
+    };
+    (language, attribute(more).or_else(|| more.split_whitespace().find(|word| named(word))))
+}
+
+/// The value of `title=`, `file=` or `filename=`, with or without quotes around it.
+fn attribute(more: &str) -> Option<&str> {
+    let mut from = 0;
+    while let Some(at) = more[from..].find('=').map(|at| from + at) {
+        from = at + 1;
+        let word = more[..at].rsplit(char::is_whitespace).next().unwrap_or_default();
+        if !["title", "file", "filename"].iter().any(|known| word.eq_ignore_ascii_case(known)) {
+            continue;
+        }
+        let value = &more[from..];
+        let quoted = value.chars().next().filter(|c| matches!(c, '"' | '\'')).and_then(|quote| value[1..].split_once(quote)).map(|(inside, _)| inside);
+        return quoted.or_else(|| value.split_whitespace().next()).filter(|value| !value.is_empty());
+    }
+    None
+}
+
+/// The language of a file, by its name: something [`lines`] knows, or a word that it does not.
+pub fn language_of(path: &str) -> &str {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    match name {
+        "Cargo.lock" | "poetry.lock" | "uv.lock" | ".gitconfig" | ".editorconfig" | ".npmrc" => "toml",
+        "pubspec.lock" => "yaml",
+        "composer.lock" | ".babelrc" | ".eslintrc" | ".prettierrc" => "json",
+        ".bashrc" | ".bash_profile" | ".profile" | ".zshrc" | ".envrc" => "sh",
+        "Gemfile" | "Rakefile" | "Podfile" | "Vagrantfile" => "ruby",
+        "Jenkinsfile" => "groovy",
+        _ if name.starts_with(".env") => "env",
+        _ if name.starts_with("Dockerfile") => "dockerfile",
+        // Without an ending the name itself: `Makefile`.
+        _ => name.rsplit('.').next().unwrap_or(name),
+    }
+}
+
 /// The lines of `code`, each cut into runs of one kind. Every byte of a line is in one run.
 pub fn lines<'a>(language: &str, code: &'a str) -> Vec<Vec<(&'a str, Kind)>> {
     let lang = Lang::of(language);
     let mut carry = Carry::default();
+    let prose = lang.family == Family::Markdown;
+    let mut block = if prose { prose::front(code) } else { None };
     code.lines()
-        .map(|line| {
+        .enumerate()
+        .map(|(i, line)| {
             let mut runs = Runs::new();
-            match lang.family {
-                Family::Text => runs.push((0, line.len(), Kind::Plain)),
-                Family::Diff => runs.push((0, line.len(), diff_line(line))),
-                Family::Markup => markup(line, &mut carry, &mut runs),
-                Family::Css => css(line, &mut carry, &mut runs),
-                _ => words(&lang, line, &mut carry, &mut runs),
-            }
+            if prose { prose::line(line, i == 0, &mut block, &mut carry, &mut runs) } else { lang.line(line, &mut carry, &mut runs) }
             // Neighbours of one kind become one run; white space joins what is before it.
             let mut out: Vec<(usize, usize, Kind)> = Vec::new();
             for (from, to, kind) in runs {
@@ -878,6 +937,25 @@ mod tests {
     }
 
     #[test]
+    fn a_block_can_name_its_file() {
+        for (info, language, file) in [
+            ("ts", "ts", None),
+            ("", "", None),
+            ("ts title=\"src/my queue.ts\"", "ts", Some("src/my queue.ts")),
+            ("ts showLines File='a.ts' x", "ts", Some("a.ts")),
+            ("json filename=package.json", "json", Some("package.json")),
+            ("rust src/main.rs", "rust", Some("src/main.rs")),
+            ("rust {1,3} @scope/a-b.rs", "rust", Some("@scope/a-b.rs")),
+            ("ts{1,3}", "ts", None),
+            ("sh copy=no ./run.sh", "sh", None),
+            ("ts subtitle=x.y", "ts", None),
+            ("ts title=\"\"", "ts", None),
+        ] {
+            assert_eq!(fence(info), (language, file), "{info}");
+        }
+    }
+
+    #[test]
     fn typescript_takes_the_colors_the_web_gave_it() {
         // Measured in the Electron app, token by token.
         let code = "export async function drain(queue: Edit[]) {\n  for (const edit of queue) await send(edit); // oldest first\n}\n";
@@ -922,6 +1000,7 @@ mod tests {
             ("toml", "[package]\nname = \"polaris\"\nedition = 2024"),
             ("html", "<div class=\"a\" hidden>text <!-- note --></div>"),
             ("css", ".a:hover > b { color: #fff; margin: 0 auto !important; }"),
+            ("md", "---\na: b\n---\n# é **b*\n- [x] `a\n| é | --- |\n> [a](b) <c> _d_ \\* http://e.f, ü\n```\n~~~\n"),
             ("sql", "SELECT id FROM edits WHERE at > 10 -- newest"),
             ("diff", "@@ -1 +1 @@\n-old\n+new\n same"),
             ("", "plain text ünïcode"),

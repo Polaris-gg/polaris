@@ -3,9 +3,11 @@
 //! same with room for more, is here too.
 
 use crate::app::*;
+use crate::diff_tab::{DiffMsg, Scope};
 use crate::fit::fit;
 use crate::icons::icon;
-use crate::panel::{PanelMsg, Surface, file_icon, split_path, sub};
+use crate::file_icons::file_icon;
+use crate::panel::{PanelMsg, Surface, split_path, sub};
 use crate::theme::Tokens;
 use crate::ui::{self, Position, fade};
 use crate::uifont::{self, text};
@@ -148,7 +150,7 @@ impl App {
         git = git.push(press(
             t,
             row![glyph(t, "file-diff", fade(t.muted_foreground, k)), label(t, "Changes", k), row![stat('+', g.added.to_string(), t.success), stat('-', g.removed.to_string(), t.error)].spacing(4)],
-            (g.files > 0).then(|| Msg::Panel(PanelMsg::ShowChanges(p.id.clone()))),
+            (g.files > 0).then(|| Msg::Diff(DiffMsg::Show(Scope::Uncommitted, None))),
         ));
         git
     }
@@ -218,8 +220,8 @@ impl App {
             let (name, dir) = split_path(&f.path);
             let stat = |sign: char, n: usize, ink: Color| text(format!("{sign}{n}")).size(t.s(11.0)).font(uifont::code_font()).color(ink);
             let words = row![fit(name, t.s(12.0)).color(t.foreground), fit(dir, t.s(11.0)).color(fade(quiet_ink, 0.7)).width(Length::Fill)].spacing(6).align_y(Alignment::Center).width(Length::Fill);
-            let line = row![glyph(t, file_icon(name), quiet_ink), words, stat('+', f.added, t.success), stat('-', f.removed, t.error)];
-            col = col.push(press(t, line, Some(Msg::Panel(PanelMsg::ShowFile(p.id.clone(), f.path.clone())))));
+            let line = row![file_icon(t, name, t.s(16.0)), words, stat('+', f.added, t.success), stat('-', f.removed, t.error)];
+            col = col.push(press(t, line, Some(Msg::Diff(DiffMsg::Show(Scope::Uncommitted, Some(f.path.clone()))))));
         }
         if changes.len() > FILES {
             col = col.push(all_in_git(format!("{} more in Git", changes.len() - FILES)));
@@ -236,7 +238,7 @@ impl App {
         for c in commits.iter().take(COMMITS) {
             let when = text(c.when.as_str()).size(t.s(11.0)).color(fade(quiet_ink, 0.7)).wrapping(uifont::Wrapping::None);
             let line = row![glyph(t, "git-commit-horizontal", quiet_ink), label(t, c.subject.as_str(), 1.0), when];
-            col = col.push(press(t, line, Some(Msg::Panel(PanelMsg::ShowCommit(p.id.clone(), c.hash.clone())))));
+            col = col.push(press(t, line, Some(Msg::Diff(DiffMsg::Show(Scope::Commit { hash: c.hash.clone(), subject: c.subject.clone() }, None)))));
         }
         if commits.len() > COMMITS {
             col = col.push(all_in_git("More in Git".into()));

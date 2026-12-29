@@ -11,6 +11,10 @@ pub enum Action {
     Back,
     Forward,
     Palette,
+    /// Finds a file of the project by its name.
+    GoToFile,
+    /// Finds text in the project's files.
+    FindText,
     Terminal,
     RightPanel,
     CloseRightPanel,
@@ -65,6 +69,8 @@ const fn alt(key: &'static str, action: Action, what: &'static str) -> Shortcut 
 /// Every shortcut, in the order Settings lists them.
 pub const SHORTCUTS: &[Shortcut] = &[
     on("k", Action::Palette, "Open the command palette"),
+    on("p", Action::GoToFile, "Go to a file of the project"),
+    shift("f", Action::FindText, "Search the text of the project's files"),
     on("b", Action::Sidebar, "Show or hide the sidebar"),
     on("[", Action::Back, "Go back"),
     on("]", Action::Forward, "Go forward"),
@@ -87,7 +93,7 @@ pub const SHORTCUTS: &[Shortcut] = &[
     on("j", Action::Terminal, "Open a terminal in the thread's folder"),
     alt("b", Action::RightPanel, "Show or hide the right panel"),
     on("w", Action::CloseRightPanel, "Close the right panel"),
-    on("d", Action::Diff, "Show the uncommitted changes"),
+    on("d", Action::Diff, "Show or hide the changes"),
     on("o", Action::OpenIn, "Open the project in your editor"),
     on("s", Action::Stash, "Stash the prompt, or bring a stashed one back"),
     shift("Enter", Action::SteerQueued, "Send the first queued message now, as a steer"),

@@ -1,17 +1,19 @@
 //! Quotes of a reply (`AssistantCitationChip.tsx`). "Cite" and "Reply" put them in the composer,
 //! where they stand as chips, as they do over the sent message. What the user says about one is
 //! written in a field at it (`AssistantCitationCommentEditor.tsx`), and a click on one goes to
-//! the reply it was taken from (`useAssistantCitationTarget.ts`).
+//! the reply it was taken from (`useAssistantCitationTarget.ts`). Comments on lines are kept with
+//! them and have chips of the same kind (`remarks.rs`).
 
 use crate::app::{App, COMPOSER_ID, Msg, Page};
 use crate::chat::clip_chars;
 use crate::fit::fit;
 use crate::icons::icon;
+use crate::remarks::{self, RemarkMsg};
 use crate::theme::Tokens;
 use crate::ui::{self, Position, fade};
 use crate::uifont::{self, Wrapping, text};
 use crate::view::{El, key_of, solid, surface};
-use iced::widget::{button, column, container, mouse_area, row, space, stack, text_editor};
+use iced::widget::{button, column, container, row, space, stack, text_editor};
 use iced::{Alignment, Background, Border, Color, Length, Padding, Point, Rectangle, Shadow, Size, Task, Vector};
 use polaris_core::context::{self, Quote};
 
@@ -93,10 +95,10 @@ fn add(quotes: &mut Vec<Quote>, words: &str) -> Option<(usize, bool)> {
     if words.is_empty() || words.chars().count() > CITE_MAX {
         return None;
     }
-    if let Some(at) = quotes.iter().position(|q| q.text == words) {
+    if let Some(at) = quotes.iter().position(|q| q.lines.is_none() && q.text == words) {
         return Some((at, false));
     }
-    quotes.push(Quote { text: words.to_owned(), comment: String::new() });
+    quotes.push(Quote { text: words.to_owned(), ..Quote::default() });
     Some((quotes.len() - 1, true))
 }
 
@@ -104,36 +106,73 @@ fn too_long(comment: &str) -> bool {
     comment.trim().chars().count() > COMMENT_MAX
 }
 
+/// A chip in the color of its kind (`contextChipVariants`).
+#[derive(Clone, Copy)]
+pub(crate) struct Chip {
+    accent: Color,
+    line: Color,
+    pub(crate) ink: Color,
+}
+
+impl Chip {
+    /// In the color of this strength and hue; all kinds are as light as each other.
+    pub(crate) fn of(t: Tokens, chroma: f32, hue: f32) -> Self {
+        let accent = crate::theme::oklch(0.62, chroma, hue);
+        let line = crate::theme::edge(fade(accent, 0.11), Color { a: 0.34 + 0.66 * t.border.a, ..crate::theme::mix_pub(t.border, accent, 0.34) });
+        Self { accent, line, ink: crate::theme::mix_pub(t.foreground, accent, 0.22) }
+    }
+
+    /// Something in it to press. `lit`: how it looks while nothing points at it, and while something does.
+    fn part<'a>(self, face: impl Into<El<'a>>, on: Msg, lit: [bool; 2]) -> El<'a> {
+        let look = move |on: bool| button::Style { background: on.then_some(Background::Color(fade(self.accent, 0.17))), border: Border { radius: 4.0.into(), ..Default::default() }, text_color: self.ink, snap: false, ..Default::default() };
+        button(face).padding(0).on_press(on).style(move |_, status| look(lit[usize::from(matches!(status, button::Status::Hovered | button::Status::Pressed))])).into()
+    }
+
+    /// A small button in it (`ContextChipAction`).
+    pub(crate) fn act<'a>(self, t: Tokens, name: &str, glyph: f32, on: Msg, held: bool) -> El<'a> {
+        self.part(container(icon(name, t.s(glyph), self.ink)).center(t.s(14.0)), on, [held, true])
+    }
+
+    pub(crate) fn around<'a>(self, content: impl Into<El<'a>>) -> El<'a> {
+        container(content).padding([1, 6]).style(move |_| surface(fade(self.accent, 0.11), self.line, 6.0)).into()
+    }
+}
+
 /// A quote as a chip (`ContextChip` of kind "citation"), which leads to its reply. In the
-/// composer it has a pencil for the comment on it, and a button that drops it.
+/// composer it has a pencil for the comment on it, and a button that drops it. A comment on lines
+/// (kind "review-comment") says which, and leads to them.
 pub(crate) fn chip<'a>(t: Tokens, quote: &Quote, place: Place) -> El<'a> {
-    let accent = crate::theme::oklch(0.62, 0.16, 259.0);
-    let ink = crate::theme::mix_pub(t.foreground, accent, 0.22);
-    let bg = fade(accent, 0.11);
-    let line = crate::theme::edge(bg, Color { a: 0.34 + 0.66 * t.border.a, ..crate::theme::mix_pub(t.border, accent, 0.34) });
-    let lit = move |on: bool| button::Style { background: on.then_some(Background::Color(fade(accent, 0.17))), border: Border { radius: 4.0.into(), ..Default::default() }, text_color: ink, snap: false, ..Default::default() };
-    let hot = |status: button::Status| matches!(status, button::Status::Hovered | button::Status::Pressed);
-    let words = container(fit(label(quote), t.s(12.0)).font(uifont::medium()).color(ink).line(t.s(15.0))).max_width(t.s(192.0));
-    let face = row![icon("quote", t.s(14.0), ink), words].spacing(4).align_y(Alignment::Center);
+    let lines = quote.lines.as_ref();
+    let look = Chip::of(t, 0.16, if lines.is_some() { 292.0 } else { 259.0 });
+    let label = lines.map_or_else(|| label(quote), |lines| lines.label());
+    let words = container(fit(label, t.s(12.0)).font(uifont::medium()).color(look.ink).line(t.s(15.0))).max_width(t.s(192.0));
+    let face = row![icon(if lines.is_some() { "message-circle" } else { "quote" }, t.s(14.0), look.ink), words].spacing(4).align_y(Alignment::Center);
     let (thread, at, sent) = match place {
         Place::Sent(thread, at) => (thread, at, true),
         Place::Composer(thread, ..) => (thread, usize::MAX, false),
     };
-    let open = Msg::Quote(QuoteMsg::Open(thread.to_owned(), at, quote.text.clone()));
-    let lead: El<'a> = button(face).padding(0).on_press(open).style(move |_, status| lit(sent && hot(status))).into();
-    let mut all = row![lead].spacing(4).align_y(Alignment::Center);
-    if let Place::Composer(_, i, writing) = place {
-        let side = t.s(14.0);
-        let act = |name: &str, glyph: f32, on: Msg, held: bool| -> El<'a> { button(container(icon(name, t.s(glyph), ink)).center(side)).padding(0).on_press(on).style(move |_, status| lit(held || hot(status))).into() };
-        let pencil = act("pencil", 10.0, Msg::Quote(QuoteMsg::Comment(i)), writing);
-        let pencil = if writing { crate::anim::probe(pencil, |r| Msg::Quote(QuoteMsg::At(r))) } else { ui::tip(t, pencil, if quote.comment.is_empty() { "Add a comment" } else { "Edit the comment" }, None, Position::Top) };
-        all = all.push(row![pencil, act("x", 11.0, Msg::DropQuote(i), false)].spacing(2).align_y(Alignment::Center));
+    let open = match (lines, &place) {
+        (None, _) => Msg::Quote(QuoteMsg::Open(thread.to_owned(), at, quote.text.clone())),
+        (Some(_), Place::Composer(_, i, _)) => Msg::Remark(RemarkMsg::Show(*i)),
+        (Some(lines), Place::Sent(..)) => Msg::Remark(RemarkMsg::Open(lines.path.clone(), remarks::line_of(quote))),
+    };
+    let mut all = row![look.part(face, open, [false, sent])].spacing(4).align_y(Alignment::Center);
+    if let Some(lines) = lines {
+        if let Place::Composer(_, i, _) = place {
+            all = all.push(look.act(t, "x", 11.0, Msg::DropQuote(i), false));
+        }
+        return ui::tip_of(t, look.around(all), remarks::details(t, quote, lines), remarks::DETAILS_W, Position::Top);
     }
-    let chip = container(all).padding([1, 6]).style(move |_| surface(bg, line, 6.0));
+    if let Place::Composer(_, i, writing) = place {
+        let pencil = look.act(t, "pencil", 10.0, Msg::Quote(QuoteMsg::Comment(i)), writing);
+        let pencil = if writing { crate::anim::probe(pencil, |r| Msg::Quote(QuoteMsg::At(r))) } else { ui::tip(t, pencil, if quote.comment.is_empty() { "Add a comment" } else { "Edit the comment" }, None, Position::Top) };
+        all = all.push(row![pencil, look.act(t, "x", 11.0, Msg::DropQuote(i), false)].spacing(2).align_y(Alignment::Center));
+    }
+    let chip = look.around(all);
     match sent {
         true => ui::tip(t, chip, "View source", None, Position::Top),
         // The words themselves are in sight nowhere else once a comment stands for them.
-        false if quote.comment.is_empty() => chip.into(),
+        false if quote.comment.is_empty() => chip,
         false => ui::tip(t, chip, clip_chars(&quote.text, 300), None, Position::Bottom),
     }
 }
@@ -299,8 +338,7 @@ impl App {
             true => place.padding(Padding { top: at.y + at.height + GAP, left, ..Padding::ZERO }),
             false => place.align_bottom(Length::Fill).padding(Padding { left, bottom: (self.window.height - at.y + GAP).max(0.0), ..Padding::ZERO }),
         };
-        let leave = mouse_area(space().width(Length::Fill).height(Length::Fill)).on_press(on(QuoteMsg::Leave)).on_right_press(on(QuoteMsg::Leave));
-        Some(stack![leave, place].into())
+        Some(stack![ui::around(on(QuoteMsg::Leave)), place].into())
     }
 }
 
@@ -315,7 +353,7 @@ mod tests {
         let long = label(&"word ".repeat(40).as_str().into());
         assert_eq!(long.chars().count(), 65, "64 characters and an ellipsis");
         // A comment stands for the words it is about, as it was written.
-        let said = Quote { text: "Use a mutex".into(), comment: "Why *not*\na channel?".into() };
+        let said = Quote { text: "Use a mutex".into(), comment: "Why *not*\na channel?".into(), lines: None };
         assert_eq!(label(&said), "Why *not* a channel?");
     }
 

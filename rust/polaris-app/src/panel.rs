@@ -2,12 +2,17 @@
 //! docked at the window's right, as tall as the window, with a row of tabs on top, one per open
 //! surface. With none open it lists the surfaces to open, each with its letter key.
 //!
-//! The surfaces are this app's own: the project's files (a tree and a search), git (switch
-//! branch, each uncommitted file, recent commits), the agents of the thread and of the project,
-//! the thread's context and, live, every command the agent runs.
+//! The surfaces are what changed (`diff_tab.rs`), the files that are open (`file_tab.rs`), and this
+//! app's own: the project's files (a tree and a search), git (switch branch, each uncommitted file,
+//! recent commits), the agents of the thread and of the project, the thread's context and, live,
+//! every command the agent runs.
 
+use crate::anim::{Show, To};
 use crate::app::*;
 use crate::chat::{EDGE, quiet};
+use crate::diff_tab::{DiffMsg, Scope};
+use crate::file_icons::file_icon;
+use crate::file_menu::{FileMsg, Origin};
 use crate::fit::fit;
 use crate::icons::icon;
 use crate::theme::Tokens;
@@ -15,13 +20,15 @@ use crate::reorder::{Line, reorder};
 use crate::ui::{self, IconBtn, Position, fade};
 use crate::uifont::{self, Wrapping, text};
 use crate::view::*;
-use iced::widget::{Column, Row, column, container, mouse_area, row, scrollable, space, stack};
-use iced::{Alignment, Background, Border, Color, Length, Padding, Task};
+use iced::advanced::widget::operation::{self, Operation, Outcome};
+use iced::widget::{Column, Id, Row, column, container, mouse_area, row, scrollable, space, stack};
+use iced::{Alignment, Background, Border, Color, Length, Padding, Rectangle, Task, Vector};
 use polaris_core::files::Entry;
 use polaris_core::git::Commit;
 use polaris_core::model::{FileChange, Message, Project, Thread};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// The panel's width until it is dragged, the least it takes, the least it leaves the chat, and
 /// the most of the window it takes (`usePreviewPanelInlineSize.ts`).
@@ -50,6 +57,10 @@ const TREE_ROW: f32 = 24.0;
 const TREE_SIDE: f32 = 18.0;
 const TREE_STEP: f32 = 19.0;
 
+/// The strip of tabs, and the open one in it.
+const STRIP: &str = "panel-tabs";
+const OPEN_TAB: &str = "panel-tab";
+
 /// Between surfaces under each other, and the height a long one keeps at least.
 const STACK_GAP: f32 = 10.0;
 const STACK_LEAST: f32 = 360.0;
@@ -62,6 +73,8 @@ const CARD_AROUND: Padding = Padding { left: 8.0, right: 8.0, bottom: STACK_GAP,
 pub enum Surface {
     /// The project itself: its folder, version control and threads (`details.rs`).
     Project,
+    /// What changed, line by line (`diff_page.rs`).
+    Diff,
     Files,
     Git,
     Agents,
@@ -73,11 +86,13 @@ pub enum Surface {
     /// The windows an agent opened while testing (`testwin.rs`). Not kept with the layout
     /// either: they are gone when the app closes.
     Tests,
+    /// A file, by its number (`file_tab.rs`). It is opened from where files are listed.
+    File(u32),
 }
 
 impl Surface {
     /// In the order the launcher lists them.
-    pub const ALL: [Surface; 6] = [Surface::Project, Surface::Files, Surface::Git, Surface::Agents, Surface::Context, Surface::Activity];
+    pub const ALL: [Surface; 7] = [Surface::Project, Surface::Diff, Surface::Files, Surface::Git, Surface::Agents, Surface::Context, Surface::Activity];
 
     /// What the launcher lists: all of them, and the test windows where there can be any.
     fn listed() -> impl Iterator<Item = Surface> {
@@ -88,6 +103,7 @@ impl Surface {
     pub fn key(self) -> &'static str {
         match self {
             Surface::Project => "project",
+            Surface::Diff => "diff",
             Surface::Files => "files",
             Surface::Git => "git",
             Surface::Agents => "agents",
@@ -95,6 +111,7 @@ impl Surface {
             Surface::Activity => "activity",
             Surface::Subagent => "subagent",
             Surface::Tests => "tests",
+            Surface::File(_) => "file",
         }
     }
 
@@ -105,6 +122,7 @@ impl Surface {
     pub fn title(self) -> &'static str {
         match self {
             Surface::Project => "Project",
+            Surface::Diff => "Diff",
             Surface::Files => "Files",
             Surface::Git => "Git",
             Surface::Agents => "Agents",
@@ -112,12 +130,14 @@ impl Surface {
             Surface::Activity => "Activity",
             Surface::Subagent => "Subagent",
             Surface::Tests => "Tests",
+            Surface::File(_) => "File",
         }
     }
 
     fn icon(self) -> &'static str {
         match self {
             Surface::Project => "info",
+            Surface::Diff => "file-diff",
             Surface::Files => "files",
             Surface::Git => "git-branch",
             Surface::Agents => "bot",
@@ -125,6 +145,7 @@ impl Surface {
             Surface::Activity => "activity",
             Surface::Subagent => "bot",
             Surface::Tests => "app-window",
+            Surface::File(_) => "file",
         }
     }
 
@@ -132,13 +153,14 @@ impl Surface {
     pub fn letter(self) -> char {
         match self {
             Surface::Project => 'P',
+            Surface::Diff => 'D',
             Surface::Files => 'F',
             Surface::Git => 'G',
             Surface::Agents => 'A',
             Surface::Context => 'C',
             Surface::Activity => 'V',
-            // Not in the launcher: no key opens it.
-            Surface::Subagent => ' ',
+            // Not in the launcher: no key opens them.
+            Surface::Subagent | Surface::File(_) => ' ',
             Surface::Tests => 'T',
         }
     }
@@ -189,6 +211,12 @@ pub enum PanelMsg {
     /// Show a surface, in a new tab when it has none.
     Open(Surface),
     Close(Surface),
+    /// Close every other tab, those to the right of this one, or all.
+    CloseOthers(Surface),
+    CloseRight(Surface),
+    CloseAll,
+    /// Copy where a file is.
+    CopyPath(String),
     /// Show a surface under those in sight.
     OpenUnder(Surface),
     /// Show only this surface.
@@ -230,10 +258,6 @@ pub enum PanelMsg {
     PickBranch,
     Switch(String, String),
     Switched(String, Result<(), String>),
-    ShowCommit(String, String),
-    ShowChanges(String),
-    /// The diff of one changed file: (project id, path).
-    ShowFile(String, String),
     MoreCommits,
     /// Activity lists only failed steps.
     FailedOnly,
@@ -265,6 +289,10 @@ pub struct Panel {
     pub tab_hover: Option<Surface>,
     /// The pointer is over the file tree: its guides show.
     pub tree_hover: bool,
+    /// The tab that the strip was last scrolled to.
+    pub sought: Option<Surface>,
+    /// What was looked for in the tree, with another number for each time.
+    pub seek: Option<(u64, PathBuf)>,
     pub open_dirs: HashSet<PathBuf>,
     pub listings: HashMap<PathBuf, Vec<Entry>>,
     pub git: HashMap<String, GitFacts>,
@@ -296,7 +324,7 @@ impl Panel {
 
     /// Shows a surface, in a new tab when it has none: under the others while several are in
     /// sight, else in place of the one in view.
-    fn open(&mut self, s: Surface) {
+    pub(crate) fn open(&mut self, s: Surface) {
         if self.stacked() {
             return self.open_under(s);
         }
@@ -331,7 +359,7 @@ impl Panel {
         }
     }
 
-    fn close(&mut self, s: Surface) {
+    pub(crate) fn close(&mut self, s: Surface) {
         self.hide(s);
         self.active = close_tab(&mut self.tabs, self.active, s);
     }
@@ -386,18 +414,6 @@ fn is_step(m: &Message) -> bool {
     matches!(m, Message::Tool { .. }) && !polaris_core::compaction::is(m)
 }
 
-/// The icon in front of a file's name, by what kind of file it is.
-pub(crate) fn file_icon(name: &str) -> &'static str {
-    let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
-    match ext.as_str() {
-        "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "ico" | "bmp" | "avif" => "image",
-        "md" | "mdx" | "txt" | "rst" | "adoc" | "log" => "file-text",
-        "rs" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "py" | "go" | "java" | "kt" | "swift" | "c" | "h" | "cc" | "cpp" | "hpp" | "cs" | "rb" | "php" | "sh" | "ps1" | "lua" | "zig" | "html" | "css"
-        | "scss" | "vue" | "svelte" | "sql" | "json" | "jsonc" | "toml" | "yaml" | "yml" | "xml" => "file-code",
-        _ => "file",
-    }
-}
-
 impl App {
     /// Branches, commits, changes and the top folder of a project, read in the background.
     pub fn panel_load(&self, p: &Project) -> Task<Msg> {
@@ -435,21 +451,6 @@ impl App {
         self.running.keys().any(|tid| self.thread(tid).is_some_and(|t| t.project_id == project_id))
     }
 
-    fn diff_task(&self, id: &str, files: Option<Vec<FileChange>>) -> Task<Msg> {
-        let Some(dir) = self.project(id).map(|p| self.checkout_path(p).clone()) else { return Task::none() };
-        Task::perform(
-            async move {
-                tokio::task::spawn_blocking(move || {
-                    let files = files.unwrap_or_else(|| polaris_core::git::changes(&dir));
-                    polaris_core::git::diff_text(&dir, &files)
-                })
-                .await
-                .unwrap_or_default()
-            },
-            Msg::DiffLoaded,
-        )
-    }
-
     /// The main area's width as the Electron app counts it: beside the sidebar, up to the strip
     /// along the window's right edge.
     pub(crate) fn main_row(&self) -> f32 {
@@ -460,6 +461,13 @@ impl App {
     /// How wide the panel is in this window, its left line included.
     pub(crate) fn panel_width(&self) -> f32 {
         fitted_width(self.panel.width, self.window.width, self.main_row())
+    }
+
+    /// How wide a surface is: the panel without its own line and the strip along the window's edge.
+    /// A card of several has room around it.
+    pub(crate) fn surface_room(&self) -> f32 {
+        let whole = if self.panel.maximized { self.main_row() } else { self.panel_width() } - EDGE - 2.0;
+        if self.panel.stacked() { whole - 18.0 } else { whole }
     }
 
     /// The panel is in sight, its launcher is what it shows, and nothing lies over the window:
@@ -475,20 +483,57 @@ impl App {
     /// (or the plus button's menu) is in sight.
     pub(crate) fn launcher_surface(&self, typed: &str) -> Option<Surface> {
         let project = self.active_thread.as_deref().and_then(|id| self.thread(id)).and_then(|th| self.project(&th.project_id))?;
-        Surface::for_letter(typed).filter(|s| self.launcher_listens() && Self::blocked(*s, project).is_none())
+        Surface::for_letter(typed).filter(|s| self.launcher_listens() && self.blocked(*s, project).is_none())
     }
 
     /// Why a surface cannot be opened for this project, if it cannot.
-    fn blocked(s: Surface, p: &Project) -> Option<&'static str> {
+    fn blocked(&self, s: Surface, p: &Project) -> Option<&'static str> {
         match s {
+            Surface::Diff if p.remote.is_some() => Some("Changes are not read on other machines."),
+            Surface::Diff if !self.git.contains_key(&p.id) => Some("This project is not a git repository."),
             Surface::Files if p.remote.is_some() => Some("The folder is on another machine."),
             Surface::Git if p.remote.is_some() => Some("Git is not read on other machines."),
             _ => None,
         }
     }
 
+    /// Closes these tabs, and with the last one the panel.
+    fn close_tabs(&mut self, closed: Vec<Surface>) {
+        for s in closed {
+            self.panel.close(s);
+            match s {
+                Surface::Diff => self.diffs.close(),
+                Surface::File(id) => self.files.close(id),
+                _ => {}
+            }
+            if self.panel.tab_hover == Some(s) {
+                self.panel.tab_hover = None;
+            }
+        }
+        if self.panel.tabs.is_empty() {
+            (self.panel.maximized, self.panel.dragging) = (false, false);
+            self.store.state.settings.show_right_panel = false;
+            self.save_soon = true;
+        }
+    }
+
+    /// Opens the tree of the project's files down to one of them and brings it into sight.
+    pub(crate) fn show_in_tree(&mut self, path: &Path) -> Task<Msg> {
+        let Some(root) = self.active_thread.as_deref().and_then(|id| self.thread(id)).and_then(|t| self.project(&t.project_id)).map(|p| self.checkout_path(p).clone()) else {
+            return Task::none();
+        };
+        self.panel.filter.clear();
+        self.panel.found = Some(vec![]);
+        let dirs = chain(&root, if path.is_dir() { path } else { path.parent().unwrap_or(path) });
+        self.panel.open_dirs.extend(dirs.iter().cloned());
+        let n = self.panel.seek.as_ref().map_or(0, |(n, _)| *n) + 1;
+        self.panel.seek = Some((n, path.to_owned()));
+        Task::batch(dirs.into_iter().map(list_task))
+    }
+
     pub fn panel_update(&mut self, msg: PanelMsg) -> Task<Msg> {
-        if matches!(msg, PanelMsg::Close(_) | PanelMsg::OpenUnder(_) | PanelMsg::ShowAlone(_) | PanelMsg::Hide(_)) {
+        use PanelMsg::*;
+        if matches!(msg, Close(_) | CloseOthers(_) | CloseRight(_) | CloseAll | CopyPath(_) | OpenUnder(_) | ShowAlone(_) | Hide(_)) {
             self.panel.tab_menu = None;
         }
         match msg {
@@ -500,17 +545,30 @@ impl App {
             PanelMsg::TabMenu(s) => self.panel.tab_menu = Some((s, self.cursor)),
             PanelMsg::CloseTabMenu => self.panel.tab_menu = None,
             PanelMsg::Open(s) => {
+                if s == Surface::Diff && !self.panel.tabs.contains(&s) {
+                    self.diff_opened();
+                }
                 self.panel.open(s);
                 if self.popup.as_ref().is_some_and(|p| p.kind == PopupKind::Surfaces) {
                     self.popup = None;
                 }
             }
-            PanelMsg::Close(s) => {
-                self.panel.close(s);
-                if self.panel.tab_hover == Some(s) {
-                    self.panel.tab_hover = None;
+            PanelMsg::Close(s) => self.close_tabs(vec![s]),
+            PanelMsg::CloseOthers(s) => {
+                self.close_tabs(self.panel.tabs.iter().copied().filter(|o| *o != s).collect());
+                self.panel.show_alone(s);
+            }
+            PanelMsg::CloseRight(s) => {
+                let active = self.panel.active;
+                let closed: Vec<Surface> = self.panel.tabs.iter().copied().skip_while(|o| *o != s).skip(1).collect();
+                let in_view = active.is_some_and(|a| closed.contains(&a));
+                self.close_tabs(closed);
+                if in_view {
+                    self.panel.open(s);
                 }
             }
+            PanelMsg::CloseAll => self.close_tabs(self.panel.tabs.clone()),
+            PanelMsg::CopyPath(path) => return self.copy(path),
             PanelMsg::Maximize => self.panel.maximized = !self.panel.maximized,
             PanelMsg::Drag(held) => self.panel.dragging = held,
             PanelMsg::DragTo(x) => {
@@ -535,11 +593,7 @@ impl App {
             PanelMsg::Listed(dir, entries) => {
                 self.panel.listings.insert(dir, entries);
             }
-            PanelMsg::OpenFile(path) => {
-                // A launcher or program would run, not open: show it in its folder instead.
-                let target = if polaris_core::files::launches_something(&path) { path.parent().map(|p| p.to_path_buf()).unwrap_or(path) } else { path };
-                return self.open_in_system(target);
-            }
+            PanelMsg::OpenFile(path) => return self.open_file(path, None, false),
             PanelMsg::Opened(r) => self.panel.note = r.err().map(|e| (format!("Could not open it: {e}"), true)),
             PanelMsg::Filter(id, q) => {
                 self.panel.filter = q.clone();
@@ -561,16 +615,7 @@ impl App {
                     self.panel.found = Some(found);
                 }
             }
-            PanelMsg::Reveal(dir) => {
-                let Some(root) = self.active_thread.as_deref().and_then(|id| self.thread(id)).and_then(|t| self.project(&t.project_id)).map(|p| self.checkout_path(p).clone()) else {
-                    return Task::none();
-                };
-                self.panel.filter.clear();
-                self.panel.found = Some(vec![]);
-                let dirs = chain(&root, &dir);
-                self.panel.open_dirs.extend(dirs.iter().cloned());
-                return Task::batch(dirs.into_iter().map(list_task));
-            }
+            PanelMsg::Reveal(dir) => return self.show_in_tree(&dir),
             PanelMsg::Loaded(id, facts) => {
                 self.panel.git.insert(id, facts);
             }
@@ -597,12 +642,6 @@ impl App {
                 };
                 return self.panel_refresh(&id);
             }
-            PanelMsg::ShowCommit(id, hash) => {
-                let Some(dir) = self.project(&id).map(|p| self.checkout_path(p).clone()) else { return Task::none() };
-                return Task::perform(async move { tokio::task::spawn_blocking(move || polaris_core::git::show(&dir, &hash)).await.unwrap_or_default() }, Msg::DiffLoaded);
-            }
-            PanelMsg::ShowChanges(id) => return self.diff_task(&id, None),
-            PanelMsg::ShowFile(id, path) => return self.diff_task(&id, Some(vec![FileChange { path, added: 0, removed: 0 }])),
             PanelMsg::MoreCommits => self.panel.all_commits = !self.panel.all_commits,
             PanelMsg::FailedOnly => self.panel.failed_only = !self.panel.failed_only,
             PanelMsg::AddAgent(thread_id, provider) => match self.store.add_agent(&thread_id, provider) {
@@ -651,6 +690,14 @@ impl App {
         self.running.keys().filter(|id| self.thread(id).is_some_and(|t| t.project_id == project_id)).count()
     }
 
+    /// Runs after every message: another tab that opened comes into sight in the strip.
+    pub(crate) fn strip_sync(&mut self) -> Task<Msg> {
+        let there = self.page == Page::Chat && self.active_thread.is_some() && self.settings().show_right_panel;
+        let open = self.panel.active.filter(|_| there);
+        let other = open != std::mem::replace(&mut self.panel.sought, open);
+        if other && open.is_some() { iced::advanced::widget::operate(ToOpenTab::default()) } else { Task::none() }
+    }
+
     // ------------------------------------------------------------- the frame
 
     /// The panel: a line along its left, the tabs in the title bar's place (with `controls` and
@@ -692,7 +739,8 @@ impl App {
                 Surface::Subagent => self.sub_shown().is_some_and(|(_, sub)| sub.status == polaris_core::model::SubStatus::Running),
                 _ => false,
             };
-            tabs = tabs.push(self.tab(t, *s, live));
+            let tab = container(self.tab(t, *s, live));
+            tabs = tabs.push(if self.panel.active == Some(*s) { tab.id(OPEN_TAB) } else { tab });
         }
         let open = self.popup.as_ref().is_some_and(|p| p.kind == PopupKind::Surfaces);
         let plus = IconBtn::new("plus").small().active(open).on(Msg::OpenPopup(PopupKind::Surfaces)).el(t, "Add panel surface", None, Position::Bottom);
@@ -707,7 +755,7 @@ impl App {
         let line = Line { down: false, grip: f32::INFINITY, side: f32::INFINITY, inset: Padding::ZERO, radius: 8.0, ink: t.primary };
         let tabs = reorder(tabs, self.panel.tabs.clone(), line, |s, other, after| Msg::Panel(PanelMsg::Move(s, other, after)));
         let hidden = scrollable::Scrollbar::new().width(0).scroller_width(0);
-        let strip = scrollable(container(tabs).center_y(t.s(BAR))).direction(scrollable::Direction::Horizontal(hidden)).width(Length::Fill);
+        let strip = scrollable(container(tabs).center_y(t.s(BAR))).id(STRIP).direction(scrollable::Direction::Horizontal(hidden)).width(Length::Fill);
         let mut line = Row::new().align_y(Alignment::Center);
         line = if self.panel.maximized && self.sidebar_hidden() {
             // Alone in the window, the panel's bar also holds the sidebar's switch.
@@ -724,52 +772,83 @@ impl App {
         mouse_area(container(line).center_y(t.s(BAR)).width(Length::Fill)).on_press(Msg::DragWindow).on_double_click(Msg::ToggleMaximize).into()
     }
 
+    /// What stands for a surface: its icon, and its name. A file and an agent have their own.
+    fn face_of<'a>(&'a self, t: Tokens, s: Surface, size: f32, ink: Color) -> (El<'a>, Cow<'a, str>) {
+        let name = match s {
+            Surface::File(id) => self.files.get(id).map(|file| Cow::Owned(file.name())),
+            Surface::Subagent => self.sub_shown().map(|(_, sub)| Cow::Borrowed(sub.title.as_str())),
+            _ => None,
+        };
+        match (s, name) {
+            (Surface::File(_), Some(name)) => (file_icon(t, &name, size).into(), name),
+            (_, name) => (icon(s.icon(), size, ink).into(), name.unwrap_or(Cow::Borrowed(s.title()))),
+        }
+    }
+
     /// One tab: the surface's icon (its close mark under the pointer) and its name. A dot on the
     /// icon says something is going on in it.
     fn tab<'a>(&'a self, t: Tokens, s: Surface, live: bool) -> El<'a> {
         let active = self.panel.shown().contains(&s);
         let hovered = self.panel.tab_hover == Some(s);
         let ink = if active || hovered { t.foreground } else { t.muted_foreground };
+        let (mark, name) = self.face_of(t, s, t.s(12.0), ink);
         let glyph: El<'a> = if hovered {
             container(icon("x", t.s(12.0), ink)).center(t.s(16.0)).into()
         } else if live {
             let dot = container(space().width(6).height(6)).style(move |_| surface(ink, Color::TRANSPARENT, 99.0));
-            stack![container(icon(s.icon(), t.s(12.0), ink)).center(t.s(16.0)), container(dot).width(t.s(16.0)).height(t.s(16.0)).align_x(Alignment::End).align_y(Alignment::End)].into()
+            stack![container(mark).center(t.s(16.0)), container(dot).width(t.s(16.0)).height(t.s(16.0)).align_x(Alignment::End).align_y(Alignment::End)].into()
         } else {
-            container(icon(s.icon(), t.s(12.0), ink)).center(t.s(16.0)).into()
+            container(mark).center(t.s(16.0)).into()
         };
         let close = quiet(glyph, Msg::Panel(PanelMsg::Close(s)), t.muted, 6.0);
-        // A subagent's tab is named after the agent.
-        let name: El<'a> = match self.sub_shown().filter(|_| s == Surface::Subagent) {
-            Some((_, sub)) => container(fit(sub.title.as_str(), t.s(12.0)).color(ink)).max_width(t.s(160.0)).into(),
-            None => text(s.title()).size(t.s(12.0)).color(ink).wrapping(Wrapping::None).into(),
-        };
+        let most = if matches!(s, Surface::File(_)) { 112.0 } else { 160.0 };
+        let name = container(fit(name, t.s(12.0)).color(ink)).max_width(t.s(most));
         let face = row![close, name].spacing(2).align_y(Alignment::Center);
         let chip = quiet(container(face).center_y(t.s(24.0)).padding(Padding { left: 6.0, right: 8.0, ..Padding::ZERO }), Msg::Panel(PanelMsg::Open(s)), fade(t.accent, 0.6), 8.0).selected(active, t.accent, None);
-        mouse_area(chip)
+        let chip = mouse_area(chip)
             .on_enter(Msg::Panel(PanelMsg::TabHover(s, true)))
             .on_exit(Msg::Panel(PanelMsg::TabHover(s, false)))
             .on_middle_press(Msg::Panel(PanelMsg::Close(s)))
-            .on_right_press(Msg::Panel(PanelMsg::TabMenu(s)))
-            .into()
+            .on_right_press(Msg::Panel(PanelMsg::TabMenu(s)));
+        // Its name may be cut, and be that of another file too.
+        match self.file_of(s) {
+            Some(file) => ui::tip(t, chip, file.place(), None, Position::Bottom),
+            None => chip.into(),
+        }
     }
 
-    /// Right-click on a tab: show it under the others or alone, or close it.
+    fn file_of(&self, s: Surface) -> Option<&crate::file_tab::OpenFile> {
+        if let Surface::File(id) = s { self.files.get(id) } else { None }
+    }
+
+    /// Right-click on a tab: show it under the others or alone, or close it and others.
     pub(crate) fn tab_menu_overlay<'a>(&'a self, t: Tokens, s: Surface, at: iced::Point) -> El<'a> {
-        let (shown, stacked) = (self.panel.shown(), self.panel.stacked());
-        let it = |name: &'static str, label: &'static str, msg: PanelMsg| ui::item(label).icon(name).on(Msg::Panel(msg)).el(t);
+        let (shown, tabs) = (self.panel.shown(), &self.panel.tabs);
+        let it = |label: &'static str, msg: PanelMsg| ui::item(label).on(Msg::Panel(msg)).el(t);
         let mut rows = vec![];
-        if !shown.contains(&s) {
-            rows.push(it("rows-3", "Open below", PanelMsg::OpenUnder(s)));
+        if let Some(file) = self.file_of(s) {
+            rows.push(it("Copy path", PanelMsg::CopyPath(file.place())));
         }
-        if stacked {
-            rows.push(it("maximize-2", "Show only this tab", PanelMsg::ShowAlone(s)));
+        if !shown.contains(&s) {
+            rows.push(it("Open below", PanelMsg::OpenUnder(s)));
+        }
+        if self.panel.stacked() {
+            rows.push(it("Show only this tab", PanelMsg::ShowAlone(s)));
             if shown.contains(&s) {
-                rows.push(it("eye-off", "Hide, keep the tab", PanelMsg::Hide(s)));
+                rows.push(it("Hide, keep the tab", PanelMsg::Hide(s)));
             }
         }
-        rows.push(it("x", "Close tab", PanelMsg::Close(s)));
-        let height = rows.len() as f32 * ui::CONTROL + 10.0;
+        let mut height = 10.0;
+        if !rows.is_empty() {
+            rows.push(ui::menu_rule(t));
+            height += 9.0 - ui::CONTROL;
+        }
+        // What there is nothing to do for stays in its place, but does nothing.
+        rows.push(it("Close", PanelMsg::Close(s)));
+        rows.push(ui::item("Close others").on((tabs.len() > 1).then_some(Msg::Panel(PanelMsg::CloseOthers(s)))).el(t));
+        rows.push(ui::item("Close to the right").on((tabs.last() != Some(&s)).then_some(Msg::Panel(PanelMsg::CloseRight(s)))).el(t));
+        rows.push(it("Close all", PanelMsg::CloseAll));
+        height += rows.len() as f32 * ui::CONTROL;
         ui::floating(t, self.window, ui::menu(t, 200.0, rows), at, iced::Size::new(t.s(200.0), t.s(height)), Msg::Panel(PanelMsg::CloseTabMenu))
     }
 
@@ -790,11 +869,8 @@ impl App {
     /// One of several surfaces under each other: a card that starts with its title, and a button
     /// that takes it out.
     fn stacked_surface<'a>(&'a self, t: Tokens, s: Surface, p: &'a Project, thread: &'a Thread) -> El<'a> {
-        let name = match self.sub_shown().filter(|_| s == Surface::Subagent) {
-            Some((_, sub)) => sub.title.as_str(),
-            None => s.title(),
-        };
-        let title = row![icon(s.icon(), t.s(16.0), t.foreground), fit(name, t.s(14.0)).font(uifont::semibold()).color(t.foreground).width(Length::Fill)].spacing(8).align_y(Alignment::Center);
+        let (mark, name) = self.face_of(t, s, t.s(16.0), t.foreground);
+        let title = row![mark, fit(name, t.s(14.0)).font(uifont::semibold()).color(t.foreground).width(Length::Fill)].spacing(8).align_y(Alignment::Center);
         let head = row![title, IconBtn::new("x").small().on(Msg::Panel(PanelMsg::Hide(s))).el(t, "Hide, keep the tab", None, Position::Left)].spacing(8).align_y(Alignment::Center);
         let band = ui::fade(t.foreground, 0.05);
         let head = container(head).center_y(t.s(CARD_HEAD)).padding(Padding { left: 12.0, right: 6.0, ..Padding::ZERO }).width(Length::Fill).style(move |_| container::Style {
@@ -812,7 +888,7 @@ impl App {
         let mut list = Column::new().spacing(1);
         for s in Surface::listed() {
             let item = ui::item(s.title()).icon(s.icon()).hint(t, s.letter().to_string()).selected(self.panel.active == Some(s));
-            list = list.push(match Self::blocked(s, p) {
+            list = list.push(match self.blocked(s, p) {
                 Some(why) => ui::tip(t, item.el(t), why, None, Position::Left),
                 None => item.on(Msg::Panel(PanelMsg::Open(s))).el(t),
             });
@@ -824,7 +900,7 @@ impl App {
     fn launcher<'a>(&'a self, t: Tokens, p: &'a Project) -> El<'a> {
         let mut list = Column::new().spacing(2);
         for s in Surface::listed() {
-            let blocked = Self::blocked(s, p);
+            let blocked = self.blocked(s, p);
             let k = if blocked.is_some() { 0.5 } else { 1.0 };
             let key = container(text(s.letter().to_string()).size(t.s(12.0)).font(uifont::medium()).color(fade(t.muted_foreground, k)))
                 .center(t.s(20.0))
@@ -846,6 +922,7 @@ impl App {
     fn surface_view<'a>(&'a self, t: Tokens, s: Surface, p: &'a Project, thread: &'a Thread, fits: bool) -> El<'a> {
         let listed = |body: El<'a>| -> El<'a> { scrolled(t, container(body).padding(8).width(Length::Fill), key_of(&("panel", s.key(), &p.id)), fits) };
         match s {
+            Surface::Diff => self.diff_page(t, p, thread, fits),
             Surface::Files => self.files_view(t, p, fits),
             Surface::Git => self.git_view(t, p, fits),
             Surface::Agents => listed(self.agents_view(t, thread)),
@@ -854,6 +931,7 @@ impl App {
             Surface::Project => listed(self.project_view(t, p)),
             Surface::Subagent => listed(self.subagent_view(t, thread)),
             Surface::Tests => self.tests_view(t, thread),
+            Surface::File(id) => self.file_page(t, id, p, fits),
         }
     }
 
@@ -991,15 +1069,9 @@ impl App {
         col.into()
     }
 
-    /// A surface's own bar under the tabs (the Electron app's `data-surface-subheader`): 36 px
-    /// over a hairline.
-    fn subheader<'a>(t: Tokens, tools: Row<'a, Msg>) -> El<'a> {
-        column![container(tools.spacing(4).align_y(Alignment::Center)).center_y(t.s(36.0)).padding([0, 8]).width(Length::Fill), ui::rule_of(fade(t.border, 0.6)), space().height(4)].into()
-    }
-
     /// The project's files (`FileBrowserPanel.tsx`): refresh, a search and folding in the bar,
     /// then the tree, or what the search found.
-    fn files_view<'a>(&'a self, t: Tokens, p: &'a Project, fits: bool) -> El<'a> {
+    pub(crate) fn files_view<'a>(&'a self, t: Tokens, p: &'a Project, fits: bool) -> El<'a> {
         if p.remote.is_some() {
             return note(t, "The folder is on another machine.");
         }
@@ -1022,20 +1094,22 @@ impl App {
             tools = tools.push(IconBtn::new("chevrons-down-up").small().on(Msg::Panel(PanelMsg::CollapseDirs)).el(t, "Collapse all folders", None, Position::Bottom));
         }
         let body: El<'a> = if !self.panel.filter.trim().is_empty() {
-            self.found_view(t, p)
+            scrolled(t, self.found_view(t, p), key_of(&("panel", "found", &p.id)), fits)
         } else if !self.panel.listings.contains_key(self.checkout_path(p)) {
             note(t, "Loading files…")
         } else {
-            let mut rows: Vec<El<'a>> = vec![];
-            self.tree_rows(t, self.checkout_path(p), 0, &mut rows);
-            if rows.is_empty() {
+            let mut tree = TreeRows { on: self.file_in_view().map(|file| file.path.as_path()), ..TreeRows::default() };
+            self.tree_rows(t, self.checkout_path(p), 0, &mut tree);
+            if tree.rows.is_empty() {
                 note(t, "The folder is empty.")
             } else {
-                let tree = container(Column::with_children(rows)).padding(Padding { left: TREE_SIDE, right: TREE_SIDE, bottom: 8.0, top: 0.0 }).width(Length::Fill);
-                mouse_area(tree).on_enter(Msg::Panel(PanelMsg::TreeHover(true))).on_exit(Msg::Panel(PanelMsg::TreeHover(false))).into()
+                let show = self.panel.seek.as_ref().and_then(|(n, _)| Some(Show { n: *n, at: tree.sought?, to: To::Middle, at_once: true }));
+                let rows = Column::with_children(tree.rows).padding(Padding { left: TREE_SIDE, right: TREE_SIDE, bottom: 8.0, top: 0.0 }).width(Length::Fill);
+                let list = crate::anim::smooth_scroll_show(rows, key_of(&("panel", "files", &p.id)), Color { a: 0.5, ..t.muted_foreground }, show, fits);
+                mouse_area(list).on_enter(Msg::Panel(PanelMsg::TreeHover(true))).on_exit(Msg::Panel(PanelMsg::TreeHover(false))).into()
             }
         };
-        column![Self::subheader(t, tools), scrolled(t, body, key_of(&("panel", "files", &p.id)), fits)].into()
+        column![subheader(t, tools), body].into()
     }
 
     /// Search results: name, then the folder it is in. A file opens; a folder opens in the tree.
@@ -1049,9 +1123,10 @@ impl App {
             let path = self.checkout_path(p).join(rel);
             let is_dir = path.is_dir();
             let (name, dir) = split_path(rel);
+            let on = self.file_in_view().is_some_and(|file| file.path == path);
             let msg = if is_dir { PanelMsg::Reveal(path.clone()) } else { PanelMsg::OpenFile(path.clone()) };
             let item = row![
-                container(icon(if is_dir { "folder" } else { file_icon(name) }, t.s(14.0), t.muted_foreground)).center(t.s(16.0)),
+                container(if is_dir { icon("folder", t.s(14.0), t.muted_foreground) } else { file_icon(t, name, t.s(16.0)) }).center(t.s(16.0)),
                 column![
                     fit(name.to_owned(), t.s(12.0)).color(t.foreground).width(Length::Fill),
                     fit(if dir.is_empty() { "top folder".to_owned() } else { dir.to_owned() }, t.s(11.0)).color(fade(t.muted_foreground, 0.7)).width(Length::Fill),
@@ -1061,7 +1136,8 @@ impl App {
             ]
             .spacing(5)
             .align_y(Alignment::Center);
-            col = col.push(quiet(container(item).padding([3, 6]).width(Length::Fill), Msg::Panel(msg), fade(t.foreground, 0.07), 5.0));
+            let row = quiet(container(item).padding([3, 6]).width(Length::Fill), Msg::Panel(msg), fade(t.foreground, 0.07), 5.0).selected(on, fade(t.foreground, 0.12), None);
+            col = col.push(mouse_area(row).on_right_press(Msg::File(FileMsg::Menu(path, Origin::Tree))));
         }
         let mut all = column![container(col).padding(Padding { left: TREE_SIDE, right: TREE_SIDE, bottom: 4.0, top: 0.0 })];
         if found.len() >= FOUND {
@@ -1072,7 +1148,7 @@ impl App {
 
     /// The tree's rows: a folder is a chevron and its name, a file an icon and its name. Under
     /// the pointer the tree shows a guide down each open folder.
-    fn tree_rows<'a>(&'a self, t: Tokens, dir: &PathBuf, depth: usize, col: &mut Vec<El<'a>>) {
+    fn tree_rows<'a>(&'a self, t: Tokens, dir: &PathBuf, depth: usize, tree: &mut TreeRows<'a>) {
         let Some(entries) = self.panel.listings.get(dir) else { return };
         let guide = if self.panel.tree_hover { fade(t.muted_foreground, 0.19) } else { Color::TRANSPARENT };
         let stepped = |depth: usize| -> Row<'a, Msg> {
@@ -1086,30 +1162,35 @@ impl App {
         };
         let aside = |depth: usize, words: String| -> El<'a> { stepped(depth).push(space().width(27)).push(text(words).size(t.s(12.0)).color(t.muted_foreground)).into() };
         for e in entries.iter().take(PER_DIR) {
-            if col.len() >= TREE_ROWS {
+            if tree.rows.len() >= TREE_ROWS {
                 return;
+            }
+            if self.panel.seek.as_ref().is_some_and(|(_, path)| *path == e.path) {
+                tree.sought = Some(tree.rows.len());
             }
             let open = e.is_dir && self.panel.open_dirs.contains(&e.path);
             let (mark, msg) = if e.is_dir {
-                (if open { "chevron-down" } else { "chevron-right" }, PanelMsg::Dir(e.path.clone()))
+                (icon(if open { "chevron-down" } else { "chevron-right" }, t.s(14.0), t.muted_foreground), PanelMsg::Dir(e.path.clone()))
             } else {
-                (file_icon(&e.name), PanelMsg::OpenFile(e.path.clone()))
+                (file_icon(t, &e.name, t.s(16.0)), PanelMsg::OpenFile(e.path.clone()))
             };
             let line = stepped(depth)
-                .push(container(icon(mark, t.s(14.0), t.muted_foreground)).center(t.s(16.0)))
+                .push(container(mark).center(t.s(16.0)))
                 .push(space().width(5))
                 .push(fit(e.name.as_str(), t.s(12.0)).color(t.foreground).width(Length::Fill));
-            col.push(quiet(container(line).padding([0, 6]).width(Length::Fill), Msg::Panel(msg), fade(t.foreground, 0.07), 5.0).into());
+            let on = tree.on == Some(e.path.as_path());
+            let row = quiet(container(line).padding([0, 6]).width(Length::Fill), Msg::Panel(msg), fade(t.foreground, 0.07), 5.0).selected(on, fade(t.foreground, 0.12), None);
+            tree.rows.push(mouse_area(row).on_right_press(Msg::File(FileMsg::Menu(e.path.clone(), Origin::Tree))).into());
             if open {
                 if self.panel.listings.contains_key(&e.path) {
-                    self.tree_rows(t, &e.path, depth + 1, col);
+                    self.tree_rows(t, &e.path, depth + 1, tree);
                 } else {
-                    col.push(aside(depth + 1, "…".to_owned()));
+                    tree.rows.push(aside(depth + 1, "…".to_owned()));
                 }
             }
         }
         if entries.len() > PER_DIR {
-            col.push(aside(depth, format!("{} more not shown", entries.len() - PER_DIR)));
+            tree.rows.push(aside(depth, format!("{} more not shown", entries.len() - PER_DIR)));
         }
     }
 
@@ -1162,7 +1243,7 @@ impl App {
         ]
         .spacing(6)
         .align_y(Alignment::Center);
-        col = col.push(quiet(container(total).center_y(t.s(28.0)).padding([0, 8]).width(Length::Fill), (g.files > 0).then(|| Msg::Panel(PanelMsg::ShowChanges(p.id.clone()))), fade(t.accent, 0.6), 8.0));
+        col = col.push(quiet(container(total).center_y(t.s(28.0)).padding([0, 8]).width(Length::Fill), (g.files > 0).then(|| Msg::Diff(DiffMsg::Show(Scope::Uncommitted, None))), fade(t.accent, 0.6), 8.0));
         let files = facts.map(|f| f.changes.as_slice()).unwrap_or_default();
         for f in files.iter().take(CHANGED_SHOWN) {
             let (name, dir) = split_path(&f.path);
@@ -1170,8 +1251,8 @@ impl App {
             if !dir.is_empty() {
                 names = names.push(fit(dir.to_owned(), t.s(11.0)).color(fade(t.muted_foreground, 0.7)).width(Length::Fill));
             }
-            let item = row![container(icon(file_icon(name), t.s(14.0), t.muted_foreground)).center(t.s(16.0)), names, stat('+', f.added, t.success), stat('-', f.removed, t.error)].spacing(6).align_y(Alignment::Center);
-            col = col.push(quiet(container(item).center_y(t.s(TREE_ROW)).padding([0, 8]).width(Length::Fill), Msg::Panel(PanelMsg::ShowFile(p.id.clone(), f.path.clone())), fade(t.foreground, 0.07), 5.0));
+            let item = row![file_icon(t, name, t.s(16.0)), names, stat('+', f.added, t.success), stat('-', f.removed, t.error)].spacing(6).align_y(Alignment::Center);
+            col = col.push(quiet(container(item).center_y(t.s(TREE_ROW)).padding([0, 8]).width(Length::Fill), Msg::Diff(DiffMsg::Show(Scope::Uncommitted, Some(f.path.clone()))), fade(t.foreground, 0.07), 5.0));
         }
         if files.len() > CHANGED_SHOWN {
             col = col.push(note(t, &format!("{} more in the full diff.", files.len() - CHANGED_SHOWN)));
@@ -1199,14 +1280,14 @@ impl App {
                 .width(Length::Fill),
             ]
             .spacing(8);
-            col = col.push(quiet(container(item).padding([6, 8]).width(Length::Fill), Msg::Panel(PanelMsg::ShowCommit(p.id.clone(), c.hash.clone())), fade(t.accent, 0.6), 8.0));
+            col = col.push(quiet(container(item).padding([6, 8]).width(Length::Fill), Msg::Diff(DiffMsg::Show(Scope::Commit { hash: c.hash.clone(), subject: c.subject.clone() }, None)), fade(t.accent, 0.6), 8.0));
         }
         if commits.len() > COMMITS_SHOWN {
             let label = if self.panel.all_commits { "Show fewer".to_owned() } else { format!("Show all {}", commits.len()) };
             col = col.push(container(ui::btn(label).ghost().small().on(Msg::Panel(PanelMsg::MoreCommits)).el(t)).padding([4, 0]));
         }
         let body = container(col).padding(Padding { top: 4.0, right: 8.0, bottom: 8.0, left: 8.0 }).width(Length::Fill);
-        column![Self::subheader(t, tools), scrolled(t, body, key_of(&("panel", "git", &p.id)), fits)].into()
+        column![subheader(t, tools), scrolled(t, body, key_of(&("panel", "git", &p.id)), fits)].into()
     }
 
     fn context_view<'a>(&'a self, t: Tokens, thread: &'a Thread) -> El<'a> {
@@ -1346,8 +1427,29 @@ impl App {
     }
 }
 
+/// The rows of the file tree while they are made.
+#[derive(Default)]
+struct TreeRows<'a> {
+    rows: Vec<El<'a>>,
+    /// The file in view.
+    on: Option<&'a Path>,
+    /// The place of the row that was looked for ([`Panel::seek`]).
+    sought: Option<usize>,
+}
+
+/// A surface's own bar under the tabs (the Electron app's `data-surface-subheader`): 36 px over a
+/// hairline.
+pub(crate) fn bar<'a>(t: Tokens, tools: Row<'a, Msg>) -> Column<'a, Msg> {
+    column![container(tools.spacing(4).align_y(Alignment::Center)).center_y(t.s(36.0)).padding([0, 8]).width(Length::Fill), ui::rule_of(fade(t.border, 0.6))]
+}
+
+/// The same with some room to the list under it.
+pub(crate) fn subheader<'a>(t: Tokens, tools: Row<'a, Msg>) -> El<'a> {
+    bar(t, tools).push(space().height(4)).into()
+}
+
 /// A surface's list: over the height there is, or (`fits`) only as tall as its content.
-fn scrolled<'a>(t: Tokens, body: impl Into<El<'a>>, key: u64, fits: bool) -> El<'a> {
+pub(crate) fn scrolled<'a>(t: Tokens, body: impl Into<El<'a>>, key: u64, fits: bool) -> El<'a> {
     if fits { smooth_fit(t, body, key) } else { container(smooth(t, body, key, false)).height(Length::Fill).into() }
 }
 
@@ -1361,9 +1463,59 @@ pub(crate) fn sub<'a>(t: Tokens, s: &'static str) -> El<'a> {
     container(text(s).size(t.s(12.0)).font(uifont::medium()).color(t.muted_foreground)).padding(Padding { top: 6.0, right: 8.0, bottom: 4.0, left: 8.0 }).into()
 }
 
+/// Scrolls the strip as little as it takes until the open tab is in sight (`scrollIntoView` with
+/// "nearest").
+#[derive(Default)]
+struct ToOpenTab {
+    /// Where the strip is, and how far it is scrolled.
+    strip: Option<(Rectangle, Vector)>,
+    tab: Option<Rectangle>,
+}
+
+/// How far a strip that is `room` wide and scrolled by `now` has to be scrolled to show what goes
+/// `from` here `to` there in it, unless it does.
+fn nearest(now: f32, room: f32, (from, to): (f32, f32)) -> Option<f32> {
+    let by = now.max(to - room).min(from);
+    (by != now).then_some(by)
+}
+
+impl<T: 'static> Operation<T> for ToOpenTab {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<T>)) {
+        operate(self);
+    }
+
+    fn scrollable(&mut self, id: Option<&Id>, bounds: Rectangle, _: Rectangle, by: Vector, _: &mut dyn operation::Scrollable) {
+        if id == Some(&Id::new(STRIP)) {
+            self.strip = Some((bounds, by));
+        }
+    }
+
+    fn container(&mut self, id: Option<&Id>, bounds: Rectangle) {
+        if id == Some(&Id::new(OPEN_TAB)) {
+            self.tab = Some(bounds);
+        }
+    }
+
+    fn finish(&self) -> Outcome<T> {
+        let to = self.strip.zip(self.tab).and_then(|((strip, by), tab)| nearest(by.x, strip.width, (tab.x - strip.x, tab.x + tab.width - strip.x)));
+        match to {
+            Some(x) => Outcome::Chain(Box::new(operation::scrollable::scroll_to(Id::new(STRIP), operation::scrollable::AbsoluteOffset { x: Some(x), y: None }))),
+            None => Outcome::None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_strip_moves_as_little_as_it_takes_to_show_a_tab() {
+        assert_eq!(nearest(0.0, 200.0, (50.0, 150.0)), None, "it is in sight");
+        assert_eq!(nearest(0.0, 200.0, (180.0, 280.0)), Some(80.0), "until its end shows");
+        assert_eq!(nearest(80.0, 200.0, (0.0, 60.0)), Some(0.0), "back until its start shows");
+        assert_eq!(nearest(0.0, 100.0, (300.0, 460.0)), Some(300.0), "of one that is wider than the strip the start");
+    }
 
     #[test]
     fn token_counts_read_short() {
@@ -1476,17 +1628,11 @@ mod tests {
         assert!(!Surface::ALL.contains(&Surface::Subagent));
         assert_eq!(Surface::from_key(Surface::Subagent.key()), None);
         assert_eq!(Surface::for_letter(&Surface::Subagent.letter().to_string()), None);
+        // Neither is a file's, which is kept with its file.
+        assert_eq!((Surface::from_key(Surface::File(1).key()), Surface::for_letter(&Surface::File(1).letter().to_string())), (None, None));
         // The test windows are listed, on Linux, and not kept either.
         assert_eq!(Surface::for_letter("t"), cfg!(target_os = "linux").then_some(Surface::Tests));
         assert!(!letters.contains(&Surface::Tests.letter()));
         assert_eq!(Surface::from_key(Surface::Tests.key()), None);
-    }
-
-    #[test]
-    fn files_get_an_icon_for_their_kind() {
-        assert_eq!(file_icon("README.md"), "file-text");
-        assert_eq!(file_icon("main.RS"), "file-code");
-        assert_eq!(file_icon("logo.png"), "image");
-        assert_eq!(file_icon("Makefile"), "file");
     }
 }

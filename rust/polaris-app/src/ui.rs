@@ -10,10 +10,9 @@ use crate::icons::icon;
 use crate::theme::{Tokens, edge, mix_pub};
 use crate::uifont::{self, Wrapping, text};
 use crate::view::El;
-use iced::widget::{Column, button, column, container, mouse_area, pick_list, row, space, stack, text_input, tooltip};
+use iced::widget::{Column, button, column, container, mouse_area, opaque, pick_list, row, space, stack, text_input, tooltip};
 use iced::{Alignment, Background, Border, Color, Length, Padding, Shadow, Vector};
 use std::borrow::Cow;
-use std::time::Duration;
 
 pub use iced::widget::tooltip::Position;
 
@@ -312,8 +311,18 @@ pub(crate) fn tip_noted<'a>(t: Tokens, content: impl Into<El<'a>>, hint: impl In
         Some(note) => iced::widget::column![line, text(note).size(t.s(12.0)).color(t.muted_foreground)].spacing(2).into(),
         None => line.into(),
     };
-    let bubble = container(words).padding([4, 8]).max_width(t.s(320.0)).style(move |_| container::Style { shadow: Shadow { color: Color::from_rgba(0.0, 0.0, 0.0, 0.25), offset: Vector::new(0.0, 4.0), blur_radius: 12.0 }, ..popover(t, 6.0)(&iced::Theme::Dark) });
-    tooltip(content, bubble, at).gap(5).padding(0).delay(Duration::from_millis(420)).into()
+    tip_of(t, content, words, 320.0, at)
+}
+
+/// [`tip`] with more to say than a line.
+pub(crate) fn tip_of<'a>(t: Tokens, content: impl Into<El<'a>>, face: El<'a>, width: f32, at: Position) -> El<'a> {
+    tooltip(content, bubble(t, face, width), at).gap(5).padding(0).delay(crate::chips::REST).into()
+}
+
+/// What the words of a tip stand on, `width` at the most.
+pub(crate) fn bubble<'a>(t: Tokens, words: El<'a>, width: f32) -> El<'a> {
+    let shadow = Shadow { color: Color::from_rgba(0.0, 0.0, 0.0, 0.25), offset: Vector::new(0.0, 4.0), blur_radius: 12.0 };
+    container(words).padding([4, 8]).max_width(t.s(width)).style(move |_| container::Style { shadow, ..popover(t, 6.0)(&iced::Theme::Dark) }).into()
 }
 
 /// A keyboard shortcut.
@@ -348,7 +357,18 @@ pub fn menu<'a>(t: Tokens, width: f32, rows: impl IntoIterator<Item = El<'a>>) -
 pub fn floating<'a>(_t: Tokens, window: iced::Size, menu: El<'a>, at: iced::Point, size: iced::Size, close: Msg) -> El<'a> {
     let (left, top) = place_in(window, at, size);
     let placed = container(menu).padding(Padding { top, left, right: 0.0, bottom: 0.0 });
-    stack![mouse_area(space().width(Length::Fill).height(Length::Fill)).on_press(close.clone()).on_right_press(close), placed].into()
+    stack![around(close), placed].into()
+}
+
+/// What lies around a menu: a click there closes it. Nothing under it hears of the pointer
+/// meanwhile: no row lights up, and the button that opened the menu keeps no tip.
+pub fn around<'a>(close: Msg) -> El<'a> {
+    opaque(mouse_area(space().width(Length::Fill).height(Length::Fill)).on_press(close.clone()).on_right_press(close))
+}
+
+/// The same around a dialog, which only a left click beside it closes.
+pub fn behind<'a>(close: Msg) -> El<'a> {
+    opaque(mouse_area(space().width(Length::Fill).height(Length::Fill)).on_press(close))
 }
 
 /// Where a box of `size` opened at `at` goes so that it stays inside the window, 8 px from its edges.

@@ -19,6 +19,7 @@ use iced::advanced::renderer::{self, Quad};
 use iced::advanced::widget::{Operation, Tree, tree};
 use iced::advanced::{Clipboard, Shell, Widget, overlay};
 use iced::{Border, Color, Element, Event, Length, Point, Rectangle, Size, Vector, keyboard, mouse};
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 pub fn ease_out(t: f32) -> f32 {
@@ -123,6 +124,9 @@ pub struct Track {
 }
 
 thread_local! {
+    /// Where the lists that keep their place were when they went out of sight, by their keys: how
+    /// far they were scrolled, and the last request that was answered.
+    static PLACES: std::cell::RefCell<HashMap<u64, (f32, u64)>> = std::cell::RefCell::default();
     pub static TRACK: std::cell::Cell<Track> = const { std::cell::Cell::new(Track { key: 0, top: 0.0, offset: 0.0, view: 0.0, to: 0.0, goal: None }) };
 }
 
@@ -138,8 +142,36 @@ pub struct SmoothScroll<'a, M, T, R> {
     bar: Color,
     /// Only as tall as the content, up to the room there is.
     fit: bool,
-    /// Bring the box at this place into sight: (a number, new for each request; the place).
-    show: Option<(u64, usize)>,
+    show: Option<Show>,
+    /// Back in sight, it is where it was.
+    keeps: bool,
+}
+
+/// One of the boxes that the content lays out is to come into sight.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Show {
+    /// Another number for each request.
+    pub n: u64,
+    /// The place of the box among the others.
+    pub at: usize,
+    pub to: To,
+    /// Without a glide.
+    pub at_once: bool,
+}
+
+/// Where a box comes to stand.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum To {
+    /// Anywhere in sight, by the shortest way.
+    Sight,
+    Top,
+    Middle,
+}
+
+impl Show {
+    fn sight((n, at): (u64, usize)) -> Show {
+        Show { n, at, to: To::Sight, at_once: false }
+    }
 }
 
 struct ScrollState {
@@ -158,6 +190,7 @@ struct ScrollState {
     top: f32,
     /// The last request to bring a box into sight that was answered.
     asked: u64,
+    keeps: bool,
 }
 
 impl Default for ScrollState {
@@ -174,7 +207,14 @@ impl Default for ScrollState {
             bar_hover: false,
             top: 0.0,
             asked: 0,
+            keeps: false,
         }
+    }
+}
+
+impl Drop for ScrollState {
+    fn drop(&mut self) {
+        self.leave();
     }
 }
 
@@ -197,6 +237,18 @@ fn nearest(offset: f32, view: f32, at: f32, height: f32) -> Option<f32> {
 }
 
 impl ScrollState {
+    /// The list goes out of sight.
+    fn leave(&self) {
+        if self.keeps {
+            let _ = PLACES.try_with(|places| {
+                let mut places = places.borrow_mut();
+                if places.len() >= 500 {
+                    places.clear();
+                }
+                places.insert(self.key, (self.target, self.asked));
+            });
+        }
+    }
     fn max(&self) -> f32 {
         (self.content_h - self.view_h).max(0.0)
     }
@@ -213,6 +265,14 @@ impl ScrollState {
         self.target = to;
         let from = self.offset();
         self.glide = Tween { from, to, start: Instant::now(), dur };
+    }
+    /// Where the list has to scroll for a box in it. `None`: nowhere.
+    fn way(&self, to: To, at: Rectangle) -> Option<f32> {
+        match to {
+            To::Sight => nearest(self.offset(), self.view_h, at.y, at.height.min(self.view_h)),
+            To::Top => Some(at.y),
+            To::Middle => Some(at.y + (at.height - self.view_h) / 2.0),
+        }
     }
     /// Brings a row into sight (`y` as the row is laid out in the window), at once.
     fn show(&mut self, y: f32, height: f32) {
@@ -237,24 +297,31 @@ pub fn smooth_scroll<'a, M: 'a, T: 'a, R: iced::advanced::Renderer + 'a>(
     bottom: bool,
     bar: Color,
 ) -> Element<'a, M, T, R> {
-    Element::new(SmoothScroll { content: content.into(), key, bottom, bar, fit: false, show: None })
+    Element::new(SmoothScroll { content: content.into(), key, bottom, bar, fit: false, show: None, keeps: false })
 }
 
 /// [`smooth_scroll`] that is only as tall as its content and scrolls once it runs out of room.
 pub fn smooth_scroll_fit<'a, M: 'a, T: 'a, R: iced::advanced::Renderer + 'a>(content: impl Into<Element<'a, M, T, R>>, key: u64, bar: Color) -> Element<'a, M, T, R> {
-    Element::new(SmoothScroll { content: content.into(), key, bottom: false, bar, fit: true, show: None })
+    Element::new(SmoothScroll { content: content.into(), key, bottom: false, bar, fit: true, show: None, keeps: false })
 }
 
 /// [`smooth_scroll`] over boxes laid out by `content` itself (`stacked.rs`): a new number in
 /// `show` glides to the box at that place.
 pub fn smooth_scroll_to<'a, M: 'a, T: 'a, R: iced::advanced::Renderer + 'a>(content: impl Into<Element<'a, M, T, R>>, key: u64, bar: Color, show: (u64, usize)) -> Element<'a, M, T, R> {
-    Element::new(SmoothScroll { content: content.into(), key, bottom: false, bar, fit: false, show: Some(show) })
+    Element::new(SmoothScroll { content: content.into(), key, bottom: false, bar, fit: false, show: Some(Show::sight(show)), keeps: false })
+}
+
+/// [`smooth_scroll`] over a list that is laid out as several boxes, which goes to one of them. It
+/// starts there when it comes into sight, and is where it was when it does so once more. `fit`: it
+/// is only as tall as its content.
+pub fn smooth_scroll_show<'a, M: 'a, T: 'a, R: iced::advanced::Renderer + 'a>(content: impl Into<Element<'a, M, T, R>>, key: u64, bar: Color, show: Option<Show>, fit: bool) -> Element<'a, M, T, R> {
+    Element::new(SmoothScroll { content: content.into(), key, bottom: false, bar, fit, show, keeps: true })
 }
 
 /// [`smooth_scroll_fit`] over a list of rows: a new number in `show` brings the row at that place
 /// into sight.
 pub fn smooth_scroll_fit_to<'a, M: 'a, T: 'a, R: iced::advanced::Renderer + 'a>(content: impl Into<Element<'a, M, T, R>>, key: u64, bar: Color, show: (u64, usize)) -> Element<'a, M, T, R> {
-    Element::new(SmoothScroll { content: content.into(), key, bottom: false, bar, fit: true, show: Some(show) })
+    Element::new(SmoothScroll { content: content.into(), key, bottom: false, bar, fit: true, show: Some(Show::sight(show)), keeps: false })
 }
 
 fn shift(cursor: mouse::Cursor, bounds: Rectangle, offset: f32) -> mouse::Cursor {
@@ -297,11 +364,18 @@ impl<M, T, R: iced::advanced::Renderer> Widget<M, T, R> for SmoothScroll<'_, M, 
         st.view_h = size.height;
         let new_max = st.max();
         if !st.init || st.key != self.key {
+            st.leave();
             st.init = true;
-            st.key = self.key;
+            (st.key, st.keeps) = (self.key, self.keeps);
             st.drag = None;
-            st.jump(if self.bottom { new_max } else { 0.0 });
-            st.asked = self.show.map_or(0, |(n, _)| n);
+            let kept = PLACES.with_borrow(|places| places.get(&self.key).copied()).filter(|_| self.keeps);
+            st.jump(kept.map_or(if self.bottom { new_max } else { 0.0 }, |(at, _)| at));
+            st.asked = self.show.map_or(0, |show| show.n);
+            if let Some(show) = self.show.filter(|show| show.to != To::Sight && kept.is_none_or(|(_, asked)| asked != show.n))
+                && let Some(to) = child.children().get(show.at).and_then(|c| st.way(show.to, c.bounds()))
+            {
+                st.jump(to);
+            }
         } else if self.bottom && was_at_bottom && new_max > old_max + 0.5 {
             // Follow growing content (streamed text) with a short glide.
             if st.glide.running() || new_max - old_max > 4.0 {
@@ -312,14 +386,12 @@ impl<M, T, R: iced::advanced::Renderer> Widget<M, T, R> for SmoothScroll<'_, M, 
         } else if st.target > new_max {
             st.jump(new_max);
         }
-        if let Some((n, at)) = self.show
-            && n != st.asked
+        if let Some(show) = self.show
+            && show.n != st.asked
         {
-            st.asked = n;
-            if let Some(b) = child.children().get(at).map(|c| c.bounds())
-                && let Some(to) = nearest(st.offset(), st.view_h, b.y, b.height.min(st.view_h))
-            {
-                st.glide_to(to, 0.2);
+            st.asked = show.n;
+            if let Some(to) = child.children().get(show.at).and_then(|c| st.way(show.to, c.bounds())) {
+                if show.at_once { st.jump(to) } else { st.glide_to(to, 0.2) }
             }
         }
         layout::Node::with_children(size, vec![child])
@@ -727,10 +799,17 @@ impl<M: Clone + 'static, T, R: iced::advanced::Renderer> Widget<M, T, R> for Hov
 /// under it, so it belongs around pop-ups only.
 pub struct Keys<'a, M, T, R> {
     content: Element<'a, M, T, R>,
+    /// What the left arrow does.
+    left: Option<M>,
 }
 
 pub fn keys<'a, M: Clone + 'static, T: 'a, R: iced::advanced::Renderer + 'a>(content: impl Into<Element<'a, M, T, R>>) -> Element<'a, M, T, R> {
-    Element::new(Keys { content: content.into() })
+    keys_left(content, None)
+}
+
+/// The same, with something to do for the left arrow.
+pub fn keys_left<'a, M: Clone + 'static, T: 'a, R: iced::advanced::Renderer + 'a>(content: impl Into<Element<'a, M, T, R>>, left: Option<M>) -> Element<'a, M, T, R> {
+    Element::new(Keys { content: content.into(), left })
 }
 
 /// The menu rows under `tree` in the order they are laid out, each with the scrolling list it is
@@ -832,6 +911,13 @@ impl<M: Clone + 'static, T, R: iced::advanced::Renderer> Widget<M, T, R> for Key
                 Named::ArrowDown | Named::ArrowUp => {
                     if light(&mut tree.children[0], if *key == Named::ArrowDown { 1 } else { -1 }) {
                         shell.request_redraw();
+                        shell.capture_event();
+                        return;
+                    }
+                }
+                Named::ArrowLeft => {
+                    if let Some(msg) = &self.left {
+                        shell.publish(msg.clone());
                         shell.capture_event();
                         return;
                     }
@@ -1593,18 +1679,33 @@ impl<M, T, R: iced::advanced::Renderer> Widget<M, T, R> for Sweep<'_, M, T, R> {
 pub struct Probe<'a, M, T, R> {
     content: Element<'a, M, T, R>,
     on_bounds: Box<dyn Fn(Rectangle) -> M + 'a>,
+    in_list: bool,
+}
+
+#[derive(Default)]
+struct Probed {
+    /// The bounds it told last.
+    told: Option<Rectangle>,
+    /// How far the list is scrolled that it is in.
+    scrolled: Vector,
 }
 
 pub fn probe<'a, M: 'a, T: 'a, R: iced::advanced::Renderer + 'a>(content: impl Into<Element<'a, M, T, R>>, on_bounds: impl Fn(Rectangle) -> M + 'a) -> Element<'a, M, T, R> {
-    Element::new(Probe { content: content.into(), on_bounds: Box::new(on_bounds) })
+    Element::new(Probe { content: content.into(), on_bounds: Box::new(on_bounds), in_list: false })
+}
+
+/// The same for something in a list that scrolls. How far that is scrolled is known as soon as the
+/// pointer moves over it, so before it can be clicked.
+pub fn probe_in_list<'a, M: 'a, T: 'a, R: iced::advanced::Renderer + 'a>(content: impl Into<Element<'a, M, T, R>>, on_bounds: impl Fn(Rectangle) -> M + 'a) -> Element<'a, M, T, R> {
+    Element::new(Probe { content: content.into(), on_bounds: Box::new(on_bounds), in_list: true })
 }
 
 impl<M, T, R: iced::advanced::Renderer> Widget<M, T, R> for Probe<'_, M, T, R> {
     fn tag(&self) -> tree::Tag {
-        tree::Tag::of::<Option<Rectangle>>()
+        tree::Tag::of::<Probed>()
     }
     fn state(&self) -> tree::State {
-        tree::State::new(None::<Rectangle>)
+        tree::State::new(Probed::default())
     }
     fn children(&self) -> Vec<Tree> {
         vec![Tree::new(&self.content)]
@@ -1636,11 +1737,18 @@ impl<M, T, R: iced::advanced::Renderer> Widget<M, T, R> for Probe<'_, M, T, R> {
         viewport: &Rectangle,
     ) {
         self.content.as_widget_mut().update(&mut tree.children[0], event, layout, cursor, renderer, clipboard, shell, viewport);
-        let b = layout.bounds();
-        let st = tree.state.downcast_mut::<Option<Rectangle>>();
-        let moved = st.is_none_or(|old| (old.y - b.y).abs() > 0.5 || (old.x - b.x).abs() > 0.5 || (old.width - b.width).abs() > 0.5);
+        let st = tree.state.downcast_mut::<Probed>();
+        // The event has the pointer's place in the window, `cursor` the one among what scrolls.
+        if self.in_list
+            && let Event::Mouse(mouse::Event::CursorMoved { position }) = event
+            && let Some(inside) = cursor.position()
+        {
+            st.scrolled = inside - *position;
+        }
+        let b = layout.bounds() - st.scrolled;
+        let moved = st.told.is_none_or(|old| (old.y - b.y).abs() > 0.5 || (old.x - b.x).abs() > 0.5 || (old.width - b.width).abs() > 0.5);
         if moved {
-            *st = Some(b);
+            st.told = Some(b);
             shell.publish((self.on_bounds)(b));
         }
     }
@@ -1806,7 +1914,8 @@ mod menu_tests {
         assert_eq!(nearest(0.0, 100.0, 28.0, 28.0), None, "in sight already");
         assert_eq!(nearest(0.0, 100.0, 84.0, 28.0), Some(12.0), "cut off below: just far enough");
         assert_eq!(nearest(50.0, 100.0, 28.0, 28.0), Some(28.0), "above: to its top");
-        let mut scroll = ScrollState { content_h: 280.0, view_h: 100.0, top: 40.0, ..Default::default() };
+        let mut scroll = ScrollState::default();
+        (scroll.content_h, scroll.view_h, scroll.top) = (280.0, 100.0, 40.0);
         scroll.show(40.0 + 196.0, 28.0);
         assert_eq!(scroll.offset(), 124.0, "a row laid out at 236 in a list that starts at 40");
         // Rows in a scrolling list know which list it is.
@@ -1835,6 +1944,47 @@ mod menu_tests {
         assert!((corner.x - 300.0).abs() < 1e-3 && (corner.y - 500.0).abs() < 1e-3, "{corner:?}");
         let far = Point::new(b.x + b.width, b.y) * grow;
         assert!((far.x - 496.0).abs() < 1e-3 && (far.y - 402.0).abs() < 1e-3, "2 % in from the far corner: {far:?}");
+    }
+}
+
+#[cfg(test)]
+mod place_tests {
+    use super::*;
+    use iced::widget::{Column, space};
+
+    /// Lays out a list of `rows`, each 10 high, with 100 of it in sight. Says where it is.
+    fn laid(tree: &mut Tree, key: u64, rows: usize, show: Option<Show>) -> f32 {
+        let rows: Column<'_, (), iced::Theme, ()> = Column::with_children((0..rows).map(|_| space().height(10).into()));
+        let mut list = smooth_scroll_show(rows, key, Color::BLACK, show, false);
+        tree.diff(list.as_widget());
+        list.as_widget_mut().layout(tree, &(), &layout::Limits::new(Size::ZERO, Size::new(50.0, 100.0)));
+        tree.state.downcast_ref::<ScrollState>().target
+    }
+
+    fn middle(n: u64, at: usize) -> Option<Show> {
+        Some(Show { n, at, to: To::Middle, at_once: true })
+    }
+
+    #[test]
+    fn a_list_is_back_where_it_was() {
+        let mut tree = Tree::empty();
+        assert_eq!(laid(&mut tree, 1, 100, middle(1, 50)), 455.0, "the row is in the middle");
+        tree.state.downcast_mut::<ScrollState>().jump(120.0);
+        assert_eq!(laid(&mut tree, 1, 100, middle(1, 50)), 120.0, "it was scrolled by hand after that");
+        // Another list is in its place for a while.
+        assert_eq!(laid(&mut tree, 2, 100, None), 0.0);
+        assert_eq!(laid(&mut tree, 1, 100, middle(1, 50)), 120.0);
+        // And nothing at all.
+        drop(tree);
+        let mut tree = Tree::empty();
+        assert_eq!(laid(&mut tree, 1, 100, middle(1, 50)), 120.0);
+        drop(tree);
+        // A row that was asked for in the meantime comes first.
+        let mut tree = Tree::empty();
+        assert_eq!(laid(&mut tree, 1, 100, middle(2, 10)), 55.0);
+        tree.state.downcast_mut::<ScrollState>().jump(700.0);
+        assert_eq!(laid(&mut tree, 2, 100, None), 0.0);
+        assert_eq!(laid(&mut tree, 1, 20, middle(2, 10)), 100.0, "it became shorter");
     }
 }
 

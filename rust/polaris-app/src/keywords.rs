@@ -225,7 +225,7 @@ impl App {
 
     /// Puts a keyword into the composer where the caret is, in place of what is selected, with
     /// the spaces it needs around it (`rules::insertion`), and hands the keyboard to the composer.
-    fn insert_keyword(&mut self, words: &str) -> Task<Msg> {
+    pub(crate) fn insert_keyword(&mut self, words: &str) -> Task<Msg> {
         use text_editor::{Action, Edit};
         if self.page != Page::Chat || self.active_thread.is_none() {
             return Task::none();

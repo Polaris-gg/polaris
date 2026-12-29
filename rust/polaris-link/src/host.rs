@@ -598,6 +598,8 @@ impl Inner {
     async fn talk(&self, tx: &mut SendStream, id: &str, line: u64, mut level: Level, requests: &mut mpsc::Receiver<Asked>, mut at: watch::Receiver<(Vec<SocketAddr>, Option<Relay>)>) -> Result<()> {
         let mut shown = self.shown.subscribe();
         let mut levels = self.levels.subscribe();
+        // It may have changed since it was looked up for the greeting.
+        levels.mark_changed();
         let mut told = Told::default();
         // What changes in between goes out together.
         let (mut new, mut due) = (true, tokio::time::Instant::now());
@@ -749,6 +751,40 @@ mod tests {
         let late = crate::client::Client::pair(&Key::generate(), "Phone", &ticket, |_| panic!("it was asked about")).await;
         assert!(late.err().expect("it came in").to_string().contains("too old"));
         assert!(host.devices().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_level_set_while_a_device_comes_in_reaches_it() {
+        let dir = std::env::temp_dir().join(format!("polaris-link-level-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("devices.json"), r#"{"port":0}"#).unwrap();
+        let (host, mut events) = Host::start(&dir, "Mac mini").await.unwrap();
+        let (key, place) = (Key::generate(), host.place());
+        let id = key.0.public().to_string();
+        lock(&host.inner.book).add(Device { id: id.clone(), name: "Phone".into(), level: Level::Full, paired_at: 1, last_seen: 1 }).unwrap();
+        let device = tokio::spawn(async move { crate::client::Client::connect(&key, "Phone", &place).await });
+        // Its greeting has to wait for this, and by then its level was looked up.
+        let until = Instant::now() + Duration::from_secs(20);
+        host.inner.at.send_if_modified(|_| {
+            while !matches!(events.try_recv(), Ok(HostEvent::Devices)) {
+                assert!(Instant::now() < until, "it did not come in");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            host.set_level(&id, Level::View).unwrap();
+            false
+        });
+        let (client, mut news) = device.await.unwrap().unwrap();
+        assert_eq!(client.level, Level::Full, "it was greeted with the one it had");
+        let heard = async {
+            loop {
+                if let ToDevice::Level { level } = news.recv().await.expect("it was cut off") {
+                    break level;
+                }
+            }
+        };
+        assert_eq!(tokio::time::timeout(Duration::from_secs(5), heard).await.expect("it heard nothing"), Level::View);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
