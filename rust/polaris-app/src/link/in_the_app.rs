@@ -85,6 +85,13 @@ impl Desk {
         self.tell(Msg::Agent(thread.to_owned(), turn, event));
     }
 
+    /// All that stands in the composer is `words`, as if the user had typed them.
+    fn types(&mut self, words: &str) {
+        use iced::widget::text_editor::{Action, Edit};
+        self.tell(Msg::Editor(Action::SelectAll));
+        self.tell(Msg::Editor(Action::Edit(Edit::Paste(Arc::new(words.to_owned())))));
+    }
+
     /// A turn of a thread's agent, with the end its answers arrive at.
     fn turn(&mut self, thread: &str) -> UnboundedReceiver<Answer> {
         drop(self.app.start_turn(thread.to_owned(), "Tidy up".into(), vec![]));
@@ -142,7 +149,7 @@ impl Device {
 }
 
 fn leave(id: &str) -> AgentEvent {
-    AgentEvent::Ask(Ask { id: id.into(), kind: AskKind::Command, tool: "Bash".into(), detail: "rm -r build".into(), questions: vec![], offers: vec![] })
+    AgentEvent::Ask(Ask { id: id.into(), kind: AskKind::Command, tool: "Bash".into(), detail: "rm -r build".into(), ..Default::default() })
 }
 
 fn answer(thread: &str, ask: &str, decision: wire::Decision) -> Command {
@@ -176,7 +183,7 @@ async fn alone() {
     let project = store.add_project(&work).unwrap();
     let hidden = store.add_project(&secret).unwrap();
     store.state.projects.iter_mut().find(|p| p.id == hidden).unwrap().hidden = true;
-    let [one, two, unseen] = [&project, &project, &hidden].map(|p| store.add_thread(p, ProviderKind::Claude).unwrap());
+    let [one, two, three, unseen] = [&project, &project, &project, &hidden].map(|p| store.add_thread(p, ProviderKind::Claude).unwrap());
     // Turns count from one.
     let (mut heard_one, mut heard_two) = (desk.turn(&one), desk.turn(&two));
 
@@ -228,16 +235,138 @@ async fn alone() {
     // The same goes for questions, and what was answered stays in the thread.
     let options = ["Red", "Blue"].map(|l| Choice { label: l.into(), description: String::new() }).into();
     let question = Question { header: "Color".into(), question: "Which color?".into(), options, multi: false, choices_only: false };
-    desk.agent(&one, 1, AgentEvent::Ask(Ask { id: "ask-1".into(), kind: AskKind::Questions, tool: "question".into(), detail: String::new(), questions: vec![question], offers: vec![] }));
+    let which = |id: &str, later: bool| AgentEvent::Ask(Ask { id: id.into(), kind: AskKind::Questions, tool: "question".into(), questions: vec![question.clone()], later, ..Default::default() });
+    desk.agent(&one, 1, which("ask-1", false));
     let put = desk.during(tablet.asked("ask-1")).await;
     assert_eq!((put.questions[0].question.as_str(), put.offers.len()), ("Which color?", 0));
-    let give = |label: &str| Command::Questions { thread: one.clone(), ask: "ask-1".into(), answers: vec![wire::Picked { question: "Which color?".into(), answers: vec![label.into()] }] };
-    assert!(desk.during(tablet.ask(give("Blue"))).await.is_ok());
-    assert_eq!(desk.during(phone.ask(give("Red"))).await.unwrap_err(), OVER);
+    let give = |thread: &str, ask: &str, label: &str| Command::Questions { thread: thread.into(), ask: ask.into(), answers: vec![wire::Picked { question: "Which color?".into(), answers: vec![label.into()] }] };
+    assert!(desk.during(tablet.ask(give(&one, "ask-1", "Blue"))).await.is_ok());
+    assert_eq!(desk.during(phone.ask(give(&one, "ask-1", "Red"))).await.unwrap_err(), OVER);
     assert_eq!(heard_one.try_recv().unwrap().answers, [("Which color?".to_owned(), "Blue".to_owned())]);
     assert!(heard_one.try_recv().is_err());
     assert_eq!(desk.app.thread(&one).unwrap().answered[0].pairs[0].1, "Blue");
     desk.agent(&one, 1, AgentEvent::AskGone("ask-1".into()));
+
+    // A question that its agent does not wait on. The composer takes the answer meanwhile, but
+    // what the agent does wait on comes first, and the answer begun comes back after it.
+    let _heard_three = desk.turn(&three);
+    desk.app.active_thread = Some(three.clone());
+    desk.types("and the docs");
+    let step = |id: &str| AgentEvent::ToolUse { id: id.into(), name: polaris_core::questions::TOOL.into(), summary: "Which color?".into() };
+    desk.agent(&three, 3, step("m-1"));
+    desk.agent(&three, 3, which("m-1", true));
+    let stands = |desk: &Desk| {
+        let t = desk.app.thread(&three).unwrap();
+        (desk.app.editor.text().trim().to_owned(), t.draft.clone(), t.put_by.clone(), desk.app.waits_for(&three))
+    };
+    let of = |typed: &str, put_by: &str, waits| (typed.to_owned(), typed.to_owned(), put_by.to_owned(), waits);
+    assert_eq!(stands(&desk), of("", "and the docs", Some(Status::Input)));
+    desk.types("green");
+    desk.agent(&three, 3, leave("leave-2"));
+    assert_eq!(stands(&desk), of("and the docs", "", Some(Status::Approval)));
+    desk.agent(&three, 3, AgentEvent::AskGone("leave-2".into()));
+    assert_eq!(stands(&desk), of("green", "and the docs", Some(Status::Input)));
+    // It stays when the turn is over, and when Polaris was closed. Then what was typed is all
+    // put by. A thread that asks is in sight, even one that was snoozed.
+    desk.agent(&three, 3, AgentEvent::Done);
+    assert_eq!(stands(&desk), of("green", "and the docs", Some(Status::Input)));
+    let now = polaris_core::model::now_secs();
+    desk.tell(Msg::Snooze(three.clone(), now + 3600));
+    assert_eq!(desk.app.place(desk.app.thread(&three).unwrap(), now), polaris_core::settle::Place::Active);
+    desk.app.persist();
+    let (again, _) = App::new();
+    assert_eq!(again.question_of(&three).map(|(ask, _)| (ask.id.as_str(), ask.later)), Some(("m-1", true)));
+    assert_eq!(again.thread(&three).map(|t| (t.draft.as_str(), t.put_by.as_str())), Some(("", "and the docs\n\ngreen")));
+    // The answer is a message like any other, and is given once.
+    desk.during(tablet.watch(&three)).await;
+    desk.during(tablet.asked("m-1")).await;
+    assert!(desk.during(tablet.ask(give(&three, "m-1", "Blue"))).await.is_ok());
+    assert_eq!(desk.during(phone.ask(give(&three, "m-1", "Red"))).await.unwrap_err(), OVER);
+    let t = desk.app.thread(&three).unwrap();
+    assert!(matches!(t.messages.last(), Some(Message::User { text, steer: false, .. }) if text == "Which color?\nBlue"), "{:?}", t.messages.last());
+    assert!(desk.app.running.contains_key(&three) && t.open_questions.is_empty());
+    assert_eq!((t.answered[0].id.as_str(), t.answered[0].pairs[0].1.as_str()), ("m-1", "Blue"));
+    assert_eq!(stands(&desk), of("and the docs\n\ngreen", "", None));
+    // While its agent is at work the answer waits behind that, as a message would. Another
+    // question is put away unanswered, a third goes with the thread that is settled.
+    desk.agent(&three, 4, which("m-2", true));
+    desk.agent(&three, 4, which("m-3", true));
+    assert!(desk.during(tablet.ask(give(&three, "m-2", "Red"))).await.is_ok());
+    assert_eq!(desk.app.thread(&three).unwrap().queued[0].text, "Which color?\nRed");
+    desk.tell(Msg::Question(crate::app::QuestionMsg::Dismiss("m-2".into())));
+    assert_eq!(desk.app.question_of(&three).map(|(ask, _)| ask.id.as_str()), Some("m-3"), "that one is over already");
+    desk.tell(Msg::Question(crate::app::QuestionMsg::Dismiss("m-3".into())));
+    assert_eq!(stands(&desk), of("and the docs\n\ngreen", "", None));
+    desk.agent(&three, 4, which("m-4", true));
+    desk.tell(Msg::Settle(three.clone(), true));
+    let t = desk.app.thread(&three).unwrap();
+    assert!(t.open_questions.is_empty() && t.answered.len() == 2 && desk.app.question_of(&three).is_none());
+    // The limit that cut a turn short is what it ended on, also when the turn took a while.
+    let t = desk.app.store.thread_mut(&three).unwrap();
+    t.messages.extend([Message::Error { text: "Usage limit reached: it resets at 18:00.".into() }, Message::Worked { secs: 3, stopped: false }]);
+    assert!(desk.app.out_of_usage());
+    desk.app.store.thread_mut(&three).unwrap().messages.push(Message::User { text: "Go on.".into(), attachments: vec![], at: None, steer: false });
+    assert!(!desk.app.out_of_usage());
+
+    // What is said to Codex goes into the turn that runs. Nothing is stopped for it: what it is
+    // writing it finishes where it began, and what it waits for it still waits for.
+    let four = desk.app.store.add_thread(&project, ProviderKind::Codex).unwrap();
+    let mut leave_four = desk.turn(&four);
+    let (tx, mut heard_four) = unbounded_channel();
+    desk.app.steer_tx.insert(four.clone(), tx);
+    let talk = |desk: &Desk| -> Vec<String> {
+        let line = |m: &Message| match m {
+            Message::User { text, steer, .. } => Some(format!("{}: {text}", if *steer { "aside" } else { "asked" })),
+            Message::Assistant { text, .. } => Some(format!("said: {text}")),
+            Message::Thinking { text } => Some(format!("thought: {text}")),
+            Message::Tool { name, .. } => Some(format!("did: {name}")),
+            Message::Error { text } => Some(format!("failed: {text}")),
+            _ => None,
+        };
+        desk.app.thread(&four).unwrap().messages.iter().filter_map(line).collect()
+    };
+    let aside = |text: &str| Command::Send { thread: four.clone(), text: text.into(), steer: true };
+    let words = |text: &str| AgentEvent::Text(text.into());
+    desk.agent(&four, 5, AgentEvent::Thinking("It is **about".into()));
+    assert!(desk.during(phone.ask(aside("in main.rs"))).await.is_ok());
+    assert_eq!(heard_four.try_recv().unwrap().prompt, "in main.rs");
+    desk.agent(&four, 5, AgentEvent::Thinking(" the queue**".into()));
+    desk.agent(&four, 5, AgentEvent::Said);
+    desk.agent(&four, 5, AgentEvent::Thinking("Only main.rs".into()));
+    desk.agent(&four, 5, words("The queue dr"));
+    assert!(desk.during(tablet.ask(aside("quickly"))).await.is_ok());
+    desk.agent(&four, 5, words("ains."));
+    desk.agent(&four, 5, AgentEvent::Said);
+    desk.agent(&four, 5, words("\n\nRight away."));
+    desk.agent(&four, 5, leave("leave-3"));
+    assert!(desk.during(phone.ask(aside("only that"))).await.is_ok());
+    let so_far = ["asked: Tidy up", "thought: It is **about the queue**", "aside: in main.rs", "thought: Only main.rs", "said: The queue drains.", "aside: quickly", "said: Right away.", "aside: only that"];
+    assert_eq!(talk(&desk), so_far);
+    assert_eq!(desk.app.waits_for(&four), Some(Status::Approval));
+    desk.tell(Msg::Answer(four.clone(), "leave-3".into(), Decision::Approve));
+    assert_eq!(leave_four.try_recv().unwrap().id, "leave-3");
+    desk.agent(&four, 5, AgentEvent::AskGone("leave-3".into()));
+    // So does the answer to a question that it does not wait on.
+    desk.agent(&four, 5, step("m-1"));
+    desk.agent(&four, 5, which("m-1", true));
+    assert!(desk.during(tablet.ask(give(&four, "m-1", "Blue"))).await.is_ok());
+    let heard: Vec<String> = std::iter::from_fn(|| heard_four.try_recv().ok()).map(|said| said.prompt).collect();
+    assert_eq!(heard, ["quickly", "only that", "Which color?\nBlue"]);
+    assert!(desk.app.thread(&four).unwrap().queued.is_empty());
+    // A turn does not change what it runs with: with another model picked it is stopped, and
+    // the next goes on for it, as with the agents that hear nothing while they work.
+    desk.app.store.thread_mut(&four).unwrap().fast = true;
+    assert!(desk.during(phone.ask(aside("and test it"))).await.is_ok());
+    assert!(heard_four.try_recv().is_err() && desk.app.running.contains_key(&four));
+    desk.agent(&four, 5, words("Too late."));
+    desk.agent(&four, 6, words("Tested."));
+    assert_eq!(talk(&desk)[8..], ["did: AskUserQuestion", "aside: Which color?\nBlue", "aside: and test it", "said: Tested."]);
+    // One that is over hears nothing either.
+    desk.agent(&four, 6, AgentEvent::Done);
+    assert!(desk.during(phone.ask(aside("thanks"))).await.is_ok());
+    assert_eq!(talk(&desk).last().unwrap(), "asked: thanks");
+    desk.app.active_thread = None;
+    desk.during(tablet.watch(&one)).await;
 
     // Each device does what its level allows, in the threads it can see.
     let write = |text: &str| Command::Send { thread: one.clone(), text: text.into(), steer: false };

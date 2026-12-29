@@ -924,7 +924,10 @@ impl App {
             Message::Tool { name, .. } => crate::timeline::Action::of(name).icon(),
             _ => "brain",
         };
-        let words = clip_chars(&crate::timeline::live_label(m), 600);
+        let words = match m {
+            Message::Tool { id, .. } if thread.plans.iter().any(|p| p.unfinished && p.id == *id) => "Writing a plan".to_owned(),
+            _ => clip_chars(&crate::timeline::live_label(m), 600),
+        };
         let label = crate::anim::sweep(log_text(t, words), Band::Shine, t.muted_foreground, t.foreground).still(self.settings().calm);
         let line = log_line(t, icon(name, t.s(16.0), t.muted_foreground), container(label).padding(LOG_PAD));
         quiet(container(line).padding([2, 2]).width(Length::Fill), toggle, Color::TRANSPARENT, 6.0).into()
@@ -1683,10 +1686,11 @@ impl App {
         let resting = self.is_answered(&thread.id, &ask.id);
         let say = |decision: Decision| (!resting).then(|| Msg::Answer(thread.id.clone(), ask.id.clone(), decision));
         let mut head = row![text(ask.kind.label()).size(t.s(11.0)).font(uifont::medium()).color(t.warning_text)].spacing(8).align_y(Alignment::Center);
-        // An app is asked for in words, and by its name.
+        // An app is asked for in words, and by its name. What a helper of the agent's asks says so.
         let app = ask.kind == AskKind::App;
-        if app {
-            head = head.push(fit(ask.tool.clone(), t.s(11.0)).color(t.muted_foreground).width(Length::Fill));
+        let about: Vec<&str> = app.then_some(ask.tool.as_str()).into_iter().chain(thread.asked_by(ask)).collect();
+        if !about.is_empty() {
+            head = head.push(fit(unseen::written_out(&about.join(" · ")).into_owned(), t.s(11.0)).color(t.muted_foreground).width(Length::Fill));
         } else if waiting > 1 {
             head = head.push(space::horizontal());
         }
@@ -1752,7 +1756,8 @@ impl App {
         let folded = state.folded == Some(at);
         // The answers went, and the agent has not gone on yet: the options rest.
         let resting = self.is_answered(&thread.id, &ask.id);
-        let mut title = row![space().width(t.s(28.0)), text(unseen::written_out(&q.header)).size(t.s(12.0)).font(uifont::medium()).color(muted).wrapping(Wrapping::None)].spacing(4).align_y(Alignment::Center);
+        let by = thread.asked_by(ask).map_or_else(String::new, |by| format!(" · {by}"));
+        let mut title = row![space().width(t.s(28.0)), text(unseen::written_out(&format!("{}{by}", q.header)).into_owned()).size(t.s(12.0)).font(uifont::medium()).color(muted).wrapping(Wrapping::None)].spacing(4).align_y(Alignment::Center);
         title = match folded {
             true => title.push(fit(unseen::written_out(&q.question).into_owned(), t.s(12.0)).color(muted).width(Length::Fill)),
             false => title.push(space::horizontal()),
@@ -1761,6 +1766,10 @@ impl App {
             title = title.push(text(format!("{}/{}", at + 1, ask.questions.len())).size(t.s(10.0)).font(uifont::medium()).color(muted));
         }
         title = title.push(container(icon(if folded { "chevron-up" } else { "chevron-down" }, t.s(14.0), muted)).center(t.s(24.0)));
+        if ask.later {
+            let dismiss = Msg::Question(QuestionMsg::Dismiss(ask.id.clone()));
+            title = title.push(IconBtn::new("x").small().on(dismiss).el(t, "Dismiss question without answering", None, Position::Top));
+        }
         // The pet stands on this edge, at its right end: the fold keeps clear of its feet.
         title = title.push(space().width(if self.pet_perches() { t.s(58.0) } else { 0.0 }));
         let head = quiet(container(title).center_y(t.s(24.0)).width(Length::Fill), Msg::Question(QuestionMsg::Fold), Color::TRANSPARENT, 6.0);

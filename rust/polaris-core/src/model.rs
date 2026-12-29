@@ -246,6 +246,13 @@ pub struct Thread {
     /// What the user answered to the agent's questions (`questions.rs`), oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub answered: Vec<Answered>,
+    /// The agent's questions that wait for an answer while it goes on, or has gone (`questions.rs`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open_questions: Vec<crate::questions::Open>,
+    /// What stood in the composer when the agent's questions came to take the answer there. It
+    /// comes back to it when they are over.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub put_by: String,
     /// The talks that were handed to this thread's agent, as a fork's is that was merged back
     /// (`lineage.rs`), oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -285,6 +292,9 @@ pub struct Plan {
     pub markdown: String,
     #[serde(default)]
     pub status: PlanStatus,
+    /// The agent has not written it to its end, and may never have: nobody is asked about it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unfinished: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -459,7 +469,7 @@ pub struct WorktreeRef {
 impl Thread {
     /// An empty thread.
     pub fn new(id: String, project_id: String, provider: ProviderKind, title: String, updated_at: u64) -> Thread {
-        Thread { id, project_id, provider, title, session_id: None, model: None, effort: None, fast: false, access: Default::default(), messages: vec![], updated_at, seed: None, base: None, settled: None, snoozed_until: None, snoozed_at: None, draft: String::new(), lead: None, worktree: None, unread: false, fork: None, queued: vec![], queue_held: false, subagents: vec![], plans: vec![], plan_mode: false, planning: None, answered: vec![], handoffs: vec![], parts: vec![], context: None }
+        Thread { id, project_id, provider, title, session_id: None, model: None, effort: None, fast: false, access: Default::default(), messages: vec![], updated_at, seed: None, base: None, settled: None, snoozed_until: None, snoozed_at: None, draft: String::new(), lead: None, worktree: None, unread: false, fork: None, queued: vec![], queue_held: false, subagents: vec![], plans: vec![], plan_mode: false, planning: None, answered: vec![], open_questions: vec![], put_by: String::new(), handoffs: vec![], parts: vec![], context: None }
     }
 
     /// The plan that the tool call under `id` proposed.
@@ -470,19 +480,40 @@ impl Thread {
     /// The agent proposed a plan with the tool call under `id`. It takes the place of the plans
     /// that still waited for the user's word.
     pub fn propose(&mut self, id: &str, markdown: String) {
+        self.put_plan(id, markdown, false);
+    }
+
+    /// The same for a plan that the agent is still writing: this is what there is of it.
+    pub fn propose_so_far(&mut self, id: &str, markdown: String) {
+        self.put_plan(id, markdown, true);
+    }
+
+    fn put_plan(&mut self, id: &str, markdown: String, unfinished: bool) {
         if let Some(known) = self.plans.iter_mut().find(|p| p.id == id) {
-            known.markdown = markdown;
+            (known.markdown, known.unfinished) = (markdown, unfinished);
             return;
         }
         for waiting in self.plans.iter_mut().filter(|p| p.status == PlanStatus::Active) {
             waiting.status = PlanStatus::Superseded;
         }
-        self.plans.push(Plan { id: id.to_owned(), markdown, status: PlanStatus::Active });
+        self.plans.push(Plan { id: id.to_owned(), markdown, status: PlanStatus::Active, unfinished });
     }
 
     /// The plan that waits for the user's word: the latest one, until it is carried out.
     pub fn open_plan(&self) -> Option<&Plan> {
-        self.plans.last().filter(|p| p.status == PlanStatus::Active)
+        self.plans.last().filter(|p| p.status == PlanStatus::Active && !p.unfinished)
+    }
+
+    /// The helper of its agent's that a request comes from, by what it was given to do. `None`:
+    /// the agent itself asks.
+    pub fn asked_by(&self, ask: &crate::provider::Ask) -> Option<&str> {
+        let helper = ask.helper.as_deref()?;
+        Some(self.subagents.iter().find(|s| s.task.as_deref() == Some(helper)).map_or("Subagent", |s| s.title.as_str()))
+    }
+
+    /// What its last turn ended on: what is only noted of a turn does not count.
+    pub fn ended_on(&self) -> Option<&Message> {
+        self.messages.iter().rev().find(|m| !matches!(m, Message::Worked { .. } | Message::Changes { .. }))
     }
 
     /// The plan under `id` went to an agent to be carried out: it waits no longer.

@@ -653,7 +653,7 @@ mod tests {
             service_tier: None,
             project_dir: ".".into(), prompt: "test".into(), command: None, attachments: vec![],
             session_id: None, access: Default::default(), sandbox: false, remote: None, acp: None,
-            answers: None, allowed: vec![], plan: false, planning: None, hold: None, seat: None, mcp: None,
+            answers: None, steers: None, allowed: vec![], plan: false, planning: None, hold: None, seat: None, mcp: None,
         };
         assert!(args(&req, true).iter().any(|arg| arg == "opencode-go/example#none"));
         assert!(args(&req, false).windows(2).any(|pair| pair[0] == "--variant" && pair[1] == "none"));

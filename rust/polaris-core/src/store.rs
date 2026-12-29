@@ -415,6 +415,7 @@ impl Store {
         t.answered = crate::questions::kept(&t.messages, &t.answered);
         let steps: std::collections::HashSet<&str> = t.messages.iter().filter_map(|m| if let Message::Tool { id, .. } = m { Some(id.as_str()) } else { None }).collect();
         t.subagents.retain(|s| steps.contains(s.id.as_str()));
+        t.open_questions.retain(|q| steps.contains(q.id.as_str()));
         (t.session_id, t.context) = (None, None);
         t.seed = crate::context::join(t.base.as_deref(), crate::context::rewound(&t.messages, &t.plans, &t.answered, files_kept));
         // What was handed over before that point stays, and the new session is told of it again.
@@ -571,7 +572,7 @@ mod tests {
         let fork = s.fork_thread(&src, 1).unwrap();
         let t = s.state.threads.iter().find(|t| t.id == fork).unwrap();
         // The second plan stayed behind, so the first one waits for an answer again.
-        assert_eq!(t.plans, [Plan { id: "a".into(), markdown: "# First".into(), status: PlanStatus::Active }]);
+        assert_eq!(t.plans, [Plan { id: "a".into(), markdown: "# First".into(), status: PlanStatus::Active, unfinished: false }]);
         // Saved with the thread, and read back.
         let again = Store::open(dir.join("s.json")).unwrap();
         let source = again.state.threads.iter().find(|t| t.id == src).unwrap();
@@ -609,6 +610,8 @@ mod tests {
                 reply("Tests pass."),
             ];
             t.subagents = vec![sub("s1"), sub("s2")];
+            // Two steps left a question open, one in each of the first two turns.
+            t.open_questions = ["s1", "s2"].map(|id| crate::questions::Open { id: id.into(), questions: vec![] }).into();
             t.propose("p1", "# Plan".into());
             t.carried_out("p1");
         }
@@ -617,6 +620,7 @@ mod tests {
         let late = s.fork_thread(&id, 8).unwrap();
         let fork_of = |s: &Store, id: &str| s.state.threads.iter().find(|t| t.id == id).unwrap().fork.clone().unwrap();
         assert_eq!((fork_of(&s, &early).at, fork_of(&s, &late).at), (5, 9));
+        assert!(s.state.threads.iter().all(|t| t.id == id || t.open_questions.is_empty()), "a question is answered where it was put");
 
         // Only a prompt that began a turn can be gone back to.
         for at in [3, 7, 99] {
@@ -634,6 +638,7 @@ mod tests {
         assert!(seed.starts_with("This chat went back to an earlier point:") && seed.contains("The files were left as they are now"), "{seed}");
         assert!(seed.contains("User: fix the form") && seed.contains("Here is the plan.") && !seed.contains("carry it out") && !seed.contains("Tests pass"), "{seed}");
         assert_eq!(t.subagents.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["s1"], "the subagents of the turns that are gone went with them");
+        assert_eq!(t.open_questions.iter().map(|q| q.id.as_str()).collect::<Vec<_>>(), ["s1"], "and so did their questions");
         assert_eq!(t.plans.iter().map(|p| p.status).collect::<Vec<_>>(), [PlanStatus::Active], "the plan waits for the user's word again");
         // The fork made before that point keeps its mark here; the later one has none any more.
         assert_eq!((fork_of(&s, &early).detached, fork_of(&s, &late).detached), (false, true));

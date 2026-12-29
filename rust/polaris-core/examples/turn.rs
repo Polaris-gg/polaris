@@ -33,6 +33,7 @@ async fn main() {
         acp: None,
         // Nobody answers what the agent asks here.
         answers: None,
+        steers: None,
         allowed: vec![],
         plan: false,
         planning: None,

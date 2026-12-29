@@ -458,7 +458,7 @@ mod tests {
     fn a_fork_is_told_the_plan_that_was_proposed() {
         let step = |id: &str, name: &str| Message::Tool { id: id.into(), name: name.into(), summary: String::new(), output: None, is_error: false };
         let msgs = [user("Plan the sync", false), step("r1", "Read"), step("p1", "ExitPlanMode"), reply("The plan is with you.")];
-        let plans = [Plan { id: "p1".into(), markdown: "# Sync\n\n1. Queue the edits.".into(), status: Default::default() }];
+        let plans = [Plan { id: "p1".into(), markdown: "# Sync\n\n1. Queue the edits.".into(), status: Default::default(), unfinished: false }];
         let s = carry("Sync", &msgs, &plans, &[]);
         assert!(s.contains("\nSteps: Read\n\nAssistant proposed this plan:\n# Sync\n\n1. Queue the edits.\n\nAssistant: The plan is with you.\n"), "{s}");
         // A plan step without its plan (an older build's state) is a step like any other.

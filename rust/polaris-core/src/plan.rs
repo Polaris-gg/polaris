@@ -235,7 +235,7 @@ mod tests {
     fn the_plans_of_a_cut_conversation_stand_as_they_did_then() {
         let user = |text: &str| Message::User { text: text.into(), attachments: vec![], at: None, steer: false };
         let step = |id: &str| Message::Tool { id: id.into(), name: "ExitPlanMode".into(), summary: String::new(), output: None, is_error: false };
-        let plan = |id: &str, status| Plan { id: id.into(), markdown: format!("# {id}"), status };
+        let plan = |id: &str, status| Plan { id: id.into(), markdown: format!("# {id}"), status, unfinished: false };
         let all = [user("plan it"), step("a"), Message::Worked { secs: 1, stopped: false }, user("carry it out"), Message::Worked { secs: 5, stopped: false }, user("plan more"), step("b"), user("no, again"), step("c")];
         let plans = [plan("a", PlanStatus::Completed), plan("b", PlanStatus::Superseded), plan("c", PlanStatus::Active)];
         let at = |end: usize| standing(&all[..end], &plans).into_iter().map(|p| (p.id, p.status)).collect::<Vec<_>>();
@@ -326,6 +326,19 @@ mod tests {
         assert!(t.open_plan().is_none());
         t.propose("c", "# Third".into());
         assert_eq!(t.plans.iter().map(|p| p.status).collect::<Vec<_>>(), [PlanStatus::Superseded, PlanStatus::Completed, PlanStatus::Active]);
+        // One that is still being written takes the place of it from its first line on, but waits
+        // for nobody until it is there whole.
+        t.propose_so_far("d", "# Fourth".into());
+        assert_eq!((t.plans[2].status, t.plans.len()), (PlanStatus::Superseded, 4));
+        assert!(t.open_plan().is_none());
+        t.propose_so_far("d", "# Fourth\n\n1. Sweep.".into());
+        assert!(t.open_plan().is_none());
+        let json = serde_json::to_string(&t).unwrap();
+        assert_eq!(json.matches("\"unfinished\":true").count(), 1);
+        assert_eq!(serde_json::from_str::<Thread>(&json).unwrap().plans, t.plans);
+        t.propose("d", "# Fourth\n\n1. Sweep.\n2. Paint.".into());
+        assert_eq!(t.open_plan().map(|p| p.markdown.lines().count()), Some(4));
+        assert!(!serde_json::to_string(&t).unwrap().contains("unfinished"));
         // A thread without plans writes nothing about them, and reads without the field.
         let bare = Thread::new("t".into(), "p".into(), ProviderKind::Claude, "T".into(), 0);
         let json = serde_json::to_string(&bare).unwrap();

@@ -58,9 +58,24 @@ pub struct Live {
     pub tool: Option<String>,
     /// When the current tool (or thought) began, unix seconds.
     pub since: u64,
+    /// Which of the thread's messages is the thought that it has not finished.
+    thought: Option<usize>,
     pub model: Option<String>,
     /// The agent of the turn. The thread can be given to another one while it works.
     pub who: Who,
+    /// What it runs with.
+    pub setup: Setup,
+}
+
+/// The settings of a thread that a turn runs with. They can be changed meanwhile, and count from
+/// the next one on.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Setup {
+    model: Option<String>,
+    level: &'static str,
+    fast: bool,
+    access: catalog::Access,
+    plan: bool,
 }
 
 /// The picker's entry for "no custom font".
@@ -373,6 +388,8 @@ pub enum QuestionMsg {
     Previous,
     /// Folds the question and its options away, or brings them back.
     Fold,
+    /// Puts the questions of this request away without an answer, if its agent waits for none.
+    Dismiss(String),
     /// A moment after the one option of a question was picked: on to the next, if that
     /// question (its thread, request and place) is still the one on show.
     AutoAdvance(String, String, usize),
@@ -386,8 +403,6 @@ pub struct QuestionState {
     pub draft: polaris_core::questions::Draft,
     /// The question whose words and options are folded away. The next one shows unfolded.
     pub folded: Option<usize>,
-    /// What stood in the composer when the questions came. It comes back when they are over.
-    pub stash: String,
 }
 
 /// What the user does with a proposed plan's card (`ProposedPlanCard.tsx`).
@@ -922,10 +937,14 @@ pub struct App {
     pub asks: HashMap<String, Vec<polaris_core::provider::Ask>>,
     /// Where each running turn takes the answers from.
     pub answer_tx: HashMap<String, tokio::sync::mpsc::UnboundedSender<polaris_core::provider::Answer>>,
+    /// Where a running turn hears what the user says to it, if its agent does ([`provider::hears`]).
+    pub steer_tx: HashMap<String, tokio::sync::mpsc::UnboundedSender<polaris_core::provider::Steer>>,
     /// Requests that were answered and are not gone yet: their buttons rest.
     pub answered: HashSet<(String, String)>,
     /// The answers in the making to an agent's questions, by thread.
     pub questions: HashMap<String, QuestionState>,
+    /// The same for questions that something else is asked before, by thread and request.
+    questions_aside: HashMap<(String, String), polaris_core::questions::Draft>,
     /// The menu of a plan's card, and the dialog that saves a plan into the workspace.
     pub plan_menu: Option<PlanMenu>,
     pub plan_save: Option<PlanSave>,
@@ -1190,8 +1209,10 @@ impl App {
             queue_edit: None,
             asks: HashMap::new(),
             answer_tx: HashMap::new(),
+            steer_tx: HashMap::new(),
             answered: HashSet::new(),
             questions: HashMap::new(),
+            questions_aside: HashMap::new(),
             plan_menu: None,
             plan_save: None,
             plan_md: HashMap::new(),
@@ -1503,8 +1524,17 @@ impl App {
         let open = app.load_pulls(Default::default(), Default::default());
         let signed = if app.page == Page::Settings(Section::Providers) { app.setup_update(crate::providers_view::SetupMsg::Check) } else { Task::none() };
         let usage = Task::batch([app.fetch_usage(), app.fetch_quota(false), app.load_history(), open, signed, app.load_backdrop()]);
+        // What a question had put by is the draft again: the answer to it was never given, or
+        // the question still waits, and puts it by anew.
+        for t in app.store.state.threads.iter_mut().filter(|t| !t.put_by.is_empty()) {
+            t.draft = polaris_core::questions::carry(&std::mem::take(&mut t.put_by), &t.draft);
+        }
         if let Some(t) = app.active_thread.as_deref().and_then(|id| app.thread(id)) {
             app.editor = text_editor::Content::with_text(&t.draft);
+        }
+        for id in app.store.state.threads.iter().filter(|t| !t.open_questions.is_empty()).map(|t| t.id.clone()).collect::<Vec<_>>() {
+            app.reopen_questions(&id);
+            app.notes.asked_before(&id);
         }
         app.sync_presence();
         // What the system made of the size asked for (a smaller screen, tiled windows).
@@ -1546,7 +1576,7 @@ impl App {
     /// The open thread ran out of usage: its limit is at 0 %, or its last turn ended on a limit error.
     pub fn out_of_usage(&self) -> bool {
         let Some(t) = self.active_thread.as_deref().and_then(|id| self.thread(id)) else { return false };
-        let hit = matches!(t.messages.last(), Some(Message::Error { text }) if is_limit_error(text));
+        let hit = matches!(t.ended_on(), Some(Message::Error { text }) if is_limit_error(text));
         hit || self.usage_left_for(t.provider, t.model.as_deref()).is_some_and(|l| l <= 0.0)
     }
 
@@ -3067,10 +3097,18 @@ impl App {
                 return self.refresh_git();
             }
             Msg::CloseThreadMenu => self.thread_menu = None,
-            Msg::Settle(id, settled) => self.file_thread(&id, |t| {
-                t.revive();
-                t.settled = Some(settled);
-            }),
+            Msg::Settle(id, settled) => {
+                if settled {
+                    // Questions that nobody waits for an answer to are done with, too.
+                    for one in self.store.state.crew(&id).iter().map(|t| t.id.clone()).collect::<Vec<_>>() {
+                        self.close_questions(&one, None);
+                    }
+                }
+                self.file_thread(&id, |t| {
+                    t.revive();
+                    t.settled = Some(settled);
+                });
+            }
             Msg::Snooze(id, until) => self.file_thread(&id, |t| {
                 t.revive();
                 (t.snoozed_at, t.snoozed_until) = (Some(now_secs().max(t.updated_at)), Some(until));
@@ -3385,6 +3423,12 @@ impl App {
                     self.todos.remove(g);
                     self.tests.remove(g);
                     self.crew_tab.retain(|_, tab| tab != g);
+                    self.asks.remove(g);
+                    self.questions.remove(g);
+                    self.questions_aside.retain(|(thread, _), _| thread != g);
+                    self.answered.retain(|(thread, _)| thread != g);
+                    self.answer_tx.remove(g);
+                    self.steer_tx.remove(g);
                 }
                 if self.active_thread.as_ref().is_some_and(|a| gone.contains(a)) {
                     // Closing one agent's tab shows the thread's lead.
@@ -3407,7 +3451,7 @@ impl App {
             Msg::ToggleTasks => self.tasks_open = self.active_thread.clone().filter(|id| self.tasks_open.as_ref() != Some(id)),
             Msg::Answer(thread_id, id, decision) => {
                 self.popup = None;
-                self.answer_ask(&thread_id, &id, decision, vec![]);
+                return self.answer_ask(&thread_id, &id, decision, vec![]).0;
             }
             Msg::OpenSubagent(thread_id, id) => {
                 self.sub_open = Some((thread_id, id));
@@ -3713,7 +3757,12 @@ impl App {
 
     /// Where a thread belongs right now.
     pub fn place(&self, t: &Thread, now: u64) -> polaris_core::settle::Place {
-        let running = self.store.state.crew(&t.id).iter().any(|a| self.running.contains_key(&a.id));
+        let crew = self.store.state.crew(&t.id);
+        // What waits for the user is in sight (`threadRaisedHandWhileSnoozed`).
+        if crew.iter().any(|a| self.waits_for(&a.id).is_some()) {
+            return polaris_core::settle::Place::Active;
+        }
+        let running = crew.iter().any(|a| self.running.contains_key(&a.id));
         polaris_core::settle::place(t, now, self.settings().auto_settle_days, running)
     }
 
@@ -3821,10 +3870,18 @@ impl App {
     }
 
     /// Sends `prompt` in the thread now. Sent while a turn runs, it steers it
-    /// (`ComposerPrimaryActions.tsx`): the agent is stopped where it is and goes on in the same
-    /// session with what was said. The turn stays open, so its clock and the files it has
-    /// changed so far carry over. `false`: the prompt did not go.
+    /// (`ComposerPrimaryActions.tsx`): an agent that hears what is said while it works goes on
+    /// with it. Any other is stopped where it is and goes on in the same session with what was
+    /// said. The turn stays open, so its clock and the files it has changed so far carry over.
+    /// `false`: the prompt did not go.
     pub(crate) fn send_now(&mut self, thread_id: &str, prompt: String, attachments: Vec<polaris_core::attachment::Attachment>) -> (Task<Msg>, bool) {
+        if self.hears_now(thread_id) {
+            let said = provider::Steer { prompt: prompt.clone(), attachments: attachments.clone() };
+            if self.steer_tx.get(thread_id).is_some_and(|tx| tx.send(said).is_ok()) {
+                self.keep_prompt(thread_id, prompt, attachments, now_secs(), true);
+                return (Task::none(), true);
+            }
+        }
         let steer = match self.running.remove(thread_id) {
             Some(h) => {
                 h.abort();
@@ -3950,12 +4007,45 @@ impl App {
         Task::batch([task, self.update_inner(Msg::SelectThread(id))])
     }
 
-    /// The turn of this thread is over or gone: so is what it asked.
+    /// The turn of this thread is over or gone: so is what it waited on. What its agent wants to
+    /// know without waiting for it stays.
     fn forget_asks(&mut self, thread_id: &str) {
-        self.asks.remove(thread_id);
+        self.asks_kept(thread_id, |ask| ask.later);
         self.answered.retain(|(thread, _)| thread != thread_id);
         self.answer_tx.remove(thread_id);
+        self.steer_tx.remove(thread_id);
         self.sync_questions(thread_id);
+    }
+
+    fn asks_kept(&mut self, thread_id: &str, keep: impl Fn(&provider::Ask) -> bool) {
+        if let Some(list) = self.asks.get_mut(thread_id) {
+            list.retain(keep);
+            if list.is_empty() {
+                self.asks.remove(thread_id);
+            }
+        }
+    }
+
+    /// Puts the questions that a thread keeps open to the user: when Polaris starts, and when
+    /// the thread went back and may have fewer.
+    pub(crate) fn reopen_questions(&mut self, thread_id: &str) {
+        let open: Vec<_> = self.thread(thread_id).into_iter().flat_map(|t| &t.open_questions).map(polaris_core::questions::Open::ask).collect();
+        self.asks_kept(thread_id, |ask| !ask.later);
+        if !open.is_empty() {
+            self.asks.entry(thread_id.to_owned()).or_default().extend(open);
+        }
+        self.sync_questions(thread_id);
+    }
+
+    /// Questions whose agent does not wait for the answer are over, answered or not: those of
+    /// the request `id`, or all of the thread.
+    fn close_questions(&mut self, thread_id: &str, id: Option<&str>) {
+        let over = |ask: &str| id.is_none_or(|id| id == ask);
+        let Some(t) = self.store.thread_mut(thread_id).filter(|t| t.open_questions.iter().any(|q| over(&q.id))) else { return };
+        t.open_questions.retain(|q| !over(&q.id));
+        self.asks_kept(thread_id, |ask| !ask.later || !over(&ask.id));
+        self.sync_questions(thread_id);
+        self.persist();
     }
 
     /// Whether a request was answered already, and its agent has not taken that in yet.
@@ -3965,12 +4055,28 @@ impl App {
 
     /// Answers what a thread's agent asks. All answers take this way, those given here and those
     /// of other devices (`link.rs`), and the first one counts. `false`: it was answered already,
-    /// or nobody waits for it any more.
-    pub(crate) fn answer_ask(&mut self, thread_id: &str, id: &str, decision: provider::Decision, answers: Vec<(String, String)>) -> bool {
-        let Some(ask) = self.asks.get(thread_id).and_then(|asks| asks.iter().find(|a| a.id == id)).filter(|_| !self.is_answered(thread_id, id)).cloned() else { return false };
+    /// nobody waits for it any more, or the message it makes did not go.
+    pub(crate) fn answer_ask(&mut self, thread_id: &str, id: &str, decision: provider::Decision, answers: Vec<(String, String)>) -> (Task<Msg>, bool) {
+        let ask = self.asks.get(thread_id).and_then(|asks| asks.iter().find(|a| a.id == id)).filter(|_| !self.is_answered(thread_id, id)).cloned();
+        let Some(ask) = ask else { return (Task::none(), false) };
+        if ask.later {
+            // Its agent went on: it is told as the user would tell it, as soon as it can listen.
+            let message = Queued { text: polaris_core::questions::message(&answers), ..Default::default() };
+            let mode = if self.hears_now(thread_id) { polaris_core::queue::Mode::Steer } else { polaris_core::queue::Mode::Queue };
+            let (task, sent) = self.send_in(thread_id, &message, mode);
+            if sent != Sent::Not {
+                if let Some(t) = self.store.thread_mut(thread_id)
+                    && polaris_core::questions::note(t, &ask, answers)
+                {
+                    self.md.entry(thread_id.to_owned()).or_default().push(None);
+                }
+                self.close_questions(thread_id, Some(id));
+            }
+            return (task, sent != Sent::Not);
+        }
         let answer = provider::Answer { id: id.to_owned(), decision, answers: answers.clone() };
         if !self.answer_tx.get(thread_id).is_some_and(|tx| tx.send(answer).is_ok()) {
-            return false;
+            return (Task::none(), false);
         }
         self.answered.insert((thread_id.to_owned(), id.to_owned()));
         if ask.kind == provider::AskKind::Questions {
@@ -3982,7 +4088,7 @@ impl App {
             }
             self.persist();
         }
-        true
+        (Task::none(), true)
     }
 
     /// Folds the list of steps over a thread's composer, if it is the unfolded one.
@@ -4030,10 +4136,13 @@ impl App {
         }
         if let Some(edit) = self.queue_edit.as_mut().filter(|e| e.thread_id == thread_id) {
             edit.draft.0 = text.to_owned();
-        } else if self.active_thread.as_deref() == Some(thread_id) {
+            return;
+        }
+        if self.active_thread.as_deref() == Some(thread_id) {
             self.editor = text_editor::Content::with_text(text);
             self.editor.perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
-        } else if let Some(t) = self.store.thread_mut(thread_id) {
+        }
+        if let Some(t) = self.store.thread_mut(thread_id) {
             t.draft = text.to_owned();
             self.save_soon = true;
         }
@@ -4041,24 +4150,45 @@ impl App {
 
     /// Keeps the answers in the making in step with what a thread's agent asks. While its
     /// questions wait the composer takes the answer: what stood there is put by, and comes
-    /// back when the questions are over.
+    /// back when the questions are over, or something else is asked before them.
     fn sync_questions(&mut self, thread_id: &str) {
         use polaris_core::provider::AskKind;
-        let first = self.asks.get(thread_id).and_then(|asks| asks.first()).filter(|a| a.kind == AskKind::Questions);
-        let now = first.filter(|_| self.approval_ask(thread_id).is_none()).map(|a| (a.id.clone(), polaris_core::questions::Draft::new(&a.questions)));
-        if self.questions.get(thread_id).map(|q| &q.id) == now.as_ref().map(|(id, _)| id) {
+        let asks = self.asks.get(thread_id).map_or(&[][..], Vec::as_slice);
+        self.questions_aside.retain(|(thread, id), _| thread != thread_id || asks.iter().any(|a| a.id == *id));
+        let now = asks.first().filter(|a| a.kind == AskKind::Questions && self.approval_ask(thread_id).is_none()).cloned();
+        if self.questions.get(thread_id).map(|q| &q.id) == now.as_ref().map(|a| &a.id) {
             return;
         }
-        if let Some(over) = self.questions.remove(thread_id) {
+        if let Some(mut gone) = self.questions.remove(thread_id) {
+            let mut typed = self.draft_text(thread_id);
+            // They still wait: the answers given so far come back with them.
+            if let Some(ask) = self.asks.get(thread_id).and_then(|asks| asks.iter().find(|a| a.id == gone.id)) {
+                let at = gone.draft.at(&ask.questions);
+                if !ask.questions.get(at).is_some_and(|q| q.choices_only) {
+                    gone.draft.set_custom(at, &std::mem::take(&mut typed));
+                }
+                self.questions_aside.insert((thread_id.to_owned(), gone.id), gone.draft);
+            }
             // An answer that was still being typed stays, behind the text that was put by.
-            let typed = self.draft_text(thread_id);
-            self.set_draft_text(thread_id, &polaris_core::questions::carry(&over.stash, &typed));
+            let put_by = self.store.thread_mut(thread_id).map(|t| std::mem::take(&mut t.put_by)).unwrap_or_default();
+            self.set_draft_text(thread_id, &polaris_core::questions::carry(&put_by, &typed));
         }
-        if let Some((id, draft)) = now {
-            let stash = self.draft_text(thread_id);
-            self.set_draft_text(thread_id, "");
-            self.questions.insert(thread_id.to_owned(), QuestionState { id, draft, folded: None, stash });
+        if let Some(ask) = now {
+            let draft = self.questions_aside.remove(&(thread_id.to_owned(), ask.id.clone())).unwrap_or_else(|| polaris_core::questions::Draft::new(&ask.questions));
+            self.put_by(thread_id);
+            let answer = draft.custom(draft.at(&ask.questions)).to_owned();
+            self.set_draft_text(thread_id, &answer);
+            self.questions.insert(thread_id.to_owned(), QuestionState { id: ask.id, draft, folded: None });
         }
+    }
+
+    /// Puts what stands in a thread's composer by, behind what was put by before.
+    fn put_by(&mut self, thread_id: &str) {
+        let text = self.draft_text(thread_id);
+        if let Some(t) = self.store.thread_mut(thread_id) {
+            t.put_by = polaris_core::questions::carry(&t.put_by, &text);
+        }
+        self.set_draft_text(thread_id, "");
     }
 
     /// While an agent's questions wait, what is typed in the composer is the answer to the
@@ -4090,7 +4220,6 @@ impl App {
     }
 
     fn question_update(&mut self, msg: QuestionMsg) -> Task<Msg> {
-        use polaris_core::questions::carry;
         let (thread_id, msg) = match msg {
             QuestionMsg::AutoAdvance(thread_id, id, place) => {
                 let on_show = self.question_of(&thread_id).is_some_and(|(ask, q)| ask.id == id && q.draft.at(&ask.questions) == place);
@@ -4119,8 +4248,7 @@ impl App {
                 let Some(label) = q.options.get(option).map(|o| o.label.clone()) else { return Task::none() };
                 state.draft.toggle(&ask.questions, at, &label);
                 // Words typed as the answer give way to the option, and are kept for later.
-                state.stash = carry(&state.stash, &typed);
-                self.set_draft_text(&thread_id, "");
+                self.put_by(&thread_id);
                 if !q.multi {
                     // The one option is the answer: the next question comes by itself.
                     let (thread_id, id) = (thread_id.clone(), ask.id.clone());
@@ -4137,10 +4265,13 @@ impl App {
                     state.folded = None;
                     let next = state.draft.custom(at + 1).to_owned();
                     self.set_draft_text(&thread_id, &next);
-                } else if let Some(answers) = state.draft.answers(&ask.questions)
-                    && self.answer_ask(&thread_id, &ask.id, provider::Decision::Approve, answers)
-                {
+                } else if let Some(answers) = state.draft.answers(&ask.questions) {
                     self.set_draft_text(&thread_id, "");
+                    let (task, went) = self.answer_ask(&thread_id, &ask.id, provider::Decision::Approve, answers);
+                    if !went {
+                        self.set_draft_text(&thread_id, &typed);
+                    }
+                    then = task;
                 }
             }
             QuestionMsg::Previous => {
@@ -4154,9 +4285,13 @@ impl App {
                 self.set_draft_text(&thread_id, &before);
             }
             QuestionMsg::Fold => state.folded = if state.folded == Some(at) { None } else { Some(at) },
+            QuestionMsg::Dismiss(id) => self.close_questions(&thread_id, Some(&id)),
             QuestionMsg::AutoAdvance(..) => {}
         }
-        self.questions.insert(thread_id, state);
+        // Those that are over are gone, and others may be on show already.
+        if let Some(on_show) = self.questions.get_mut(&thread_id).filter(|q| q.id == state.id) {
+            *on_show = state;
+        }
         then
     }
 
@@ -4388,24 +4523,14 @@ impl App {
         let checkpoint = (!steer && remote.is_none()).then(|| (project.path.clone(), polaris_core::rewind::checkpoint_of(&thread_id, sent)));
         let (key, hold) = checkpoint.as_ref().map(|_| provider::Gate::closed()).unzip();
         self.keep_files_place(&thread_id);
-        if let Some(t) = self.store.thread_mut(&thread_id) {
-            if t.messages.is_empty() {
-                t.title = if prompt.is_empty() { attachments.first().map(|a| a.name.clone()).unwrap_or_default() } else { provider_title(&polaris_core::context::headline(&prompt)) };
-            }
-            t.revive();
-            t.messages.push(Message::User { text: prompt.clone(), attachments, at: Some(sent), steer });
-            t.updated_at = sent;
-        }
-        self.touch_lead(&thread_id, true);
-        self.md.entry(thread_id.clone()).or_default().push(None);
-        // One more prompt to read for the words typed often.
-        self.refresh_keyword_offers();
-        self.persist();
+        self.keep_prompt(&thread_id, prompt, attachments, sent, steer);
 
-        // What the agent asks before it acts is answered through here. A steer starts the
-        // agent again: what the stopped one asked is gone with it.
+        // What the agent asks before it acts is answered through here. An agent that was
+        // stopped for a steer starts again: what it asked is gone with it.
         self.forget_asks(&thread_id);
-        let (answer_tx, answers) = polaris_core::provider::Answers::channel();
+        let (answer_tx, answers) = provider::Answers::channel();
+        // Making room in its context is all it does in such a turn.
+        let (steer_tx, steers) = (provider::hears(thread.provider) && !compacts).then(provider::Steers::channel).unzip();
         // The list of steps over the composer is the running turn's own: the last turn's
         // goes out of sight, folded.
         if let Some(list) = self.todos.get_mut(&thread_id) {
@@ -4413,6 +4538,8 @@ impl App {
         }
         self.fold_tasks(&thread_id);
         self.answer_tx.insert(thread_id.clone(), answer_tx);
+        self.steer_tx.extend(steer_tx.map(|tx| (thread_id.clone(), tx)));
+        let setup = self.setup_of(&thread);
         // An isolated agent and one on another machine cannot reach a screen here.
         let (seat, follow) = if project.isolated || remote.is_some() { (None, Task::none()) } else { self.test_seat(&thread_id) };
         let req = TurnRequest {
@@ -4433,14 +4560,15 @@ impl App {
             remote: remote.map(|(r, _)| r),
             acp: thread.model.as_deref().and_then(|m| m.strip_prefix("acp:")).and_then(|id| self.store.state.acp_agents.iter().find(|a| a.id == id)).cloned(),
             answers: Some(answers),
+            steers,
             allowed: self.allowed.get(&thread_id).cloned().unwrap_or_default(),
-            plan: polaris_core::plan::on(self.settings().plan_mode, &thread),
+            plan: setup.plan,
             planning: thread.planning.clone(),
             hold,
             seat,
             mcp,
         };
-        self.live.insert(thread_id.clone(), Live { thinking: true, tool: None, since: now_secs(), model: thread.model.clone(), who: Who::of(&thread) });
+        self.live.insert(thread_id.clone(), Live { thinking: true, tool: None, since: now_secs(), thought: None, model: thread.model.clone(), who: Who::of(&thread), setup });
         // A steered turn keeps its clock and its picture of the files from before it began.
         if !(steer && self.started.contains_key(&thread_id)) {
             self.started.insert(thread_id.clone(), Instant::now());
@@ -4488,6 +4616,37 @@ impl App {
                 t.revive();
             }
         }
+    }
+
+    /// The user's words stand in the thread, sent at `at`. `steer`: they are part of its turn.
+    fn keep_prompt(&mut self, thread_id: &str, prompt: String, attachments: Vec<polaris_core::attachment::Attachment>, at: u64, steer: bool) {
+        self.markdown_for(thread_id);
+        if let Some(t) = self.store.thread_mut(thread_id) {
+            if t.messages.is_empty() {
+                t.title = if prompt.is_empty() { attachments.first().map(|a| a.name.clone()).unwrap_or_default() } else { provider_title(&polaris_core::context::headline(&prompt)) };
+            }
+            t.revive();
+            t.messages.push(Message::User { text: prompt, attachments, at: Some(at), steer });
+            t.updated_at = at;
+        }
+        self.touch_lead(thread_id, true);
+        self.md.entry(thread_id.to_owned()).or_default().push(None);
+        // One more prompt to read for the words typed often.
+        self.refresh_keyword_offers();
+        self.persist();
+    }
+
+    fn setup_of(&self, t: &Thread) -> Setup {
+        Setup { model: t.model.clone(), level: t.level(), fast: t.fast, access: t.access, plan: polaris_core::plan::on(self.settings().plan_mode, t) }
+    }
+
+    /// Whether the turn that runs in a thread takes in what is said now, and goes on: its agent
+    /// hears it, and it runs as the thread is set now. Any other turn is stopped for it, and
+    /// started again (`decideSteeringExecution` in the Electron app).
+    fn hears_now(&self, thread_id: &str) -> bool {
+        let Some(t) = self.thread(thread_id).filter(|t| self.running.contains_key(&t.id)) else { return false };
+        self.steer_tx.get(thread_id).is_some_and(|tx| !tx.is_closed())
+            && self.live.get(thread_id).is_some_and(|l| l.who.same(&Who::of(t)) && l.setup == self.setup_of(t))
     }
 
     /// Running threads in a project.
@@ -4771,7 +4930,18 @@ impl App {
             // until it is answered.
             AgentEvent::Ask(ask) => {
                 self.stream_end(thread_id);
-                self.asks.entry(thread_id.to_owned()).or_default().push(ask.clone());
+                let list = self.asks.entry(thread_id.to_owned()).or_default();
+                if ask.later {
+                    list.push(ask.clone());
+                    if let Some(t) = self.store.thread_mut(thread_id) {
+                        t.open_questions.push(polaris_core::questions::Open { id: ask.id.clone(), questions: ask.questions.clone() });
+                        self.save_soon = true;
+                    }
+                } else {
+                    // What the agent waits on comes before what it does not.
+                    let at = list.iter().position(|a| a.later).unwrap_or(list.len());
+                    list.insert(at, ask.clone());
+                }
                 self.sync_questions(thread_id);
                 // What is asked takes the place of the list of steps, which comes back folded.
                 self.fold_tasks(thread_id);
@@ -4792,12 +4962,7 @@ impl App {
             }
             AgentEvent::AskGone(id) => {
                 self.answered.retain(|(thread, ask)| thread != thread_id || ask != id);
-                if let Some(list) = self.asks.get_mut(thread_id) {
-                    list.retain(|a| a.id != *id);
-                    if list.is_empty() {
-                        self.asks.remove(thread_id);
-                    }
-                }
+                self.asks_kept(thread_id, |ask| ask.id != *id);
                 self.sync_questions(thread_id);
                 return;
             }
@@ -4854,8 +5019,13 @@ impl App {
         // The agent thinks, does something, hands in a plan, fails or is done: whatever it was
         // writing is all there. (So is it when it asks or notes a step, above.) What a subagent
         // does, or a call's result, can come while it writes.
-        if matches!(ev, AgentEvent::Said | AgentEvent::Thinking(_) | AgentEvent::ToolUse { .. } | AgentEvent::Plan { .. } | AgentEvent::Compaction(_) | AgentEvent::Error(_) | AgentEvent::Done) {
+        let ends = matches!(ev, AgentEvent::Said | AgentEvent::ToolUse { .. } | AgentEvent::Plan { .. } | AgentEvent::PlanSoFar { .. } | AgentEvent::Compaction(_) | AgentEvent::Error(_) | AgentEvent::Done);
+        if ends || matches!(ev, AgentEvent::Thinking(_)) {
             self.stream_end(thread_id);
+        }
+        // So is what it was thinking, once it says something, too.
+        if (ends || matches!(ev, AgentEvent::Text(_))) && let Some(l) = self.live.get_mut(thread_id) {
+            l.thought = None;
         }
         let streaming = self.settings().response_streaming;
         let turn = self.live.get(thread_id).map(|l| l.who.clone());
@@ -4868,32 +5038,43 @@ impl App {
         match ev {
             AgentEvent::Session(id) => takeover::session(t, &turn.unwrap_or_else(|| Who::of(t)), id),
             AgentEvent::Text(s) => {
-                if !matches!(t.messages.last(), Some(Message::Assistant { .. })) {
+                let on = crate::turns::goes_on(&t.messages, self.streams.writing(thread_id), |m| matches!(m, Message::Assistant { .. }));
+                // What sets a message apart from the one before it is nothing to begin one with.
+                let s = if on.is_some() { &s } else { s.trim_start_matches('\n') };
+                let at = on.unwrap_or(t.messages.len());
+                if on.is_none() && !s.is_empty() {
                     t.messages.push(Message::Assistant { text: String::new(), at: Some(now_secs()) });
                     cache.push(Some(crate::chat::Reply::parse("")));
                 }
-                let at = t.messages.len() - 1;
-                if let Some(Message::Assistant { text, .. }) = t.messages.last_mut() {
+                if let Some(Message::Assistant { text, .. }) = t.messages.get_mut(at) {
                     let before = text.len();
-                    text.push_str(&s);
+                    text.push_str(s);
                     // The thread has every word; how much of it is drawn is for `streams` to say.
                     self.streams.wrote(thread_id, at, before, streaming, text, cache.get_mut(at).and_then(Option::as_mut), crate::streamed::now());
                 }
             }
             AgentEvent::Said => {}
-            AgentEvent::Thinking(s) => match t.messages.last_mut() {
-                Some(Message::Thinking { text }) => {
-                    text.push_str(&s);
-                    // It is open, or was.
-                    if let Some(md) = cache.last_mut().and_then(Option::as_mut) {
-                        md.push_str(&s, text);
+            AgentEvent::Thinking(s) => {
+                let live = self.live.get_mut(thread_id);
+                let on = crate::turns::goes_on(&t.messages, live.as_ref().and_then(|l| l.thought), |m| matches!(m, Message::Thinking { .. }));
+                let at = on.unwrap_or(t.messages.len());
+                if let Some(live) = live {
+                    live.thought = Some(at);
+                }
+                match t.messages.get_mut(at) {
+                    Some(Message::Thinking { text }) => {
+                        text.push_str(&s);
+                        // It is open, or was.
+                        if let Some(md) = cache.get_mut(at).and_then(Option::as_mut) {
+                            md.push_str(&s, text);
+                        }
+                    }
+                    _ => {
+                        t.messages.push(Message::Thinking { text: s });
+                        cache.push(None);
                     }
                 }
-                _ => {
-                    t.messages.push(Message::Thinking { text: s });
-                    cache.push(None);
-                }
-            },
+            }
             // The step made for a question it asked, when it was answered.
             AgentEvent::ToolUse { id, .. } if polaris_core::questions::made(t, &id) => {}
             AgentEvent::ToolUse { id, name, summary } => {
@@ -4923,8 +5104,11 @@ impl App {
                 }
             }
             AgentEvent::SubState { id, state } => t.sub_state(&id, state, now_secs()),
-            // A plan stands at the step that handed it in (one is made for a plan without).
-            AgentEvent::Plan { id, markdown } => {
+            // A plan stands at the step that handed it in (one is made for a plan without), and
+            // from its first line on where it shows as it is written.
+            AgentEvent::Plan { .. } | AgentEvent::PlanSoFar { .. } => {
+                let whole = matches!(ev, AgentEvent::Plan { .. });
+                let (AgentEvent::Plan { id, markdown } | AgentEvent::PlanSoFar { id, markdown }) = ev else { return };
                 let id = if id.is_empty() { format!("plan-{}", t.plans.len() + 1) } else { id };
                 // Every agent has a name of its own for it.
                 let hands_in = "ExitPlanMode".to_owned();
@@ -4935,8 +5119,17 @@ impl App {
                         cache.push(None);
                     }
                 }
-                t.propose(&id, markdown);
-                self.plan_md.insert(thread_id.to_owned(), t.plans.iter().map(crate::chat::PlanMd::parse).collect());
+                if whole { t.propose(&id, markdown) } else { t.propose_so_far(&id, markdown) }
+                // The other plans' words are as they were.
+                let parsed = self.plan_md.entry(thread_id.to_owned()).or_default();
+                parsed.truncate(t.plans.len());
+                for (at, plan) in t.plans.iter().enumerate() {
+                    match parsed.get_mut(at) {
+                        Some(known) if plan.id == id => *known = crate::chat::PlanMd::parse(plan),
+                        Some(_) => {}
+                        None => parsed.push(crate::chat::PlanMd::parse(plan)),
+                    }
+                }
             }
             AgentEvent::Error(text) => {
                 t.messages.push(Message::Error { text });
