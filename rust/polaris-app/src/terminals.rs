@@ -24,8 +24,10 @@ use iced::futures::channel::mpsc::Sender;
 use iced::widget::operation::focus;
 use iced::widget::{Column, Row, column, container, mouse_area, row, space, stack};
 use iced::{Alignment, Border, Color, Length, Padding, Point, Shadow, Size, Task, Vector, mouse};
+use polaris_core::scripts::moves;
 use polaris_core::terminal::{News, Palette, Target, Terminal};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -48,6 +50,8 @@ const HEAD: f32 = 22.0;
 const FRAME: Duration = Duration::from_millis(16);
 /// A shell that ends within this did not start as it should.
 const SOON: Duration = Duration::from_secs(1);
+/// The same command within this is the second click of a double one.
+const TWICE: Duration = Duration::from_millis(600);
 
 /// What is to be closed.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -73,6 +77,8 @@ pub enum TermMsg {
     New(bool),
     /// One more beside this one, or under it.
     Split(u32, bool),
+    /// Runs a command of a reply.
+    Run(String),
     /// This is the one in use.
     Pick(u32),
     /// Asks whether to close it.
@@ -140,6 +146,8 @@ struct Places {
     count: u32,
     groups: Vec<Group>,
     drawers: HashMap<String, Drawer>,
+    /// The project's action that a terminal was opened for.
+    actions: HashMap<u32, String>,
 }
 
 impl Places {
@@ -162,6 +170,9 @@ impl Places {
     }
 
     fn name(&self, terminal: u32) -> String {
+        if let Some(action) = self.actions.get(&terminal) {
+            return action.clone();
+        }
         let nth = self.groups.iter().flat_map(|g| &g.panes).find(|p| p.id == terminal).map_or(0, |p| p.nth);
         format!("Terminal {nth}")
     }
@@ -188,8 +199,17 @@ impl Places {
         Some(pane.id)
     }
 
+    /// This terminal is an action's, and has its name.
+    fn call(&mut self, terminal: u32, action: &str) {
+        if let Some(pane) = self.groups.iter_mut().flat_map(|g| &mut g.panes).find(|p| p.id == terminal) {
+            pane.nth = 0;
+            self.actions.insert(terminal, action.to_owned());
+        }
+    }
+
     /// Takes a terminal away. Gives the one in use where it was; `None`: there is none any more.
     fn remove(&mut self, terminal: u32) -> Option<u32> {
+        self.actions.remove(&terminal);
         let g = self.groups.iter().position(|g| g.panes.iter().any(|p| p.id == terminal))?;
         let group = &mut self.groups[g];
         let at = group.panes.iter().position(|p| p.id == terminal)?;
@@ -222,11 +242,16 @@ impl Places {
         }
     }
 
+    /// The one in use in a thread's drawer, also while that is closed.
+    fn in_use(&self, thread: &str) -> Option<u32> {
+        Some(self.group(self.drawers.get(thread)?.group)?.active)
+    }
+
     /// Opens a thread's drawer, or closes it. Gives the terminal in use there; `None`: there is
     /// none, so one has to be made.
     fn open(&mut self, thread: &str, open: bool) -> Option<u32> {
         self.drawers.get_mut(thread)?.open = open;
-        Some(self.group(self.drawers.get(thread)?.group)?.active)
+        self.in_use(thread)
     }
 }
 
@@ -310,6 +335,8 @@ pub struct Terms {
     held: Option<f32>,
     /// The height it was dragged to (0: never).
     pub height: f32,
+    /// The command that was run last with a click.
+    ran: Option<(String, Instant)>,
 }
 
 impl Terms {
@@ -393,8 +420,9 @@ impl App {
         if group.stacked { Size::new(room.width, room.height / part) } else { Size::new(room.width / part, room.height) }
     }
 
-    /// Starts a shell in the folder of the thread on screen. `line`: what is typed into it.
-    fn term_start(&mut self, to: To, line: Option<&str>) -> Task<Msg> {
+    /// Starts a shell in the folder of the thread on screen. `run`: a command for it, and the name
+    /// of the action it is, if it is one.
+    fn term_start(&mut self, to: To, run: Option<(&str, Option<&str>)>) -> Task<Msg> {
         let Some((thread, project)) = self.term_thread().map(str::to_owned).zip(self.active_project_id()) else { return Task::none() };
         let Some(p) = self.project(&project) else { return Task::none() };
         if p.remote.is_some() {
@@ -407,8 +435,11 @@ impl App {
         let (feed, tell, news) = feed(id);
         match Terminal::start(place.dir(), &place.env(), term_view::fits(t, self.term_room(t, id)), term_view::palette(t), tell) {
             Ok(terminal) => {
-                if let Some(line) = line {
-                    terminal.enter(line);
+                if let Some((command, action)) = run {
+                    terminal.enter(command);
+                    if let Some(action) = action {
+                        self.terms.places.call(id, action);
+                    }
                 }
                 self.terms.shells.insert(id, Shell { terminal, feed, began: Instant::now() });
             }
@@ -428,6 +459,54 @@ impl App {
             _ => self.panel.maximized &= !matches!(to, To::Drawer),
         }
         Task::batch([news, focus(term_view::id(id))])
+    }
+
+    /// The folder of the thread on screen, if it has terminals: not on another machine.
+    fn term_dir(&self) -> Option<PathBuf> {
+        self.term_thread()?;
+        let p = self.project(&self.active_project_id()?).filter(|p| p.remote.is_none())?;
+        Some(self.script_place(p).dir().to_owned())
+    }
+
+    /// Whether a click runs the commands in the replies on screen. An isolated agent's are for
+    /// where it is: the terminals are outside.
+    pub(crate) fn term_takes(&self) -> bool {
+        self.term_dir().is_some() && self.active_project_id().and_then(|id| self.project(&id)).is_some_and(|p| !p.isolated)
+    }
+
+    /// Runs a command in the drawer (`runProjectScript`). One of a reply goes into the terminal in
+    /// use there. An action has one of its own, which it gets again as long as the user does not
+    /// type into it. Where something runs, another one is opened. `None`: no thread is on screen
+    /// that has terminals.
+    pub(crate) fn term_run(&mut self, command: &str, action: Option<&str>) -> Option<Task<Msg>> {
+        let (thread, dir) = (self.term_thread()?.to_owned(), self.term_dir()?);
+        let now = Instant::now();
+        let before = self.terms.ran.replace((command.to_owned(), now));
+        if before.is_some_and(|(it, at)| it == command && now - at < TWICE) {
+            return Some(Task::none());
+        }
+        let Terms { places, shells, .. } = &self.terms;
+        let free = |id: &u32| {
+            let ours = places.actions.get(id).map(String::as_str) == action;
+            ours && shells.get(id).is_some_and(|s| s.terminal.dir() == dir && (action.is_none() || !s.terminal.typed()) && s.terminal.waits())
+        };
+        let there = match action {
+            None => places.in_use(&thread).filter(free),
+            Some(_) => places.in_drawer(&thread).flat_map(|g| &g.panes).map(|p| p.id).find(free),
+        };
+        let run = Some((command, action));
+        Some(match there {
+            None => self.term_start(To::Drawer, run),
+            // It is in another folder since the last time, so a new one takes over.
+            Some(id) if action.is_some() && moves(command) => Task::batch([self.term_end(id), self.term_start(To::Drawer, run)]),
+            Some(id) => {
+                shells[&id].terminal.enter(command);
+                self.terms.places.pick(id);
+                self.terms.places.open(&thread, true);
+                self.panel.maximized = false;
+                focus(term_view::id(id))
+            }
+        })
     }
 
     /// Takes a terminal away, with what runs in it.
@@ -494,6 +573,7 @@ impl App {
             }
             TermMsg::New(docked) => return self.term_start(if docked { To::Panel } else { To::Drawer }, None),
             TermMsg::Split(id, under) => return self.term_start(To::Beside(id, under), None),
+            TermMsg::Run(command) => return self.term_run(&command, None).unwrap_or_else(Task::none),
             TermMsg::Pick(id) => {
                 self.terms.places.pick(id);
                 return focus(term_view::id(id));
@@ -725,7 +805,7 @@ impl App {
             for pane in &group.panes {
                 let active = here && pane.id == shown.active;
                 let ink = if active { t.foreground } else { t.muted_foreground };
-                let name = format!("Terminal {}", pane.nth);
+                let name = self.terms.places.name(pane.id);
                 let hint = if active { format!("Close {name} ({})", term_keys::hint(Own::Close)) } else { format!("Close {name}") };
                 let mark = |name: &str| container(icon(name, t.s(12.0), ink)).center(t.s(16.0));
                 // Under the pointer the mark is the cross that closes it.
@@ -849,6 +929,21 @@ mod tests {
         assert_eq!(places.shown("t"), None);
         assert_eq!(places.open("t", true), Some(one));
         assert_eq!(places.shown("t").unwrap().active, one);
+    }
+
+    #[test]
+    fn an_actions_terminal_has_its_name() {
+        let mut places = Places::default();
+        let [one, lint] = [(); 2].map(|()| places.add("t", To::Drawer).unwrap());
+        places.call(lint, "Lint");
+        assert_eq!((places.name(one).as_str(), places.name(lint).as_str()), ("Terminal 1", "Lint"));
+        // It takes no number from the others.
+        let two = places.add("t", To::Drawer).unwrap();
+        assert_eq!(places.name(two), "Terminal 2");
+        places.open("t", false);
+        assert_eq!((places.in_use("t"), places.shown("t")), (Some(two), None));
+        places.remove(lint);
+        assert!(places.actions.is_empty());
     }
 
     #[test]

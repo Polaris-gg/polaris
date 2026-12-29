@@ -21,10 +21,14 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+use std::time::Duration;
 
 /// Lines kept that went off the top.
 const HISTORY: usize = 5000;
+/// A shell that has not written anything after this is taken for a silent one.
+const SILENT: Duration = Duration::from_secs(4);
 
 /// What the window has to hear of.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -117,9 +121,20 @@ struct Shared {
     tell: Box<dyn Fn(News) + Send + Sync>,
     size: Mutex<Size>,
     palette: Mutex<Palette>,
+    /// What waits until the shell is ready for it. `None`: it is.
+    first: Mutex<Option<Vec<u8>>>,
+    /// A line was sent off, one of the user's own to the shell, and one is half typed.
+    sent: AtomicBool,
+    typed: AtomicBool,
+    half: AtomicBool,
 }
 
 impl Shared {
+    fn ready(&self) {
+        let first = self.first.lock().unwrap().take();
+        self.write(first.unwrap_or_default().into());
+    }
+
     fn write(&self, bytes: Cow<'static, [u8]>) {
         // The loop would wait for good with nothing to write.
         if let Some(to) = self.to.get().filter(|_| !bytes.is_empty()) {
@@ -136,7 +151,10 @@ impl EventListener for Ear {
     fn send_event(&self, event: Event) {
         let shared = &self.0;
         match event {
-            Event::Wakeup => (shared.tell)(News::Fresh),
+            Event::Wakeup => {
+                shared.ready();
+                (shared.tell)(News::Fresh);
+            }
             Event::PtyWrite(answer) => shared.write(answer.into_bytes().into()),
             Event::ColorRequest(n, answer) => {
                 let color = shared.palette.lock().unwrap().color(n);
@@ -157,6 +175,10 @@ pub struct Terminal {
     ear: Ear,
     /// Where the shell began.
     dir: PathBuf,
+    /// Its number, and the window's end of the terminal.
+    shell: u32,
+    #[cfg(not(windows))]
+    line: Option<std::fs::File>,
 }
 
 /// Something selected in a terminal.
@@ -189,8 +211,20 @@ impl Terminal {
         if !dir.is_dir() {
             return Err(format!("{} is not there.", dir.display()));
         }
+        // Its programs do too, whatever Polaris itself was started by.
+        #[cfg(windows)]
+        crate::platform::hear_ctrl_c();
         let size = size.least();
-        let ear = Ear(Arc::new(Shared { to: OnceLock::new(), tell: Box::new(tell), size: Mutex::new(size), palette: Mutex::new(palette) }));
+        let ear = Ear(Arc::new(Shared {
+            to: OnceLock::new(),
+            tell: Box::new(tell),
+            size: Mutex::new(size),
+            palette: Mutex::new(palette),
+            first: Mutex::new(Some(vec![])),
+            sent: AtomicBool::new(false),
+            typed: AtomicBool::new(false),
+            half: AtomicBool::new(false),
+        }));
         let config = Config {
             scrolling_history: HISTORY,
             default_cursor_style: CursorStyle { shape: CursorShape::Block, blinking: true },
@@ -202,6 +236,10 @@ impl Terminal {
         let mut fault = String::new();
         let started = shells().into_iter().find_map(|shell| tty::new(&options(shell, dir, env), size.into(), 0).inspect_err(|e| fault = e.to_string()).ok());
         let pty = started.ok_or(fault)?;
+        #[cfg(windows)]
+        let shell = pty.child_watcher().pid().map_or(0, |id| id.get());
+        #[cfg(not(windows))]
+        let (shell, line) = (pty.child().id(), pty.file().try_clone().ok());
         let run = EventLoop::new(screen.clone(), ear.clone(), pty, true, false).map_err(|e| e.to_string())?;
         let _ = ear.0.to.set(run.channel());
         let reads = run.spawn();
@@ -214,7 +252,14 @@ impl Terminal {
                 (left.0.tell)(News::Ended);
             })
             .map_err(|e| e.to_string())?;
-        Ok(Terminal { screen, ear, dir: dir.to_owned() })
+        Ok(Terminal {
+            screen,
+            ear,
+            dir: dir.to_owned(),
+            shell,
+            #[cfg(not(windows))]
+            line,
+        })
     }
 
     pub fn dir(&self) -> &Path {
@@ -228,11 +273,30 @@ impl Terminal {
 
     /// Bytes as a keyboard sends them. What is in sight goes back to the last line.
     pub fn write(&self, keys: impl Into<Cow<'static, [u8]>>) {
+        let keys = keys.into();
+        if keys.contains(&b'\r') {
+            // What a program asked for is not the shell's.
+            if !self.typed() && !self.runs() {
+                self.ear.0.typed.store(true, Ordering::Relaxed);
+            }
+            self.ear.0.sent.store(true, Ordering::Relaxed);
+        }
+        // Ctrl+C takes back what is typed.
+        self.ear.0.half.store(!keys.ends_with(b"\r") && !keys.ends_with(b"\x03"), Ordering::Relaxed);
+        self.send(keys);
+    }
+
+    fn send(&self, bytes: Cow<'static, [u8]>) {
         let mut screen = self.screen.lock();
         screen.selection = None;
         screen.scroll_display(Scroll::Bottom);
         drop(screen);
-        self.ear.0.write(keys.into());
+        // Behind what waits.
+        if let Some(first) = self.ear.0.first.lock().unwrap().as_mut().filter(|first| !first.is_empty()) {
+            first.extend_from_slice(&bytes);
+            return;
+        }
+        self.ear.0.write(bytes);
     }
 
     /// The same without a change to what is in sight: a click a program asked to hear of.
@@ -246,9 +310,42 @@ impl Terminal {
         self.write(pasted(text, marked).into_bytes());
     }
 
-    /// Types a line and sends it off.
-    pub fn enter(&self, line: &str) {
-        self.write(format!("{line}\r").into_bytes());
+    /// Types a command and sends it off. After the start it waits until the shell has written
+    /// something: many show twice what was typed before.
+    pub fn enter(&self, command: &str) {
+        let line = pasted(command, false) + "\r";
+        self.ear.0.sent.store(true, Ordering::Relaxed);
+        if let Some(first) = self.ear.0.first.lock().unwrap().as_mut().filter(|first| first.is_empty()) {
+            first.extend_from_slice(line.as_bytes());
+            let ear = self.ear.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(SILENT);
+                ear.0.ready();
+            });
+            return;
+        }
+        self.send(line.into_bytes().into());
+    }
+
+    /// Whether something runs in it, which would get what is typed. The shell can be at work
+    /// without another program: then the cursor is at the start of a line, where no prompt has it.
+    pub fn runs(&self) -> bool {
+        #[cfg(windows)]
+        let busy = crate::platform::shell_is_busy(self.shell);
+        #[cfg(not(windows))]
+        let busy = self.line.as_ref().is_some_and(|line| crate::platform::shell_is_busy(self.shell, line));
+        busy || self.ear.0.sent.load(Ordering::Relaxed) && self.screen.lock().grid().cursor.point.column == Column(0)
+    }
+
+    /// Whether the shell waits for a command, with none half typed.
+    pub fn waits(&self) -> bool {
+        !self.ear.0.half.load(Ordering::Relaxed) && !self.runs()
+    }
+
+    /// Whether the user gave its shell a command of their own, not with a click
+    /// ([`enter`](Self::enter)).
+    pub fn typed(&self) -> bool {
+        self.ear.0.typed.load(Ordering::Relaxed)
     }
 
     pub fn resize(&self, size: Size) {
@@ -284,7 +381,7 @@ impl Terminal {
     /// Forgets the lines above, and has the shell clear the rest.
     pub fn clear(&self) {
         self.screen.lock().grid_mut().clear_history();
-        self.write(&b"\x0c"[..]);
+        self.send(b"\x0c".as_slice().into());
     }
 }
 
@@ -396,6 +493,16 @@ fn without_end<'a>(link: &'a str, ends: &[char]) -> &'a str {
     link
 }
 
+/// The command in a block of code, where a click can run it: one line for a shell. It is none if
+/// it could look different from what the shell would get: it has a sign in it that is not seen.
+pub fn command_in<'a>(language: &str, code: &'a str) -> Option<&'a str> {
+    static UNSEEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[\p{Cc}\p{Cf}]").unwrap());
+    let shell = matches!(language, "sh" | "bash" | "zsh" | "fish" | "shell" | "powershell" | "pwsh");
+    let line = code.strip_suffix('\n')?;
+    let command = line.trim();
+    (shell && !command.is_empty() && !command.ends_with('\\') && !UNSEEN.is_match(line)).then_some(command)
+}
+
 /// `text` as a terminal types it: Enter is a carriage return. Between the marks nothing can end the
 /// paste early.
 fn pasted(text: &str, marked: bool) -> String {
@@ -469,7 +576,7 @@ fn options((program, args): (PathBuf, Vec<&str>), dir: &Path, env: &[(&str, &Pat
 mod tests {
     use super::*;
     use std::sync::mpsc::{Receiver, channel};
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     const SIZE: Size = Size { columns: 80, rows: 10, cell: (8, 16) };
 
@@ -534,6 +641,44 @@ mod tests {
         drop(terminal);
         let until = Instant::now() + Duration::from_secs(60);
         while news.recv_timeout(until.saturating_duration_since(Instant::now())).expect("it did not end") != News::Ended {}
+    }
+
+    #[test]
+    fn a_program_in_the_way_is_noticed() {
+        let becomes = |what: &str, is: &dyn Fn() -> bool| {
+            let until = Instant::now() + Duration::from_secs(60);
+            while !is() {
+                assert!(Instant::now() < until, "{what}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        let (terminal, _news) = shell(&std::env::temp_dir());
+        terminal.enter("echo up");
+        shows(&terminal, "\nup");
+        becomes("the shell waits", &|| terminal.waits());
+        assert!(!terminal.typed(), "it was entered for the user");
+        // One that comes while the program is being started can be lost.
+        let stopped = || {
+            terminal.write(&b"\x03"[..]);
+            std::thread::sleep(Duration::from_millis(500));
+            terminal.waits()
+        };
+        // PowerShell waits by itself, the others leave that to a program.
+        for command in if cfg!(windows) { &["ping -n 100 127.0.0.1", "Start-Sleep 100"][..] } else { &["sleep 100"] } {
+            terminal.enter(command);
+            becomes("the program runs", &|| terminal.runs());
+            assert!(!terminal.waits());
+            terminal.write(&b"yes\r"[..]);
+            becomes("the program ended", &stopped);
+        }
+        assert!(!terminal.typed(), "that was for the programs");
+        // Another line would be added to this one.
+        terminal.write(&b"echo"[..]);
+        assert!(!terminal.waits() && !terminal.runs());
+        terminal.write(&b" down\r"[..]);
+        assert!(terminal.typed());
+        shows(&terminal, "\ndown");
+        becomes("the line was sent off", &|| terminal.waits());
     }
 
     #[test]
@@ -620,6 +765,15 @@ mod tests {
         assert_eq!(link_at(&screen, at(0, 0)).unwrap().target, Target::Path("C:/a b/c.rs".into()));
         let screen = written(40, "\x1b]8;;javascript:alert(1)\x1b\\c.rs\x1b]8;;\x1b\\");
         assert_eq!(link_at(&screen, at(0, 0)), None);
+    }
+
+    #[test]
+    fn a_command_can_be_run_where_it_is_seen_whole() {
+        assert_eq!(command_in("bash", "  cargo test -p core \n"), Some("cargo test -p core"));
+        assert_eq!(command_in("pwsh", "Get-ChildItem\n"), Some("Get-ChildItem"));
+        for (language, code) in [("rust", "cargo\n"), ("sh", "one\ntwo\n"), ("sh", "still being writ"), ("sh", "\n"), ("sh", "a \\\n"), ("sh", "a\tb\n"), ("sh", "echo \u{202e}olleh\n"), ("sh", "rm\u{200b} x\n"), ("sh", "")] {
+            assert_eq!(command_in(language, code), None, "{language}: {code:?}");
+        }
     }
 
     #[test]
