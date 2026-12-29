@@ -13,7 +13,7 @@ final class NoticesTests: XCTestCase {
     }
 
     func testWhichServiceKnowsThisCopy() {
-        let push = { "<key>aps-environment</key><string>\($0)</string>" }
+        func push(_ kind: String) -> String { "<key>aps-environment</key><string>\(kind)</string>" }
         XCTAssert(Notices.forTests(profile(push("development"))))
         XCTAssertFalse(Notices.forTests(profile(push("production"))))
         XCTAssertFalse(Notices.forTests(profile("")))
