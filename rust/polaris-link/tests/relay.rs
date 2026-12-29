@@ -133,6 +133,11 @@ async fn nobody_gets_through_the_relay_without_its_token() {
     let mut other = Computer::with("wrong", post.relay(WRONG)).await;
     until(&mac, Relayed::Connected).await;
     until(&other, Relayed::Refused).await;
+    // It is called again and again, which is no news.
+    for _ in 0..150 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(other.host().relayed(), Relayed::Refused);
+    }
     // Directly, both can be reached.
     let (key, client, _news) = mac.pair(Level::View).await;
     client.close().await;
