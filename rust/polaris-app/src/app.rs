@@ -645,6 +645,8 @@ pub enum Msg {
     AddBrowsed(Option<PathBuf>),
     AddSubmit,
     AddFinished(Result<PathBuf, String>),
+    /// Several repositories in one project (`add_project.rs`).
+    Many(crate::add_project::ManyMsg),
     ToggleWork(String, usize),
     ShowEarlier(String),
     /// Shows a thread's messages from this one on at least.
@@ -2543,6 +2545,9 @@ impl App {
                 if let Some(a) = &mut self.add {
                     a.source = src;
                     a.input.clear();
+                    if a.cloning.take().is_some() {
+                        a.busy = false;
+                    }
                     a.error = None;
                 }
             }
@@ -2589,6 +2594,7 @@ impl App {
                     AddSource::New | AddSource::Roblox => {
                         return Task::done(Msg::AddFinished(polaris_core::clone::create_folder(&parent, &input, true).map_err(|e| format!("{e:#}"))));
                     }
+                    AddSource::Many => return self.clone_many(),
                     AddSource::Clone(host) => {
                         a.busy = true;
                         return Task::perform(
@@ -2598,6 +2604,7 @@ impl App {
                     }
                 }
             }
+            Msg::Many(m) => return self.many_update(m),
             Msg::AddFinished(Err(e)) => {
                 if let Some(a) = &mut self.add {
                     a.busy = false;

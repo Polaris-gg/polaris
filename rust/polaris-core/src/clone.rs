@@ -140,17 +140,35 @@ pub async fn clone_repo(host: Host, input: &str, parent: &Path) -> Result<PathBu
         bail!("Cannot tell a folder name from that URL");
     }
     let dest = numbered_dest(parent, &name)?;
+    run_clone(&url, &dest, &[], &[]).await?;
+    Ok(dest)
+}
+
+/// `git clone` of `url` into `dest`, with these options for git and variables. Dropped, it is killed.
+pub(crate) async fn run_clone(url: &str, dest: &Path, options: &[String], env: &[(&str, &str)]) -> Result<()> {
     let mut cmd = crate::platform::acmd("git");
     // `--` ends option parsing; the protocol allowlist blocks `ext::` (runs a
     // command) and other transports a pasted URL could use.
-    cmd.arg("clone").arg("--").arg(&url).arg(&dest).env("GIT_TERMINAL_PROMPT", "0").env("GIT_ALLOW_PROTOCOL", "https:http:ssh:git:file").stdout(Stdio::null()).stderr(Stdio::piped()).kill_on_drop(true);
+    cmd.args(options)
+        .args(["clone", "--"])
+        .arg(url)
+        .arg(dest)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_ALLOW_PROTOCOL", "https:http:ssh:git:file")
+        // Messages in English: some are matched (`pulls::needs_sign_in`).
+        .env("LANGUAGE", "en")
+        .envs(env.iter().copied())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
     let out = cmd.output().await.context("git is not installed")?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         let last = err.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("git clone failed");
         bail!("{}", last.trim());
     }
-    Ok(dest)
+    Ok(())
 }
 
 /// Copies a project folder, everything in it (its git history too), to `<root>/<name>-#<n>`

@@ -1298,7 +1298,7 @@ pub(crate) async fn git_run(dir: &Path, args: &[&str], secs: u64) -> Result<Stri
 }
 
 /// Whether git failed for want of a sign-in, rather than for anything a token could not fix.
-fn needs_sign_in(error: &str) -> bool {
+pub(crate) fn needs_sign_in(error: &str) -> bool {
     ["could not read Username", "could not read Password", "Authentication failed"].iter().any(|s| error.contains(s))
 }
 
