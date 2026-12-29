@@ -46,7 +46,7 @@ pub fn spec(access: Access) -> AcpSpec {
         stop: acp::Stop::Kill,
         forms: false,
         family: None,
-        plan: None,
+        plan: acp::Plans::Mode("plan"),
     }
 }
 

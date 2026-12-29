@@ -4435,6 +4435,7 @@ impl App {
             answers: Some(answers),
             allowed: self.allowed.get(&thread_id).cloned().unwrap_or_default(),
             plan: polaris_core::plan::on(self.settings().plan_mode, &thread),
+            planning: thread.planning.clone(),
             hold,
             seat,
             mcp,
@@ -4925,9 +4926,14 @@ impl App {
             // A plan stands at the step that handed it in (one is made for a plan without).
             AgentEvent::Plan { id, markdown } => {
                 let id = if id.is_empty() { format!("plan-{}", t.plans.len() + 1) } else { id };
-                if !t.messages.iter().any(|m| matches!(m, Message::Tool { id: step, .. } if *step == id)) {
-                    t.messages.push(Message::Tool { id: id.clone(), name: "ExitPlanMode".into(), summary: String::new(), output: None, is_error: false });
-                    cache.push(None);
+                // Every agent has a name of its own for it.
+                let hands_in = "ExitPlanMode".to_owned();
+                match t.messages.iter_mut().find(|m| matches!(m, Message::Tool { id: step, .. } if *step == id)) {
+                    Some(Message::Tool { name, .. }) => *name = hands_in,
+                    _ => {
+                        t.messages.push(Message::Tool { id: id.clone(), name: hands_in, summary: String::new(), output: None, is_error: false });
+                        cache.push(None);
+                    }
                 }
                 t.propose(&id, markdown);
                 self.plan_md.insert(thread_id.to_owned(), t.plans.iter().map(crate::chat::PlanMd::parse).collect());
@@ -4942,6 +4948,7 @@ impl App {
                 }
                 t.context = compaction::left(t.context, news, now_secs());
             }
+            AgentEvent::Planning(planning) => t.planning = planning,
             AgentEvent::Done => self.finish_turn(thread_id, false),
             AgentEvent::Model(_) | AgentEvent::Cost { .. } | AgentEvent::Context { .. } | AgentEvent::OpenCodeContext { .. } | AgentEvent::Ask(_) | AgentEvent::AskGone(_) | AgentEvent::Allowed(_) | AgentEvent::Todo(_) | AgentEvent::Commands(_) => {}
         }

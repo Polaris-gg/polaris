@@ -35,6 +35,7 @@ async fn main() {
         answers: None,
         allowed: vec![],
         plan: false,
+        planning: None,
         hold: None,
         seat: None,
         mcp: None,

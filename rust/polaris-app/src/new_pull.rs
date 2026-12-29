@@ -168,6 +168,7 @@ pub(crate) fn writing_turn(model: ModelInfo, project_dir: PathBuf, sandbox: bool
         answers: None,
         allowed: vec![],
         plan: false,
+        planning: None,
         hold: None,
         seat: None,
         mcp: None,

@@ -60,6 +60,9 @@ pub enum AgentEvent {
     Compaction(crate::compaction::Compaction),
     /// The commands it has of its own (`commands.rs`), maybe by name alone.
     Commands(Vec<crate::commands::Command>),
+    /// Its session was told to plan, or (`None`) to build again: what the way back takes, for
+    /// the turns to come ([`TurnRequest::planning`]).
+    Planning(Option<crate::model::Planning>),
     Done,
     Error(String),
 }
@@ -298,6 +301,8 @@ pub struct TurnRequest {
     /// Plan first: the agent looks around and proposes a plan, and builds nothing (the
     /// agents of `plan::offered`; the others take no notice).
     pub plan: bool,
+    /// How the session was told to plan in an earlier turn (see [`AgentEvent::Planning`]).
+    pub planning: Option<crate::model::Planning>,
     /// The prompt waits behind this until it is open. `None`: there is nothing to wait for.
     pub hold: Option<Gate>,
     /// Where the windows it opens go (see [`crate::screen`]). `None`: on the user's screen.
@@ -366,6 +371,7 @@ pub(crate) fn test_request(provider: ProviderKind, access: crate::catalog::Acces
         answers: somebody_answers.then(|| Answers::channel().1),
         allowed: vec![],
         plan: false,
+        planning: None,
         hold: None,
         seat: None,
         mcp: None,
@@ -497,6 +503,9 @@ fn doing(tool: &str, summary: &str) -> String {
 pub(crate) fn short(s: &str, max: usize) -> String {
     crate::unseen::line(s, max)
 }
+
+/// What an agent is told once its plan is with the user (the Electron app's words).
+pub(crate) const PLAN_CAPTURED: &str = "The client captured your proposed plan. Stop here and wait for the user's feedback or implementation request in a later turn.";
 
 /// So much of what a step was given is kept, and of what leave is asked for shown: far more than
 /// a command or a list of files needs.
