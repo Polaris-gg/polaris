@@ -9,7 +9,7 @@ use anyhow::{Context, Result};
 use tokio::sync::mpsc::UnboundedSender;
 
 /// Nothing is known about an arbitrary agent's modes: its permission requests go to the user or
-/// are answered from the access level instead (`acp::needs_user`, `acp::pick_option`).
+/// are answered from the access level instead (`acp/asks.rs`).
 fn no_mode(_: Access) -> Option<&'static str> {
     None
 }
@@ -30,6 +30,7 @@ pub fn spec(agent: &AcpAgent) -> AcpSpec {
         asks: acp::Asks::Plain,
         calls: acp::Calls::Plain,
         stop: acp::Stop::Kill,
+        cancel_meta: serde_json::Value::Null,
         forms: false,
         family: None,
         plan: acp::Plans::Found,

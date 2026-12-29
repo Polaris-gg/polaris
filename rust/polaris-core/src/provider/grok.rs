@@ -41,7 +41,10 @@ pub fn spec(access: Access, api_key: bool) -> AcpSpec {
         effort: Effort::WithModel,
         asks: acp::Asks::Grok,
         calls: acp::Calls::Plain,
-        stop: acp::Stop::Kill,
+        stop: acp::Stop::Close,
+        // As with Ctrl+C in its own interface: what it runs in the foreground ends, and what it has
+        // going in the background does not wake it before it is given another prompt.
+        cancel_meta: json!({"cancelTrigger": "ctrl_c"}),
         forms: false,
         family: None,
         plan: acp::Plans::Not,

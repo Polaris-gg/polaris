@@ -128,7 +128,7 @@ mod tests {
         // with a comma of its own is still one option.
         let say = |colour: &str, sizes: &str| Answer { id: "call_5a".into(), decision: Decision::Approve, answers: vec![("Which colour should the button be?".into(), colour.into()), ("Which sizes should be shipped?".into(), sizes.into())] };
         let sent = turn.answered(say("Blue", "Small, Large, tall"));
-        assert_eq!(sent, [json!({"jsonrpc":"2.0","id":0,"result":{"action":"accept","content":{"q0":"blue","q1":["S","L"]}}})]);
+        assert_eq!(sent, Some(json!({"jsonrpc":"2.0","id":0,"result":{"action":"accept","content":{"q0":"blue","q1":["S","L"]}}})));
         assert_eq!(rx.try_recv(), Ok(AgentEvent::AskGone("call_5a".into())));
         // Words of the user's own go in the field the form has for them.
         let content = |colour: &str, sizes: &str| form_content(&form_request(), &say(colour, sizes).answers);

@@ -4729,8 +4729,7 @@ impl App {
     fn hears_now(&self, thread_id: &str) -> bool {
         let Some(t) = self.thread(thread_id).filter(|t| self.running.contains_key(&t.id)) else { return false };
         self.steer_tx.get(thread_id).is_some_and(|tx| !tx.is_closed())
-            && self.live.get(thread_id).is_some_and(|l| l.who.same(&Who::of(t)))
-            && (provider::resets(t.provider) || self.reset(thread_id).is_none())
+            && self.live.get(thread_id).is_some_and(|l| l.who.same(&Who::of(t)) && provider::resets(t.provider, &l.setup, &self.setup_of(t)))
     }
 
     /// The other agents in a thread's project: running now, or active in the last two hours.

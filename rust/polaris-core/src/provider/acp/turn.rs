@@ -7,8 +7,10 @@ use super::own::Whose;
 use super::plans::Plans;
 use super::steps::{Tools, map_update, proposed};
 use super::subs::Subs;
-use super::wakes::{News, Wakes};
+use super::tasks::Tasks;
+use super::wakes::{HELPER_OVER, News, Wakes};
 use super::{Asks, Calls, own, plans, wakes};
+use crate::background::Report;
 use crate::catalog::Access;
 use crate::provider::{AgentEvent, Answer, Ask, AskKind, Decision, SubState, TurnRequest, next_answer, short};
 use serde_json::{Value, json};
@@ -25,10 +27,17 @@ pub(super) fn stop_note(reason: Option<&str>) -> Option<&'static str> {
     }
 }
 
-/// What a running turn needs to answer the agent and report to the UI.
+/// What a running turn needs to answer the agent and report to the UI. Where the agent has
+/// something going in the background it goes on after the turn's end, for the turns to come.
 pub(super) struct Turn<'a> {
-    pub(super) tx: &'a UnboundedSender<AgentEvent>,
+    tx: &'a UnboundedSender<AgentEvent>,
     access: Access,
+    /// The agent took its last prompt in ([`AgentEvent::heard`]).
+    pub(super) heard: bool,
+    /// The steps that nothing has come of yet.
+    steps: Vec<String>,
+    /// The turn is over, and the agent's program stays ([`AgentEvent::Rests`]).
+    pub(super) rests: bool,
     pub(super) tools: Tools,
     /// What the agent last said of the session's cost and of its context window (`usage_update`).
     pub(super) spent: Option<f64>,
@@ -39,6 +48,8 @@ pub(super) struct Turn<'a> {
     pub(super) session: Option<String>,
     /// The turn's request, where there is one: the user's answers come through it.
     req: Option<&'a TurnRequest>,
+    /// What the user has allowed for the session since then.
+    allowed: Vec<String>,
     pub(super) asks: Asks,
     /// What the agent asked and still waits for, by the name the app knows the request under.
     asked: HashMap<String, Pending>,
@@ -49,18 +60,23 @@ pub(super) struct Turn<'a> {
     /// the message that is being written.
     pub(super) paragraphs: bool,
     writing: Option<String>,
+    /// So does the reply to a prompt that follows another in the same turn. Where messages have
+    /// no names, this is what tells it from the words before.
+    pub(super) apart: bool,
     /// What the agent's sub-agents do.
     pub(super) subs: Subs,
-    /// What Grok goes on with once its prompt is answered, and the tokens of the prompts that it
-    /// begins by itself then.
+    /// What Grok has going in the background, what it goes on with by itself because of that, and
+    /// the tokens of the prompts that it begins then.
+    pub(super) tasks: Tasks,
     pub(super) wakes: Wakes,
     pub(super) more: Option<(u64, u64)>,
     /// The user ended the turn with their answer to a request.
     pub(super) cancelled: bool,
+    /// The session whose prompt is to end now: the user said so, or the agent has handed its plan
+    /// in.
+    pub(super) cancels: Option<String>,
     /// How the agent is told to plan, for a turn that does.
     pub(super) plans: Plans,
-    /// It handed its plan in: the prompt is to end there.
-    pub(super) handed_in: bool,
     /// The plan that Grok wrote into its file and has not put to anybody yet.
     written: Option<own::Written>,
     /// Cursor's list of steps, by their ids.
@@ -101,12 +117,95 @@ fn whole_plan(req: &TurnRequest, written: &own::Written) -> String {
 
 impl<'a> Turn<'a> {
     pub(super) fn new(tx: &'a UnboundedSender<AgentEvent>, access: Access) -> Turn<'a> {
-        Turn { tx, access, tools: Tools::default(), spent: None, context: (None, None), replaying: false, session: None, req: None, asks: Asks::Plain, asked: HashMap::new(), answering: false, paragraphs: false, writing: None, subs: Subs::new(Calls::InputLater), wakes: Wakes::default(), more: None, cancelled: false, plans: Plans::Not, handed_in: false, written: None, todos: vec![] }
+        Turn {
+            tx,
+            access,
+            heard: false,
+            steps: vec![],
+            rests: false,
+            tools: Tools::default(),
+            spent: None,
+            context: (None, None),
+            replaying: false,
+            session: None,
+            req: None,
+            allowed: vec![],
+            asks: Asks::Plain,
+            asked: HashMap::new(),
+            answering: false,
+            paragraphs: false,
+            writing: None,
+            apart: false,
+            subs: Subs::new(Calls::InputLater),
+            tasks: Tasks::default(),
+            wakes: Wakes::default(),
+            more: None,
+            cancelled: false,
+            cancels: None,
+            plans: Plans::Not,
+            written: None,
+            todos: vec![],
+        }
     }
 
     /// A thread's turn: the user may be there to answer what the agent asks.
     pub(super) fn of(tx: &'a UnboundedSender<AgentEvent>, req: &'a TurnRequest, asks: Asks) -> Turn<'a> {
         Turn { req: Some(req), asks, answering: req.two_way(), ..Turn::new(tx, req.access) }
+    }
+
+    pub(super) fn tell(&mut self, event: AgentEvent) {
+        self.heard |= speaks(&event);
+        match &event {
+            AgentEvent::ToolUse { id, .. } => self.steps.push(id.clone()),
+            AgentEvent::ToolResult { id, .. } => self.steps.retain(|step| step != id),
+            _ => {}
+        }
+        let _ = self.tx.send(event);
+    }
+
+    /// The prompt was cut short. What was written is whole as it is, and the steps that were on the
+    /// way are over: not every agent says so.
+    pub(super) fn cut(&mut self) {
+        self.tell(AgentEvent::Said);
+        for id in std::mem::take(&mut self.steps) {
+            self.tell(AgentEvent::ToolResult { id, output: String::new(), is_error: true });
+        }
+    }
+
+    /// What came of the turn's own session. After its turn the agent goes on with that.
+    fn tells(&mut self, events: Vec<AgentEvent>) {
+        if events.iter().any(speaks) {
+            self.goes_on(true);
+        }
+        for event in events {
+            self.tell(event);
+        }
+    }
+
+    /// The turn is over, and the program stays for what it has going in the background.
+    pub(super) fn rest(&mut self) {
+        (self.rests, self.writing, self.apart) = (true, None, false);
+        self.tell(AgentEvent::Rests);
+        self.goes_on(false);
+    }
+
+    /// After its turn the agent is at a prompt of its own: that is the next turn, as soon as it has
+    /// said why it goes on, or `speaks`.
+    pub(super) fn goes_on(&mut self, speaks: bool) {
+        let Some(prompt) = self.wakes.at().filter(|_| self.rests).map(str::to_owned) else { return };
+        let mut why = self.tasks.reports(&prompt);
+        if why.is_empty() && speaks {
+            why = self.tasks.guess(&prompt);
+        } else if why.is_empty() {
+            return;
+        }
+        self.wake(why);
+    }
+
+    /// The next turn begins without a prompt of the user's.
+    pub(super) fn wake(&mut self, why: Vec<Report>) {
+        self.rests = false;
+        self.tell(AgentEvent::Wakes(why));
     }
 
     /// The user's next answer, while a request waits for one.
@@ -142,14 +241,14 @@ impl<'a> Turn<'a> {
         // word on that, and the prompt ends.
         if early && kind == Some("switch_mode") && let Some(plan) = plans::handed_in(&params["toolCall"]) {
             self.propose(call, plan);
-            self.handed_in = true;
+            self.cancels.clone_from(&self.session);
             return Some(settled(pick(params, false)));
         }
         let Some(req) = req.filter(|req| req.can_ask() || early && req.two_way()) else {
             return Some(if early { settled(pick(params, false)) } else { permission_outcome(params, self.access) });
         };
         let rules = rules_of(params, self.asks);
-        let allowed = !rules.is_empty() && rules.iter().all(|rule| req.allowed.contains(rule));
+        let allowed = !rules.is_empty() && rules.iter().all(|rule| req.allowed.contains(rule) || self.allowed.contains(rule));
         match early || needs_user(kind, self.access, self.asks) && !allowed {
             true => self.wait(ask_of(params, rpc, self.asks), params, rpc, How::Option, rules),
             false => Some(settled(pick(params, true))),
@@ -200,55 +299,58 @@ impl<'a> Turn<'a> {
         self.tools.seen.insert(id.to_owned());
         self.tools.running.remove(id);
         self.tools.hushed.insert(id.to_owned());
-        for event in proposed(id, markdown) {
-            let _ = self.tx.send(event);
-        }
+        self.tells(proposed(id, markdown).into());
     }
 
     /// Puts a request to the user.
     fn wait(&mut self, mut ask: Ask, params: &Value, rpc: &Value, how: How, rules: Vec<String>) -> Option<Value> {
         // A sub-agent asks under the name of its own session.
-        if !self.is_ours(params) {
-            ask.helper = params["sessionId"].as_str().map(str::to_owned);
+        match self.is_ours(params) {
+            true => self.goes_on(true),
+            false => ask.helper = params["sessionId"].as_str().map(str::to_owned),
         }
         // Two requests for one tool call are two requests.
         if self.asked.contains_key(&ask.id) {
             ask.id = format!("{}#{rpc}", ask.id);
         }
-        let _ = self.tx.send(AgentEvent::Ask(ask.clone()));
+        self.tell(AgentEvent::Ask(ask.clone()));
         self.asked.insert(ask.id.clone(), Pending { rpc: rpc.clone(), params: params.clone(), ask, how, rules });
         None
     }
 
-    /// The user answered: the messages that tell the agent so. A question answered with none
+    /// The user answered: the message that tells the agent so. A question answered with none
     /// of its options is put again, as the agent could not take the answer.
-    pub(super) fn answered(&mut self, answer: Answer) -> Vec<Value> {
-        let Some(pending) = self.asked.remove(&answer.id) else { return vec![] };
-        let _ = self.tx.send(AgentEvent::AskGone(answer.id.clone()));
+    pub(super) fn answered(&mut self, answer: Answer) -> Option<Value> {
+        let pending = self.asked.remove(&answer.id)?;
+        self.tell(AgentEvent::AskGone(answer.id.clone()));
         let Some(outcome) = outcome_of(&pending, &answer, self.asks) else {
-            let _ = self.tx.send(AgentEvent::Ask(pending.ask.clone()));
+            self.tell(AgentEvent::Ask(pending.ask.clone()));
             self.asked.insert(answer.id, pending);
-            return vec![];
+            return None;
         };
-        let mut out = vec![json!({"jsonrpc": "2.0", "id": pending.rpc, "result": outcome})];
-        // Cancel declines and ends the turn.
-        if let (Decision::Cancel, Some(session)) = (answer.decision, &self.session)
-            && pending.ask.kind != AskKind::Questions
-        {
-            out.push(json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": session}}));
-            self.cancelled = true;
+        // Cancel declines and ends the turn, or where that is over, the sub-agent that asked.
+        if answer.decision == Decision::Cancel && pending.ask.kind != AskKind::Questions {
+            self.cancels = if self.rests { pending.ask.helper } else { self.session.clone() };
+            self.cancelled = !self.rests;
         }
         if answer.decision == Decision::ApproveForSession && !pending.rules.is_empty() {
-            let _ = self.tx.send(AgentEvent::Allowed(pending.rules));
+            self.allowed.extend(pending.rules.iter().cloned());
+            self.tell(AgentEvent::Allowed(pending.rules));
         }
-        out
+        Some(json!({"jsonrpc": "2.0", "id": pending.rpc, "result": outcome}))
     }
 
-    /// The turn is over: what still waited is no longer asked.
-    pub(super) fn forget(&mut self) {
-        for (id, _) in self.asked.drain() {
-            let _ = self.tx.send(AgentEvent::AskGone(id));
-        }
+    /// What still waits for an answer is no longer asked, but for the requests of a sub-agent that
+    /// works on (`goes_on`, by its session). The agent's names for the others come back.
+    pub(super) fn forget(&mut self, goes_on: impl Fn(&Tasks, &str) -> bool) -> Vec<Value> {
+        let tasks = &self.tasks;
+        let gone: Vec<(String, Pending)> = self.asked.extract_if(|_, pending| pending.ask.helper.as_ref().is_none_or(|helper| !goes_on(tasks, helper))).collect();
+        gone.into_iter()
+            .map(|(id, pending)| {
+                self.tell(AgentEvent::AskGone(id));
+                pending.rpc
+            })
+            .collect()
     }
 
     pub(super) fn is_ours(&self, params: &Value) -> bool {
@@ -269,35 +371,63 @@ impl<'a> Turn<'a> {
         }
         let events = match news {
             News::Began { child, title, kind } => {
-                self.wakes.began(child);
+                self.wakes.afresh(&format!("{HELPER_OVER}{child}"));
+                self.tasks.helper_began(child, title);
                 self.subs.began(child, title, kind)
             }
             News::Used { child, tokens } => self.subs.fares(child, SubState { tokens, ..Default::default() }, None),
             News::Over { child, status, found, error, tokens, wakes } => {
-                self.wakes.ended(child, wakes);
+                if let Some(prompt) = self.tasks.helper_over(child, status, wakes) {
+                    self.wakes.promised(prompt);
+                }
                 let mut events = self.subs.last_words(child, found);
                 events.extend(self.subs.fares(child, SubState { status: Some(status), tokens, ..Default::default() }, error));
                 events
+            }
+            News::Task(told) => {
+                let (prompt, last) = self.tasks.note(told);
+                if let Some(prompt) = prompt {
+                    self.wakes.promised(prompt);
+                }
+                last.into_iter().collect()
             }
             News::At(prompt) => {
                 self.wakes.is_at(prompt);
                 vec![]
             }
-            // The turn's own prompt is told of by its answer.
-            News::Done(prompt, told) if self.wakes.done(prompt) => {
-                self.more = self.more.into_iter().chain(usage_of(told)).reduce(|all, one| (all.0 + one.0, all.1 + one.1));
+            News::Done(prompt, told) => {
                 let note = match told["stop_reason"].as_str() {
                     Some("error") => told["agent_result"].as_str().map(|why| short(why, 400)),
                     reason => stop_note(reason).map(str::to_owned),
                 };
-                note.map(AgentEvent::Error).into_iter().collect()
+                if note.is_some() && self.wakes.at() == Some(prompt) {
+                    self.goes_on(true);
+                }
+                // The turn's own prompt is told of by its answer.
+                let own = self.wakes.done(prompt);
+                // One that Grok had nothing to say to is no news later on.
+                self.tasks.reports(prompt);
+                if own {
+                    self.more = sum(self.more, usage_of(told));
+                }
+                note.filter(|_| own).map(AgentEvent::Error).into_iter().collect()
             }
-            News::Done(..) => vec![],
         };
         for event in events {
-            let _ = self.tx.send(event);
+            self.tell(event);
         }
     }
+}
+
+/// The agent says, thinks, does or asks something in its own session. What a sub-agent does in the
+/// background is no such thing.
+fn speaks(event: &AgentEvent) -> bool {
+    event.heard() && !matches!(event, AgentEvent::Sub { .. } | AgentEvent::SubState { .. })
+}
+
+/// Tokens in and out, of two that may have some.
+pub(super) fn sum(one: Option<(u64, u64)>, other: Option<(u64, u64)>) -> Option<(u64, u64)> {
+    one.into_iter().chain(other).reduce(|all, one| (all.0 + one.0, all.1 + one.1))
 }
 
 /// OpenCode marks what a subagent did, where it tells it in the session that started it.
@@ -309,19 +439,19 @@ pub(super) const CHILD_UPDATE: &str = "opencode/session/child_update";
 
 pub(super) fn notification(msg: &Value, turn: &mut Turn<'_>) {
     if msg["method"] == CHILD_UPDATE && !turn.replaying && turn.session.as_deref().is_none_or(|ours| msg["params"]["rootSessionId"] == ours) {
-        for e in turn.subs.news(&msg["params"]) {
-            let _ = turn.tx.send(e);
+        for event in turn.subs.news(&msg["params"]) {
+            turn.tell(event);
         }
         return;
     }
     if msg["method"] == "cursor/update_todos" && !turn.replaying {
         let list = own::todos(&mut turn.todos, &msg["params"]);
-        let _ = turn.tx.send(AgentEvent::Todo(list));
+        turn.tell(AgentEvent::Todo(list));
         return;
     }
     if msg["method"] == "cursor/task" && !turn.replaying {
         for event in Subs::reported(&msg["params"], &mut turn.tools) {
-            let _ = turn.tx.send(event);
+            turn.tell(event);
         }
         return;
     }
@@ -338,14 +468,14 @@ pub(super) fn notification(msg: &Value, turn: &mut Turn<'_>) {
         // Grok tells what a sub-agent does as it would tell of the turn's own session.
         if let Some(session) = msg["params"]["sessionId"].as_str().filter(|_| grok) {
             for event in turn.subs.did(session, update) {
-                let _ = turn.tx.send(event);
+                turn.tell(event);
             }
         }
         return;
     }
     // The commands it has are told once, maybe while it plays back the talk so far.
     if update["sessionUpdate"] == "available_commands_update" {
-        let _ = turn.tx.send(AgentEvent::Commands(crate::commands::listed(&update["availableCommands"])));
+        turn.tell(AgentEvent::Commands(crate::commands::listed(&update["availableCommands"])));
         return;
     }
     if turn.replaying {
@@ -364,6 +494,7 @@ pub(super) fn notification(msg: &Value, turn: &mut Turn<'_>) {
     let prompt = msg["params"]["_meta"]["promptId"].as_str().filter(|_| grok);
     if let Some(prompt) = prompt {
         turn.wakes.heard_of(prompt);
+        turn.tasks.call(update);
     }
     if turn.subs.awaits(update) && let Some(call) = update["toolCallId"].as_str() {
         turn.tools.hushed.insert(call.to_owned());
@@ -372,23 +503,24 @@ pub(super) fn notification(msg: &Value, turn: &mut Turn<'_>) {
     if turn.asks == Asks::Grok && let Some(plan) = own::plan_written(update) {
         turn.written = Some(plan);
     }
-    if turn.paragraphs {
-        match (events.first_mut(), update["messageId"].as_str().or(prompt)) {
-            (Some(AgentEvent::Text(text)), Some(message)) => {
-                if turn.writing.as_deref().is_some_and(|last| last != message) {
-                    text.insert_str(0, "\n\n");
-                }
-                turn.writing = Some(message.to_owned());
+    match events.first_mut() {
+        Some(AgentEvent::Text(text)) => {
+            let apart = match update["messageId"].as_str().or(prompt).filter(|_| turn.paragraphs) {
+                Some(message) => turn.writing.replace(message.to_owned()).is_some_and(|last| last != message),
+                None => std::mem::take(&mut turn.apart),
+            };
+            if apart {
+                text.insert_str(0, "\n\n");
             }
-            // A step, a thought or a compaction stands between two messages.
-            (Some(AgentEvent::ToolUse { .. } | AgentEvent::ToolResult { .. } | AgentEvent::Thinking(_) | AgentEvent::Compaction(_)), _) => turn.writing = None,
-            _ => {}
         }
+        // A step, a thought or a compaction stands between two messages.
+        Some(AgentEvent::ToolUse { .. } | AgentEvent::ToolResult { .. } | AgentEvent::Thinking(_) | AgentEvent::Compaction(_)) => turn.writing = None,
+        _ => {}
+    }
+    if turn.paragraphs {
         events.extend(turn.subs.call(update, &events));
     }
-    for e in events {
-        let _ = turn.tx.send(e);
-    }
+    turn.tells(events);
 }
 
 #[cfg(test)]
@@ -413,7 +545,7 @@ mod tests {
         };
         let picked = |id: &str| json!({"jsonrpc":"2.0","id":7,"result":{"outcome":{"outcome":"selected","optionId":id}}});
 
-        assert_eq!(said(&mut turn, Decision::Approve), [picked("a1")]);
+        assert_eq!(said(&mut turn, Decision::Approve), Some(picked("a1")));
         let ask = match rx.try_recv() {
             Ok(AgentEvent::Ask(ask)) => ask,
             other => panic!("{other:?}"),
@@ -422,23 +554,36 @@ mod tests {
         assert_eq!(ask.offered(), [Decision::Cancel, Decision::Decline, Decision::ApproveForSession, Decision::Approve].map(Offer::of));
         assert_eq!(rx.try_recv(), Ok(AgentEvent::AskGone("t1".into())));
 
-        assert_eq!(said(&mut turn, Decision::Decline), [picked("r1")]);
+        assert_eq!((said(&mut turn, Decision::Decline), turn.cancelled), (Some(picked("r1")), false));
         // Cancel declines and ends the turn.
-        assert_eq!(said(&mut turn, Decision::Cancel), [
-            json!({"jsonrpc":"2.0","id":7,"result":{"outcome":{"outcome":"cancelled"}}}),
-            json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"s"}}),
-        ]);
+        assert_eq!(said(&mut turn, Decision::Cancel), Some(json!({"jsonrpc":"2.0","id":7,"result":{"outcome":{"outcome":"cancelled"}}})));
+        assert_eq!((turn.cancels.take().as_deref(), turn.cancelled), (Some("s"), true));
+        // What still waits goes with the turn, but for what a sub-agent asks that works on.
+        let mut theirs = command_request();
+        (theirs["sessionId"], theirs["toolCall"]["toolCallId"]) = (json!("k"), json!("k1"));
+        assert_eq!((turn.permission(&command_request(), &json!(8)), turn.permission(&theirs, &json!(9))), (None, None));
+        while rx.try_recv().is_ok() {}
+        assert_eq!(turn.forget(|_, session| session == "k"), [json!(8)]);
+        assert_eq!((rx.try_recv(), rx.try_recv().is_err()), (Ok(AgentEvent::AskGone("t1".into())), true));
+        // Cancel ends that one once the turn is over.
+        (turn.rests, turn.cancelled) = (true, false);
+        assert!(turn.answered(Answer { id: "k1".into(), decision: Decision::Cancel, answers: vec![] }).is_some());
+        assert_eq!((turn.cancels.take().as_deref(), turn.cancelled), (Some("k"), false));
+        turn.rests = false;
         // "Always allow" takes the agent's own option, and the app keeps the command for later turns.
         while rx.try_recv().is_ok() {}
-        assert_eq!(said(&mut turn, Decision::ApproveForSession), [picked("a2")]);
+        assert_eq!(said(&mut turn, Decision::ApproveForSession), Some(picked("a2")));
         let events: Vec<AgentEvent> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
         assert!(events.contains(&AgentEvent::Allowed(vec!["acp-command:npm test".into()])), "{events:?}");
-        // An answer to nothing says nothing, and what still waits goes with the turn.
-        assert!(turn.answered(Answer { id: "t9".into(), decision: Decision::Approve, answers: vec![] }).is_empty());
-        assert_eq!(turn.permission(&command_request(), &json!(8)), None);
-        turn.forget();
-        let events: Vec<AgentEvent> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
-        assert_eq!(events.last(), Some(&AgentEvent::AskGone("t1".into())));
+        // The program does not ask again, and an answer to nothing says nothing.
+        assert_eq!(turn.permission(&command_request(), &json!(10)), Some(picked("a1")["result"].clone()));
+        assert_eq!(turn.answered(Answer { id: "t9".into(), decision: Decision::Approve, answers: vec![] }), None);
+    }
+
+    #[test]
+    fn a_turn_that_did_not_end_by_itself_says_why() {
+        let told = [Some("end_turn"), Some("cancelled"), None, Some("refusal"), Some("max_tokens")].map(|reason| stop_note(reason).is_some());
+        assert_eq!(told, [false, false, false, true, true]);
     }
 
     #[test]
@@ -482,7 +627,7 @@ mod tests {
         let mut turn = Turn::of(&tx, &req, Asks::Plain);
         assert_eq!(turn.form(&form_request(), &json!(4)), None);
         let sent = turn.answered(Answer { id: "call_5a".into(), decision: Decision::Decline, answers: vec![] });
-        assert_eq!(sent, [json!({"jsonrpc":"2.0","id":4,"result":{"action":"cancel"}})]);
+        assert_eq!(sent, Some(json!({"jsonrpc":"2.0","id":4,"result":{"action":"cancel"}})));
     }
 
     #[test]
@@ -505,13 +650,13 @@ mod tests {
         assert_eq!(q.options.iter().map(|o| o.label.as_str()).collect::<Vec<_>>(), ["SQLite", "IndexedDB", "o3"]);
         // Words that are none of the options: the question is put again.
         let say = |words: &str| Answer { id: "interaction_4".into(), decision: Decision::Approve, answers: vec![(q.question.clone(), words.into())] };
-        assert!(turn.answered(say("Postgres")).is_empty());
+        assert_eq!(turn.answered(say("Postgres")), None);
         assert_eq!(rx.try_recv(), Ok(AgentEvent::AskGone("interaction_4".into())));
         assert_eq!(rx.try_recv(), Ok(AgentEvent::Ask(ask.clone())));
-        assert_eq!(turn.answered(say("IndexedDB")), [json!({"jsonrpc":"2.0","id":3,"result":{"outcome":{"outcome":"selected","optionId":"o2"}}})]);
+        assert_eq!(turn.answered(say("IndexedDB")), Some(json!({"jsonrpc":"2.0","id":3,"result":{"outcome":{"outcome":"selected","optionId":"o2"}}})));
         // Turned down, or nobody there, or options that cannot be told apart: cancelled.
         assert_eq!(turn.permission(&params, &json!(4)), None);
-        assert_eq!(turn.answered(Answer { id: "interaction_4".into(), decision: Decision::Decline, answers: vec![] }), [json!({"jsonrpc":"2.0","id":4,"result":{"outcome":{"outcome":"cancelled"}}})]);
+        assert_eq!(turn.answered(Answer { id: "interaction_4".into(), decision: Decision::Decline, answers: vec![] }), Some(json!({"jsonrpc":"2.0","id":4,"result":{"outcome":{"outcome":"cancelled"}}})));
         let alone = turn_request(Antigravity, Access::Full, false);
         assert_eq!(Turn::of(&tx, &alone, Asks::Antigravity).permission(&params, &json!(5)), Some(json!({"outcome":{"outcome":"cancelled"}})));
         let twins = json!({"toolCall":{"toolCallId":"interaction_5"},"options":[{"optionId":"o1"},{"optionId":"o1"}]});
@@ -564,17 +709,17 @@ mod tests {
         let mut req = turn_request(Acp, Access::Full, false);
         req.plan = true;
         fn of<'a>(tx: &'a UnboundedSender<AgentEvent>, req: &'a TurnRequest, plans: Plans) -> Turn<'a> {
-            Turn { plans, ..Turn::of(tx, req, Asks::Plain) }
+            Turn { plans, session: Some("s".into()), ..Turn::of(tx, req, Asks::Plain) }
         }
         let refused = Some(json!({"outcome":{"outcome":"selected","optionId":"plan"}}));
         // Its plan is kept, and it is not let go, whatever the access level and with nobody there.
         let mut turn = of(&tx, &req, Plans::Found);
-        assert_eq!((turn.permission(&way_out(Some("switch_mode")), &json!(1)), turn.handed_in), (refused.clone(), true));
+        assert_eq!((turn.permission(&way_out(Some("switch_mode")), &json!(1)), turn.cancels.as_deref()), (refused.clone(), Some("s")), "the prompt is to end there");
         assert_eq!([rx.try_recv().unwrap(), rx.try_recv().unwrap()], proposed("exit-1", "# Piers\n\nCount them.".into()));
         // The request may not say what it is: the call it is for did.
         let mut turn = of(&tx, &req, Plans::Found);
         notification(&json!({"method":"session/update","params":{"update":{"sessionUpdate":"tool_call","toolCallId":"exit-1","kind":"switch_mode","title":"Ready to code?","status":"pending"}}}), &mut turn);
-        assert_eq!((turn.permission(&way_out(None), &json!(1)), turn.handed_in), (refused.clone(), true));
+        assert_eq!((turn.permission(&way_out(None), &json!(1)), turn.cancels.is_some()), (refused.clone(), true));
         assert!(matches!(rx.try_recv(), Ok(AgentEvent::ToolUse { .. })) && matches!(rx.try_recv(), Ok(AgentEvent::Plan { .. })) && rx.try_recv().is_ok());
         // One that says of nothing what it is, or changes a file, needs the user's leave.
         assert_eq!(of(&tx, &req, Plans::Found).permission(&way_out(Some("other")), &json!(1)), refused);
@@ -604,7 +749,7 @@ mod tests {
         assert_eq!(turn.questions(Whose::Grok, &params, &json!(8)), None);
         assert!(matches!(rx.try_recv(), Ok(AgentEvent::Ask(ask)) if ask.id == "ask-1" && ask.kind == AskKind::Questions));
         let say = |id: &str, words: &str| Answer { id: id.into(), decision: Decision::Approve, answers: vec![("Which pier?".into(), words.into())] };
-        assert_eq!(turn.answered(say("ask-1", "South")), [json!({"jsonrpc":"2.0","id":8,"result":{"outcome":"accepted","answers":{"Which pier?":["South"]}}})]);
+        assert_eq!(turn.answered(say("ask-1", "South")), Some(json!({"jsonrpc":"2.0","id":8,"result":{"outcome":"accepted","answers":{"Which pier?":["South"]}}})));
         let alone = turn_request(Grok, Access::Full, false);
         assert_eq!(Turn::of(&tx, &alone, Asks::Grok).questions(Whose::Grok, &params, &json!(9)), Some(json!({"outcome":"cancelled"})));
         // Cursor could not take other words than its options': the question is put again.
@@ -612,8 +757,8 @@ mod tests {
         let req = turn_request(Cursor, Access::Full, true);
         let mut turn = Turn::of(&tx, &req, Asks::Plain);
         assert_eq!(turn.questions(Whose::Cursor, &params, &json!(1)), None);
-        assert!(turn.answered(say("ask-2", "the old one")).is_empty());
-        assert_eq!(turn.answered(say("ask-2", "North")), [json!({"jsonrpc":"2.0","id":1,"result":{"outcome":{"outcome":"answered","answers":[{"questionId":"q","selectedOptionIds":["n"]}]}}})]);
+        assert_eq!(turn.answered(say("ask-2", "the old one")), None);
+        assert_eq!(turn.answered(say("ask-2", "North")), Some(json!({"jsonrpc":"2.0","id":1,"result":{"outcome":{"outcome":"answered","answers":[{"questionId":"q","selectedOptionIds":["n"]}]}}})));
         // Asked once the turn is over: nothing is taken for an answer.
         assert_eq!(refusal(&json!({"id":3,"method":"cursor/ask_question","params":params})).unwrap()["result"], json!({"outcome":{"outcome":"cancelled"}}));
         assert_eq!(refusal(&json!({"id":4,"method":"_x.ai/exit_plan_mode","params":{}})).unwrap()["result"]["outcome"], "abandoned");

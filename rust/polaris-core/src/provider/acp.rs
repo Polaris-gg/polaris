@@ -1,5 +1,6 @@
 //! A client for the Agent Client Protocol (ACP): JSON-RPC, one object per line, over an agent's
-//! stdio. One process per turn, continued with `session/resume` (or `session/load`).
+//! stdio. A process runs for a turn, or for as long as the agent has something going after it
+//! (`acp/talk.rs`), and the session is continued with `session/resume` (or `session/load`).
 //!
 //! Antigravity, Cursor, Grok Build and the agents added in Settings use it, each with its own
 //! [`AcpSpec`]. The flow follows the Electron app's `AcpSessionRuntime`/`AntigravityAcpSupport`:
@@ -7,16 +8,16 @@
 //! turning `session/update` notifications into [`AgentEvent`]s.
 //!
 //! A permission request goes to the user where somebody is there and the access level asks
-//! (see [`needs_user`], after the Electron app's `acpPermissionDisposition`); otherwise the
+//! (`acp/asks.rs`, after the Electron app's `acpPermissionDisposition`); otherwise the
 //! access level answers it: see [`pick_option`].
 //!
-//! A turn that is stopped ends with its process, which is killed; an agent that keeps a record
-//! of its sessions is told first and left to finish ([`Stop::Cancel`]). Such agents are counted
-//! while they are at a turn ([`super::leaving`]): a turn that goes on in a session waits for the agent of
-//! the turn before, and an app that closes waits for them all.
+//! An agent whose turn is stopped is told so, and may end its prompt before it goes ([`Stop`]).
+//! Agents are counted while they run ([`super::leaving`]): a turn that goes on in a session waits
+//! for the agent of the turn before, and an app that closes waits for them all.
 
 mod asks;
 mod conn;
+mod follow;
 mod forms;
 mod link;
 mod open;
@@ -27,6 +28,8 @@ mod plans;
 mod played;
 mod steps;
 mod subs;
+mod talk;
+mod tasks;
 mod turn;
 mod wakes;
 
@@ -37,18 +40,18 @@ pub use self::options::{effort_config, level_name, option_values};
 pub use self::plans::{PlanMode, Plans};
 pub use self::steps::{Tools, map_update};
 
-use self::conn::{only_taken, usage_of};
-use self::link::{Link, settle};
-use self::open::{TO_BUILD, hello, is_command, needs_auth, not_planning, prompt_blocks, session_resume_method, sign_in, switch};
-use self::options::{effort_option, select_model};
+use self::conn::{Conn, GONE};
+use self::link::Link;
+use self::open::{TO_BUILD, hello, needs_auth, not_planning, session_resume_method, sign_in, switch};
+use self::options::pick;
 use self::subs::Subs;
-use self::turn::{Turn, stop_note};
-use self::wakes::Wakes;
+use self::talk::Talk;
+use self::turn::Turn;
 use crate::catalog::Access;
-use crate::compaction::Compaction;
-use crate::provider::leaving::SESSION_LIMIT;
+use crate::provider::ended::gone;
+use crate::provider::leaving::{Held, SESSION_LIMIT};
 use crate::provider::{AgentEvent, TurnRequest, session_gone};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 use std::ffi::OsString;
 use std::process::Stdio;
@@ -78,6 +81,8 @@ pub struct AcpSpec {
     pub asks: Asks,
     pub calls: Calls,
     pub stop: Stop,
+    /// What is said with `session/cancel` (`_meta`), where the agent takes something.
+    pub cancel_meta: Value,
     /// The agent may put a form to the user (`elicitation/create`), which is how OpenCode asks
     /// its own questions: said to it only where somebody is there to answer.
     pub forms: bool,
@@ -92,11 +97,11 @@ pub struct AcpSpec {
 /// at once: the prompt is answered while they still work, and when one reports, the session
 /// that started it goes on by itself, outside any prompt, with nothing on the line to mark
 /// the end of that. So the turn stays until the agent's own records say that nothing is left
-/// ([`Conn::follow`]), and a stop reaches each of them ([`settle`]): telling only the prompt
-/// leaves them at work, and they wake the session again.
+/// (`acp/follow.rs`), and a stop reaches each of them: telling only the prompt leaves them at
+/// work, and they wake the session again.
 ///
 /// The same goes for a command of its own: OpenCode answers the prompt as soon as it has taken
-/// the command, and the session works on it after that ([`only_taken`]).
+/// the command, and the session works on it after that.
 #[derive(Clone, Copy, Debug)]
 pub struct Family {
     /// Which of `sessions` (the turn's own, then those of the sub-agents the agent told of)
@@ -116,17 +121,20 @@ pub enum Calls {
     InputLater,
 }
 
-/// How a turn that is stopped ends for the agent.
+/// How an agent leaves whose turn is stopped. It is told (`session/cancel`), and may end its
+/// prompt first.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Stop {
-    /// Its process is killed.
+    /// Then its process is killed.
     #[default]
     Kill,
-    /// It is told (`session/cancel`) and left to finish ([`wind_down`]). OpenCode records a
-    /// turn that was told as interrupted. One whose process just died it takes for unfinished
-    /// work: its background service takes the turn up again the next time it starts in that
-    /// folder, and runs it to its end with nobody there (seen with 2.6.7).
-    Cancel,
+    /// Then its session is closed, which ends what it has going in the background (Grok).
+    Close,
+    /// Then it is left to go by itself. OpenCode records a turn that was told as interrupted. One
+    /// whose process just died it takes for unfinished work: its background service takes the turn
+    /// up again the next time it starts in that folder, and runs it to its end with nobody there
+    /// (seen with 2.6.7).
+    Leave,
 }
 
 /// How an agent's permission requests differ from the plain protocol.
@@ -157,6 +165,8 @@ pub enum Effort {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Ended {
     pub session: String,
+    /// The model it ran with, where one was picked.
+    pub model: Option<String>,
     /// Tokens in and out, as the prompt's answer counts them.
     pub tokens: Option<(u64, u64)>,
     /// What the session has cost so far, where the agent says so (`usage_update`).
@@ -169,16 +179,28 @@ pub struct Ended {
 }
 
 pub async fn run(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>, spec: &AcpSpec) -> Result<()> {
-    let ended = drive(req, tx, spec).await?;
-    if let Some((input, output)) = ended.tokens {
-        let model = req.model.clone().unwrap_or_else(|| spec.name.to_ascii_lowercase());
-        let _ = tx.send(AgentEvent::Cost { model, cost_usd: 0.0, input_tokens: input, output_tokens: output });
+    let mut used = |ended: &Ended| {
+        if let Some((input, output)) = ended.tokens {
+            let model = ended.model.clone().unwrap_or_else(|| spec.name.to_ascii_lowercase());
+            let _ = tx.send(AgentEvent::Cost { model, cost_usd: 0.0, input_tokens: input, output_tokens: output });
+        }
+    };
+    drive(req, tx, spec, &mut used).await
+}
+
+/// A turn, from starting the agent to its leaving, and those that come after it where it stays.
+/// What each of them took is the caller's to say, who is told of it with `used`.
+pub async fn drive(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>, spec: &AcpSpec, used: &mut (dyn FnMut(&Ended) + Send)) -> Result<()> {
+    let mut unheard = once(req, tx, spec, used).await?;
+    while let Some(req) = unheard {
+        unheard = once(&req, tx, spec, used).await?;
     }
     Ok(())
 }
 
-/// One turn, from starting the agent to its leaving. What the turn cost is the caller's to say.
-pub async fn drive(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>, spec: &AcpSpec) -> Result<Ended> {
+/// The same with one process of the agent's. What it could not be told any more comes back, for
+/// another one.
+async fn once(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>, spec: &AcpSpec, used: &mut (dyn FnMut(&Ended) + Send)) -> Result<Option<TurnRequest>> {
     let name = spec.command.as_deref().unwrap_or(req.provider.binary());
     let program = super::program_named(req, name)
         .with_context(|| format!("`{name}` was not found on PATH. Install {} first.", spec.name))?;
@@ -187,12 +209,29 @@ pub async fn drive(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>, spec: &A
     let child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
         .with_context(|| format!("could not start {}", spec.name))?;
     let mut link = Link::new(child, spec.stop)?;
-    let conn = link.conn.as_mut().context("no connection")?;
+    let Link { conn: Some(conn), child: Some(child), held: Some(held), .. } = &mut link else { bail!(GONE) };
+    let talked = tokio::select! {
+        talked = converse(req, tx, spec, conn, held, used) => talked,
+        // What it started can hold its output open for longer.
+        () = gone(child) => Err(anyhow!(GONE)),
+    };
+    match talked.map_err(|e| format!("{e:#}")) {
+        Ok(unheard) => {
+            link.close().await;
+            Ok(unheard)
+        }
+        Err(why) if why.contains(GONE) => bail!("{}", why.replace(GONE, &link.why().await)),
+        Err(why) => bail!("{why}"),
+    }
+}
+
+/// Opens the session of a turn, and talks with the agent for as long as it is needed.
+async fn converse(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>, spec: &AcpSpec, conn: &mut Conn, held: &Held, used: &mut (dyn FnMut(&Ended) + Send)) -> Result<Option<TurnRequest>> {
     let mut turn = Turn::of(tx, req, spec.asks);
     (turn.tools, turn.subs) = (Tools::new(spec.calls), Subs::new(spec.calls));
     turn.paragraphs = spec.family.is_some() || spec.asks == Asks::Grok;
@@ -202,10 +241,9 @@ pub async fn drive(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>, spec: &A
     let init = hello(conn, &mut turn, spec).await?;
     sign_in(conn, &mut turn, spec, &init).await?;
 
-    // A message sent into a running turn stops that turn and goes on in its session at once:
-    // the agent that is on its way out of the session leaves first, so two of them are never
-    // at it together.
-    if let (Some(held), Some(session)) = (&link.held, &req.session_id) {
+    // The agent of a turn that was stopped may still be on its way out of the session: two of them
+    // are never at it together.
+    if let Some(session) = &req.session_id {
         held.alone_in(session, SESSION_LIMIT).await;
     }
     let new = json!({"cwd": req.project_dir.to_string_lossy(), "mcpServers": []});
@@ -232,12 +270,12 @@ pub async fn drive(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>, spec: &A
     };
 
     let session_id = started["sessionId"].as_str().or(req.session_id.as_deref()).context("the agent returned no session id")?.to_owned();
-    let _ = tx.send(AgentEvent::Session(session_id.clone()));
-    turn.session = Some(session_id.clone());
-    if let Some(held) = &link.held {
-        held.enter(&session_id);
-    }
-    conn.family = spec.family.map(|family| (family, session_id.clone(), began));
+    turn.tell(AgentEvent::Session(session_id.clone()));
+    held.enter(&session_id);
+    (turn.session, conn.session) = (Some(session_id.clone()), Some(session_id.clone()));
+    conn.closes = !caps["sessionCapabilities"]["close"].is_null();
+    conn.cancel_meta = spec.cancel_meta.clone();
+    conn.family = spec.family.map(|family| (family, began));
 
     // Before the model: the session keeps its mode from the turn before, and a mode may bring
     // a model of its own.
@@ -257,22 +295,7 @@ pub async fn drive(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>, spec: &A
         Plans::Found => told = switch(conn, &mut turn, &session_id, &mut started, req).await.map_err(|e| not_planning(spec, &e))?,
         Plans::Not | Plans::Mode(_) => {}
     }
-    if let Some(model) = req.model.as_deref().filter(|m| !matches!(*m, "default" | "Default")) {
-        let meta = match (spec.effort, req.effort.as_deref()) {
-            (Effort::WithModel, Some(level)) => json!({"reasoningEffort": level}),
-            _ => Value::Null,
-        };
-        let answer = select_model(conn, &mut turn, &session_id, &started, model, meta).await?;
-        // Another model has other options.
-        if answer["configOptions"].is_array() {
-            started["configOptions"] = answer["configOptions"].clone();
-        }
-    }
-    if let (Effort::ConfigOption, Some(level)) = (spec.effort, req.effort.as_deref())
-        && let Some((id, value)) = effort_option(&started["configOptions"], level)
-    {
-        conn.call_within("session/set_config_option", json!({"sessionId": session_id, "configId": id, "value": value}), &mut turn).await?;
-    }
+    pick(conn, &mut turn, spec, &mut started, req.model.as_deref(), req.effort.as_deref()).await?;
     let planning = match spec.plan {
         Plans::Mode(mode) if req.plan => Some(mode),
         _ => None,
@@ -285,55 +308,7 @@ pub async fn drive(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>, spec: &A
             return Err(not_planning(spec, &e));
         }
     }
-
-    req.ready().await;
-    // Not every agent says so when it sums the talk up, even when that is what it was asked for:
-    // the line begins here, and the end of the turn ends it (`compaction::settle`).
-    if req.compacts() {
-        let _ = tx.send(AgentEvent::Compaction(Compaction::Running));
-    }
-    let prompt = prompt_blocks(req, told)?;
-    // From here on: a stop that comes before the answer has to reach the command's work too.
-    conn.commanded = is_command(req);
-    let mut params = json!({"sessionId": session_id, "prompt": prompt});
-    if spec.asks == Asks::Grok {
-        // The name by which it says that the prompt is over ([`completed`]).
-        let name = format!("polaris-{began}");
-        params["_meta"] = json!({"promptId": name, "requestId": name});
-        turn.wakes = Wakes::new(&name);
-    }
-    let result = conn.call("session/prompt", params, &mut turn).await;
-    conn.commanded &= result.as_ref().is_ok_and(only_taken);
-    turn.wakes.answered();
-    // Sub-agents it left at work go on, and so does a command it only took, and the turn with
-    // them ([`Family`]; Grok says itself what it is still at, [`wakes`]). Where the user ended
-    // the turn, they end too.
-    let followed = match (&result, spec.family) {
-        (Ok(answer), Some(family)) if conn.commanded || !conn.kids.seen.is_empty() => match answer["stopReason"] == "cancelled" {
-            true => {
-                settle(conn).await;
-                Ok(false)
-            }
-            false => conn.follow(&mut turn, family, &session_id, began).await.map(|()| true),
-        },
-        (Ok(answer), None) if answer["stopReason"] != "cancelled" && turn.wakes.any() => conn.stay(&mut turn).await.map(|()| false),
-        _ => Ok(false),
-    };
-    // Over either way: what still waited for an answer is no longer asked.
-    turn.forget();
-    let result = match result {
-        Err(e) if needs_auth(&format!("{e:#}")) => bail!("{} is not signed in. {}", spec.name, spec.sign_in_hint),
-        other => other?,
-    };
-    let followed = followed?;
-    if let Some(note) = stop_note(result["stopReason"].as_str()) {
-        let _ = tx.send(AgentEvent::Error(note.to_owned()));
-    }
-    // Grok counts each prompt by itself, those it began of its own accord too.
-    let tokens = usage_of(&result).into_iter().chain(turn.more).reduce(|all, one| (all.0 + one.0, all.1 + one.1));
-    let ended = Ended { session: session_id, tokens, spent: turn.spent, context: turn.context, followed };
-    link.close().await;
-    Ok(ended)
+    Talk::new(req, spec, conn, turn, started, began, used).tells(told).run().await
 }
 
 /// The text of a field, where there is any in it.
@@ -348,6 +323,14 @@ mod tests {
     use crate::model::Planning;
     use crate::provider::{Answer, Decision};
     use std::time::Duration;
+
+    /// A turn that is over with its program.
+    async fn whole(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>, spec: &AcpSpec) -> Result<Ended> {
+        let mut all = vec![];
+        drive(req, tx, spec, &mut |ended| all.push(ended.clone())).await?;
+        assert_eq!(all.len(), 1, "one turn is counted once");
+        Ok(all.remove(0))
+    }
 
     /// The "agent" takes a command and answers, as OpenCode does, and works on it then.
     #[tokio::test]
@@ -376,7 +359,7 @@ while read -r line; do :; done"#;
                 ..super::super::opencode::spec(Access::Full)
             };
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-            let ended = tokio::time::timeout(Duration::from_secs(30), drive(&req, &tx, &spec)).await.expect("the turn ends").unwrap();
+            let ended = tokio::time::timeout(Duration::from_secs(30), whole(&req, &tx, &spec)).await.expect("the turn ends").unwrap();
             let said = std::iter::from_fn(|| rx.try_recv().ok()).filter_map(|event| match event {
                 AgentEvent::Text(text) => Some(text),
                 _ => None,
@@ -424,7 +407,7 @@ while read -r line; do :; done"#;
             };
             let began = std::time::Instant::now();
             let (mut asked, mut told) = (vec![], vec![]);
-            let turn = drive(&req, &tx, &spec);
+            let turn = whole(&req, &tx, &spec);
             tokio::pin!(turn);
             let ended = loop {
                 tokio::select! {
@@ -500,7 +483,7 @@ done"#;
                 ..spec
             };
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-            let ended = tokio::time::timeout(Duration::from_secs(30), drive(&req, &tx, &spec)).await.expect("the turn ends");
+            let ended = tokio::time::timeout(Duration::from_secs(30), whole(&req, &tx, &spec)).await.expect("the turn ends");
             let kept = std::iter::from_fn(|| rx.try_recv().ok()).find_map(|event| match event {
                 AgentEvent::Planning(kept) => Some(kept),
                 _ => None,
@@ -580,7 +563,7 @@ done"#;
                 ..super::super::acp_agent::spec(&harbor)
             };
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-            let ended = tokio::time::timeout(Duration::from_secs(30), drive(&req, &tx, &spec)).await.expect("the turn ends");
+            let ended = tokio::time::timeout(Duration::from_secs(30), whole(&req, &tx, &spec)).await.expect("the turn ends");
             let session = std::iter::from_fn(|| rx.try_recv().ok()).find_map(|event| if let AgentEvent::Session(id) = event { Some(id) } else { None });
             let asked = std::fs::read_to_string(&log).unwrap_or_default();
             let asked = asked.lines().map(|line| serde_json::from_str::<Value>(line).unwrap()).filter(|asked| asked["method"] != "initialize");

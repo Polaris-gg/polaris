@@ -76,5 +76,5 @@ async fn see_off(mut child: Child, lines: Option<Lines<BufReader<ChildStdout>>>,
             return;
         }
     }
-    crate::platform::terminate(child, GRACE);
+    let _ = crate::platform::terminate(child, GRACE).await;
 }

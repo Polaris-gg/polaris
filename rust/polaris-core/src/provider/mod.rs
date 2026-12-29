@@ -7,6 +7,7 @@ pub mod claude;
 pub mod codex;
 pub mod cursor;
 mod elicit;
+mod ended;
 pub mod grok;
 mod input;
 mod leaving;
@@ -281,19 +282,24 @@ impl Prompt {
 /// (`supportsActiveSteering` in the Electron app, which has it for more of them). The others are
 /// stopped for it, and go on in the same session.
 pub fn hears(provider: ProviderKind) -> bool {
-    matches!(provider, ProviderKind::Claude | ProviderKind::Codex)
+    !matches!(provider, ProviderKind::OpenCode | ProviderKind::Pi)
 }
 
 /// Whether an agent's program stays after its turn while it has something going in the background
 /// ([`AgentEvent::Rests`]), as far as its driver knows of that.
 pub fn stays(provider: ProviderKind) -> bool {
-    matches!(provider, ProviderKind::Claude | ProviderKind::Codex)
+    matches!(provider, ProviderKind::Claude | ProviderKind::Codex | ProviderKind::Grok)
 }
 
-/// Whether a program that stays takes another setting with its next prompt
+/// Whether a program that runs with one setting takes `now` along with its next prompt
 /// (`requiresIdleBackgroundWork` in the Electron app). Any other would have to be ended for that.
-pub fn resets(provider: ProviderKind) -> bool {
-    provider == ProviderKind::Codex
+pub fn resets(provider: ProviderKind, was: &Setting, now: &Setting) -> bool {
+    match provider {
+        ProviderKind::Codex => true,
+        // It hears what it may do when it starts.
+        ProviderKind::Grok => was.access == now.access,
+        _ => was == now,
+    }
 }
 
 /// What comes from the user while a turn runs, at the turn's end of the line.
@@ -661,7 +667,9 @@ fn doing(tool: &str, summary: &str) -> String {
         "Bash" => format!("Running {summary}"),
         "Grep" | "Glob" => format!("Searching for {summary}"),
         "WebFetch" => format!("Fetching {summary}"),
-        _ if summary.is_empty() => tool.to_owned(),
+        "TaskOutput" => "Reading what runs in the background".to_owned(),
+        // What it was given stands with the step.
+        _ if summary.is_empty() || summary.starts_with('{') => tool.to_owned(),
         _ => summary.to_owned(),
     }
 }
@@ -698,6 +706,7 @@ mod heard_tests {
         assert_eq!(whole("größer", 6), "größer");
         assert_eq!(whole("größer als", 6), "größer\n[… and 4 more characters that are not shown]");
         assert_eq!(doing("Bash", &format!("cat <<'E'\n{}\nE", "x".repeat(500))), format!("Running cat <<'E' {}…", "x".repeat(150)));
+        assert_eq!((doing("Deploy", r#"{"to":"harbor"}"#), doing("Deploy", "to harbor")), ("Deploy".to_owned(), "to harbor".to_owned()));
     }
 
     #[tokio::test]

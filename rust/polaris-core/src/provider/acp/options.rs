@@ -3,6 +3,7 @@
 
 use super::conn::Conn;
 use super::turn::Turn;
+use super::{AcpSpec, Effort};
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
 
@@ -39,15 +40,39 @@ pub fn level_name(value: &str) -> String {
 }
 
 /// `(config id, value)` that sets `level`, when the model has it.
-pub(super) fn effort_option(options: &Value, level: &str) -> Option<(String, String)> {
+fn effort_option(options: &Value, level: &str) -> Option<(String, String)> {
     let o = effort_config(options)?;
     let value = option_values(o).into_iter().find(|v| level_name(v) == level)?;
     Some((o["id"].as_str()?.to_owned(), value.to_owned()))
 }
 
+/// Has the session run a model and think at a level, where they are picked. `started` is what it
+/// said of itself when it was opened, and hears of the options that come with another model.
+pub(super) async fn pick(conn: &mut Conn, turn: &mut Turn<'_>, spec: &AcpSpec, started: &mut Value, model: Option<&str>, level: Option<&str>) -> Result<()> {
+    let session = conn.session.clone().unwrap_or_default();
+    // A level that goes with the model goes with the session's own, where none is picked.
+    let own = started["models"]["currentModelId"].as_str().filter(|_| spec.effort == Effort::WithModel && level.is_some()).map(str::to_owned);
+    if let Some(model) = model.filter(|m| !matches!(*m, "default" | "Default")).or(own.as_deref()) {
+        let meta = match (spec.effort, level) {
+            (Effort::WithModel, Some(level)) => json!({"reasoningEffort": level}),
+            _ => Value::Null,
+        };
+        let answer = select_model(conn, turn, &session, started, model, meta).await?;
+        if answer["configOptions"].is_array() {
+            started["configOptions"] = answer["configOptions"].clone();
+        }
+    }
+    if let (Effort::ConfigOption, Some(level)) = (spec.effort, level)
+        && let Some((id, value)) = effort_option(&started["configOptions"], level)
+    {
+        conn.call_within("session/set_config_option", json!({"sessionId": session, "configId": id, "value": value}), turn).await?;
+    }
+    Ok(())
+}
+
 /// Picks the thread's model: through the agent's `model` config option when it has one, else
 /// `session/set_model`. A model the account does not offer is an error, not a quiet fallback.
-pub(super) async fn select_model(conn: &mut Conn, turn: &mut Turn<'_>, session: &str, started: &Value, model: &str, meta: Value) -> Result<Value> {
+async fn select_model(conn: &mut Conn, turn: &mut Turn<'_>, session: &str, started: &Value, model: &str, meta: Value) -> Result<Value> {
     let options = model_values(started);
     if !options.is_empty() && !options.iter().any(|o| o == model) {
         bail!("The model `{model}` is not available for this account. Pick another one.");

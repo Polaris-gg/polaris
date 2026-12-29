@@ -5,7 +5,7 @@ use super::turn::Turn;
 use super::{AcpSpec, plans};
 use crate::catalog::Access;
 use crate::model::Planning;
-use crate::provider::{AgentEvent, TurnRequest};
+use crate::provider::{AgentEvent, Prompt, TurnRequest};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use std::process::Stdio;
@@ -45,9 +45,9 @@ pub(super) async fn switch(conn: &mut Conn, turn: &mut Turn<'_>, session: &str, 
     }
     // It may plan for several turns: what it was on before the first of them counts.
     if req.plan && (known.is_none() || !before.is_empty()) {
-        let _ = turn.tx.send(AgentEvent::Planning(Some(Planning { session: session.to_owned(), before })));
+        turn.tell(AgentEvent::Planning(Some(Planning { session: session.to_owned(), before })));
     } else if !req.plan && known.is_some() && !kept {
-        let _ = turn.tx.send(AgentEvent::Planning(None));
+        turn.tell(AgentEvent::Planning(None));
     }
     Ok((places.is_empty() && (req.plan || known.is_some())).then_some(req.plan))
 }
@@ -94,10 +94,10 @@ pub(super) fn needs_auth(error: &str) -> bool {
     error.to_ascii_lowercase().contains("authentication required")
 }
 
-/// Whether the prompt is a command of the agent's. Summing the talk up is no such one: OpenCode
-/// answers that when it is done.
-pub(super) fn is_command(req: &TurnRequest) -> bool {
-    req.prompt.trim_start().starts_with('/') && !req.compacts()
+/// Whether it is a command of the agent's, and not one that sums the talk up: OpenCode answers
+/// that when it is done.
+pub(super) fn is_command(said: &Prompt) -> bool {
+    crate::plan::bare(&said.text) && !crate::compaction::asked(&said.text, said.attachments.len())
 }
 
 /// Starts the agent only to ask it something, with no session: what it says of itself
@@ -130,11 +130,11 @@ pub async fn ask(program: &std::path::Path, spec: &AcpSpec, method: Option<&str>
 
 /// What an ACP prompt carries: the text (attachments named by path) and each inline image.
 /// `told`: the agent has to hear with it that it is to plan, or no longer.
-pub(super) fn prompt_blocks(req: &TurnRequest, told: Option<bool>) -> Result<Value> {
-    let text = crate::attachment::prompt_with_paths(&req.prompt, &req.attachments);
+pub(super) fn prompt_blocks(said: &Prompt, told: Option<bool>) -> Result<Value> {
+    let text = crate::attachment::prompt_with_paths(&said.text, &said.attachments);
     let text = told.map_or(text.clone(), |plan| crate::plan::in_words(&text, plan));
     let mut blocks = vec![json!({"type": "text", "text": text})];
-    for a in req.attachments.iter().filter(|a| a.inline_image()) {
+    for a in said.attachments.iter().filter(|a| a.inline_image()) {
         blocks.push(json!({"type": "image", "data": a.base64()?, "mimeType": a.mime}));
     }
     Ok(Value::Array(blocks))
