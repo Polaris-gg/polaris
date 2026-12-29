@@ -10,16 +10,18 @@ use std::collections::HashMap;
 pub(super) struct Pending {
     /// The JSON-RPC id the answer goes back under.
     pub rpc: Value,
+    /// The helper that asks, as in [`Ask::helper`].
+    pub helper: Option<String>,
     pub kind: Asked,
     /// What "always allow this session" allows (see [`RULE`]).
     pub rules: Vec<String>,
 }
 
 /// The rules that "always allow this session" leaves start with this. Codex forgets what it
-/// was allowed with its process, which lasts one turn here: the app keeps the rules and hands
-/// them to the thread's later turns ([`TurnRequest::allowed`]). A command is allowed by its
-/// exact words, a change by its files and wider permissions by the very set of them; a request
-/// that names none of these is asked each time.
+/// was allowed with its process, which seldom outlives a turn here: the app keeps the rules and
+/// hands them to the thread's later turns ([`TurnRequest::allowed`]). A command is allowed by
+/// its exact words, a change by its files and wider permissions by the very set of them; a
+/// request that names none of these is asked each time.
 pub(crate) const RULE: &str = "codex-";
 
 fn command_rule(command: &str) -> String {

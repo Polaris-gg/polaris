@@ -17,7 +17,7 @@ use polaris_core::context::Quote;
 use polaris_core::lineage::Who;
 use polaris_core::marks;
 use polaris_core::model::*;
-use polaris_core::provider::{self, AgentEvent, TurnRequest};
+use polaris_core::provider::{self, AgentEvent, Setting, TurnRequest};
 use polaris_core::store::Store;
 use polaris_core::takeover;
 use std::collections::{HashMap, HashSet};
@@ -67,8 +67,9 @@ pub struct Live {
     pub model: Option<String>,
     /// The agent of the turn. The thread can be given to another one while it works.
     pub who: Who,
-    /// What it runs with.
-    pub setup: Setup,
+    /// What it runs with. The thread's settings can be changed meanwhile, and count from the next
+    /// turn on.
+    pub setup: Setting,
     pub place: Place,
     /// Takes the next prompt, where the program can stay after the turn (`resting.rs`).
     pub(crate) next: Option<UnboundedSender<provider::Prompt>>,
@@ -76,15 +77,12 @@ pub struct Live {
     pub(crate) lost: bool,
 }
 
-/// The settings of a thread that a turn runs with. They can be changed meanwhile, and count from
-/// the next one on.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Setup {
-    model: Option<String>,
-    level: &'static str,
-    fast: bool,
-    access: catalog::Access,
-    plan: bool,
+impl Live {
+    /// From here on its program runs with other settings.
+    fn runs(&mut self, setup: Setting) {
+        self.model = setup.model.clone().or(self.model.take());
+        self.setup = setup;
+    }
 }
 
 /// The picker's entry for "no custom font".
@@ -3917,8 +3915,12 @@ impl App {
     /// `false`: the prompt did not go.
     pub(crate) fn send_now(&mut self, thread_id: &str, prompt: String, attachments: Vec<polaris_core::attachment::Attachment>) -> (Task<Msg>, bool) {
         if self.hears_now(thread_id) {
-            let said = self.as_said(thread_id, &prompt, &attachments);
+            let setting = self.reset(thread_id);
+            let said = self.as_said(thread_id, &prompt, &attachments).map(|said| provider::Prompt { setting: setting.clone(), ..said });
             if self.steer_tx.get(thread_id).zip(said).is_some_and(|(tx, said)| tx.send(said).is_ok()) {
+                if let Some((setup, live)) = setting.zip(self.live.get_mut(thread_id)) {
+                    live.runs(setup);
+                }
                 self.keep_prompt(thread_id, prompt, attachments, now_secs(), true);
                 return (Task::none(), true);
             }
@@ -4566,7 +4568,8 @@ impl App {
         // another machine is not here to be recorded.
         let (key, hold) = (!steer && remote.is_none()).then(provider::Gate::closed).unzip();
         if let Some(there) = there {
-            let said = provider::Prompt { text: sent_as.prompt, command: sent_as.command, attachments: files, hold };
+            let other = self.resting.get(&thread_id).is_some_and(|rest| rest.live.setup != setup).then_some(setup);
+            let said = provider::Prompt { text: sent_as.prompt, command: sent_as.command, attachments: files, hold, setting: other.clone() };
             if there.send(said).is_err() {
                 // It left at this very moment.
                 self.end_rest(&thread_id);
@@ -4574,7 +4577,10 @@ impl App {
             }
             self.keep_files_place(&thread_id);
             self.keep_prompt(&thread_id, prompt, attachments, sent, steer);
-            let Some(rest) = self.resting.remove(&thread_id) else { return Task::none() };
+            let Some(mut rest) = self.resting.remove(&thread_id) else { return Task::none() };
+            if let Some(setup) = other {
+                rest.live.runs(setup);
+            }
             return self.goes_on(&thread_id, rest, sent, key);
         }
         // Claude Code takes the server from us; a sandbox would keep it from Studio anyway.
@@ -4612,13 +4618,10 @@ impl App {
             session_id: thread.session_id.clone(),
             from: next.from,
             anew,
-            model: thread.model.clone().filter(|id| thread.provider != ProviderKind::Codex || id != catalog::CODEX_FALLBACK.id),
-            effort: (thread.effort.is_some() || thread.provider == ProviderKind::Codex)
-                .then(|| thread.level().to_owned()),
-            service_tier: (thread.provider == ProviderKind::Codex).then(|| {
-                thread.fast_tier().filter(|_| thread.fast).map_or("default", |tier| tier.id).to_owned()
-            }),
-            access: thread.access,
+            model: setup.model.clone(),
+            effort: setup.effort.clone(),
+            service_tier: setup.service_tier.clone(),
+            access: setup.access,
             sandbox: project.isolated && remote.is_none(),
             remote: remote.map(|(r, _)| r),
             acp: thread.model.as_deref().and_then(|m| m.strip_prefix("acp:")).and_then(|id| self.store.state.acp_agents.iter().find(|a| a.id == id)).cloned(),
@@ -4702,17 +4705,32 @@ impl App {
         self.persist();
     }
 
-    fn setup_of(&self, t: &Thread) -> Setup {
-        Setup { model: t.model.clone(), level: t.level(), fast: t.fast, access: t.access, plan: polaris_core::plan::on(self.settings().plan_mode, t) }
+    /// What a turn of the thread runs with as it is set now.
+    fn setup_of(&self, t: &Thread) -> Setting {
+        let codex = t.provider == ProviderKind::Codex;
+        Setting {
+            model: t.model.clone().filter(|id| !codex || id != catalog::CODEX_FALLBACK.id),
+            effort: (t.effort.is_some() || codex).then(|| t.level().to_owned()),
+            service_tier: codex.then(|| t.fast_tier().filter(|_| t.fast).map_or("default", |tier| tier.id).to_owned()),
+            access: t.access,
+            plan: polaris_core::plan::on(self.settings().plan_mode, t),
+        }
+    }
+
+    /// The thread's settings, if its turn runs with others.
+    fn reset(&self, thread_id: &str) -> Option<Setting> {
+        let setup = self.setup_of(self.thread(thread_id)?);
+        Some(setup).filter(|setup| self.live.get(thread_id).is_some_and(|l| l.setup != *setup))
     }
 
     /// Whether the turn that runs in a thread takes in what is said now, and goes on: its agent
-    /// hears it, and it runs as the thread is set now. Any other turn is stopped for it, and
-    /// started again (`decideSteeringExecution` in the Electron app).
+    /// hears it, and it runs as the thread is set now, or takes that along. Any other turn is
+    /// stopped for it, and started again (`decideSteeringExecution` in the Electron app).
     fn hears_now(&self, thread_id: &str) -> bool {
         let Some(t) = self.thread(thread_id).filter(|t| self.running.contains_key(&t.id)) else { return false };
         self.steer_tx.get(thread_id).is_some_and(|tx| !tx.is_closed())
-            && self.live.get(thread_id).is_some_and(|l| l.who.same(&Who::of(t)) && l.setup == self.setup_of(t))
+            && self.live.get(thread_id).is_some_and(|l| l.who.same(&Who::of(t)))
+            && (provider::resets(t.provider) || self.reset(thread_id).is_none())
     }
 
     /// The other agents in a thread's project: running now, or active in the last two hours.

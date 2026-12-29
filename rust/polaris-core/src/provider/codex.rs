@@ -1,6 +1,7 @@
 //! Codex: `codex app-server`, JSON-RPC (one JSON object per line) over stdio.
-//! One process per turn; the conversation continues with `thread/resume`, or from an earlier turn
-//! of it in a copy (`thread/fork`; see `marks.rs`).
+//! A process stays for as long as something goes on in it: a turn, or what one left running in
+//! the background (`codex/talk.rs`). After that the conversation continues in another one with
+//! `thread/resume`, or from an earlier turn of it in a copy (`thread/fork`; see `marks.rs`).
 //!
 //! Where the user can be asked, Codex asks before it acts as the access mode says: the
 //! app-server then sends requests of its own (`codex/asks.rs`), which wait over the composer until
@@ -10,15 +11,19 @@
 mod agents;
 mod asks;
 mod items;
+mod program;
 mod steer;
 mod talk;
 mod turn;
+mod work;
 
 pub(super) use asks::RULE;
 
+use super::leaving::{Held, SESSION_LIMIT};
 use super::{AgentEvent, TurnRequest};
 use crate::catalog::Access;
 use anyhow::{Context, Result, bail};
+use program::Program;
 use serde_json::{Value, json};
 use std::process::Stdio;
 use talk::Talk;
@@ -36,10 +41,10 @@ fn hello() -> Value {
 }
 
 /// The mode a turn runs in: one in which Codex only plans, or its usual one. A thread keeps its
-/// mode, so when one goes on, the usual one is named too. `model`: what the thread runs, which a
+/// mode, so when one `goes_on`, the usual one is named too. `model`: what the thread runs, which a
 /// mode has to name. `None`: nothing has to be said, or without a model nothing can be.
-fn mode(req: &TurnRequest, model: &Value, effort: &Value) -> Option<Value> {
-    let model = model.as_str().or(req.model.as_deref()).filter(|_| req.plan || req.session_id.is_some() || req.from.is_some())?;
+fn mode(req: &TurnRequest, model: &Value, effort: &Value, goes_on: bool) -> Option<Value> {
+    let model = model.as_str().or(req.model.as_deref()).filter(|_| req.plan || goes_on)?;
     // Codex has instructions of its own for either.
     let settings = json!({"model": model, "reasoning_effort": effort, "developer_instructions": null});
     Some(json!({"mode": if req.plan { "plan" } else { "default" }, "settings": settings}))
@@ -48,16 +53,32 @@ fn mode(req: &TurnRequest, model: &Value, effort: &Value) -> Option<Value> {
 pub async fn run(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>) -> Result<()> {
     let program = super::program(req)
         .context("`codex` was not found on PATH. Install Codex first.")?;
-    let mut child = super::spawn_command(req, &program, &["app-server".into()], &[])?
+    let held = Held::new();
+    if let Some(session) = req.from.as_ref().map(|from| &from.session).or(req.session_id.as_ref()) {
+        // The program of a turn that was stopped may be on its way out of it.
+        held.alone_in(session, SESSION_LIMIT).await;
+    }
+    let child = super::spawn_command(req, &program, &["app-server".into()], &[])?
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .context("could not start codex")?;
-    let stdout = BufReader::new(child.stdout.take().unwrap());
-    Talk::new(req, tx, child.stdin.take().unwrap()).run(stdout).await?;
-    let _ = child.kill().await;
-    Ok(())
+    let mut program = Program::new(child, held)?;
+    if talk(req, tx, &mut program).await? {
+        program.leave().await;
+        return Ok(());
+    }
+    Err(program.why().await)
+}
+
+/// `false`: the program ended in the middle of something.
+async fn talk(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>, program: &mut Program) -> Result<bool> {
+    let Program { child: Some(child), lines: Some(lines), input: Some(input), held: Some(held), turn, .. } = program else { return Ok(false) };
+    tokio::select! {
+        left = Talk::new(req, tx, held, input, turn).run(lines) => left,
+        () = program::gone(child) => Ok(false),
+    }
 }
 
 /// What Codex is told about asking, by the access mode: its approval policy, and who looks at
@@ -158,11 +179,10 @@ mod tests {
     #[test]
     fn a_turn_names_its_mode_where_the_thread_may_be_in_the_other() {
         let mut req = request(Access::Supervised, true);
-        assert_eq!(mode(&req, &json!("gpt"), &json!("high")), None, "a new thread that builds");
+        assert_eq!(mode(&req, &json!("gpt"), &json!("high"), false), None, "a new thread that builds");
+        assert_eq!(mode(&req, &json!("gpt"), &json!("high"), true).unwrap()["mode"], "default");
         req.plan = true;
-        assert_eq!(mode(&req, &json!("gpt"), &json!("high")), Some(json!({"mode": "plan", "settings": {"model": "gpt", "reasoning_effort": "high", "developer_instructions": null}})));
-        assert_eq!(mode(&req, &Value::Null, &json!("high")), None, "nobody knows its model");
-        (req.plan, req.session_id) = (false, Some("t".into()));
-        assert_eq!(mode(&req, &json!("gpt"), &json!("high")).unwrap()["mode"], "default");
+        assert_eq!(mode(&req, &json!("gpt"), &json!("high"), false), Some(json!({"mode": "plan", "settings": {"model": "gpt", "reasoning_effort": "high", "developer_instructions": null}})));
+        assert_eq!(mode(&req, &Value::Null, &json!("high"), true), None, "nobody knows its model");
     }
 }

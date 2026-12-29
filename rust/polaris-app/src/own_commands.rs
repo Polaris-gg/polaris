@@ -103,7 +103,7 @@ impl App {
         let project = self.project(&thread.project_id)?.clone();
         let form = self.form_of(text, &thread, &project, false);
         let sent = put_together(text.to_owned(), form, "");
-        Some(Prompt { text: sent.prompt, command: sent.command, attachments: attachments.to_vec(), hold: None })
+        Some(Prompt { text: sent.prompt, command: sent.command, attachments: attachments.to_vec(), ..Default::default() })
     }
 }
 

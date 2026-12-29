@@ -8,6 +8,7 @@ pub mod codex;
 pub mod cursor;
 mod elicit;
 pub mod grok;
+mod input;
 mod leaving;
 pub mod opencode;
 pub mod pi;
@@ -253,6 +254,18 @@ pub struct Prompt {
     pub attachments: Vec<crate::attachment::Attachment>,
     /// It is not given to the agent before this is open.
     pub hold: Option<Gate>,
+    /// The turns from here on run with this, for a program that [`resets`]. `None`: as before.
+    pub setting: Option<Setting>,
+}
+
+/// What a turn runs with, as in [`TurnRequest`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct Setting {
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub service_tier: Option<String>,
+    pub access: crate::catalog::Access,
+    pub plan: bool,
 }
 
 impl Prompt {
@@ -274,7 +287,13 @@ pub fn hears(provider: ProviderKind) -> bool {
 /// Whether an agent's program stays after its turn while it has something going in the background
 /// ([`AgentEvent::Rests`]), as far as its driver knows of that.
 pub fn stays(provider: ProviderKind) -> bool {
-    provider == ProviderKind::Claude
+    matches!(provider, ProviderKind::Claude | ProviderKind::Codex)
+}
+
+/// Whether a program that stays takes another setting with its next prompt
+/// (`requiresIdleBackgroundWork` in the Electron app). Any other would have to be ended for that.
+pub fn resets(provider: ProviderKind) -> bool {
+    provider == ProviderKind::Codex
 }
 
 /// What comes from the user while a turn runs, at the turn's end of the line.
@@ -531,6 +550,13 @@ async fn next_prompt(req: &TurnRequest) -> Option<Prompt> {
     match &req.next {
         Some(next) => next.next().await,
         None => std::future::pending().await,
+    }
+}
+
+/// Returns once `said` may be given to the agent.
+async fn ready(said: Option<&Prompt>) {
+    if let Some(said) = said {
+        said.ready().await;
     }
 }
 

@@ -4,12 +4,13 @@ use super::agents::Agents;
 use super::asks::later;
 use super::items::{COMPACTION, tool_item, tool_result};
 use super::steer::Stage;
+use super::work::Commands;
+use crate::background::Work;
 use crate::compaction::Compaction;
 use crate::marks::Point;
 use crate::provider::{AgentEvent, short};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::time::Duration;
 
 /// What a turn took in and gave out, from what Codex tells after each call of the model
 /// (`provider/CodexTurnTokenUsage.ts` in the Electron app).
@@ -37,20 +38,23 @@ impl Tally {
             self.output += output;
         }
     }
-}
 
-/// How long Codex may still go on by itself when an agent that outlived the turn is done: it
-/// hears of that and may have something to say. No longer is waited for its word on what the user
-/// said to a turn that is over, either.
-pub(super) const GOES_ON: Duration = Duration::from_secs(2);
+    /// What was counted since the last time.
+    pub(super) fn take(&mut self) -> (u64, u64) {
+        (std::mem::take(&mut self.input), std::mem::take(&mut self.output))
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Turn {
-    /// Codex's names for this thread and for the turn that runs in it.
+    /// Codex's names for this thread, and for the turn that ran in it last.
     pub(super) own: String,
     id: Option<String>,
+    /// A turn was asked for, or runs.
+    on: bool,
     tally: Tally,
     pub(super) agents: Agents,
+    pub(super) commands: Commands,
     /// The files of the changes that were announced, by the item: a request for leave names
     /// only the item.
     pub(super) files: HashMap<String, Vec<String>>,
@@ -62,10 +66,10 @@ pub(super) struct Turn {
     plan: String,
     /// The error that was told last. A turn that fails of it names it again.
     error: Option<String>,
-    pub(super) over: bool,
+    /// It is over, and failed.
     pub(super) failed: bool,
     /// Agents it started were still at work when it was over.
-    outlived: bool,
+    pub(super) outlived: bool,
 }
 
 impl Turn {
@@ -80,15 +84,20 @@ impl Turn {
                 self.files.insert(id.to_owned(), paths);
             }
         }
+        let thread = p["threadId"].as_str().filter(|_| !self.own.is_empty()).unwrap_or(&self.own);
+        self.commands.note(method, p, thread, &self.own);
+        if method == "turn/completed" {
+            self.commands.turn_over(thread, p["turn"]["status"] == "completed");
+        }
         // An agent that this one started has a thread of its own.
-        if let Some(thread) = p["threadId"].as_str().filter(|thread| !self.own.is_empty() && *thread != self.own) {
+        if thread != self.own {
             return self.agents.news(thread, method, p);
         }
         let mut out = vec![];
         match method {
             "turn/started" => {
                 self.id = p["turn"]["id"].as_str().map(str::to_owned);
-                self.over = false;
+                self.on = true;
                 out.extend(self.id.clone().map(|last| AgentEvent::Mark(Point { session: self.own.clone(), last })));
             }
             // After each call of the model, and once for the turns before when a thread is resumed.
@@ -174,7 +183,9 @@ impl Turn {
                 out.push(AgentEvent::Error(why));
             }
             "turn/completed" => {
-                (self.over, self.outlived, self.failed) = (true, self.agents.at_work(), p["turn"]["status"] == "failed");
+                (self.on, self.outlived, self.failed) = (false, self.agents.at_work(), p["turn"]["status"] == "failed");
+                // What it was writing when it was stopped ends there.
+                out.push(AgentEvent::Said);
                 if self.failed {
                     let why = short(p["turn"]["error"]["message"].as_str().unwrap_or("the turn failed"), 400);
                     if self.error.as_ref() != Some(&why) {
@@ -195,35 +206,50 @@ impl Turn {
 
     pub(super) fn stage(&self) -> Stage<'_> {
         match &self.id {
-            _ if self.over => Stage::Over,
+            _ if !self.on => Stage::Over,
             Some(id) => Stage::On(id),
             None => Stage::Ahead,
         }
     }
 
-    /// Another turn was asked for.
+    /// A turn was asked for.
     pub(super) fn begins(&mut self) {
-        (self.id, self.over, self.outlived) = (None, false, false);
+        (self.id, self.on, self.failed, self.outlived) = (None, true, false, false);
+        (self.writing, self.error) = (None, None);
     }
 
-    /// How long to wait for more once the turn is over. `None`: until something comes, as it is
-    /// not, or an agent it started is still at work, who would go with Codex's process.
-    pub(super) fn left(&self) -> Option<Duration> {
-        match self.over {
-            true if self.failed => Some(Duration::ZERO),
-            true if !self.agents.at_work() => Some(if self.outlived { GOES_ON } else { Duration::ZERO }),
-            _ => None,
-        }
+    /// The one that was asked for does not begin.
+    pub(super) fn fails(&mut self) {
+        (self.on, self.failed) = (false, true);
     }
 
-    /// What the turn and its agents took in and gave out, by the model. `model`: the turn's own.
-    pub(super) fn spent(&self, model: &str) -> Vec<(String, u64, u64)> {
-        let mut spent = vec![(model.to_owned(), self.tally.input, self.tally.output)];
-        for (own, tally) in self.agents.spent() {
+    /// What goes on in the background: the commands of turns that are over, and all agents that
+    /// are at work.
+    pub(super) fn work(&self) -> Vec<Work> {
+        self.agents.work().chain(self.commands.work()).collect()
+    }
+
+    /// Whether something would go on after the turn.
+    pub(super) fn goes_on(&self) -> bool {
+        self.agents.at_work() || self.commands.work().next().is_some()
+    }
+
+    /// The turns that run, this one and those of its agents: the thread of each, and its name.
+    pub(super) fn running(&self) -> impl Iterator<Item = (&str, &str)> {
+        let own = self.id.as_deref().filter(|_| self.on).map(|id| (self.own.as_str(), id));
+        own.into_iter().chain(self.agents.running())
+    }
+
+    /// What the turn and its agents took in and gave out since the last time, by the model.
+    /// `model`: the turn's own.
+    pub(super) fn spent(&mut self, model: &str) -> Vec<(String, u64, u64)> {
+        let (input, output) = self.tally.take();
+        let mut spent = vec![(model.to_owned(), input, output)];
+        for (own, (more_in, more_out)) in self.agents.spent() {
             let own = own.unwrap_or(model);
             match spent.iter_mut().find(|(name, ..)| name == own) {
-                Some((_, input, output)) => (*input, *output) = (*input + tally.input, *output + tally.output),
-                None => spent.push((own.to_owned(), tally.input, tally.output)),
+                Some((_, input, output)) => (*input, *output) = (*input + more_in, *output + more_out),
+                None => spent.push((own.to_owned(), more_in, more_out)),
             }
         }
         spent
@@ -319,8 +345,9 @@ mod tests {
         assert_eq!(turn.told("item/completed", &json!({"threadId": "t", "item": more}))[..2], [AgentEvent::Text("Two ways lead there.".into()), AgentEvent::Said]);
         // What it writes next is a reply of its own, and the turn's end is what it always was.
         assert_eq!(turn.told("item/agentMessage/delta", &json!({"threadId": "t", "itemId": "m_2", "delta": "Meanwhile"})), [AgentEvent::Text("Meanwhile".into())]);
+        turn.begins();
         turn.told("turn/completed", &json!({"threadId": "t", "turn": {"id": "u", "status": "completed"}}));
-        assert_eq!(turn.left(), Some(Duration::ZERO));
+        assert!(turn.stage() == Stage::Over && !turn.goes_on());
     }
 
     /// As in `thread_fork_native` among the Electron app's recordings of Codex.

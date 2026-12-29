@@ -5,15 +5,16 @@
 
 use super::items::{tool_item, tool_result};
 use super::turn::Tally;
+use crate::background::{Kind, Outcome, Report, Work};
 use crate::model::SubStatus;
 use crate::provider::{AgentEvent, SubState, doing, short};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 
 #[derive(Default)]
 pub(super) struct Agents {
     /// By Codex's name for the agent, which is its thread's.
-    all: HashMap<String, Agent>,
+    all: BTreeMap<String, Agent>,
     /// The calls that made a row.
     rows: HashSet<String>,
 }
@@ -25,12 +26,20 @@ struct Agent {
     held: Vec<AgentEvent>,
     /// Another subagent started it. That is a step of the other one, and this one has no row.
     inner: bool,
-    /// A turn of its runs.
+    /// What it is for, if this program started it.
+    title: String,
+    /// The call that did, which its row goes by.
+    call: Option<String>,
+    /// It works.
     at_work: bool,
+    /// Its turn that runs.
+    turn: Option<String>,
     /// It began in this turn of ours, and how it ended was not told yet.
     open: bool,
     /// It said something itself.
     said: bool,
+    /// How it ended last, until that is asked for.
+    report: Option<Report>,
     tally: Tally,
     model: Option<String>,
 }
@@ -41,9 +50,37 @@ impl Agents {
         self.all.values().any(|agent| agent.at_work)
     }
 
-    /// What they took in and gave out, with the model where it is known.
-    pub fn spent(&self) -> impl Iterator<Item = (Option<&str>, &Tally)> {
-        self.all.values().map(|agent| (agent.model.as_deref(), &agent.tally))
+    /// Whether the agent of `thread` has not.
+    pub fn works(&self, thread: &str) -> bool {
+        self.all.get(thread).is_some_and(|agent| agent.at_work)
+    }
+
+    /// Those that have not, as work that goes on beside the turn and after it.
+    pub fn work(&self) -> impl Iterator<Item = Work> {
+        let at_work = self.all.iter().filter(|(_, agent)| agent.at_work);
+        at_work.map(|(thread, agent)| {
+            // One from before this program is found by its thread.
+            let call = (!agent.inner).then(|| agent.call.as_ref().unwrap_or(thread).clone());
+            Work { id: thread.clone(), kind: Kind::Subagent, about: agent.title.clone(), call }
+        })
+    }
+
+    /// Their turns that run: the thread of each, and the turn's name.
+    pub fn running(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.all.iter().filter_map(|(thread, agent)| Some((thread.as_str(), agent.turn.as_deref()?)))
+    }
+
+    /// Those that ended since this was asked for last. One that another agent started is its
+    /// concern.
+    pub fn ended(&mut self) -> Vec<Report> {
+        let all = self.all.values_mut().filter_map(|agent| agent.report.take().filter(|_| !agent.inner));
+        all.collect()
+    }
+
+    /// What they took in and gave out since the last time, with the model where it is known.
+    pub fn spent(&mut self) -> impl Iterator<Item = (Option<&str>, (u64, u64))> {
+        let all = self.all.values_mut().map(|agent| (agent.model.as_deref(), agent.tally.take()));
+        all.filter(|(_, spent)| *spent != (0, 0))
     }
 
     /// An item of the turn's own thread, begun or (`done`) over. `None`: it is not about agents.
@@ -51,7 +88,7 @@ impl Agents {
     pub fn call(&mut self, item: &Value, done: bool) -> Option<Vec<AgentEvent>> {
         let word = Word::of(item)?;
         let id = item["id"].as_str().unwrap_or_default();
-        let starts = word.starts.is_some();
+        let starts = word.starts.as_ref().map(|(title, _)| title.clone());
         let mut out = vec![];
         if let Some((title, prompt)) = word.starts {
             let row = |state: SubState| AgentEvent::SubState { id: id.to_owned(), state };
@@ -72,7 +109,10 @@ impl Agents {
         }
         for thread in word.threads {
             let agent = self.all.entry(thread).or_default();
-            agent.open |= starts && !agent.known;
+            if let Some(title) = &starts {
+                agent.open |= !agent.known;
+                (agent.title, agent.call) = (title.clone(), Some(id.to_owned()));
+            }
             agent.known = true;
             agent.model = agent.model.take().or_else(|| item["model"].as_str().filter(|m| !m.is_empty()).map(str::to_owned));
             out.append(&mut agent.held);
@@ -95,11 +135,12 @@ impl Agents {
             "thread/status/changed" => agent.at_work = p["status"]["type"] == "active",
             "thread/settings/updated" => agent.model = p["threadSettings"]["model"].as_str().map(str::to_owned).or(agent.model.take()),
             "turn/started" => {
-                (agent.at_work, agent.open, agent.said) = (true, true, false);
+                (agent.at_work, agent.open, agent.said, agent.report) = (true, true, false, None);
+                agent.turn = p["turn"]["id"].as_str().map(str::to_owned);
                 out.push(state(thread, SubState { status: Some(SubStatus::Running), ..Default::default() }));
             }
             "turn/completed" => {
-                agent.at_work = false;
+                (agent.at_work, agent.turn) = (false, None);
                 let status = match p["turn"]["status"].as_str() {
                     Some("completed") => SubStatus::Completed,
                     Some("failed") => SubStatus::Failed,
@@ -136,7 +177,11 @@ impl Agents {
         };
         if let Some(word) = Word::of(item) {
             for inner in word.threads.into_iter().chain(word.ends.into_iter().map(|(inner, ..)| inner)) {
-                self.all.entry(inner).or_default().inner = true;
+                let agent = self.all.entry(inner).or_default();
+                agent.inner = true;
+                if let Some((title, _)) = &word.starts {
+                    agent.title.clone_from(title);
+                }
             }
             return match word.starts {
                 Some((title, _)) if !done => begins("Agent".into(), title).into(),
@@ -168,6 +213,12 @@ impl Agent {
         if !std::mem::take(&mut self.open) {
             return vec![];
         }
+        let outcome = match status {
+            SubStatus::Failed => Outcome::Failed,
+            SubStatus::Stopped => Outcome::Stopped,
+            _ => Outcome::Completed,
+        };
+        self.report = Some(Report { kind: Kind::Subagent, about: self.title.clone(), outcome, code: None });
         let message = message.filter(|m| !m.trim().is_empty()).and_then(|m| match status {
             SubStatus::Failed => Some(AgentEvent::Error(short(m, 400))),
             // Its own words were shown as it said them.
@@ -254,11 +305,11 @@ fn title(path: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::super::steer::Stage;
     use super::super::turn::Turn;
     use super::*;
     use crate::model::{Message, ProviderKind, Thread};
     use serde_json::json;
-    use std::time::Duration;
 
     /// A turn of thread `M`, and what the app makes of it.
     struct Run {
@@ -298,6 +349,11 @@ mod tests {
 
         fn ends(&mut self, thread: &str, item: Value) {
             self.hear(thread, "item/completed", json!({"item": item}));
+        }
+
+        /// The turn itself is over, whoever still works.
+        fn over(&self) -> bool {
+            self.turn.stage() == Stage::Over
         }
 
         /// An agent's turn begins, or comes to an end.
@@ -343,14 +399,14 @@ mod tests {
         run.ends("A", says("m1", "Hello."));
         assert_eq!(run.row(0), ("Say hello", SubStatus::Running, vec!["Hello.".into()]));
         run.done("A", "completed");
-        assert_eq!((run.row(0).1, run.turn.left()), (SubStatus::Completed, None), "the turn goes on");
+        assert!(run.row(0).1 == SubStatus::Completed && !run.over(), "the turn goes on");
         run.begins("M", event("c3", "completed"));
         run.ends("M", event("c3", "completed"));
         run.ends("M", wait);
         run.hear("M", "item/agentMessage/delta", json!({"itemId": "m2", "delta": "It said hello."}));
-        assert_eq!(run.turn.left(), None);
+        assert!(!run.over());
         run.done("M", "completed");
-        assert_eq!(run.turn.left(), Some(Duration::ZERO));
+        assert!(run.over() && !run.turn.goes_on());
         // None of its words are in the reply, and waiting for it is no step.
         assert_eq!(run.reply, ["Agent Say hello", "ok", "It said hello."]);
         assert_eq!((run.thread.subagents.len(), run.row(0).2), (1, vec!["Hello.".into()]));
@@ -414,23 +470,30 @@ mod tests {
     }
 
     #[test]
-    fn a_turn_waits_for_agents_that_outlive_it() {
+    fn an_agent_can_outlive_the_turn_that_started_it() {
         let mut run = Run::new();
-        run.begins("M", json!({"type": "subAgentActivity", "id": "c1", "kind": "started", "agentThreadId": "A", "agentPath": "/root/watch"}));
+        run.begins("M", json!({"type": "subAgentActivity", "id": "c1", "kind": "started", "agentThreadId": "A", "agentPath": "/root/watch_the_log"}));
+        assert!(run.turn.work().is_empty(), "it has not begun");
         run.works("A");
         run.done("M", "completed");
-        assert_eq!(run.turn.left(), None, "it would go with Codex's process");
-        run.done("A", "completed");
-        assert!(run.turn.left().is_some_and(|left| !left.is_zero()), "Codex may have something to say to that");
+        // It is found by the call that made its row, and one that it starts has none.
+        run.begins("A", json!({"type": "subAgentActivity", "id": "c2", "kind": "started", "agentThreadId": "B", "agentPath": "/root/watch_the_log/read_it"}));
+        run.works("B");
+        let work = |id: &str, about: &str, call: Option<&str>| Work { id: id.into(), kind: Kind::Subagent, about: about.into(), call: call.map(str::to_owned) };
+        assert!(run.over() && run.turn.outlived && run.turn.goes_on());
+        assert_eq!(run.turn.work(), [work("A", "Watch the log", Some("c1")), work("B", "Read it", None)]);
+        assert_eq!(run.turn.running().collect::<Vec<_>>(), [("A", "A"), ("B", "B")]);
+        run.done("B", "completed");
+        run.done("A", "failed");
+        assert!(!run.turn.goes_on() && run.turn.running().next().is_none());
+        let report = Report { kind: Kind::Subagent, about: "Watch the log".into(), outcome: Outcome::Failed, code: None };
+        assert_eq!((run.turn.agents.ended(), run.turn.agents.ended()), (vec![report], vec![]));
+        // A turn that fails says why once.
         run.hear("M", "turn/started", json!({"turn": {"id": "M2"}}));
-        assert_eq!(run.turn.left(), None);
-        run.done("M", "completed");
-        assert_eq!(run.turn.left(), Some(Duration::ZERO));
-        // A turn that fails does not wait, and says why once.
-        run.works("A");
         run.hear("M", "error", json!({"willRetry": false, "error": {"message": "out of room"}}));
         run.done("M", "failed");
-        assert_eq!((run.turn.left(), &run.reply[1..]), (Some(Duration::ZERO), &["error: out of room".to_owned()][..]));
+        assert!(run.over() && run.turn.failed);
+        assert_eq!(run.reply[1..], ["error: out of room".to_owned()]);
     }
 
     /// `subagent_continue`: an agent is given more to do, be it in a later turn.
@@ -442,6 +505,11 @@ mod tests {
         run.begins("M", call("sendInput", "running"));
         run.works("A");
         assert_eq!(run.row(0).1, SubStatus::Running);
+        // This program did not start it. Its row goes by its thread.
+        let work = run.turn.work();
+        assert_eq!(work[0].call.as_deref(), Some("A"));
+        run.thread.subs_stop(9, &work);
+        assert_eq!(run.row(0).1, SubStatus::Running, "it goes on when the turn is over");
         run.ends("A", says("m1", "More."));
         run.done("A", "interrupted");
         assert_eq!(run.row(0), ("Read the tests", SubStatus::Stopped, vec!["More.".into()]));

@@ -5,12 +5,12 @@
 //! of that ends ([`AgentEvent::Wakes`]).
 
 use super::owed::{Owed, Whose};
-use super::program::Input;
 use super::tasks::Tasks;
 use super::{Control, Costs, NO_PLAN, NO_QUESTIONS, PLAN_TOOL, QUESTION_TOOL, Start, Words, allow_response, allowed_rules, answers_response, ask_of, asks, control, error_response, message, parse, permission_response, plan_of, refusal, str_of};
 use crate::background::Work;
+use crate::provider::input::Input;
 use crate::provider::leaving::Held;
-use crate::provider::{AgentEvent, Answer, AskKind, Decision, Inbox, PLAN_CAPTURED, Prompt, TurnRequest, next_answer, next_prompt, next_steer};
+use crate::provider::{AgentEvent, Answer, AskKind, Decision, Inbox, PLAN_CAPTURED, Prompt, TurnRequest, next_answer, next_prompt, next_steer, ready};
 use anyhow::Result;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -372,12 +372,6 @@ impl<'a> Talk<'a> {
             self.tell(AgentEvent::Allowed(allowed_rules(&request)));
         }
         self.tell(AgentEvent::AskGone(answer.id));
-    }
-}
-
-async fn ready(said: Option<&Prompt>) {
-    if let Some(said) = said {
-        said.ready().await;
     }
 }
 

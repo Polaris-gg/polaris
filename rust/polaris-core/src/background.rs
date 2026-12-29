@@ -49,7 +49,7 @@ pub struct Work {
     pub kind: Kind,
     /// What it is about: a command's description, a subagent's title. May be empty.
     pub about: String,
-    /// The tool call that started it, where it is a subagent (`Subagent::id`).
+    /// What its row goes by, where it is a subagent (`Thread::sub_named`).
     pub call: Option<String>,
 }
 
@@ -63,7 +63,7 @@ pub fn awaited(work: &[Work]) -> bool {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Strip {
     pub title: String,
-    /// Each piece of work, and the call that started it where it is a subagent.
+    /// Each piece of work, and what its row goes by where it is a subagent.
     pub items: Vec<(String, Option<String>)>,
 }
 
