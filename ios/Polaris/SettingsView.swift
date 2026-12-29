@@ -32,7 +32,7 @@ struct SettingsView: View {
                     Text("The name your computers show for this device. A new name counts for computers you add from now on.")
                 }
                 Section("Privacy") {
-                    Text("The connection goes straight from this device to your computer and is encrypted between the two. No server is in between.")
+                    Text("What this device and your computer say is encrypted between the two. They connect directly, or through a relay of your own if you set one up on the computer, which cannot read it.")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                 }

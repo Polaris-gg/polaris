@@ -3,6 +3,7 @@
 //! These are types of their own, not Polaris's state: that holds things no other device needs
 //! (agents' environment variables, SSH hosts, folders).
 
+use crate::relay::Relay;
 use anyhow::{Result, bail, ensure};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -209,10 +210,21 @@ pub enum ToDevice {
     /// Somebody at the host has to allow the device now, and to compare the number that comes of
     /// both nonces. `nonce`: the host's.
     Waiting { nonce: [u8; 32] },
-    /// `at`: where the host can be found now, which may be elsewhere than when they were paired.
-    Welcome { host: String, level: Level, at: Vec<SocketAddr> },
+    /// `at`, `relay`: where the host can be found now, which may be elsewhere than when they were
+    /// paired. No relay: it has none now.
+    Welcome {
+        host: String,
+        level: Level,
+        at: Vec<SocketAddr>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        relay: Option<Relay>,
+    },
     /// The host can be found elsewhere now.
-    Place { at: Vec<SocketAddr> },
+    Place {
+        at: Vec<SocketAddr>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        relay: Option<Relay>,
+    },
     /// The host lets the device in no further, and closes the connection.
     Refused { why: String },
     /// What the device may do was changed.
@@ -700,6 +712,18 @@ mod tests {
 
     fn view(start: usize, messages: Vec<Message>) -> View {
         View { info: ThreadInfo { id: "t".into(), ..Default::default() }, start, messages, ..Default::default() }
+    }
+
+    #[test]
+    fn a_host_without_a_relay_says_what_it_always_said() {
+        for old in [r#"{"say":"welcome","host":"Mac mini","level":"view","at":["192.168.1.5:47811"]}"#, r#"{"say":"place","at":["192.168.1.5:47811"]}"#] {
+            let message: ToDevice = serde_json::from_str(old).unwrap();
+            assert!(matches!(message, ToDevice::Welcome { relay: None, .. } | ToDevice::Place { relay: None, .. }));
+            assert_eq!(serde_json::to_string(&message).unwrap(), old);
+            // What is new in a message is passed over by those who do not know it.
+            let newer = old.replace("\"at\"", "\"new\":{\"url\":\"u\"},\"at\"");
+            assert_eq!(serde_json::from_str::<ToDevice>(&newer).unwrap(), message);
+        }
     }
 
     #[test]
