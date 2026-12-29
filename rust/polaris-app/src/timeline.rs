@@ -8,6 +8,7 @@
 //! its last line says what is going on: the steps it is at, or "Thinking".
 
 use polaris_core::compaction;
+use polaris_core::lineage::Handoff;
 use polaris_core::model::{Message, Thread};
 use std::ops::Range;
 
@@ -89,7 +90,9 @@ pub fn fork_marks(thread: &Thread, all: &[Thread]) -> Vec<(usize, ForkMark)> {
     let from = thread.fork.as_ref().map(|f| (f.at, ForkMark::From(all.iter().any(|o| o.id == f.from).then(|| f.from.clone()))));
     let to = all.iter().filter_map(|o| o.fork.as_ref().filter(|f| f.from == thread.id && !f.detached).map(|f| (f.at, ForkMark::To(o.id.clone()))));
     let next = |at: usize| (at..thread.messages.len()).find(|&i| thread.messages[i].starts_turn()).unwrap_or(thread.messages.len());
-    let handed = thread.handoffs.iter().enumerate().map(|(k, h)| (next(h.at), ForkMark::Handoff(k)));
+    // Another agent that was picked for the thread takes it over with the next prompt, not before.
+    let taken = |h: &Handoff| h.from.is_some() || next(h.at) < thread.messages.len();
+    let handed = thread.handoffs.iter().enumerate().filter(|(_, h)| taken(h)).map(|(k, h)| (next(h.at), ForkMark::Handoff(k)));
     let mut out: Vec<(usize, ForkMark)> = from.into_iter().chain(to).chain(handed).collect();
     out.sort_by_key(|(at, _)| *at);
     out
@@ -666,10 +669,7 @@ mod tests {
 
     #[test]
     fn a_handed_over_talk_is_marked_ahead_of_the_prompt_that_told_of_it() {
-        use polaris_core::{
-            lineage::{Handoff, Who},
-            model::ProviderKind,
-        };
+        use polaris_core::{lineage::Who, model::ProviderKind};
         let mut t = Thread::new("a".into(), "p".into(), ProviderKind::Claude, "a".into(), 0);
         let who = Who { provider: ProviderKind::Claude, model: None };
         let handoff = |at: usize| Handoff { from: Some("b".into()), at, upto: 9, by: who.clone(), to: who.clone(), text: "said".into(), heard: false };
@@ -679,6 +679,11 @@ mod tests {
         assert_eq!(fork_marks(&t, &[]), [(2, ForkMark::Handoff(0)), (4, ForkMark::Handoff(1)), (4, ForkMark::Handoff(2))]);
         t.messages.extend([user(), say("3")]);
         assert_eq!(fork_marks(&t, &[]), [(2, ForkMark::Handoff(0)), (4, ForkMark::Handoff(1)), (4, ForkMark::Handoff(2))]);
+        // Another agent that is picked for the thread has not taken over before it is sent something.
+        t.handoffs = vec![Handoff { from: None, ..handoff(6) }];
+        assert_eq!(fork_marks(&t, &[]), []);
+        t.messages.push(user());
+        assert_eq!(fork_marks(&t, &[]), [(6, ForkMark::Handoff(0))]);
     }
 
     fn think(s: &str) -> Message {

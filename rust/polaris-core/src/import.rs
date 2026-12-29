@@ -222,7 +222,8 @@ fn merge(store: &mut Store, projects: Vec<Incoming>, report: &mut Report) {
         };
         for mut t in p.threads {
             // The same conversation can arrive twice: by id, or by the agent's session.
-            let known = store.state.threads.iter().any(|x| x.id == t.id || (t.session_id.is_some() && x.session_id == t.session_id && x.provider == t.provider));
+            let is_part = |x: &Thread| x.parts.iter().any(|p| p.who.provider == t.provider && Some(&p.session) == t.session_id.as_ref());
+            let known = store.state.threads.iter().any(|x| x.id == t.id || (t.session_id.is_some() && x.session_id == t.session_id && x.provider == t.provider) || is_part(x));
             if known {
                 continue;
             }

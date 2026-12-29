@@ -247,6 +247,9 @@ pub struct Thread {
     /// (`lineage.rs`), oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub handoffs: Vec<crate::lineage::Handoff>,
+    /// The sessions of agents that had this thread before the one that has it (`takeover.rs`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<crate::takeover::Part>,
     /// How full the context window of the agent's session was when it last said so.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<ContextUse>,
@@ -443,7 +446,7 @@ pub struct WorktreeRef {
 impl Thread {
     /// An empty thread.
     pub fn new(id: String, project_id: String, provider: ProviderKind, title: String, updated_at: u64) -> Thread {
-        Thread { id, project_id, provider, title, session_id: None, model: None, effort: None, fast: false, access: Default::default(), messages: vec![], updated_at, seed: None, base: None, settled: None, snoozed_until: None, snoozed_at: None, draft: String::new(), lead: None, worktree: None, unread: false, fork: None, queued: vec![], queue_held: false, subagents: vec![], plans: vec![], plan_mode: false, answered: vec![], handoffs: vec![], context: None }
+        Thread { id, project_id, provider, title, session_id: None, model: None, effort: None, fast: false, access: Default::default(), messages: vec![], updated_at, seed: None, base: None, settled: None, snoozed_until: None, snoozed_at: None, draft: String::new(), lead: None, worktree: None, unread: false, fork: None, queued: vec![], queue_held: false, subagents: vec![], plans: vec![], plan_mode: false, answered: vec![], handoffs: vec![], parts: vec![], context: None }
     }
 
     /// The plan that the tool call under `id` proposed.

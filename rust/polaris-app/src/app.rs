@@ -12,9 +12,11 @@ use polaris_core::platform::Pick;
 use polaris_core::catalog::{self, Access};
 use polaris_core::compaction;
 use polaris_core::context::Quote;
+use polaris_core::lineage::Who;
 use polaris_core::model::*;
 use polaris_core::provider::{self, AgentEvent, TurnRequest};
 use polaris_core::store::Store;
+use polaris_core::takeover;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -57,6 +59,8 @@ pub struct Live {
     /// When the current tool (or thought) began, unix seconds.
     pub since: u64,
     pub model: Option<String>,
+    /// The agent of the turn. The thread can be given to another one while it works.
+    pub who: Who,
 }
 
 /// The picker's entry for "no custom font".
@@ -2423,14 +2427,17 @@ impl App {
                     if !self.provider_available(m.provider) {
                         return Task::none();
                     }
+                    let (to, running) = (Who { provider: m.provider, model: Some(m.id.to_owned()) }, self.running.contains_key(&tid));
+                    let other = self.thread(&tid).is_some_and(|t| !Who::of(t).same(&to));
+                    if other {
+                        // These are the other agent's: what it was allowed, and how it named its model.
+                        self.allowed.remove(&tid);
+                        self.reported_model.remove(&tid);
+                        self.panel.cache_hit.remove(&tid);
+                    }
                     if let Some(t) = self.store.thread_mut(&tid) {
-                        if t.provider != m.provider {
-                            t.provider = m.provider;
-                            t.session_id = None; // another provider cannot resume this session
-                            t.context = None;
-                            t.fast = false;
-                        }
-                        t.model = Some(m.id.to_owned());
+                        t.fast &= t.provider == m.provider;
+                        takeover::give(t, to, running);
                         // A level the new model lacks becomes the closest one it has.
                         if t.effort.is_some() {
                             t.effort = Some(t.level().to_owned());
@@ -3828,8 +3835,12 @@ impl App {
             }
             None => false,
         };
+        // It was given to another agent meanwhile: that one cannot go on with this turn. It ends as
+        // if stopped by hand, and the prompt starts one of its own.
+        let others = self.live.get(thread_id).zip(self.thread(thread_id)).is_some_and(|(l, t)| !l.who.same(&Who::of(t)));
+        let (steer, files) = if steer && others { (false, self.turn_stopped(thread_id)) } else { (steer, Task::none()) };
         let before = self.thread(thread_id).map_or(0, |t| t.messages.len());
-        let task = self.start_turn_with(thread_id.to_owned(), prompt, attachments, steer);
+        let task = Task::batch([files, self.start_turn_with(thread_id.to_owned(), prompt, attachments, steer)]);
         let went = self.thread(thread_id).is_some_and(|t| t.messages.len() > before);
         if steer && !went {
             // It could not go on: the turn that was stopped for it is over, as if stopped by hand.
@@ -4301,7 +4312,7 @@ impl App {
         if self.running.contains_key(&thread_id) || self.rewinding(&thread_id) {
             return Task::none();
         }
-        let Some(thread) = self.thread(&thread_id).cloned() else { return Task::none() };
+        let Some(mut thread) = self.thread(&thread_id).cloned() else { return Task::none() };
         let Some(mut project) = self.project(&thread.project_id).cloned() else { return Task::none() };
         if let Some(w) = &thread.worktree {
             if !w.path.join(".git").is_file() || project.remote.is_some() {
@@ -4318,6 +4329,13 @@ impl App {
             }
         };
 
+        // Another agent had the thread until now: this one is told what its session does not know.
+        // (Steered in its first turn, it was told already, and `seed` still has it.)
+        if !steer && takeover::given(&thread) && let Some(t) = self.store.thread_mut(&thread_id) {
+            takeover::take_over(t);
+            thread = t.clone();
+        }
+
         self.markdown_for(&thread_id);
         // "/compact" goes as it is: with anything ahead of it, it would be a prompt like any other.
         let compacts = compaction::offered(thread.provider) && compaction::asked(&prompt, attachments.len());
@@ -4328,9 +4346,10 @@ impl App {
             self.shared_turns.insert(thread_id.clone());
         }
         // What the agent's session does not know of the talk before it (the chat this one took
-        // the place of, the thread it was forked from, what was said before it went back, what a
-        // fork handed back) goes ahead of the prompt, and again with the next one until the agent
-        // answered (`apply_event`): a turn that fails before that never took it in.
+        // the place of, the thread it was forked from, what was said before it went back or to
+        // another agent, what a fork handed back) goes ahead of the prompt, and again with the
+        // next one until the agent answered (`apply_event`): a turn that fails before that never
+        // took it in.
         let seed = polaris_core::context::join(thread.seed.as_deref(), polaris_core::lineage::untold(&thread));
         // Steered before the agent said anything, it may not have taken in what was asked: that
         // goes along again (`turns::steered`).
@@ -4420,7 +4439,7 @@ impl App {
             seat,
             mcp,
         };
-        self.live.insert(thread_id.clone(), Live { thinking: true, tool: None, since: now_secs(), model: thread.model.clone() });
+        self.live.insert(thread_id.clone(), Live { thinking: true, tool: None, since: now_secs(), model: thread.model.clone(), who: Who::of(&thread) });
         // A steered turn keeps its clock and its picture of the files from before it began.
         if !(steer && self.started.contains_key(&thread_id)) {
             self.started.insert(thread_id.clone(), Instant::now());
@@ -4575,12 +4594,13 @@ impl App {
         }
         self.running.remove(thread_id);
         self.turns.end(thread_id);
-        self.live.remove(thread_id);
+        let turn = self.live.remove(thread_id);
         self.forget_asks(thread_id);
         // A subagent still at work went with the turn, and so did a compaction.
+        let mut failed = false;
         if let Some(t) = self.store.thread_mut(thread_id) {
             t.subs_stop(now_secs());
-            let failed = matches!(t.messages.last(), Some(Message::Error { .. }));
+            failed = matches!(t.messages.last(), Some(Message::Error { .. }));
             polaris_core::compaction::settle(t, !stopped && !failed, now_secs());
         }
         if let Some(start) = self.started.remove(thread_id) {
@@ -4591,6 +4611,9 @@ impl App {
                 t.messages.push(Message::Worked { secs, stopped });
                 self.md.entry(thread_id.to_owned()).or_default().push(None);
             }
+        }
+        if let (Some(turn), Some(t)) = (turn, self.store.thread_mut(thread_id)) {
+            takeover::turn_over(t, &turn.who, failed);
         }
         self.persist();
     }
@@ -4807,7 +4830,7 @@ impl App {
                 return;
             }
             AgentEvent::Cost { model, cost_usd, input_tokens, output_tokens } => {
-                if let Some((project_id, provider)) = self.thread(thread_id).map(|t| (t.project_id.clone(), t.provider)) {
+                if let Some((project_id, provider)) = self.thread(thread_id).map(|t| (t.project_id.clone(), self.live.get(thread_id).map_or(t.provider, |l| l.who.provider))) {
                     self.store.state.usage_log.push(UsageRecord {
                         at: now_secs(),
                         project_id,
@@ -4834,6 +4857,7 @@ impl App {
             self.stream_end(thread_id);
         }
         let streaming = self.settings().response_streaming;
+        let turn = self.live.get(thread_id).map(|l| l.who.clone());
         let Some(t) = self.store.state.threads.iter_mut().find(|t| t.id == thread_id) else { return };
         let cache = self.md.entry(thread_id.to_owned()).or_default();
         while cache.len() < t.messages.len() {
@@ -4841,7 +4865,7 @@ impl App {
         }
         t.updated_at = now_secs();
         match ev {
-            AgentEvent::Session(id) => t.session_id = Some(id),
+            AgentEvent::Session(id) => takeover::session(t, &turn.unwrap_or_else(|| Who::of(t)), id),
             AgentEvent::Text(s) => {
                 if !matches!(t.messages.last(), Some(Message::Assistant { .. })) {
                     t.messages.push(Message::Assistant { text: String::new(), at: Some(now_secs()) });
@@ -4925,7 +4949,8 @@ impl App {
 
     /// What an agent said about its context window: how much is in it, or how large it is.
     fn note_context(&mut self, thread_id: &str, used: Option<u64>, window: Option<u64>) {
-        let Some(t) = self.store.thread_mut(thread_id) else { return };
+        let turn = self.live.get(thread_id).map(|l| l.who.clone());
+        let Some(t) = self.store.thread_mut(thread_id).filter(|t| turn.is_none_or(|who| who.same(&Who::of(t)))) else { return };
         let known = t.context;
         t.context = match used {
             Some(used) => Some(ContextUse { used, window: window.or(known.and_then(|c| c.window)), at: now_secs() }),
@@ -4937,22 +4962,15 @@ impl App {
     /// Notes what a running turn is doing now (read by the Discord card).
     fn track_live(&mut self, thread_id: &str, ev: &AgentEvent) {
         let Some(l) = self.live.get_mut(thread_id) else { return };
-        match ev {
-            AgentEvent::ToolUse { name, .. } => {
-                *l = Live { thinking: false, tool: Some(name.clone()), since: now_secs(), model: l.model.clone() };
-            }
-            AgentEvent::Text(_) if l.tool.as_deref() != Some("Writing") => {
-                *l = Live { thinking: false, tool: Some("Writing".into()), since: now_secs(), model: l.model.clone() };
-            }
+        let tool = match ev {
+            AgentEvent::ToolUse { name, .. } => Some(name.clone()),
+            AgentEvent::Text(_) if l.tool.as_deref() != Some("Writing") => Some("Writing".into()),
             // The orb goes by the word "compact" (`orb_view::state_of`).
-            AgentEvent::Compaction(polaris_core::compaction::Compaction::Running) => {
-                *l = Live { thinking: false, tool: Some("Compacting context".into()), since: now_secs(), model: l.model.clone() };
-            }
-            AgentEvent::Thinking(_) | AgentEvent::ToolResult { .. } | AgentEvent::Compaction(_) if !l.thinking => {
-                *l = Live { thinking: true, tool: None, since: now_secs(), model: l.model.clone() };
-            }
-            _ => {}
-        }
+            AgentEvent::Compaction(polaris_core::compaction::Compaction::Running) => Some("Compacting context".into()),
+            AgentEvent::Thinking(_) | AgentEvent::ToolResult { .. } | AgentEvent::Compaction(_) if !l.thinking => None,
+            _ => return,
+        };
+        (l.thinking, l.tool, l.since) = (tool.is_none(), tool, now_secs());
     }
 
     /// The card Discord shows for the current state; sent on every tick (it dedups).
