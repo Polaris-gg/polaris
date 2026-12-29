@@ -144,6 +144,11 @@ pub fn smooth_fit<'a>(t: Tokens, content: impl Into<El<'a>>, key: u64) -> El<'a>
     crate::anim::smooth_scroll_fit(content, key, Color { a: 0.5, ..t.muted_foreground })
 }
 
+/// [`smooth_fit`] for a text that is to be read to its end, on `paper`.
+pub fn smooth_whole<'a>(t: Tokens, content: impl Into<El<'a>>, key: u64, paper: Color) -> El<'a> {
+    crate::anim::smooth_scroll_whole(content, key, Color { a: 0.5, ..t.muted_foreground }, paper)
+}
+
 pub fn key_of<K: std::hash::Hash>(k: &K) -> u64 {
     use std::hash::Hasher;
     let mut h = std::collections::hash_map::DefaultHasher::new();

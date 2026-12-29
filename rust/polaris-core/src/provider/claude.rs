@@ -12,7 +12,7 @@
 //! it: the CLI's own description of its input says that "initialize is optional", and that
 //! "closing the stream tells the CLI to finish the current turn and exit".
 
-use super::{AgentEvent, Ask, AskKind, Choice, Decision, Question, SubState, TurnRequest, next_answer, short};
+use super::{ASKED, AgentEvent, Ask, AskKind, Choice, Decision, GIVEN, Question, SubState, TurnRequest, next_answer, short, whole};
 use crate::catalog::Access;
 use crate::compaction::Compaction;
 use crate::model::SubStatus;
@@ -131,9 +131,10 @@ pub fn ask_of(id: &str, request: &Value) -> Ask {
         let detail = questions.first().map(|q| q.question.clone()).unwrap_or_default();
         return Ask { id: id.to_owned(), kind: AskKind::Questions, tool, detail, questions, offers: vec![] };
     }
-    // The thing itself: the command, the file, or the arguments as they are.
-    let subject = ["command", "cmd", "script", "file_path", "path", "filename", "fileName"].iter().find_map(|k| input[*k].as_str()).map(str::to_owned);
-    let what = subject.clone().unwrap_or_else(|| format!("{tool}: {}", short(&input.to_string(), 400)));
+    // The thing itself: the command, the file, or the arguments as they are. What an argument
+    // of an MCP server's tool stands for, only its name can tell.
+    let subject = ["command", "cmd", "script", "file_path", "path", "filename", "fileName"].iter().filter(|_| !tool.starts_with("mcp__")).find_map(|k| input[*k].as_str()).map(str::to_owned);
+    let what = subject.clone().unwrap_or_else(|| format!("{tool}: {input}"));
     // What the CLI says of it, over the thing itself unless it names it already.
     let said = ["title", "description", "decision_reason"].iter().find_map(|k| request[*k].as_str().map(str::trim).filter(|s| !s.is_empty()));
     let detail = match said {
@@ -141,7 +142,7 @@ pub fn ask_of(id: &str, request: &Value) -> Ask {
         Some(said) => format!("{said}\n{what}"),
         None => what,
     };
-    Ask { id: id.to_owned(), kind: kind_of(&tool), tool, detail, questions: vec![], offers: vec![] }
+    Ask { id: id.to_owned(), kind: kind_of(&tool), tool, detail: whole(&detail, ASKED), questions: vec![], offers: vec![] }
 }
 
 /// The questions in the input of an `AskUserQuestion` call (`claudeUserInputQuestions`): a
@@ -757,21 +758,21 @@ pub(super) fn content_text(v: &Value) -> String {
     }
 }
 
-/// One line describing a tool call: the most telling argument. Without any it is empty.
+/// What a tool call is about: the most telling argument. Without any it is empty.
 pub(super) fn tool_summary(input: &Value) -> String {
     if input.is_null() || input.as_object().is_some_and(serde_json::Map::is_empty) {
         return String::new();
     }
     for key in ["command", "file_path", "path", "pattern", "url", "description", "query"] {
         if let Some(s) = input[key].as_str() {
-            return short(s, 160);
+            return whole(s, GIVEN);
         }
     }
     // Questions for the user: the first one says what it is about.
     if let Some(s) = input["questions"][0]["question"].as_str() {
-        return short(s, 160);
+        return whole(s, GIVEN);
     }
-    short(&input.to_string(), 160)
+    whole(&input.to_string(), GIVEN)
 }
 
 #[cfg(test)]
@@ -873,6 +874,13 @@ mod tests {
         let other = serde_json::json!({"tool_name": "mcp__db__query", "input": {"sql": "select 1"}});
         let ask = ask_of("r", &other);
         assert_eq!((ask.kind, ask.detail.as_str()), (AskKind::Command, r#"mcp__db__query: {"sql":"select 1"}"#));
+        let files = serde_json::json!({"tool_name": "mcp__files__drop", "input": {"path": "/srv", "deep": true}});
+        assert_eq!(ask_of("r", &files).detail, r#"mcp__files__drop: {"deep":true,"path":"/srv"}"#);
+        // Nothing of it is left out without a word.
+        let script = format!("cat > run.sh <<'E'\n{}\nE\nsh run.sh", "echo tide\n".repeat(200));
+        assert_eq!(ask_of("r", &serde_json::json!({"tool_name": "Bash", "input": {"command": script}})).detail, script);
+        let long = serde_json::json!({"tool_name": "mcp__db__query", "input": {"sql": "x".repeat(30_000)}});
+        assert!(ask_of("r", &long).detail.ends_with("[… and 10026 more characters that are not shown]"));
         // The turn's own lines are no control lines.
         assert_eq!(control(&serde_json::json!({"type": "assistant"})), None);
         assert_eq!(control(&serde_json::json!({"type": "control_cancel_request", "request_id": "req_1"})), Some(Control::Cancel { id: "req_1".into() }));

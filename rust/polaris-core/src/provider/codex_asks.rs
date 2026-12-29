@@ -1,7 +1,7 @@
 //! What Codex asks in the middle of a turn: leave to act, or questions. Its app-server sends a
 //! request of its own for each and waits for the answer.
 
-use super::{Answer, Ask, AskKind, Choice, Decision, Offer, Question, TurnRequest, elicit, short};
+use super::{ASKED, Answer, Ask, AskKind, Choice, Decision, Offer, Question, TurnRequest, elicit, whole};
 use crate::catalog::Access;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -70,7 +70,7 @@ pub(super) fn at_once(method: &str, p: &Value) -> Option<Value> {
 /// the request itself. `files`: the files of the changes announced so far, by the item.
 pub(super) fn ask_of(method: &str, rpc: &Value, p: &Value, files: &HashMap<String, Vec<String>>) -> Option<(Ask, Asked, Vec<String>)> {
     let words = |v: &Value| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
-    let leave = |id: String, kind: AskKind, tool: &str, detail: Option<String>| Ask { id, kind, tool: tool.to_owned(), detail: detail.unwrap_or_default(), questions: vec![], offers: vec![] };
+    let leave = |id: String, kind: AskKind, tool: &str, detail: Option<String>| Ask { id, kind, tool: tool.to_owned(), detail: whole(&detail.unwrap_or_default(), ASKED), questions: vec![], offers: vec![] };
     Some(match method {
         "item/commandExecution/requestApproval" => {
             let id = words(&p["approvalId"]).or_else(|| words(&p["itemId"]))?;
@@ -81,7 +81,7 @@ pub(super) fn ask_of(method: &str, rpc: &Value, p: &Value, files: &HashMap<Strin
         "item/fileChange/requestApproval" => {
             let id = words(&p["itemId"])?;
             let paths = files.get(&id).map(Vec::as_slice).unwrap_or_default();
-            let detail = (!paths.is_empty()).then(|| short(&paths.join(", "), 160)).or_else(|| words(&p["reason"])).or_else(|| words(&p["grantRoot"]));
+            let detail = (!paths.is_empty()).then(|| paths.join("\n")).or_else(|| words(&p["reason"])).or_else(|| words(&p["grantRoot"]));
             (leave(id, AskKind::FileChange, "Edit", detail), Asked::Approval, paths.iter().map(|path| file_rule(path)).collect())
         }
         "execCommandApproval" => {
@@ -94,7 +94,7 @@ pub(super) fn ask_of(method: &str, rpc: &Value, p: &Value, files: &HashMap<Strin
             let id = words(&p["callId"])?;
             let mut paths: Vec<&str> = p["fileChanges"].as_object().into_iter().flat_map(|changes| changes.keys()).map(String::as_str).collect();
             paths.sort_unstable();
-            let detail = (!paths.is_empty()).then(|| short(&paths.join(", "), 160)).or_else(|| words(&p["reason"]));
+            let detail = (!paths.is_empty()).then(|| paths.join("\n")).or_else(|| words(&p["reason"]));
             (leave(id, AskKind::FileChange, "Edit", detail), Asked::LegacyApproval, paths.iter().map(|path| file_rule(path)).collect())
         }
         "item/permissions/requestApproval" => {
@@ -245,7 +245,7 @@ mod tests {
         let files = HashMap::from([("fc_1".to_owned(), vec!["src/a.rs".to_owned(), "src/b.rs".to_owned()])]);
         let p = json!({"threadId":"t","turnId":"u","itemId":"fc_1","reason":null,"startedAtMs":1});
         let (ask, kind, rules) = ask_of("item/fileChange/requestApproval", &json!(7), &p, &files).unwrap();
-        assert_eq!(ask, Ask { id: "fc_1".into(), kind: AskKind::FileChange, tool: "Edit".into(), detail: "src/a.rs, src/b.rs".into(), questions: vec![], offers: vec![] });
+        assert_eq!(ask, Ask { id: "fc_1".into(), kind: AskKind::FileChange, tool: "Edit".into(), detail: "src/a.rs\nsrc/b.rs".into(), questions: vec![], offers: vec![] });
         assert_eq!((kind, rules), (Asked::Approval, vec!["codex-file:src/a.rs".to_owned(), "codex-file:src/b.rs".to_owned()]));
         // A change whose files are not known says why it asks, and is asked each time.
         let unknown = json!({"itemId":"fc_9","reason":"Write outside the workspace","grantRoot":"/etc"});
@@ -253,8 +253,12 @@ mod tests {
         assert_eq!((ask.detail.as_str(), rules.len()), ("Write outside the workspace", 0));
         let patch = json!({"conversationId":"t","callId":"call_3","fileChanges":{"src/b.rs":{"type":"update","unified_diff":""},"src/a.rs":{"type":"add","content":""}}});
         let (ask, kind, rules) = ask_of("applyPatchApproval", &json!(7), &patch, &files).unwrap();
-        assert_eq!((ask.id.as_str(), ask.kind, ask.detail.as_str(), kind), ("call_3", AskKind::FileChange, "src/a.rs, src/b.rs", Asked::LegacyApproval));
+        assert_eq!((ask.id.as_str(), ask.kind, ask.detail.as_str(), kind), ("call_3", AskKind::FileChange, "src/a.rs\nsrc/b.rs", Asked::LegacyApproval));
         assert_eq!(rules, ["codex-file:src/a.rs", "codex-file:src/b.rs"]);
+        // However many there are.
+        let many: Vec<String> = (0..60).map(|n| format!("src/piers/{n}.rs")).collect();
+        let (ask, ..) = ask_of("item/fileChange/requestApproval", &json!(7), &p, &HashMap::from([("fc_1".to_owned(), many.clone())])).unwrap();
+        assert_eq!(ask.detail, many.join("\n"));
     }
 
     #[test]

@@ -3,7 +3,7 @@
 //!
 //! Pi asks nobody before it acts: what an access level does not allow is left out of its tools.
 
-use super::{AgentEvent, TurnRequest, short};
+use super::{AgentEvent, GIVEN, TurnRequest, short, whole};
 use crate::catalog::{self, Access, Listed};
 use crate::compaction::Compaction;
 use crate::model::ProviderKind;
@@ -195,7 +195,7 @@ fn tool_name(name: &str) -> String {
 }
 
 fn tool_summary(args: &Value) -> String {
-    ["command", "path", "pattern", "query", "url"].iter().find_map(|k| args[*k].as_str().filter(|s| !s.is_empty())).map(|s| short(s, 160)).unwrap_or_default()
+    ["command", "path", "pattern", "query", "url"].iter().find_map(|k| args[*k].as_str().filter(|s| !s.is_empty())).map(|s| whole(s, GIVEN)).unwrap_or_default()
 }
 
 pub async fn run(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>) -> Result<()> {

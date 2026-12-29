@@ -145,7 +145,13 @@ pub struct SmoothScroll<'a, M, T, R> {
     show: Option<Show>,
     /// Back in sight, it is where it was.
     keeps: bool,
+    /// What it stands on. The bar stays while there is more than fits, and the text fades into
+    /// this where more of it follows.
+    paper: Option<Color>,
 }
+
+/// How far the text fades there.
+const FADE: f32 = 24.0;
 
 /// One of the boxes that the content lays out is to come into sight.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -297,31 +303,37 @@ pub fn smooth_scroll<'a, M: 'a, T: 'a, R: iced::advanced::Renderer + 'a>(
     bottom: bool,
     bar: Color,
 ) -> Element<'a, M, T, R> {
-    Element::new(SmoothScroll { content: content.into(), key, bottom, bar, fit: false, show: None, keeps: false })
+    Element::new(SmoothScroll { content: content.into(), key, bottom, bar, fit: false, show: None, keeps: false, paper: None })
 }
 
 /// [`smooth_scroll`] that is only as tall as its content and scrolls once it runs out of room.
 pub fn smooth_scroll_fit<'a, M: 'a, T: 'a, R: iced::advanced::Renderer + 'a>(content: impl Into<Element<'a, M, T, R>>, key: u64, bar: Color) -> Element<'a, M, T, R> {
-    Element::new(SmoothScroll { content: content.into(), key, bottom: false, bar, fit: true, show: None, keeps: false })
+    Element::new(SmoothScroll { content: content.into(), key, bottom: false, bar, fit: true, show: None, keeps: false, paper: None })
+}
+
+/// [`smooth_scroll_fit`] over a text that is to be read to its end: that there is more of it can be
+/// seen without a try. `paper`: the color it stands on.
+pub fn smooth_scroll_whole<'a, M: 'a, T: 'a, R: iced::advanced::Renderer + 'a>(content: impl Into<Element<'a, M, T, R>>, key: u64, bar: Color, paper: Color) -> Element<'a, M, T, R> {
+    Element::new(SmoothScroll { content: content.into(), key, bottom: false, bar, fit: true, show: None, keeps: false, paper: Some(paper) })
 }
 
 /// [`smooth_scroll`] over boxes laid out by `content` itself (`stacked.rs`): a new number in
 /// `show` glides to the box at that place.
 pub fn smooth_scroll_to<'a, M: 'a, T: 'a, R: iced::advanced::Renderer + 'a>(content: impl Into<Element<'a, M, T, R>>, key: u64, bar: Color, show: (u64, usize)) -> Element<'a, M, T, R> {
-    Element::new(SmoothScroll { content: content.into(), key, bottom: false, bar, fit: false, show: Some(Show::sight(show)), keeps: false })
+    Element::new(SmoothScroll { content: content.into(), key, bottom: false, bar, fit: false, show: Some(Show::sight(show)), keeps: false, paper: None })
 }
 
 /// [`smooth_scroll`] over a list that is laid out as several boxes, which goes to one of them. It
 /// starts there when it comes into sight, and is where it was when it does so once more. `fit`: it
 /// is only as tall as its content.
 pub fn smooth_scroll_show<'a, M: 'a, T: 'a, R: iced::advanced::Renderer + 'a>(content: impl Into<Element<'a, M, T, R>>, key: u64, bar: Color, show: Option<Show>, fit: bool) -> Element<'a, M, T, R> {
-    Element::new(SmoothScroll { content: content.into(), key, bottom: false, bar, fit, show, keeps: true })
+    Element::new(SmoothScroll { content: content.into(), key, bottom: false, bar, fit, show, keeps: true, paper: None })
 }
 
 /// [`smooth_scroll_fit`] over a list of rows: a new number in `show` brings the row at that place
 /// into sight.
 pub fn smooth_scroll_fit_to<'a, M: 'a, T: 'a, R: iced::advanced::Renderer + 'a>(content: impl Into<Element<'a, M, T, R>>, key: u64, bar: Color, show: (u64, usize)) -> Element<'a, M, T, R> {
-    Element::new(SmoothScroll { content: content.into(), key, bottom: false, bar, fit: true, show: Some(Show::sight(show)), keeps: false })
+    Element::new(SmoothScroll { content: content.into(), key, bottom: false, bar, fit: true, show: Some(Show::sight(show)), keeps: false, paper: None })
 }
 
 fn shift(cursor: mouse::Cursor, bounds: Rectangle, offset: f32) -> mouse::Cursor {
@@ -570,10 +582,24 @@ impl<M, T, R: iced::advanced::Renderer> Widget<M, T, R> for SmoothScroll<'_, M, 
                 crate::winter::scrolled(offset, || self.content.as_widget().draw(&tree.children[0], renderer, theme, style, child, shift(cursor, bounds, offset), &child_viewport));
             });
         });
+        if let Some(paper) = self.paper {
+            // The nearer the end, the less it fades.
+            let depth = |hidden: f32| (hidden / FADE).clamp(0.0, 1.0);
+            for (hidden, top) in [(offset, true), (st.max() - offset, false)] {
+                if hidden < 1.0 {
+                    continue;
+                }
+                let edge = Rectangle { y: if top { bounds.y } else { bounds.y + bounds.height - FADE }, height: FADE, ..bounds };
+                let (over, clear) = (Color { a: paper.a * depth(hidden), ..paper }, Color { a: 0.0, ..paper });
+                let (from, to) = if top { (over, clear) } else { (clear, over) };
+                let ink = iced::gradient::Linear::new(iced::Radians(std::f32::consts::PI)).add_stop(0.0, from).add_stop(1.0, to);
+                renderer.with_layer(seen, |renderer| renderer.fill_quad(Quad { bounds: edge, snap: false, ..Default::default() }, iced::Gradient::from(ink)));
+            }
+        }
         if let Some(th) = st.thumb(bounds) {
             let since = st.last_scroll.map(|s| s.elapsed().as_secs_f32()).unwrap_or(9.0);
             let held = st.drag.is_some() || st.bar_hover;
-            let alpha = if held { 1.0 } else if since < 0.9 { 1.0 } else { (1.0 - (since - 0.9) / 0.5).clamp(0.0, 1.0) };
+            let alpha = if held || self.paper.is_some() || since < 0.9 { 1.0 } else { (1.0 - (since - 0.9) / 0.5).clamp(0.0, 1.0) };
             if alpha > 0.0 {
                 renderer.with_layer(seen, |renderer| {
                     renderer.fill_quad(

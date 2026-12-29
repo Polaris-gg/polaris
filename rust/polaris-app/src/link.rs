@@ -170,7 +170,9 @@ fn message(m: &Message) -> wire::Message {
         Message::Assistant { text, .. } => wire::Message::Assistant { text: some(text) },
         Message::Thinking { text } => wire::Message::Thinking { text: some(text) },
         Message::Tool { id, name, summary, output, is_error } => {
-            wire::Message::Tool { id: id.clone(), name: name.clone(), summary: some(summary), output: output.as_deref().map(some), is_error: *is_error }
+            // A device shows it on a line.
+            let summary = polaris_core::unseen::line(summary, 160);
+            wire::Message::Tool { id: id.clone(), name: name.clone(), summary, output: output.as_deref().map(some), is_error: *is_error }
         }
         Message::Error { text } => wire::Message::Error { text: some(text) },
         Message::Changes { files } => wire::Message::Changes { files: files.iter().map(|f| wire::File { path: f.path.clone(), added: f.added as u32, removed: f.removed as u32 }).collect(), more: 0 },
@@ -216,7 +218,8 @@ fn ask(a: &Ask, answered: bool) -> wire::Ask {
         id: a.id.clone(),
         title: a.kind.label().into(),
         tool: a.tool.clone(),
-        detail: some(&a.detail),
+        // As here: signs that nobody sees are written out.
+        detail: some(&polaris_core::unseen::written_out(&a.detail)),
         offers: if questions { vec![] } else { a.offered().into_iter().filter_map(|o| Some(wire::Offer { decision: decision(o.decision)?, label: o.label, warning: o.warning })).collect() },
         questions: a
             .questions
@@ -841,6 +844,16 @@ mod tests {
         let offers = [Decision::Decline, Decision::ApproveForSession, Decision::AlwaysAllow, Decision::Approve].map(Offer::of).into();
         let sent = ask(&Ask { id: "1".into(), kind: AskKind::App, tool: "Safari".into(), detail: "Allow ChatGPT to use Safari?".into(), questions: vec![], offers }, false);
         assert_eq!(sent.offers.iter().map(|o| o.decision).collect::<Vec<_>>(), [wire::Decision::Decline, wire::Decision::ApproveForSession, wire::Decision::Approve]);
+    }
+
+    #[test]
+    fn a_device_is_asked_for_all_of_a_command_and_shows_its_step_on_a_line() {
+        let command = format!("cd build\n{}\nrm -rf old \u{202e}cod.", "echo pier\n".repeat(60));
+        let sent = ask(&Ask { id: "1".into(), kind: AskKind::Command, tool: "Bash".into(), detail: command.clone(), questions: vec![], offers: vec![] }, false);
+        assert_eq!(sent.detail, command.replace('\u{202e}', "\\u{202e}"));
+        let step = message(&Message::Tool { id: "1".into(), name: "Bash".into(), summary: command, output: None, is_error: false });
+        let wire::Message::Tool { summary, .. } = step else { panic!("not a step") };
+        assert!(summary.starts_with("cd build echo pier echo pier") && summary.ends_with('…') && summary.chars().count() == 161, "{summary}");
     }
 
     #[test]
