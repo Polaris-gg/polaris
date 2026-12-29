@@ -214,7 +214,7 @@ impl App {
             c("monitor", "New computer thread", &["no project", "without project", "none", "chat"], Msg::NewComputerThread).keys(Action::NewComputerThread),
             c("file-search", "Go to file", &["open file", "file picker", "find file", "quick open"], Msg::Palette(PaletteMsg::Find(View::Files))).keys(Action::GoToFile),
             c("text-search", "Search project contents", &["search project", "find in files", "grep", "content search", "text search"], Msg::Palette(PaletteMsg::Find(View::Text))).keys(Action::FindText),
-            c("folder-plus", "Add project", &["folder", "clone", "repository", "import"], Msg::OpenAdd),
+            c("folder-plus", "Add project", &["folder", "clone", "repository", "repositories", "organization", "import"], Msg::OpenAdd),
             c("layout-dashboard", "Home", &["dashboard", "overview", "today", "activity", "page"], Msg::GoHome),
             c("git-pull-request", "Pull requests", &["pr", "review", "page"], Msg::GoPulls),
             c("gauge", "Usage", &["limits", "tokens", "cost", "page"], Msg::GoUsage).keys(Action::Usage),

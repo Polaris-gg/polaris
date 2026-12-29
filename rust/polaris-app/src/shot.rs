@@ -22,7 +22,7 @@ async fn after(ms: u64) {
 pub fn boot() -> Option<Task<Msg>> {
     std::env::var_os("POLARIS_SHOT")?;
     let ms = std::env::var("POLARIS_SHOT_DELAY").ok().and_then(|v| v.parse().ok()).unwrap_or(2500);
-    // POLARIS_SHOT_POPUP=model|effort|access|usage|context|project|fresh|add|pull|pull-ai opens that pop-up or dialog first.
+    // POLARIS_SHOT_POPUP=model|effort|access|usage|context|project|fresh|add|add-list|add-many|pull|pull-ai opens that pop-up or dialog first.
     let popup = match std::env::var("POLARIS_SHOT_POPUP").as_deref() {
         Ok("model") => Some(crate::app::PopupKind::Model),
         Ok("effort") => Some(crate::app::PopupKind::Tune),
@@ -36,6 +36,8 @@ pub fn boot() -> Option<Task<Msg>> {
     let fresh = std::env::var("POLARIS_SHOT_POPUP").as_deref() == Ok("fresh");
     // add: the Add project dialog, creating a folder named "site".
     let add = std::env::var("POLARIS_SHOT_POPUP").as_deref() == Ok("add");
+    let add_list = std::env::var("POLARIS_SHOT_POPUP").as_deref() == Ok("add-list");
+    let add_many = std::env::var("POLARIS_SHOT_POPUP").as_deref() == Ok("add-many");
     let pull = std::env::var("POLARIS_SHOT_POPUP").as_deref() == Ok("pull");
     let pull_ai = std::env::var("POLARIS_SHOT_POPUP").as_deref() == Ok("pull-ai");
     let open = match popup {
@@ -48,6 +50,18 @@ pub fn boot() -> Option<Task<Msg>> {
         None if add => Task::perform(after(600), |_| Msg::OpenAdd)
             .chain(Task::done(Msg::AddPick(Some(crate::add_project::AddSource::New))))
             .chain(Task::done(Msg::AddInput("site".into()))),
+        // add-list: the ways to add one. add-many: several repositories, those of POLARIS_SHOT_REPOS;
+        // with POLARIS_SHOT_CLONE they are cloned.
+        None if add_list => Task::perform(after(600), |_| Msg::OpenAdd),
+        None if add_many => {
+            let repos = std::env::var("POLARIS_SHOT_REPOS").unwrap_or_default();
+            let edit = iced::widget::text_editor::Action::Edit(iced::widget::text_editor::Edit::Paste(std::sync::Arc::new(repos)));
+            let go = if std::env::var_os("POLARIS_SHOT_CLONE").is_some() { Task::done(Msg::AddSubmit) } else { Task::none() };
+            Task::perform(after(600), |_| Msg::OpenAdd)
+                .chain(Task::done(Msg::AddPick(Some(crate::add_project::AddSource::Many))))
+                .chain(Task::done(Msg::Many(crate::add_project::ManyMsg::Edit(edit))))
+                .chain(go)
+        }
         None if fresh => Task::perform(after(600), |_| Msg::FreshOpen),
         Some(k) => Task::perform(after(600), move |_| Msg::OpenPopup(k)),
         None => Task::none(),

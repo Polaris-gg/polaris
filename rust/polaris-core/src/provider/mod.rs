@@ -56,6 +56,8 @@ pub enum AgentEvent {
     Todo(crate::todo::Op),
     /// The agent sums the talk up to make room in its context window (`compaction.rs`).
     Compaction(crate::compaction::Compaction),
+    /// The commands it has of its own (`commands.rs`), maybe by name alone.
+    Commands(Vec<crate::commands::Command>),
     Done,
     Error(String),
 }
@@ -270,6 +272,9 @@ pub struct TurnRequest {
     pub provider: ProviderKind,
     pub project_dir: PathBuf,
     pub prompt: String,
+    /// What Claude Code is to run, behind the prompt: `/name` with what the command or the skill
+    /// is given (see `skills::for_claude`). The other agents get theirs in the prompt.
+    pub command: Option<String>,
     pub attachments: Vec<crate::attachment::Attachment>,
     pub session_id: Option<String>,
     pub model: Option<String>,
@@ -345,6 +350,7 @@ pub(crate) fn test_request(provider: ProviderKind, access: crate::catalog::Acces
         provider,
         project_dir: ".".into(),
         prompt: "hi".into(),
+        command: None,
         attachments: vec![],
         session_id: None,
         model: None,
