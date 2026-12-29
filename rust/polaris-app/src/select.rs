@@ -186,9 +186,15 @@ fn strength(secs: f32, still: bool) -> Option<f32> {
 /// read in. A selection has their letters exactly; a quote of the reply's Markdown only what is
 /// seen of it ([`polaris_core::context::bare`]).
 fn covered(texts: &[&str], quote: &str) -> Vec<Option<(usize, usize)>> {
-    let exact: String = quote.chars().filter(|c| !c.is_whitespace()).collect();
-    let ends = find(texts, &exact, |c| !c.is_whitespace()).or_else(|| find(texts, &polaris_core::context::bare(quote), char::is_alphanumeric));
+    // The room for a link's picture ends in a character that nobody sees.
+    let seen = |c: char| !c.is_whitespace() && c != crate::named::JOIN;
+    let exact: String = quote.chars().filter(|c| seen(*c)).collect();
+    let ends = find(texts, &exact, seen).or_else(|| find(texts, &polaris_core::context::bare(quote), char::is_alphanumeric));
     let Some(((first, from), (last, to))) = ends else { return vec![None; texts.len()] };
+    // With a chip's letters goes the room around them.
+    let edge = ['\u{a0}', crate::named::JOIN];
+    let from = texts[first][..from].trim_end_matches(edge).len();
+    let to = texts[last].len() - texts[last][to..].trim_start_matches(edge).len();
     let part = |k: usize, text: &str| ((first..=last).contains(&k)).then(|| (if k == first { from } else { 0 }, if k == last { to } else { text.len() })).filter(|(a, b)| a < b);
     texts.iter().enumerate().map(|(k, text)| part(k, text)).collect()
 }
@@ -561,21 +567,35 @@ impl<'a, Link: Clone + 'static, Message> Rich<'a, Link, Message> {
         self
     }
 
-    /// Which chip a span is.
+    /// Which chip a span is part of.
     fn chip(&self, span: usize) -> Option<usize> {
-        self.chips.iter().position(|chip| chip.span == span)
+        self.chips.iter().position(|chip| chip.spans.contains(&span))
     }
 
-    /// The link or the chip at a place in this text.
+    /// The link or the chip at a place in this text: its span, and of a chip the first one.
     fn pressable(&self, state: &State<Link>, at: Point) -> Option<usize> {
         let span = state.paragraph.hit_span(at)?;
+        let chip = self.chip(span);
         let is_link = || self.on_link_click.is_some() && self.spans.as_ref().as_ref().get(span).is_some_and(|span| span.link.is_some());
         // Beside the end of a line, that line's last span is the one that is hit.
-        ((self.chip(span).is_some() || is_link()) && state.paragraph.span_bounds(span).iter().any(|piece| piece.contains(at))).then_some(span)
+        let hit = (chip.is_some() || is_link()) && state.paragraph.span_bounds(span).iter().any(|piece| piece.contains(at));
+        hit.then(|| chip.map_or(span, |chip| self.chips[chip].spans.start))
+    }
+
+    /// The spans with a line of dots under them: a link's words, under the pointer.
+    fn dotted(&self) -> std::ops::Range<usize> {
+        match self.hovered_link.map(|span| (span, self.chip(span))) {
+            None => 0..0,
+            Some((span, None)) => span..span + 1,
+            Some((_, Some(chip))) => {
+                let chip = &self.chips[chip];
+                if chip.faces.is_some() { 0..0 } else { chip.spans.start + 1..chip.spans.end }
+            }
+        }
     }
 
     /// The bytes from `start` to `end` as they are copied: a chip of which some letters are
-    /// selected is what it stands for.
+    /// selected is what it stands for, and the room for a link's picture is nothing.
     fn copied(&self, state: &State<Link>, start: usize, end: usize) -> String {
         if self.chips.is_empty() {
             return cut(&state.text, start, end);
@@ -585,11 +605,16 @@ impl<'a, Link: Clone + 'static, Message> Rich<'a, Link, Message> {
         for (k, span) in state.spans.iter().enumerate() {
             let (from, to) = (start.max(at), end.min(at + span.text.len()));
             at += span.text.len();
-            match self.chip(k) {
+            let chip = self.chip(k).map(|chip| &self.chips[chip]);
+            match chip {
                 _ if from >= to => {}
-                Some(chip) if state.text.get(from..to).is_some_and(|words| words.contains(char::is_alphanumeric)) => out.push_str(&self.chips[chip].copy),
-                Some(_) => {}
-                None => out.push_str(&cut(&state.text, from, to)),
+                Some(Chip { copy: Some(copy), .. }) => {
+                    if state.text.get(from..to).is_some_and(|words| words.contains(char::is_alphanumeric)) {
+                        out.push_str(copy);
+                    }
+                }
+                Some(chip) if chip.spans.start == k => {}
+                _ => out.push_str(&cut(&state.text, from, to)),
             }
         }
         out
@@ -739,11 +764,13 @@ where
         let translation = bounds.position() - Point::ORIGIN;
 
         for chip in &self.chips {
-            let pieces: Vec<Rectangle> = state.paragraph.span_bounds(chip.span).into_iter().map(|piece| piece + translation).collect();
-            chip.paint(renderer, &pieces, self.hovered_link == Some(chip.span), viewport);
+            let pieces: Vec<Rectangle> = state.paragraph.span_bounds(chip.spans.start).into_iter().map(|piece| piece + translation).collect();
+            chip.paint(renderer, &pieces, self.hovered_link == Some(chip.spans.start), viewport);
         }
+        let dotted = self.dotted();
+        let mut dots_from = None;
         for (index, span) in self.spans.as_ref().as_ref().iter().enumerate() {
-            let is_hovered_link = Some(index) == self.hovered_link && self.chip(index).is_none();
+            let is_hovered_link = dotted.contains(&index);
             if span.highlight.is_none() && !span.underline && !span.strikethrough && !is_hovered_link {
                 continue;
             }
@@ -759,7 +786,12 @@ where
                 let line_height = span.line_height.unwrap_or(self.line_height).to_absolute(size);
                 let color = span.color.or(self.color).unwrap_or(defaults.text_color);
                 let baseline = translation + Vector::new(0.0, size.0 + (line_height.0 - size.0) / 2.0);
-                if span.underline || is_hovered_link {
+                if is_hovered_link {
+                    for region in regions.iter().map(|region| *region + translation) {
+                        crate::chips::dotted(renderer, region, *dots_from.get_or_insert(region.x), size.0, color);
+                    }
+                }
+                if span.underline {
                     for region in &regions {
                         renderer.fill_quad(
                             renderer::Quad { bounds: Rectangle::new(region.position() + baseline - Vector::new(0.0, size.0 * 0.08), Size::new(region.width, 1.0)), ..Default::default() },
@@ -809,7 +841,7 @@ where
             let state = tree.state.downcast_ref::<State<Link>>();
             let bounds = layout.bounds();
             let top = self.quoted(bounds).filter(|q| q.1 <= state.text.len()).and_then(|(start, end, _)| marks(state.paragraph.buffer(), &state.starts, start, end).first().map(|m| bounds.y + m.y));
-            let chips = self.chips.iter().filter_map(|chip| Some((chip.copy.clone(), state.spans.get(chip.span)?.text.to_string()))).collect();
+            let chips = self.chips.iter().filter_map(|chip| Some((chip.copy.clone()?, state.spans.get(chip.spans.start)?.text.to_string()))).collect();
             let heard = Heard { bounds, text: state.text.clone(), chips, top };
             SPOT.with(|s| {
                 if let Some(spot) = s.borrow_mut().as_mut() {
@@ -882,9 +914,9 @@ where
         let state = tree.state.downcast_ref::<State<Link>>();
         let told = state.hover.tip()?;
         let chip = self.chips.get_mut(told)?;
-        let piece = state.paragraph.span_bounds(chip.span).into_iter().next()? + (layout.position() - Point::ORIGIN) + translation;
-        let pill = chip.pill(piece);
-        Some(overlay::Element::new(Box::new(Tip { content: &mut chip.tip, tree: tree.children.get_mut(told)?, chip: pill })))
+        let pieces = chip.spans.clone().flat_map(|span| state.paragraph.span_bounds(span)).map(|piece| chip.pill(piece));
+        let whole = pieces.reduce(|all, piece| all.union(&piece))? + (layout.position() - Point::ORIGIN) + translation;
+        Some(overlay::Element::new(Box::new(Tip { content: &mut chip.tip, tree: tree.children.get_mut(told)?, chip: whole })))
     }
 
     fn mouse_interaction(&self, _tree: &Tree, layout: Layout<'_>, cursor: mouse::Cursor, _viewport: &Rectangle, _renderer: &iced::Renderer) -> mouse::Interaction {
@@ -1284,7 +1316,7 @@ mod tests {
         assert_eq!(covered(&texts, "lat"), [Some((4, 7)), None], "a part of a word when there is nothing else");
         assert_eq!(covered(&texts, "tests"), [None, None]);
         assert_eq!(covered(&["a => b"], "=>"), [Some((2, 4))], "signs");
-        assert_eq!(covered(&["caf\u{e9} \u{a0}au\u{a0} lait"], "caf\u{e9} au"), [Some((0, 10))], "the blanks that pad code are not in a selection");
+        assert_eq!(covered(&["caf\u{e9} \u{a0}au\u{a0} lait"], "caf\u{e9} au"), [Some((0, 12))], "the blanks that pad code are not in a selection, but marked with it");
         assert!(covered(&[], "a").is_empty() && covered(&["a"], " ") == [None]);
     }
 
@@ -1345,10 +1377,30 @@ mod tests {
         let spans: Vec<Span<'static, (), Font>> = vec![Span::new("See "), Span::new("\u{a0}\u{a0}queue\u{2060}.\u{2060}ts\u{a0}\u{2060}"), Span::new(" now")];
         let icon = crate::file_icons::file_icon(crate::theme::Tokens::dark(), "queue.ts", 14.0);
         let face = text::Highlight { background: Color::BLACK.into(), border: Default::default() };
-        let chip = Chip { span: 1, icon, side: 14.0, inset: 6.0, height: 17.0, faces: [face; 2], copy: "src/queue.ts:3".into(), tip: iced::widget::space().into(), on_press: Box::new(|_| ()) };
+        let chip = Chip { spans: 1..2, icon, side: 14.0, inset: 6.0, height: 17.0, faces: Some([face; 2]), copy: Some("src/queue.ts:3".into()), tip: iced::widget::space().into(), on_press: Box::new(|_| ()) };
+        text_with(spans, chip)
+    }
+
+    fn text_with(spans: Vec<Span<'static, (), Font>>, chip: Chip<'static, ()>) -> (Rich<'static, (), ()>, State<()>) {
         let text = spans.iter().map(|s| s.text.as_ref()).collect();
         let state = State { spans: spans.clone(), span_pressed: None, paragraph: Paragraph::default(), text, starts: vec![0], hover: Hover::Away, modifiers: Default::default() };
         (rich(spans, Color::BLACK).chips(vec![chip]), state)
+    }
+
+    #[test]
+    fn a_link_is_copied_as_its_words() {
+        let spans: Vec<Span<'static, (), Font>> = vec![Span::new("See "), Span::new("\u{a0}\u{a0}\u{2060}"), Span::new("the "), Span::new("docs"), Span::new(" now")];
+        let icon = crate::icons::icon("globe", 14.0, Color::BLACK);
+        let chip = Chip { spans: 1..4, icon, side: 14.0, inset: 3.0, height: 18.0, faces: None, copy: None, tip: iced::widget::space().into(), on_press: Box::new(|_| ()) };
+        let (mut rich, state) = text_with(spans, chip);
+        let at = |words: &str| state.text.find(words).unwrap();
+        assert_eq!(rich.copied(&state, 0, state.text.len()), "See the docs now");
+        assert_eq!(rich.copied(&state, at("e docs"), at("cs now")), "e do");
+        assert_eq!(covered(&[&state.text], "See the docs"), [Some((0, at(" now")))]);
+        // All its words have the dots under the pointer, and the room for its picture none.
+        assert_eq!(rich.dotted(), 0..0);
+        rich.hovered_link = Some(1);
+        assert_eq!(rich.dotted(), 2..4);
     }
 
     #[test]

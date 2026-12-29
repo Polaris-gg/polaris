@@ -100,7 +100,7 @@ impl App {
         }
     }
 
-    fn copied(&mut self, what: &str, words: String) -> Task<Msg> {
+    pub(crate) fn copied(&mut self, what: &str, words: String) -> Task<Msg> {
         self.copied_as(what, words.clone(), words)
     }
 

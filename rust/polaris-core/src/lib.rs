@@ -7,6 +7,7 @@
 //!   touch the project folder.
 
 pub mod acp_registry;
+pub mod addresses;
 pub mod agy_usage;
 pub mod attachment;
 pub mod browser;

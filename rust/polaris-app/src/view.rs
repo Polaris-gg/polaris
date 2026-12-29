@@ -385,6 +385,9 @@ impl App {
         if let Some((s, at)) = self.panel.tab_menu {
             layers = layers.push(self.tab_menu_overlay(t, s, at));
         }
+        if let Some(menu) = &self.link_menu {
+            layers = layers.push(self.link_menu_overlay(t, menu));
+        }
         if let Some(menu) = &self.file_menu {
             layers = layers.push(self.file_menu_overlay(t, menu));
         }

@@ -73,7 +73,7 @@ pub struct Reading {
 impl Reading {
     pub fn open(skill: Skill) -> Reading {
         let source = read(&skill.path);
-        let preview = markdown::Content::parse(body_of(&source));
+        let preview = markdown::Content::parse(&crate::html::read(body_of(&source)));
         Reading { skill, source, preview }
     }
 }
