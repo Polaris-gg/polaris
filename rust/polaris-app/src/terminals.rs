@@ -4,7 +4,8 @@
 //! them once there is more than one terminal.
 //!
 //! The shells and what they write are `polaris_core::terminal`; how one is drawn and typed into is
-//! `term_view.rs`. A terminal ends with its shell, with its thread and with Polaris.
+//! `term_view.rs`. A terminal ends with its shell, with its thread and with Polaris. One stands
+//! alone, without a thread: an agent's sign-in in the settings (`providers_view.rs`).
 
 use crate::app::*;
 use crate::chat::quiet;
@@ -13,6 +14,7 @@ use crate::fit::fit;
 use crate::icons::icon;
 use crate::notes::Tone;
 use crate::panel::{Panel, Surface};
+use crate::providers_view::SetupMsg;
 use crate::term_keys::{self, Own};
 use crate::term_view::{self, Act};
 use crate::theme::Tokens;
@@ -25,9 +27,9 @@ use iced::widget::operation::focus;
 use iced::widget::{Column, Row, column, container, mouse_area, row, space, stack};
 use iced::{Alignment, Border, Color, Length, Padding, Point, Shadow, Size, Task, Vector, mouse};
 use polaris_core::scripts::moves;
-use polaris_core::terminal::{News, Palette, Target, Terminal};
+use polaris_core::terminal::{News, Palette, Program, Target, Terminal};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -43,6 +45,8 @@ const SHARE: f32 = 0.75;
 const GRIP: f32 = 6.0;
 /// The list of the terminals, and what is between it and the one in sight.
 const LIST: f32 = 144.0;
+/// The height of the one in the settings (`h-64`).
+const ALONE: f32 = 256.0;
 const GAP: f32 = 6.0;
 /// The rows of the list's bar and of its heads.
 const HEAD: f32 = 22.0;
@@ -337,6 +341,8 @@ pub struct Terms {
     pub height: f32,
     /// The command that was run last with a click.
     ran: Option<(String, Instant)>,
+    /// The one that is in the settings.
+    alone: Option<u32>,
 }
 
 impl Terms {
@@ -509,6 +515,33 @@ impl App {
         })
     }
 
+    /// Starts a program in the terminal that is in the settings, in place of the one before.
+    pub(crate) fn term_alone(&mut self, program: Program) -> Result<Task<Msg>, String> {
+        let ended = self.term_alone_end();
+        let t = self.tokens();
+        self.terms.places.count += 1;
+        let id = self.terms.places.count;
+        let (feed, tell, news) = feed(id);
+        let path = polaris_core::sandbox::path_for(&program.0);
+        let size = term_view::fits(t, Size::new(t.s(600.0), t.s(ALONE)));
+        let terminal = Terminal::of(vec![program], &polaris_core::platform::home(), &[("PATH", Path::new(&path))], size, term_view::palette(t), tell)?;
+        self.terms.shells.insert(id, Shell { terminal, feed, began: Instant::now() });
+        self.terms.alone = Some(id);
+        Ok(Task::batch([ended, news, focus(term_view::id(id))]))
+    }
+
+    /// Ends what runs in the settings' terminal, and takes it away.
+    pub(crate) fn term_alone_end(&mut self) -> Task<Msg> {
+        self.terms.alone.take().map_or_else(Task::none, |id| self.term_end(id))
+    }
+
+    /// The terminal that is in the settings.
+    pub(crate) fn term_alone_view<'a>(&'a self, t: Tokens) -> Option<El<'a>> {
+        let id = self.terms.alone?;
+        let view = term_view::view(t, id, &self.terms.shells.get(&id)?.terminal, move |act| Msg::Term(TermMsg::Act(id, act)));
+        Some(container(view).width(Length::Fill).height(t.s(ALONE)).padding(1).style(move |_| surface(t.background, t.border, 6.0)).into())
+    }
+
     /// Takes a terminal away, with what runs in it.
     fn term_end(&mut self, id: u32) -> Task<Msg> {
         let had = term_view::focused().or(self.terms.back.take());
@@ -590,6 +623,8 @@ impl App {
             },
             // The window is drawn anew after this, and that is all there is to do.
             TermMsg::News(_, News::Fresh) => {}
+            // What it said last can still be read.
+            TermMsg::News(id, News::Ended) if self.terms.alone == Some(id) => return self.setup_update(SetupMsg::SignInEnded),
             TermMsg::News(id, News::Ended) => {
                 let Some(shell) = self.terms.shells.get(&id) else { return Task::none() };
                 if shell.began.elapsed() < SOON {
@@ -599,7 +634,7 @@ impl App {
             }
             TermMsg::Act(id, act) => return self.term_act(id, act),
             TermMsg::Key(own) => {
-                let Some(id) = term_view::focused() else { return Task::none() };
+                let Some(id) = term_view::focused().filter(|id| self.terms.alone != Some(*id)) else { return Task::none() };
                 let docked = self.terms.places.of(id).is_some_and(|g| g.docked);
                 return self.term_update(match own {
                     Own::Flip => TermMsg::Flip,
@@ -634,6 +669,8 @@ impl App {
             Act::Selected(at) => self.terms.menu = Some(Menu { id, at, whole: false }),
             Act::Menu(at) => self.terms.menu = Some(Menu { id, at, whole: true }),
             Act::Open(Target::Web(link)) => return self.update_inner(Msg::LinkClicked(link)),
+            // There is no panel for a file beside the settings.
+            Act::Open(Target::Path(_)) if self.terms.alone == Some(id) => {}
             Act::Open(Target::Path(path)) => {
                 use polaris_core::file_links::{of_code, of_link};
                 let Some(shell) = self.terms.shells.get(&id) else { return Task::none() };
@@ -685,6 +722,9 @@ impl App {
             for shell in group.panes.iter().filter_map(|pane| self.terms.shells.get(&pane.id)) {
                 shell.feed.seen.store(seen, Ordering::Relaxed);
             }
+        }
+        if let Some(shell) = self.terms.alone.and_then(|id| self.terms.shells.get(&id)) {
+            shell.feed.seen.store(self.page == Page::Settings(Section::Providers), Ordering::Relaxed);
         }
         let palette = term_view::palette(self.tokens());
         if self.terms.palette.replace(palette) != Some(palette) {
@@ -828,7 +868,10 @@ impl App {
         let menu = self.terms.menu.as_ref()?;
         let picked = self.terms.shells.get(&menu.id)?.terminal.picked().is_some();
         let it = |label: &'static str, choice: Choice, on: bool| ui::item(label).on(on.then_some(Msg::Term(TermMsg::Choose(choice)))).el(t);
-        let mut rows = vec![it("Add to chat", Choice::AddToChat, picked), it("Copy", Choice::Copy, picked)];
+        let mut rows = vec![it("Copy", Choice::Copy, picked)];
+        if self.terms.alone != Some(menu.id) {
+            rows.insert(0, it("Add to chat", Choice::AddToChat, picked));
+        }
         if menu.whole {
             rows.push(it("Paste", Choice::Paste, true));
         }

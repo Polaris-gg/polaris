@@ -208,6 +208,11 @@ impl Terminal {
     /// Starts the user's shell in `dir`, with `env` on top of Polaris's own environment. `tell` is
     /// called from another thread, while the screen is locked: it must only pass the news on.
     pub fn start(dir: &Path, env: &[(&str, &Path)], size: Size, palette: Palette, tell: impl Fn(News) + Send + Sync + 'static) -> Result<Terminal, String> {
+        Terminal::of(shells(), dir, env, size, palette, tell)
+    }
+
+    /// The same with another program: the first of these that can be started, with its arguments.
+    pub fn of(programs: Vec<Program>, dir: &Path, env: &[(&str, &Path)], size: Size, palette: Palette, tell: impl Fn(News) + Send + Sync + 'static) -> Result<Terminal, String> {
         if !dir.is_dir() {
             return Err(format!("{} is not there.", dir.display()));
         }
@@ -234,7 +239,7 @@ impl Terminal {
         };
         let screen = Arc::new(FairMutex::new(Term::new(config, &size, ear.clone())));
         let mut fault = String::new();
-        let started = shells().into_iter().find_map(|shell| tty::new(&options(shell, dir, env), size.into(), 0).inspect_err(|e| fault = e.to_string()).ok());
+        let started = programs.into_iter().find_map(|program| tty::new(&options(program, dir, env), size.into(), 0).inspect_err(|e| fault = e.to_string()).ok());
         let pty = started.ok_or(fault)?;
         #[cfg(windows)]
         let shell = pty.child_watcher().pid().map_or(0, |id| id.get());
@@ -513,8 +518,11 @@ fn pasted(text: &str, marked: bool) -> String {
     text.replace("\r\n", "\r").replace('\n', "\r")
 }
 
-/// The user's shell with its arguments, then others that may be there instead.
-fn shells() -> Vec<(PathBuf, Vec<&'static str>)> {
+/// What is started in a terminal, with its arguments.
+pub type Program = (PathBuf, Vec<&'static str>);
+
+/// The user's shell, then others that may be there instead.
+fn shells() -> Vec<Program> {
     #[cfg(windows)]
     {
         let system = std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from).join("System32");
@@ -536,7 +544,7 @@ fn shells() -> Vec<(PathBuf, Vec<&'static str>)> {
 #[cfg(target_os = "linux")]
 const APPIMAGE: [&str; 4] = ["APPIMAGE", "APPDIR", "ARGV0", "OWD"];
 
-fn options((program, args): (PathBuf, Vec<&str>), dir: &Path, env: &[(&str, &Path)]) -> Options {
+fn options((program, args): Program, dir: &Path, env: &[(&str, &Path)]) -> Options {
     let mut args: Vec<String> = args.into_iter().map(str::to_owned).collect();
     let mut program = program.to_string_lossy().into_owned();
     let mut more: HashMap<String, String> = env.iter().map(|(name, value)| ((*name).to_owned(), value.to_string_lossy().into_owned())).collect();
@@ -644,37 +652,65 @@ mod tests {
     }
 
     #[test]
+    fn a_program_without_a_shell_leaves_what_it_said() {
+        let (tell, news) = channel();
+        let tell = Mutex::new(tell);
+        let program = if cfg!(windows) { (crate::scripts::powershell(), vec!["-NoProfile", "-Command", "'buoy ' + 6 * 7"]) } else { ("/bin/sh".into(), vec!["-c", "echo buoy $((6 * 7))"]) };
+        let gone = (std::env::temp_dir().join("polaris-no-such-program"), vec![]);
+        let terminal = Terminal::of(vec![gone, program], &std::env::temp_dir(), &[], SIZE, palette(), move |n| drop(tell.lock().unwrap().send(n))).unwrap();
+        let until = Instant::now() + Duration::from_secs(60);
+        while news.recv_timeout(until.saturating_duration_since(Instant::now())).expect("it did not end") != News::Ended {}
+        assert!(text(&terminal).contains("buoy 42"), "{}", text(&terminal));
+    }
+
+    #[test]
     fn a_program_in_the_way_is_noticed() {
+        // What is so only while a line is being drawn does not count.
         let becomes = |what: &str, is: &dyn Fn() -> bool| {
             let until = Instant::now() + Duration::from_secs(60);
-            while !is() {
+            let mut since = None;
+            while since.is_none_or(|since: Instant| since.elapsed() < Duration::from_millis(300)) {
                 assert!(Instant::now() < until, "{what}");
                 std::thread::sleep(Duration::from_millis(20));
+                since = is().then(|| since.unwrap_or_else(Instant::now));
             }
         };
         let (terminal, _news) = shell(&std::env::temp_dir());
-        terminal.enter("echo up");
-        shows(&terminal, "\nup");
-        becomes("the shell waits", &|| terminal.waits());
-        assert!(!terminal.typed(), "it was entered for the user");
-        // One that comes while the program is being started can be lost.
-        let stopped = || {
-            terminal.write(&b"\x03"[..]);
-            std::thread::sleep(Duration::from_millis(500));
-            terminal.waits()
+        // A command can be lost: the shell hears of the Ctrl+C for a program too, on a busy
+        // computer only when it is at the next command, which it then gives up.
+        let answers = |word: &str| {
+            let said = (0..4).any(|n| {
+                terminal.enter(&format!("echo {word}{n}"));
+                let until = Instant::now() + Duration::from_secs(15);
+                let said = || text(&terminal).contains(&format!("\n{word}{n}"));
+                while !said() && Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                said()
+            });
+            assert!(said, "no {word:?} in:\n{}", text(&terminal));
+            becomes("the shell waits", &|| terminal.waits());
         };
+        answers("up");
+        assert!(!terminal.typed(), "it was entered for the user");
         // PowerShell waits by itself, the others leave that to a program.
-        for command in if cfg!(windows) { &["ping -n 100 127.0.0.1", "Start-Sleep 100"][..] } else { &["sleep 100"] } {
+        for (command, after) in if cfg!(windows) { &[("ping -n 100 127.0.0.1", "one"), ("Start-Sleep 100", "two")][..] } else { &[("sleep 100", "one")] } {
             terminal.enter(command);
-            becomes("the program runs", &|| terminal.runs());
-            assert!(!terminal.waits());
+            becomes("the program runs", &|| terminal.runs() && !terminal.waits());
             terminal.write(&b"yes\r"[..]);
-            becomes("the program ended", &stopped);
+            // One that comes while the program is being started can be lost too.
+            let ended = (0..60).any(|_| {
+                terminal.write(&b"\x03"[..]);
+                std::thread::sleep(Duration::from_secs(1));
+                terminal.waits()
+            });
+            assert!(ended, "it runs on:\n{}", text(&terminal));
+            answers(after);
         }
         assert!(!terminal.typed(), "that was for the programs");
         // Another line would be added to this one.
         terminal.write(&b"echo"[..]);
-        assert!(!terminal.waits() && !terminal.runs());
+        becomes("something is typed", &|| !terminal.waits() && !terminal.runs());
         terminal.write(&b" down\r"[..]);
         assert!(terminal.typed());
         shows(&terminal, "\ndown");
