@@ -73,7 +73,7 @@ impl Turn {
                 };
                 self.shot = Some(("Error", Instant::now()))
             }
-            AgentEvent::Done => {
+            AgentEvent::Done | AgentEvent::Rests => {
                 self.done = true;
                 if self.failure.is_empty() {
                     self.shot = Some(("Success", Instant::now()))

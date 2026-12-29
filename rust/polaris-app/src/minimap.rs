@@ -111,7 +111,7 @@ fn preview(messages: &[Message], at: usize) -> (String, Option<String>) {
         _ => None,
     };
     let rest = messages.get(at + 1..).unwrap_or_default();
-    let answer = rest.iter().take_while(|m| !matches!(m, Message::User { .. })).filter_map(|m| if let Message::Assistant { text, .. } = m { Some(text) } else { None }).last();
+    let answer = rest.iter().take_while(|m| !matches!(m, Message::User { .. }) && !m.starts_turn()).filter_map(|m| if let Message::Assistant { text, .. } = m { Some(text) } else { None }).last();
     (asked.filter(|w| !w.is_empty()).unwrap_or_else(|| "User message".to_owned()), answer.map(|a| crate::chat::clip_chars(&flat(a), ANSWER)).filter(|a| !a.is_empty()))
 }
 

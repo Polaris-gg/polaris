@@ -36,7 +36,8 @@ pub fn pick_threads<T: Copy>(threads: &[(T, Option<Status>)], active: usize, rec
         Status::Failed => 3,
         Status::Limited => 4,
         Status::Working => 5,
-        Status::Done => 6,
+        Status::Waiting => 6,
+        Status::Done => 7,
     };
     let mut told: Vec<(usize, T, Status)> = threads.iter().enumerate().filter_map(|(i, (th, s))| s.map(|s| (i, *th, s))).collect();
     told.sort_by_key(|(i, _, s)| (rank(*s), *i));
@@ -358,6 +359,7 @@ impl App {
             Status::Input => ("Awaiting Input", t.attention),
             Status::PlanReady => ("Plan Ready", t.plan),
             Status::Working => ("Working", t.info_text),
+            Status::Waiting => ("Waiting", t.muted_foreground),
             Status::Failed => ("Failed", t.error_text),
             Status::Limited => ("Limited", t.warning_text),
             Status::Done => ("Done", t.success_text),
@@ -405,7 +407,7 @@ impl App {
         // Threads: what has something to tell, then the most recent.
         let mut all: Vec<&Thread> = self.store.state.threads.iter().filter(|th| th.lead.is_none() && self.project(&th.project_id).is_some_and(|p| !p.hidden)).collect();
         all.sort_by_key(|th| std::cmp::Reverse(th.updated_at));
-        let told: Vec<(&Thread, Option<Status>)> = all.iter().map(|th| (*th, crate::sidebar::status_with_plan(th, self.running.contains_key(&th.id), self.waits_for(&th.id), self.plan_waiting(th).is_some()))).collect();
+        let told: Vec<(&Thread, Option<Status>)> = all.iter().map(|th| (*th, self.status_told(th))).collect();
         let (active, recent) = pick_threads(&told, 5, 6);
         let tall = active.len() + recent.len() >= THREADS_TALL_FROM;
 

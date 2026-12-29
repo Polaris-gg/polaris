@@ -138,7 +138,9 @@ impl App {
             }
             UpdMsg::Finished(r) => (u.running, u.done) = (false, Some(r)),
             UpdMsg::Restart(exe) => {
-                if !self.running.is_empty() {
+                // One that waits for what it started is not done either. Anything else that was left
+                // running, a dev server say, ends with Polaris, and its agent is told.
+                if !self.running.is_empty() || self.resting.keys().any(|id| self.awaits(id)) {
                     self.updater.done = Some(Err("An agent is still working. Restart when it has finished.".into()));
                     return Task::none();
                 }

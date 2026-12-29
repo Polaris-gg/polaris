@@ -7,7 +7,7 @@
 //! "Working for …" stands under its prompt, its messages and step groups follow in order, and
 //! its last line says what is going on: the steps it is at, or "Thinking".
 
-use polaris_core::compaction;
+use polaris_core::{background, compaction};
 use polaris_core::lineage::Handoff;
 use polaris_core::model::{Message, Thread};
 use std::ops::Range;
@@ -53,6 +53,9 @@ pub enum Row {
     Stopped { at: usize, early: bool },
     /// The agent summed the talk up here, or does so now (`active`): a line across the timeline.
     Compaction { at: usize, active: bool },
+    /// The agent went on by itself here: what it heard of its work in the background begins a
+    /// turn, as a prompt would.
+    Woke { at: usize },
 }
 
 impl Row {
@@ -64,7 +67,7 @@ impl Row {
     /// The first message the row stands for, if it stands for any.
     pub fn first(&self) -> Option<usize> {
         match self {
-            Row::Fold { at, .. } | Row::Message { at, .. } | Row::Thought { at } | Row::Step { at } | Row::Plan { at } | Row::Stopped { at, .. } | Row::Compaction { at, .. } => Some(*at),
+            Row::Fold { at, .. } | Row::Message { at, .. } | Row::Thought { at } | Row::Step { at } | Row::Plan { at } | Row::Stopped { at, .. } | Row::Compaction { at, .. } | Row::Woke { at } => Some(*at),
             Row::Group { range, .. } | Row::Live { range, .. } | Row::Subagents { range, .. } => Some(range.start),
             Row::Thinking { range, .. } => range.as_ref().map(|r| r.start),
             Row::Working => None,
@@ -89,7 +92,7 @@ pub enum ForkMark {
 pub fn fork_marks(thread: &Thread, all: &[Thread]) -> Vec<(usize, ForkMark)> {
     let from = thread.fork.as_ref().map(|f| (f.at, ForkMark::From(all.iter().any(|o| o.id == f.from).then(|| f.from.clone()))));
     let to = all.iter().filter_map(|o| o.fork.as_ref().filter(|f| f.from == thread.id && !f.detached).map(|f| (f.at, ForkMark::To(o.id.clone()))));
-    let next = |at: usize| (at..thread.messages.len()).find(|&i| thread.messages[i].starts_turn()).unwrap_or(thread.messages.len());
+    let next = |at: usize| (at..thread.messages.len()).find(|&i| thread.messages[i].is_prompt()).unwrap_or(thread.messages.len());
     // Another agent that was picked for the thread takes it over with the next prompt, not before.
     let taken = |h: &Handoff| h.from.is_some() || next(h.at) < thread.messages.len();
     let handed = thread.handoffs.iter().enumerate().filter(|(_, h)| taken(h)).map(|(k, h)| (next(h.at), ForkMark::Handoff(k)));
@@ -105,7 +108,7 @@ pub fn slot(rows: &[Row], at: usize) -> usize {
 }
 
 pub fn is_work(m: &Message) -> bool {
-    matches!(m, Message::Tool { .. } | Message::Thinking { .. }) && !compaction::is(m)
+    matches!(m, Message::Tool { .. } | Message::Thinking { .. }) && !compaction::is(m) && !background::is(m)
 }
 
 /// The changed files that the answer at `at` shows on a card of its own, over its footer
@@ -298,6 +301,7 @@ pub fn rows_with(msgs: &[Message], start: usize, live: bool, open: &dyn Fn(usize
         match m {
             Message::Worked { stopped: true, .. } => out.push(Row::Stopped { at: i, early: i == 0 || msgs[i - 1].starts_turn() }),
             Message::Worked { .. } => {}
+            Message::Tool { .. } if background::is(m) => out.push(Row::Woke { at: i }),
             Message::Tool { .. } => {
                 let active = in_turn(i) && compaction::runs(m);
                 busy |= active;
@@ -625,6 +629,24 @@ mod tests {
         assert_eq!(rows_with(&running, 0, true, &|_| false, &at_work, &|_| false), [Row::Message { at: 0, settled: true }, Row::Working, Row::Subagents { range: 1..2, open: false }]);
         // Once they are done and nothing else has come, the turn thinks again.
         assert_eq!(rows_with(&running, 0, true, &|_| false, &sub, &|_| false).last(), Some(&Row::Thinking { range: None, open: false }));
+    }
+
+    #[test]
+    fn what_woke_the_agent_begins_a_turn_as_a_prompt_does() {
+        let step = |id: &str| Message::Tool { id: id.into(), name: "Read".into(), summary: id.into(), output: Some(String::new()), is_error: false };
+        let worked = |secs| Message::Worked { secs, stopped: false };
+        let mut msgs = vec![user(), step("a"), say("The build runs."), worked(9)];
+        msgs.push(background::notice(&msgs, &[], 100));
+        // It is no step, stands on its own, and the turn it begins has its head and its fold.
+        let first = [msg(0), Row::Fold { at: 1, secs: 9, open: false }, msg(2)];
+        let woke = |rest: &[Row]| [&first[..], &[Row::Woke { at: 4 }], rest].concat();
+        assert_eq!(rows(&msgs, 0, true, &|_| false), woke(&[Row::Working, Row::Thinking { range: None, open: false }]));
+        msgs.extend([step("b"), step("c"), say("It is built."), worked(5)]);
+        assert_eq!(rows(&msgs, 0, false, &|_| false), woke(&[Row::Fold { at: 5, secs: 5, open: false }, msg(7)]));
+        let open = |key: usize| key == TURN_KEY + 5;
+        assert_eq!(rows(&msgs, 0, false, &open), woke(&[Row::Fold { at: 5, secs: 5, open: true }, Row::Group { range: 5..7, open: false }, msg(7)]));
+        // The words before it are the last of their turn, and can be answered or forked.
+        assert!(!is_work(&msgs[4]) && msgs[4].starts_turn());
     }
 
     #[test]

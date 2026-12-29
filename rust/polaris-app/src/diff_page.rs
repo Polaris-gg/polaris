@@ -34,10 +34,10 @@ const TREE_ROWS: usize = 1000;
 const REFS: usize = 200;
 const TURNS: usize = 200;
 
-/// The turns of a thread: the number of each, and when its prompt went. The latest first.
+/// The turns of a thread: the number of each, and when it began. The latest first.
 pub(crate) fn turns(messages: &[Message]) -> Vec<(usize, u64)> {
-    let prompts = messages.iter().filter(|m| m.starts_turn()).enumerate();
-    let mut out: Vec<(usize, u64)> = prompts.filter_map(|(i, m)| if let Message::User { at: Some(at), .. } = m { Some((i + 1, *at)) } else { None }).collect();
+    let begun = messages.iter().filter(|m| m.starts_turn()).enumerate();
+    let mut out: Vec<(usize, u64)> = begun.filter_map(|(i, m)| m.began().map(|at| (i + 1, at))).collect();
     out.reverse();
     out
 }
@@ -278,5 +278,8 @@ mod tests {
         assert_eq!([name(Scope::Turn(30)), name(Scope::Turn(20)), name(Scope::Turn(25))], ["Latest turn", "Turn 2", "Turn ?"]);
         assert_eq!(name(Scope::Commit { hash: "0123456789abcdef".into(), subject: "Fix it".into() }), "Commit 0123456");
         assert_eq!(name(Scope::Commit { hash: "0123".into(), subject: String::new() }), "Commit 0123");
+        // One that the agent began itself counts, too.
+        let woke = polaris_core::background::notice(&talk, &[], 40);
+        assert_eq!(turns(&[&talk[..], &[woke]].concat()), [(4, 40), (3, 30), (2, 20)]);
     }
 }

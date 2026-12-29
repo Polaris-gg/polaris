@@ -454,9 +454,9 @@ fn chain(root: &std::path::Path, dir: &std::path::Path) -> Vec<PathBuf> {
     out
 }
 
-/// A tool call. The line of a compaction is kept as one, and is none.
+/// A tool call. The lines of a compaction and of what woke the agent are kept as one, and are none.
 fn is_step(m: &Message) -> bool {
-    matches!(m, Message::Tool { .. }) && !polaris_core::compaction::is(m)
+    matches!(m, Message::Tool { .. }) && !polaris_core::compaction::is(m) && !polaris_core::background::is(m)
 }
 
 impl App {
@@ -483,8 +483,8 @@ impl App {
         Task::perform(polaris_core::platform::open_path_checked(path), |r| Msg::Panel(PanelMsg::Opened(r)))
     }
 
-    fn project_busy(&self, project_id: &str) -> bool {
-        self.running.keys().any(|tid| self.thread(tid).is_some_and(|t| t.project_id == project_id))
+    pub(crate) fn project_busy(&self, project_id: &str) -> bool {
+        self.at_work().any(|tid| self.thread(tid).is_some_and(|t| t.project_id == project_id))
     }
 
     /// The main area's width as the Electron app counts it: beside the sidebar, up to the strip

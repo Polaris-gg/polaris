@@ -7,7 +7,7 @@
 
 use crate::app::*;
 use crate::settings_view::{card, copy_button, setting_row, small_button};
-use crate::sidebar::{Status, status_with_plan};
+use crate::sidebar::Status;
 use crate::theme::Tokens;
 use crate::ui;
 use crate::uifont::text;
@@ -532,7 +532,12 @@ impl App {
                 (Ok(Some(id)), task)
             }
             Command::Stop { thread } => {
-                self.stop_turn(&thread).map_or_else(|| no("No turn runs in that thread."), ok)
+                match self.stop_turn(&thread) {
+                    Some(task) => ok(task),
+                    // The turn has just ended, and what its agent left running is to stop, too.
+                    None if self.end_rest(&thread) => ok(Task::none()),
+                    None => no("No turn runs in that thread."),
+                }
             }
             Command::Resume { thread } => {
                 if self.running.contains_key(&thread) || !self.thread(&thread).is_some_and(Thread::queue_waits) {
@@ -620,8 +625,10 @@ impl App {
     }
 
     fn link_info(&self, t: &Thread) -> wire::ThreadInfo {
-        let status = match status_with_plan(t, self.running.contains_key(&t.id), self.waits_for(&t.id), self.plan_waiting(t).is_some()) {
-            None => wire::Status::Idle,
+        let status = match self.status_told(t) {
+            // The turn is over: that its agent will go on by itself is not told to devices.
+            Some(Status::Waiting) if t.unread => wire::Status::Done,
+            None | Some(Status::Waiting) => wire::Status::Idle,
             Some(Status::Done) => wire::Status::Done,
             Some(Status::Failed | Status::Limited) => wire::Status::Failed,
             Some(Status::Working) => wire::Status::Working,

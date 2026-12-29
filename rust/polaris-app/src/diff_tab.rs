@@ -511,7 +511,7 @@ impl App {
         let turn = if let Scope::Turn(sent) = scope { turn_of(&thread.messages, sent).map(|range| (sent, range)) } else { None };
         let turn = turn.map(|(sent, range)| Turn {
             open: (range.end == thread.messages.len() && self.running.contains_key(&thread.id)) || self.ending.contains(&(thread.id.clone(), sent)),
-            next: thread.messages.get(range.end).and_then(|m| if let Message::User { at, .. } = m { *at } else { None }),
+            next: thread.messages.get(range.end).and_then(Message::began),
             card: thread.messages[range].iter().find_map(|m| if let Message::Changes { files } = m { Some(files.iter().map(|f| f.path.clone()).collect()) } else { None }).unwrap_or_default(),
         });
         let base = self.diffs.views.get(&thread.id).and_then(|v| v.base.clone()).filter(|_| scope == Scope::Changes);

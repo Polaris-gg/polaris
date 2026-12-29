@@ -46,6 +46,7 @@ mod bot;
 mod browser_page;
 mod browser_tab;
 mod reorder;
+mod resting;
 mod shipping;
 mod stacked;
 mod streamed;

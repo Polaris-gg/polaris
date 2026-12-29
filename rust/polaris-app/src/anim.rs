@@ -1457,6 +1457,65 @@ impl<M, T> Widget<M, T, iced::Renderer> for Spin {
     }
 }
 
+// ------------------------------------------------------------------------- Pulse
+
+/// A dot that fades to half and back while something goes on (`animate-status-pulse`).
+pub struct Pulse {
+    size: f32,
+    color: Color,
+    beats: bool,
+}
+
+pub fn pulse<'a, M: 'a, T: 'a, R: iced::advanced::Renderer + 'a>(size: f32, color: Color, beats: bool) -> Element<'a, M, T, R> {
+    Element::new(Pulse { size, color, beats })
+}
+
+/// How long a beat takes, and the part of it that each fade does, in six steps.
+const BEAT: f32 = 2.0;
+const FADING: f32 = 0.1;
+
+/// How strong the dot is at `phase`, 0 to 1 of a beat: it fades from 0.4 on, and comes back from
+/// 0.9 on.
+fn beat(phase: f32) -> f32 {
+    let faded = |from: f32| ((phase - from) / FADING * 6.0 + 0.001).floor().clamp(0.0, 6.0) / 6.0;
+    1.0 - 0.5 * (faded(0.4) - faded(0.9))
+}
+
+/// The part of a beat until it can look different.
+fn until_next(phase: f32) -> f32 {
+    match phase {
+        p if p < 0.4 => 0.4 - p,
+        p if (0.4 + FADING..0.9).contains(&p) => 0.9 - p,
+        _ => FADING / 6.0,
+    }
+}
+
+impl<M, T, R: iced::advanced::Renderer> Widget<M, T, R> for Pulse {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<Instant>()
+    }
+    fn state(&self) -> tree::State {
+        tree::State::new(Instant::now())
+    }
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fixed(self.size), Length::Fixed(self.size))
+    }
+    fn layout(&mut self, _tree: &mut Tree, _renderer: &R, _limits: &layout::Limits) -> layout::Node {
+        layout::Node::new(Size::new(self.size, self.size))
+    }
+    fn update(&mut self, tree: &mut Tree, event: &Event, layout: Layout<'_>, _cursor: mouse::Cursor, _renderer: &R, _clipboard: &mut dyn Clipboard, shell: &mut Shell<'_, M>, viewport: &Rectangle) {
+        if self.beats && is_redraw(event) && layout.bounds().intersects(viewport) {
+            let phase = (tree.state.downcast_ref::<Instant>().elapsed().as_secs_f32() / BEAT).fract();
+            shell.request_redraw_at(Instant::now() + Duration::from_secs_f32(until_next(phase) * BEAT));
+        }
+    }
+    fn draw(&self, tree: &Tree, renderer: &mut R, _theme: &T, _style: &renderer::Style, layout: Layout<'_>, _cursor: mouse::Cursor, _viewport: &Rectangle) {
+        let strength = if self.beats { beat((tree.state.downcast_ref::<Instant>().elapsed().as_secs_f32() / BEAT).fract()) } else { 1.0 };
+        let round = Border { radius: (self.size / 2.0).into(), ..Default::default() };
+        renderer.fill_quad(Quad { bounds: layout.bounds(), border: round, snap: false, ..Default::default() }, Color { a: self.color.a * strength, ..self.color });
+    }
+}
+
 // ----------------------------------------------------------------------- Shimmer
 
 /// A bright band that sweeps across a label (the "Working" word). Only the letters are drawn,
@@ -2042,6 +2101,19 @@ mod shimmer_tests {
         }
         assert!((Band::Focus.light(18.0) - 0.335).abs() < 1e-5, "halfway between two stops");
         assert_eq!([Band::Focus.light(-1.0), Band::Shine.light(73.0)], [0.0, 0.0]);
+    }
+
+    #[test]
+    fn a_dot_fades_to_half_in_steps_and_draws_only_when_it_changes() {
+        assert_eq!([0.0, 0.2, 0.39, 0.51, 0.7, 0.89].map(beat), [1.0, 1.0, 1.0, 0.5, 0.5, 0.5]);
+        // Six steps each way: from one look to the next it never waits longer than the look lasts.
+        let (mut phase, mut looks) = (0.0, vec![beat(0.0)]);
+        while phase < 1.0 {
+            phase += until_next(phase).max(0.001);
+            looks.push(beat(phase.min(0.999)));
+        }
+        assert!(looks.windows(2).all(|w| (w[0] - w[1]).abs() < 0.0834 + 0.001), "{looks:?}");
+        assert!(looks.contains(&1.0) && looks.contains(&0.5) && looks.len() < 24, "{looks:?}");
     }
 
     #[test]
