@@ -3,6 +3,7 @@
 //! Electron app's, as its `ui/toast.tsx` draws them.
 
 use crate::app::{App, Msg, Page};
+use crate::browser_tab::WebMsg;
 use crate::fit::fit;
 use crate::icons::{self, icon};
 use crate::theme::Tokens;
@@ -13,6 +14,7 @@ use iced::widget::{Column, button, column, container, mouse_area, opaque, row, s
 use iced::{Alignment, Length, Padding, Shadow, Subscription, Task, Vector};
 use polaris_core::notify::{self, News, Sound};
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 /// How long a toast stays (the default of the Electron app's), and how often its age is looked at.
@@ -44,6 +46,8 @@ pub enum What {
     Thread { news: News, thread: String, title: String },
     /// A word of the app, and more about it below.
     Word { tone: Tone, title: String, about: String },
+    /// The picture of a web page that was taken, with what can be done with it.
+    Shot { file: PathBuf },
 }
 
 #[derive(Clone, Debug)]
@@ -122,7 +126,7 @@ impl Notes {
         match self.take(last)?.what {
             What::Word { title, about, .. } if about.is_empty() => Some(title),
             What::Word { title, about, .. } => Some(format!("{title}: {about}")),
-            What::Thread { .. } => None,
+            What::Thread { .. } | What::Shot { .. } => None,
         }
     }
 
@@ -169,6 +173,11 @@ impl App {
     pub fn say_on(&mut self, topic: &'static str, tone: Tone, title: impl Into<String>, about: impl Into<String>) {
         let what = What::Word { tone, title: title.into(), about: about.into() };
         self.notes.put(what, topic, (tone != Tone::Busy).then_some(STAYS), Instant::now());
+    }
+
+    /// A picture of a web page was taken.
+    pub(crate) fn show_shot(&mut self, file: PathBuf) {
+        self.notes.put(What::Shot { file }, "", Some(STAYS), Instant::now());
     }
 
     /// Something waits for the user. It is said once, and stays until it is put away or done
@@ -295,6 +304,19 @@ fn card<'a>(t: Tokens, n: &'a Note, copied: Option<&str>) -> El<'a> {
             });
             (glyph, title.as_str(), words, copy)
         }
+        What::Shot { file } => {
+            let path = file.display().to_string();
+            let copy = |label: &'static str, this: &str| if copied == Some(this) { "Copied!" } else { label };
+            let image = copy("Copy image", &crate::browser_tab::shot_mark(file));
+            let deeds = row![
+                ui::btn("Add to chat").small().primary().on(Msg::AttachPaths(vec![file.clone()])).el(t),
+                ui::btn(image).small().on(Msg::Web(WebMsg::CopyShot(file.clone()))).el(t),
+                ui::btn(copy("Copy path", &path)).small().on(Msg::CopyText(path)).el(t),
+                ui::btn(crate::file_menu::reveal_label()).small().on(Msg::Web(WebMsg::ShowShot(file.clone()))).el(t),
+            ];
+            let deeds = container(deeds.spacing(t.s(6.0)).wrap().vertical_spacing(t.s(6.0))).padding(Padding { top: t.s(6.0), ..Padding::ZERO });
+            (mark("circle-check", t.success_text), "Screenshot saved", Some(deeds.into()), None)
+        }
     };
     let head = row![
         container(glyph).center_y(line),
@@ -359,6 +381,12 @@ mod tests {
         // The same said again is one toast, the newest.
         notes.put(word(Tone::Warn, "Path copied", ""), "", Some(STAYS), now);
         assert_eq!(titles(&notes), ["Import finished", "Path copied"]);
+        // Each picture has its own.
+        for file in ["one.png", "two.png", "one.png"] {
+            notes.put(What::Shot { file: file.into() }, "", Some(STAYS), now);
+        }
+        assert_eq!(notes.list[2..].iter().map(|n| n.what.clone()).collect::<Vec<_>>(), ["two.png", "one.png"].map(|file| What::Shot { file: file.into() }));
+        assert_eq!(notes.take_after(0).as_deref(), Some("Path copied"), "which is no word that can be taken back");
     }
 
     #[test]

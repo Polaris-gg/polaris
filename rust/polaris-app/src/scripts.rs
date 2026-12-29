@@ -3,8 +3,8 @@
 //! the branches are), the dialog that adds or edits one (`projectScriptEditor.tsx`), and what
 //! the setup action of a new worktree is doing, over the composer (`WorktreeSetupCard.tsx`).
 //!
-//! The Electron app runs them in its own terminal. Here an action gets a terminal window of its
-//! own, and the setup action runs out of sight with its last lines shown.
+//! An action runs in a terminal under the chat (`terminals.rs`), or in a terminal window of its own
+//! where no thread is open. The setup action runs out of sight with its last lines shown.
 
 use crate::app::*;
 use crate::details::{label, more, press};
@@ -61,8 +61,8 @@ pub enum ScriptMsg {
     /// "Delete action?", or never mind.
     Doubt(bool),
     Delete,
-    /// Something answers at an action's page, or nothing did.
-    Page(String, bool),
+    /// Something answers at the page of an action that was run in this thread, or nothing did.
+    Page(Option<String>, String, bool),
     /// The setup action of a thread's worktree printed a line, or came to its end.
     Line(String, String),
     Done(String, Result<(), String>),
@@ -250,8 +250,10 @@ impl App {
                     e.trouble = clash;
                 }
             }
-            ScriptMsg::Page(url, true) => polaris_core::platform::open_url(&url),
-            ScriptMsg::Page(url, false) => self.say(crate::notes::Tone::Warn, "The page was not opened", format!("Nothing answers at {url} yet.")),
+            // Beside the chat it was run from, as the Electron app does it, if that is still in sight.
+            ScriptMsg::Page(thread, url, true) if thread.as_deref() == self.term_thread() && thread.is_some() && self.web_works() => return self.web_open(url),
+            ScriptMsg::Page(_, url, true) => polaris_core::platform::open_url(&url),
+            ScriptMsg::Page(_, url, false) => self.say(crate::notes::Tone::Warn, "The page was not opened", format!("Nothing answers at {url} yet.")),
             ScriptMsg::Line(thread, line) => {
                 if let Some(s) = self.scripts.setting_up.get_mut(&thread).filter(|s| s.failed.is_none()) {
                     s.lines.push_back(line);
@@ -349,10 +351,17 @@ impl App {
         let Some(p) = self.project(project).filter(|p| p.remote.is_none()) else { return Task::none() };
         let Some(script) = p.scripts.iter().find(|s| s.id == id).cloned() else { return Task::none() };
         let place = self.script_place(p);
-        if let Err(e) = rules::open(&place, &script.command) {
-            self.failed(format!("Could not run “{}”", script.name), e);
-            return Task::none();
-        }
+        let here = if self.active_project_id().as_deref() == Some(project) { self.term_run(&script.command, Some(&script.name)) } else { None };
+        let run = match here {
+            Some(run) => run,
+            None => {
+                if let Err(e) = rules::open(&place, &script.command) {
+                    self.failed(format!("Could not run “{}”", script.name), e);
+                    return Task::none();
+                }
+                Task::none()
+            }
+        };
         if let Some(p) = self.store.state.projects.iter_mut().find(|p| p.id == project)
             && p.last_script.as_deref() != Some(id)
         {
@@ -362,10 +371,11 @@ impl App {
         match script.url.filter(|_| script.open_url) {
             // The server it starts takes a moment to be there.
             Some(url) => {
-                let at = url.clone();
-                Task::perform(async move { tokio::task::spawn_blocking(move || rules::answers(&at, PAGE_WAIT)).await.unwrap_or(false) }, move |up| Msg::Script(ScriptMsg::Page(url.clone(), up)))
+                let (at, thread) = (url.clone(), self.term_thread().map(str::to_owned));
+                let page = Task::perform(async move { tokio::task::spawn_blocking(move || rules::answers(&at, PAGE_WAIT)).await.unwrap_or(false) }, move |up| Msg::Script(ScriptMsg::Page(thread.clone(), url.clone(), up)));
+                Task::batch([run, page])
             }
-            None => Task::none(),
+            None => run,
         }
     }
 

@@ -5369,6 +5369,7 @@ dependencies = [
  "polaris-core",
  "polaris-frog",
  "polaris-link",
+ "pulldown-cmark 0.12.2",
  "qrcode",
  "resvg",
  "serde_json",

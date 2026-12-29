@@ -671,14 +671,8 @@ impl App {
     /// Opens the tab with these changes, at this file, or at a comment in it.
     fn show_diff(&mut self, scope: Scope, file: Option<(String, Option<(Spot, To)>)>) -> Task<Msg> {
         let Some(id) = self.active_thread.clone() else { return Task::none() };
-        self.page = Page::Chat;
-        self.popup = None;
-        if !self.settings().show_right_panel {
-            self.store.state.settings.show_right_panel = true;
-            self.save_soon = true;
-        }
         self.pick_diff(&id, scope.clone());
-        self.panel.open(Surface::Diff);
+        self.show_surface(Surface::Diff);
         if let Some((path, note)) = file {
             let all = self.settings().diff.open;
             self.diffs.view(&id).open.entry(scope).or_insert_with(|| Open { all, ..Open::default() }).set(&path, true);

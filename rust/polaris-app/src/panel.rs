@@ -3,9 +3,9 @@
 //! surface. With none open it lists the surfaces to open, each with its letter key.
 //!
 //! The surfaces are what changed (`diff_tab.rs`), the files that are open (`file_tab.rs`),
-//! terminals (`terminals.rs`), and this app's own: the project's files (a tree and a search), git (switch branch, each uncommitted file,
-//! recent commits), the agents of the thread and of the project, the thread's context and, live,
-//! every command the agent runs.
+//! terminals (`terminals.rs`), web pages (`browser_tab.rs`), and this app's own: the project's files
+//! (a tree and a search), git (switch branch, each uncommitted file, recent commits), the agents of
+//! the thread and of the project, the thread's context and, live, every command the agent runs.
 
 use crate::anim::{Show, To};
 use crate::app::*;
@@ -91,17 +91,20 @@ pub enum Surface {
     /// Terminals that stand together, by the number of their group (`terminals.rs`); 0 is one
     /// more. They end with the app, so their tabs are not kept either.
     Terminal(u32),
+    /// A web page, by the number of its tab (`browser_tab.rs`); 0 is one more. The pages end with
+    /// the app too.
+    Browser(u32),
 }
 
 impl Surface {
     /// In the order the launcher lists them.
     pub const ALL: [Surface; 7] = [Surface::Project, Surface::Diff, Surface::Files, Surface::Git, Surface::Agents, Surface::Context, Surface::Activity];
 
-    /// What the launcher lists: all of them with a new terminal after the files, and the test
-    /// windows where there can be any.
+    /// What the launcher lists: all of them with a new terminal and a new page after the files, and
+    /// the test windows where there can be any.
     fn listed() -> impl Iterator<Item = Surface> {
         let (first, rest) = Self::ALL.split_at(3);
-        first.iter().copied().chain([Surface::Terminal(0)]).chain(rest.iter().copied()).chain(cfg!(target_os = "linux").then_some(Surface::Tests))
+        first.iter().copied().chain([Surface::Terminal(0), Surface::Browser(0)]).chain(rest.iter().copied()).chain(cfg!(target_os = "linux").then_some(Surface::Tests))
     }
 
     /// The name kept in the saved layout.
@@ -118,6 +121,7 @@ impl Surface {
             Surface::Tests => "tests",
             Surface::File(_) => "file",
             Surface::Terminal(_) => "terminal",
+            Surface::Browser(_) => "browser",
         }
     }
 
@@ -138,6 +142,7 @@ impl Surface {
             Surface::Tests => "Tests",
             Surface::File(_) => "File",
             Surface::Terminal(_) => "Terminal",
+            Surface::Browser(_) => "Browser",
         }
     }
 
@@ -154,6 +159,7 @@ impl Surface {
             Surface::Tests => "app-window",
             Surface::File(_) => "file",
             Surface::Terminal(_) => "square-terminal",
+            Surface::Browser(_) => "globe",
         }
     }
 
@@ -170,6 +176,7 @@ impl Surface {
             // Not in the launcher: no key opens them.
             Surface::Subagent | Surface::File(_) => ' ',
             Surface::Terminal(_) => 'T',
+            Surface::Browser(_) => 'B',
             Surface::Tests => 'W',
         }
     }
@@ -224,7 +231,7 @@ pub enum PanelMsg {
     CloseOthers(Surface),
     CloseRight(Surface),
     CloseAll,
-    /// Copy where a file is.
+    /// Copy where a file or a page is.
     CopyPath(String),
     /// Show a surface under those in sight.
     OpenUnder(Surface),
@@ -506,14 +513,47 @@ impl App {
         }
     }
 
+    /// Shows a surface beside the chat, whatever is on screen now.
+    pub(crate) fn show_surface(&mut self, s: Surface) {
+        (self.page, self.popup) = (Page::Chat, None);
+        if !self.settings().show_right_panel {
+            self.store.state.settings.show_right_panel = true;
+            self.save_soon = true;
+        }
+        self.panel.open(s);
+    }
+
+    /// Gives a new surface the tab next to another one's, also where that belongs to a thread that
+    /// is not on screen. `shown`: it is in view.
+    pub(crate) fn open_beside(&mut self, from: Surface, new: Surface, shown: bool) {
+        if let Some(away) = self.terms.away_with(from) {
+            return away.add_beside(from, new);
+        }
+        let at = self.panel.tabs.iter().position(|s| *s == from).map_or(self.panel.tabs.len(), |at| at + 1);
+        self.panel.tabs.insert(at, new);
+        if shown {
+            self.panel.open(new);
+        }
+    }
+
+    /// What was in this tab is gone, on whichever thread's screen it is.
+    pub(crate) fn close_anywhere(&mut self, s: Surface) {
+        if let Some(away) = self.terms.away_with(s) {
+            away.forget(s);
+        }
+        self.close_tabs(vec![s], None);
+    }
+
     /// Closes these tabs, and with the last one the panel. `then`: the tab in view after that.
     pub(crate) fn close_tabs(&mut self, closed: Vec<Surface>, then: Option<Surface>) {
+        let before = self.panel.tabs.len();
         for s in closed {
             self.panel.close(s);
             match s {
                 Surface::Diff => self.diffs.close(),
                 Surface::File(id) => self.files.close(id),
                 Surface::Terminal(group) => self.term_group_end(group),
+                Surface::Browser(id) => self.web.close(id),
                 _ => {}
             }
             if self.panel.tab_hover == Some(s) {
@@ -523,7 +563,8 @@ impl App {
         if let Some(s) = then {
             self.panel.open(s);
         }
-        if self.panel.tabs.is_empty() {
+        // One of another thread leaves the panel as it is.
+        if self.panel.tabs.is_empty() && before > 0 {
             (self.panel.maximized, self.panel.dragging) = (false, false);
             self.store.state.settings.show_right_panel = false;
             self.save_soon = true;
@@ -564,10 +605,11 @@ impl App {
                 if self.popup.as_ref().is_some_and(|p| p.kind == PopupKind::Surfaces) {
                     self.popup = None;
                 }
-                if let Surface::Terminal(group) = s {
-                    return self.term_open(group);
+                match s {
+                    Surface::Terminal(group) => return self.term_open(group),
+                    Surface::Browser(0) => return self.web_new(None),
+                    _ => self.panel.open(s),
                 }
-                self.panel.open(s);
             }
             PanelMsg::Close(s) => return self.close_asking(vec![s], None),
             PanelMsg::CloseOthers(s) => return self.close_asking(self.panel.tabs.iter().copied().filter(|o| *o != s).collect(), Some(s)),
@@ -788,16 +830,20 @@ impl App {
         mouse_area(container(line).center_y(t.s(BAR)).width(Length::Fill)).on_press(Msg::DragWindow).on_double_click(Msg::ToggleMaximize).into()
     }
 
-    /// What stands for a surface: its icon, and its name. A file and an agent have their own.
+    /// What stands for a surface: its icon, and its name. A file, an agent and a page have their
+    /// own.
     fn face_of<'a>(&'a self, t: Tokens, s: Surface, size: f32, ink: Color) -> (El<'a>, Cow<'a, str>) {
         let name = match s {
             Surface::File(id) => self.files.get(id).map(|file| Cow::Owned(file.name())),
             Surface::Subagent => self.sub_shown().map(|(_, sub)| Cow::Borrowed(sub.title.as_str())),
             Surface::Terminal(group) => self.terms.title(group).map(Cow::Owned),
+            Surface::Browser(id) => self.web.get(id).map(|tab| Cow::Borrowed(tab.title())),
             _ => None,
         };
+        let sign = if let Surface::Browser(id) = s { self.web.get(id).and_then(|tab| self.web.sign_of(&tab.place.url)) } else { None };
         match (s, name) {
             (Surface::File(_), Some(name)) => (file_icon(t, &name, size).into(), name),
+            (_, Some(name)) if sign.is_some() => (crate::browser_page::sign_view(t, sign, size, ink), name),
             (_, name) => (icon(s.icon(), size, ink).into(), name.unwrap_or(Cow::Borrowed(s.title()))),
         }
     }
@@ -827,15 +873,20 @@ impl App {
             .on_exit(Msg::Panel(PanelMsg::TabHover(s, false)))
             .on_middle_press(Msg::Panel(PanelMsg::Close(s)))
             .on_right_press(Msg::Panel(PanelMsg::TabMenu(s)));
-        // Its name may be cut, and be that of another file too.
-        match self.file_of(s) {
-            Some(file) => ui::tip(t, chip, file.place(), None, Position::Bottom),
+        // Its name may be cut, and be that of another file or page too.
+        match self.place_of(s) {
+            Some(place) => ui::tip(t, chip, place, None, Position::Bottom),
             None => chip.into(),
         }
     }
 
-    fn file_of(&self, s: Surface) -> Option<&crate::file_tab::OpenFile> {
-        if let Surface::File(id) = s { self.files.get(id) } else { None }
+    /// Where a file is, or a page.
+    fn place_of(&self, s: Surface) -> Option<String> {
+        match s {
+            Surface::File(id) => self.files.get(id).map(|file| file.place()),
+            Surface::Browser(id) => self.web.get(id).filter(|tab| !tab.is_empty()).map(|tab| tab.place.url.clone()),
+            _ => None,
+        }
     }
 
     /// Right-click on a tab: show it under the others or alone, or close it and others.
@@ -843,8 +894,8 @@ impl App {
         let (shown, tabs) = (self.panel.shown(), &self.panel.tabs);
         let it = |label: &'static str, msg: PanelMsg| ui::item(label).on(Msg::Panel(msg)).el(t);
         let mut rows = vec![];
-        if let Some(file) = self.file_of(s) {
-            rows.push(it("Copy path", PanelMsg::CopyPath(file.place())));
+        if let Some(place) = self.place_of(s) {
+            rows.push(it(if matches!(s, Surface::File(_)) { "Copy path" } else { "Copy address" }, PanelMsg::CopyPath(place)));
         }
         if !shown.contains(&s) {
             rows.push(it("Open below", PanelMsg::OpenUnder(s)));
@@ -950,6 +1001,7 @@ impl App {
             Surface::Tests => self.tests_view(t, thread),
             Surface::File(id) => self.file_page(t, id, p, fits),
             Surface::Terminal(group) => self.term_tab(t, group, fits),
+            Surface::Browser(id) => self.web_page(t, id, fits),
         }
     }
 
@@ -1648,12 +1700,13 @@ mod tests {
         assert_eq!(Surface::for_letter(&Surface::Subagent.letter().to_string()), None);
         // Neither is a file's, which is kept with its file.
         assert_eq!((Surface::from_key(Surface::File(1).key()), Surface::for_letter(&Surface::File(1).letter().to_string())), (None, None));
-        // A new terminal has its letter; an open one ends with Polaris, so it is not kept.
-        assert_eq!(Surface::for_letter("t"), Some(Surface::Terminal(0)));
-        assert_eq!(Surface::from_key(Surface::Terminal(0).key()), None);
+        // A new terminal and a new page have their letters; an open one ends with Polaris, so it is
+        // not kept.
+        assert_eq!([Surface::for_letter("t"), Surface::for_letter("b")], [Some(Surface::Terminal(0)), Some(Surface::Browser(0))]);
+        assert_eq!([Surface::Terminal(0), Surface::Browser(0)].map(|s| Surface::from_key(s.key())), [None; 2]);
         // The test windows are listed, on Linux, and not kept either.
         assert_eq!(Surface::for_letter("w"), cfg!(target_os = "linux").then_some(Surface::Tests));
-        assert!([Surface::Terminal(0), Surface::Tests].iter().all(|s| !letters.contains(&s.letter())));
+        assert!([Surface::Terminal(0), Surface::Browser(0), Surface::Tests].iter().all(|s| !letters.contains(&s.letter())));
         assert_eq!(Surface::from_key(Surface::Tests.key()), None);
     }
 }

@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// What a shortcut does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -16,6 +17,7 @@ pub enum Action {
     /// Finds text in the project's files.
     FindText,
     Terminal,
+    Browser,
     RightPanel,
     CloseRightPanel,
     Diff,
@@ -91,6 +93,7 @@ pub const SHORTCUTS: &[Shortcut] = &[
     on("8", Action::Model(7), "Switch to the eighth model"),
     on("9", Action::Model(8), "Switch to the ninth model"),
     on("j", Action::Terminal, "Show or hide the terminals"),
+    shift("j", Action::Browser, "Show or hide the browser"),
     alt("b", Action::RightPanel, "Show or hide the right panel"),
     on("w", Action::CloseRightPanel, "Close the right panel"),
     on("d", Action::Diff, "Show or hide the changes"),
@@ -102,17 +105,24 @@ pub const SHORTCUTS: &[Shortcut] = &[
     on("u", Action::Usage, "Open Usage"),
 ];
 
-static SHIFT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SHIFT: AtomicBool = AtomicBool::new(false);
+static COMMANDED: AtomicBool = AtomicBool::new(false);
 
 /// Notes which modifiers are down. A click does not tell, and to hear of each through a message
 /// would draw the window anew at every capital letter.
 pub fn hold(held: iced::keyboard::Modifiers) {
-    SHIFT.store(held.shift(), std::sync::atomic::Ordering::Relaxed);
+    SHIFT.store(held.shift(), Ordering::Relaxed);
+    COMMANDED.store(held.command(), Ordering::Relaxed);
 }
 
 /// Whether Shift is held.
 pub fn shift_held() -> bool {
-    SHIFT.load(std::sync::atomic::Ordering::Relaxed)
+    SHIFT.load(Ordering::Relaxed)
+}
+
+/// Whether the command key is.
+pub fn command_held() -> bool {
+    COMMANDED.load(Ordering::Relaxed)
 }
 
 /// The name of the command key on this system.

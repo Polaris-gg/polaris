@@ -425,7 +425,15 @@ impl App {
 
     fn s_integrations(&self, t: Tokens) -> Column<'_, Msg> {
         let st = self.settings();
-        column![card(
+        let places = [("system", "Your default browser"), ("polaris", "Polaris")].map(|(id, name)| crate::tasks::Choice(id.into(), name.into())).to_vec();
+        let picked = places[usize::from(st.links_inside)].clone();
+        let links = setting_row(
+            t,
+            "Open links in",
+            &format!("Where links in the chat and in terminals open: in your default browser, or in a tab beside the chat. With {} held, a link in the chat opens in your default browser either way.", crate::keys::COMMAND),
+            ghost_pick(t, places, Some(picked), |c: crate::tasks::Choice| Msg::Web(crate::browser_tab::WebMsg::Links(c.0 == "polaris"))).into(),
+        );
+        column![card(t, Some("Browser"), vec![links]), card(
             t,
             Some("Discord"),
             vec![
@@ -495,9 +503,11 @@ impl App {
         let typing = [("Send the message", vec!["Enter"]), ("Start a new line", vec!["Shift", "Enter"]), ("Open a project's or a thread's menu", vec!["Right click"])];
         let typing: Vec<El<'_>> = typing.into_iter().map(|(what, keys)| setting_row(t, what, "", caps(&keys.into_iter().map(str::to_owned).collect::<Vec<_>>()))).collect();
         let terminal: Vec<El<'_>> = crate::term_keys::OWN.iter().map(|(own, .., what)| setting_row(t, what, "", caps(&crate::term_keys::caps(*own)))).collect();
+        let page: Vec<El<'_>> = crate::page_keys::OWN.iter().map(|(own, .., what)| setting_row(t, what, "", caps(&crate::page_keys::caps(*own)))).collect();
         let mut all = column![
             ui::group(t, "Keybindings", Some(count.into()), ui::rows(t, rows)),
             ui::group(t, "In a terminal", None, ui::rows(t, terminal)),
+            ui::group(t, "In a web page", None, ui::rows(t, page)),
             ui::group(t, "Typing", None, ui::rows(t, typing)),
         ];
         // The shortcuts the user gave their keywords (Settings → General → Keywords).
@@ -647,6 +657,7 @@ const SEARCHABLE: &[(&str, Section)] = &[
     ("Install or update an agent", Section::Providers),
     ("ACP agents", Section::AcpAgents),
     ("Agent registry", Section::AcpAgents),
+    ("Open links in", Section::Integrations),
     ("Discord Rich Presence", Section::Integrations),
     ("Show the project on Discord", Section::Integrations),
     ("Show the thread on Discord", Section::Integrations),

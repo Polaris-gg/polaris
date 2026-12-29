@@ -82,6 +82,10 @@ jobs:
       - name: Test
         run: cargo test --workspace --locked
 
+      # Web pages, with the browser this machine has (where it has none, the test says so and ends).
+      - name: Test with a real browser
+        run: cargo test -p polaris-core --locked -- --ignored a_browser_of_this_computer
+
       - name: Build and package (Linux)
         if: matrix.os == 'linux'
         run: |

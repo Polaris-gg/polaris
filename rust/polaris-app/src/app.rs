@@ -6,6 +6,7 @@ use iced::widget::{markdown, text_editor};
 use iced::{Color, Point, Subscription, Task, event, mouse};
 use crate::add_project::{AddProject, AddSource};
 use crate::notes::Tone;
+use crate::browser_tab::WebMsg;
 use crate::terminals::TermMsg;
 use polaris_core::platform::Pick;
 use polaris_core::catalog::{self, Access};
@@ -278,6 +279,10 @@ pub enum PopupKind {
     FileEditors(u32),
     /// What is in a folder of its path: the file's number, and that of the part.
     Crumb(u32, usize),
+    /// What else can be done with a web page, and the devices it can be shown as on, by the number
+    /// of its tab.
+    Page(u32),
+    Devices(u32),
 }
 
 #[derive(Clone, Debug)]
@@ -575,6 +580,7 @@ pub enum Msg {
     Viewer(crate::viewer::ViewerMsg),
     Diagram(crate::diagrams::DiagramMsg),
     Term(crate::terminals::TermMsg),
+    Web(crate::browser_tab::WebMsg),
     /// Enter, where no field took it.
     Confirm,
     /// Swallows clicks on a card so they do not close its backdrop.
@@ -746,6 +752,8 @@ pub enum Msg {
     Changes(crate::changes::ChangesMsg),
     /// The menu of a file.
     File(crate::file_menu::FileMsg),
+    /// The menu of a link to the web.
+    WebLink(crate::web_links::WebLinkMsg),
     /// A file that a text names.
     Named(crate::named::NamedMsg),
     Lineage(crate::lineage::LineageMsg),
@@ -985,6 +993,7 @@ pub struct App {
     pub changed_folders: HashMap<(String, usize), HashSet<String>>,
     /// The menu of the file that was right-clicked.
     pub file_menu: Option<crate::file_menu::FileMenu>,
+    pub link_menu: Option<crate::web_links::LinkMenu>,
     pub lineage: crate::lineage::Lineage,
     pub panel: crate::panel::Panel,
     last_save: Instant,
@@ -993,6 +1002,8 @@ pub struct App {
     /// The files that are open in the right panel.
     pub files: crate::file_tab::Files,
     pub terms: crate::terminals::Terms,
+    /// The web pages in the right panel.
+    pub web: crate::browser_tab::Web,
     /// What was not committed as a running turn began, where its folder could not be recorded.
     pub(crate) snapshots: HashMap<String, crate::turn_files::Picture>,
     /// Turns that are over and whose files are still being read: the thread, and when it began.
@@ -1244,12 +1255,14 @@ impl App {
             expanded: HashSet::new(),
             changed_folders: HashMap::new(),
             file_menu: None,
+            link_menu: None,
             lineage: Default::default(),
             last_save: Instant::now(),
             limits: HashMap::new(),
             diffs: Default::default(),
             files: Default::default(),
             terms: Default::default(),
+            web: Default::default(),
             snapshots: HashMap::new(),
             ending: HashSet::new(),
             active_doc: None,
@@ -1550,13 +1563,17 @@ impl App {
         }))
     }
 
-    /// Shows a short message at the bottom of the window for a moment.
     /// Copies `words`. Whatever offers them says "Copied" for a moment (`useCopyToClipboard`).
     pub fn copy(&mut self, words: String) -> Task<Msg> {
+        Task::batch([self.copied_now(words.clone()), iced::clipboard::write(words)])
+    }
+
+    /// What offers `this` says "Copied" for a moment.
+    pub(crate) fn copied_now(&mut self, this: String) -> Task<Msg> {
         self.copies += 1;
         let n = self.copies;
-        self.copied = Some(words.clone());
-        Task::batch([iced::clipboard::write(words), Task::perform(tokio::time::sleep(std::time::Duration::from_secs(2)), move |_| Msg::CopySeen(n))])
+        self.copied = Some(this);
+        Task::perform(tokio::time::sleep(std::time::Duration::from_secs(2)), move |_| Msg::CopySeen(n))
     }
 
     /// What only works on this computer was asked for a folder that is not on it.
@@ -1652,6 +1669,7 @@ impl App {
             A::NewComputerThread => Some(Msg::NewComputerThread),
             A::OpenIn => project.map(|id| Msg::OpenIn(crate::open_in::OpenInMsg::Favorite(id))),
             A::Terminal => thread.map(|_| Msg::Term(TermMsg::Flip)),
+            A::Browser => thread.map(|_| Msg::Web(WebMsg::Flip)),
             A::RightPanel => chat.then_some(Msg::Toggle(Flag::RightPanel)),
             // Closes the tab in view, as in the Electron app; with none open the key is left alone.
             A::CloseRightPanel => self.panel.active.filter(|_| chat && self.settings().show_right_panel).map(|s| Msg::Panel(crate::panel::PanelMsg::Close(s))),
@@ -1713,7 +1731,7 @@ impl App {
 
     /// Reads what the shown subagent said as Markdown again: its steps changed.
     pub fn sub_md_refresh(&mut self) {
-        let parsed = self.sub_shown().map(|(_, sub)| sub.steps.iter().map(|m| if let Message::Assistant { text, .. } = m { Some(iced::widget::markdown::Content::parse(text)) } else { None }).collect());
+        let parsed = self.sub_shown().map(|(_, sub)| sub.steps.iter().map(|m| if let Message::Assistant { text, .. } = m { Some(iced::widget::markdown::Content::parse(&crate::html::read(text))) } else { None }).collect());
         self.sub_md = parsed.unwrap_or_default();
     }
 
@@ -1761,8 +1779,8 @@ impl App {
         if self.closing && !matches!(msg, Msg::Closed) {
             return Task::none();
         }
-        // It comes many times a second: the window is drawn anew, and there is nothing else to do.
-        if matches!(msg, Msg::Term(TermMsg::News(_, polaris_core::terminal::News::Fresh))) {
+        // These come many times a second: the window is drawn anew, and there is nothing else to do.
+        if matches!(msg, Msg::Term(TermMsg::News(_, polaris_core::terminal::News::Fresh)) | Msg::Web(WebMsg::News(_, None))) {
             return Task::none();
         }
         if matches!(msg, Msg::CursorMoved(_) | Msg::Editor(_) | Msg::DocEditor(_) | Msg::Send | Msg::SendOther) {
@@ -1819,7 +1837,7 @@ impl App {
         }
         self.quota_low.step(self.usage_left(), Instant::now());
         // Whatever moved the composer's caret may have opened, changed or closed its list.
-        let task = Task::batch([task, self.refresh_mention(), self.link_tell(), self.files_sync(), self.terms_sync(), self.diff_sync(), self.strip_sync()]);
+        let task = Task::batch([task, self.refresh_mention(), self.link_tell(), self.files_sync(), self.terms_sync(), self.web_sync(), self.diff_sync(), self.strip_sync()]);
         // The stash's list is a quick pick, not a panel: typing on, or anything else opening, ends it.
         if self.stash_menu.is_some() && (moved_on || self.mention.is_some() || self.popup_held() || self.modal_open()) {
             self.stash_menu = None;
@@ -1870,19 +1888,22 @@ impl App {
             // A thread's menu or that of a tab of the panel: a click beside one closes it, so never both.
             Layer::ThreadMenu => self.thread_menu.is_some() || self.panel.tab_menu.is_some(),
             Layer::FileMenu => self.file_menu.is_some(),
+            Layer::LinkMenu => self.link_menu.is_some(),
             Layer::TermMenu => self.terms.menu_open(),
+            Layer::PageList => self.web.listing().is_some(),
             Layer::ProjectMenu => self.menu.is_some(),
             Layer::KeywordMenu => self.keywords.menu.is_some(),
             Layer::Comment => self.comment.is_some(),
             Layer::Stash => self.stash_menu.is_some(),
+            Layer::PageAsk => self.web.asks_for_keys(),
             Layer::KeywordField => self.keywords.adding.is_some() && self.settings().keywords_on && self.page == Page::Chat,
         }
     }
 
-    /// Whether a dialog or a menu is over the page (the field of the keyword strip is part
-    /// of the page).
+    /// Whether a dialog or a menu is over the page (the field of the keyword strip and what a web
+    /// page asks are part of the page).
     pub fn covered(&self) -> bool {
-        topmost(|layer| layer != Layer::KeywordField && self.layer_open(layer)).is_some()
+        topmost(|layer| !matches!(layer, Layer::KeywordField | Layer::PageAsk) && self.layer_open(layer)).is_some()
     }
 
     /// The same of what takes the keys: a pop-up does not that only comes with the pointer.
@@ -1922,7 +1943,10 @@ impl App {
             Layer::ThreadMenu if self.panel.tab_menu.is_some() => Msg::Panel(crate::panel::PanelMsg::CloseTabMenu),
             Layer::ThreadMenu => Msg::CloseThreadMenu,
             Layer::FileMenu => Msg::File(crate::file_menu::FileMsg::Close),
+            Layer::LinkMenu => Msg::WebLink(crate::web_links::WebLinkMsg::Close),
             Layer::TermMenu => Msg::Term(TermMsg::CloseMenu),
+            Layer::PageList => Msg::Web(WebMsg::Choose(None)),
+            Layer::PageAsk => Msg::Web(WebMsg::Answer(self.web.asking()?, false)),
             Layer::ProjectMenu => Msg::CloseMenu,
             Layer::KeywordMenu => Msg::Keyword(crate::keywords::KeywordMsg::CloseMenu),
             Layer::Comment => Msg::Quote(crate::citations::QuoteMsg::Cancel),
@@ -1940,7 +1964,7 @@ impl App {
         open_dirs.sort();
         let files = self.files.saved();
         let key = |s: &Surface| match s {
-            Surface::Subagent | Surface::Terminal(_) => None,
+            Surface::Subagent | Surface::Terminal(_) | Surface::Browser(_) => None,
             Surface::File(id) => files.iter().position(|(file, _)| file == id).map(|at| format!("file:{at}")),
             _ => Some(s.key().to_owned()),
         };
@@ -2939,17 +2963,7 @@ impl App {
                     None => {}
                 }
             }
-            Msg::LinkClicked(uri) => {
-                // Links come from model output: open web and mail links only, never
-                // file:// or app-specific schemes that could launch other programs.
-                let u = uri.as_str();
-                let lower = u.to_ascii_lowercase();
-                if ["https://", "http://", "mailto:"].iter().any(|s| lower.starts_with(s)) {
-                    polaris_core::platform::open_url(u);
-                } else {
-                    self.say(Tone::Warn, "This link was not opened", "Polaris only opens http, https and mailto links.");
-                }
-            }
+            Msg::LinkClicked(uri) => return self.open_link(uri, crate::keys::command_held()),
             Msg::WindowResized(size) => self.window = size,
             Msg::Hover(id) => self.hover_thread = Some(id),
             Msg::Unhover(id) => {
@@ -3156,8 +3170,13 @@ impl App {
             Msg::Viewer(msg) => return self.viewer_update(msg),
             Msg::Diagram(msg) => return self.diagram_update(msg),
             Msg::Term(msg) => return self.term_update(msg),
+            Msg::Web(msg) => return self.web_update(msg),
             Msg::Confirm if self.terms.asked.is_some() => return self.term_update(TermMsg::Answer(true)),
-            Msg::Confirm => {}
+            Msg::Confirm => {
+                if let Some(id) = self.web.asking().filter(|_| self.web.asks_for_keys() && !self.covered()) {
+                    return self.web_update(WebMsg::Answer(id, true));
+                }
+            }
             Msg::Nothing => {}
             Msg::HideFirstSteps => {
                 self.store.state.settings.first_steps_hidden = true;
@@ -3226,6 +3245,7 @@ impl App {
             Msg::OpenIn(msg) => return self.open_in_update(msg),
             Msg::Changes(msg) => return self.changes_update(msg),
             Msg::File(msg) => return self.file_update(msg),
+            Msg::WebLink(msg) => return self.web_link_update(msg),
             Msg::Named(msg) => return self.named_update(msg),
             Msg::Lineage(msg) => return self.lineage_update(msg),
             Msg::SetFollowUp(how) => {
@@ -3264,6 +3284,8 @@ impl App {
                 }
                 // Paired devices are wiped too: none may be let in, or noted, after that.
                 self.link.stop();
+                // So are the sign-ins of web pages, which are in files that the browser holds on to.
+                self.web.end(true);
                 if let Err(e) = self.store.wipe(self.wipe_keep) {
                     self.failed("Could not wipe the data", e);
                     return Task::none();
@@ -3356,11 +3378,7 @@ impl App {
             Msg::OpenSubagent(thread_id, id) => {
                 self.sub_open = Some((thread_id, id));
                 self.sub_md_refresh();
-                if !self.settings().show_right_panel {
-                    self.store.state.settings.show_right_panel = true;
-                    self.save_soon = true;
-                }
-                return self.panel_update(crate::panel::PanelMsg::Open(crate::panel::Surface::Subagent));
+                self.show_surface(crate::panel::Surface::Subagent);
             }
             Msg::Isolate(project_id, on) => {
                 if on && self.project(&project_id).is_some_and(|p| p.remote.is_some()) {
@@ -5028,6 +5046,10 @@ pub(crate) fn hear_keys(ev: event::Event, status: event::Status, _window: iced::
         event::Event::Keyboard(iced::keyboard::Event::KeyPressed { key, modifiers, repeat, .. }) if crate::term_view::focused().is_some() => {
             crate::term_keys::own(&key, modifiers).filter(|_| !repeat).map(|own| Msg::Term(TermMsg::Key(own)))
         }
+        // So does a web page.
+        event::Event::Keyboard(iced::keyboard::Event::KeyPressed { key, modifiers, repeat, .. }) if crate::page_view::focused().is_some() => {
+            crate::page_keys::own(&key, modifiers).filter(|_| !repeat).map(|own| Msg::Web(WebMsg::Key(own)))
+        }
         event::Event::Keyboard(iced::keyboard::Event::KeyPressed { key, modifiers, text, repeat, .. }) => match key.as_ref() {
             // A key held down goes on as a shortcut of the app, not as a keyword's: a
             // sentence put in twenty times is nobody's wish.
@@ -5054,7 +5076,8 @@ pub(crate) fn hear_rest(ev: event::Event, status: event::Status, _window: iced::
         event::Event::Mouse(mouse::Event::CursorMoved { position }) => Some(Msg::CursorMoved(position)),
         // Letting go ends a drag of the right panel's edge, wherever the pointer is.
         event::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => Some(Msg::Panel(crate::panel::PanelMsg::Drag(false))),
-        // The thumb buttons of a mouse.
+        // The thumb buttons of a mouse. Over a web page they are for that.
+        event::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Back | mouse::Button::Forward)) if crate::page_view::pointed() => None,
         event::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Back)) => Some(Msg::NavBack),
         event::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Forward)) => Some(Msg::NavForward),
         // Printable keys no focused widget used: they belong in the composer.
@@ -5111,8 +5134,11 @@ enum Layer {
     Filter,
     /// The menu of a file.
     FileMenu,
+    LinkMenu,
     /// That of a terminal.
     TermMenu,
+    /// The list of a web page's field.
+    PageList,
     ThreadMenu,
     ProjectMenu,
     /// The menu of a keyword's chip.
@@ -5121,6 +5147,8 @@ enum Layer {
     Comment,
     /// The list of stashed prompts over the composer.
     Stash,
+    /// What a web page asks, while the keys are its own.
+    PageAsk,
     /// Under everything: the keyword strip's own field.
     KeywordField,
 }
@@ -5129,7 +5157,7 @@ enum Layer {
 /// closes.
 fn topmost(open: impl Fn(Layer) -> bool) -> Option<Layer> {
     use Layer::*;
-    [KeywordListen, ScriptListen, Palette, Viewer, Fresh, ModelMenu, Popup, Script, Roblox, TermClose, Rewind, PlanSave, NewPull, Add, PlanMenu, Filter, TermMenu, FileMenu, ThreadMenu, ProjectMenu, KeywordMenu, Comment, Stash, KeywordField].into_iter().find(|layer| open(*layer))
+    [KeywordListen, ScriptListen, Palette, Viewer, Fresh, ModelMenu, Popup, Script, Roblox, TermClose, Rewind, PlanSave, NewPull, Add, PlanMenu, Filter, PageList, TermMenu, FileMenu, LinkMenu, ThreadMenu, ProjectMenu, KeywordMenu, Comment, Stash, PageAsk, KeywordField].into_iter().find(|layer| open(*layer))
 }
 
 #[cfg(test)]
@@ -5174,6 +5202,9 @@ mod frost_tests {
         assert_eq!(topmost(|l| matches!(l, Layer::Stash | Layer::KeywordField)), Some(Layer::Stash));
         assert_eq!(topmost(|l| matches!(l, Layer::Comment | Layer::KeywordField)), Some(Layer::Comment));
         assert_eq!(topmost(|l| matches!(l, Layer::FileMenu | Layer::KeywordField)), Some(Layer::FileMenu));
+        // What a web page asks is part of it: any menu goes first.
+        assert_eq!(topmost(|l| matches!(l, Layer::PageAsk | Layer::ThreadMenu)), Some(Layer::ThreadMenu));
+        assert_eq!(topmost(|l| matches!(l, Layer::PageAsk | Layer::PageList)), Some(Layer::PageList));
     }
 
     #[test]

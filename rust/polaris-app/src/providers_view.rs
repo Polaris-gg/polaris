@@ -27,6 +27,10 @@ pub enum SetupMsg {
     Line(String),
     Finished(Result<(), String>),
     SignIn(ProviderKind),
+    /// The program that signs in came to its end.
+    SignInEnded,
+    /// Takes the terminal of a sign-in away.
+    SignInClose,
 }
 
 pub struct Job {
@@ -37,6 +41,12 @@ pub struct Job {
     result: Option<Result<(), String>>,
 }
 
+/// A sign-in in the terminal on the provider's card.
+struct SigningIn {
+    provider: ProviderKind,
+    ended: bool,
+}
+
 #[derive(Default)]
 pub struct Setup {
     status: Vec<Status>,
@@ -44,11 +54,16 @@ pub struct Setup {
     asking: Option<(ProviderKind, Action)>,
     job: Option<Job>,
     note: Option<(ProviderKind, String)>,
+    signing: Option<SigningIn>,
     /// Ticks left during which sign-in state is looked at again.
     watching: u32,
 }
 
 impl Setup {
+    fn signed_in(&self, p: ProviderKind) -> bool {
+        self.status.iter().any(|s| s.provider == p && matches!(s.auth, Auth::SignedIn(_)))
+    }
+
     fn busy(&self) -> bool {
         self.job.as_ref().is_some_and(|j| j.result.is_none())
     }
@@ -86,6 +101,10 @@ impl App {
             SetupMsg::Checked(status) => {
                 self.setup.checking = false;
                 self.setup.status = status;
+                if self.setup.signing.as_ref().is_some_and(|s| s.ended && self.setup.signed_in(s.provider)) {
+                    self.setup.signing = None;
+                    return self.term_alone_end();
+                }
             }
             SetupMsg::Ask(p, a) => {
                 self.setup.note = None;
@@ -130,6 +149,14 @@ impl App {
                 return Task::batch([load_providers(), self.setup_update(SetupMsg::Check)]);
             }
             SetupMsg::SignIn(p) => {
+                self.setup.note = None;
+                let program = polaris_core::provider::locate(p).map(|path| (path, setup::login_args(p).to_vec()));
+                if let Some(task) = program.and_then(|program| self.term_alone(program).ok()) {
+                    self.setup.signing = Some(SigningIn { provider: p, ended: false });
+                    self.setup.watching = 60;
+                    return task;
+                }
+                self.setup.signing = None;
                 self.setup.note = Some((
                     p,
                     match setup::sign_in(p) {
@@ -141,6 +168,16 @@ impl App {
                         Err(e) => format!("{e:#}"),
                     },
                 ));
+            }
+            SetupMsg::SignInEnded => {
+                if let Some(signing) = &mut self.setup.signing {
+                    signing.ended = true;
+                }
+                return self.setup_update(SetupMsg::Check);
+            }
+            SetupMsg::SignInClose => {
+                self.setup.signing = None;
+                return Task::batch([self.term_alone_end(), self.setup_update(SetupMsg::Check)]);
             }
         }
         Task::none()
@@ -197,9 +234,15 @@ impl App {
         };
         let busy = s.busy();
         let mut buttons = row![text(state).size(t.s(12.0)).color(ink)].spacing(8).align_y(Alignment::Center);
+        let signing = s.signing.as_ref().filter(|s| s.provider == p);
         if path.is_some() {
-            let signed_in = matches!(status.map(|x| &x.auth), Some(Auth::SignedIn(_)));
-            buttons = buttons.push(small_button(t, if signed_in { "Switch account" } else { "Sign in" }, Msg::Setup(SetupMsg::SignIn(p)), false));
+            let (words, msg) = match signing {
+                Some(s) if !s.ended && p != ProviderKind::Pi => ("Cancel", SetupMsg::SignInClose),
+                Some(s) if !s.ended => ("Done", SetupMsg::SignInClose),
+                Some(_) => ("Retry sign-in", SetupMsg::SignIn(p)),
+                None => (if s.signed_in(p) { "Switch account" } else { "Sign in" }, SetupMsg::SignIn(p)),
+            };
+            buttons = buttons.push(small_button(t, words, Msg::Setup(msg), false));
             if !busy {
                 buttons = buttons.push(small_button(t, "Update", Msg::Setup(SetupMsg::Ask(p, Action::Update)), false));
             }
@@ -208,6 +251,19 @@ impl App {
         }
         let title = row![provider_mark(t, p), text(p.label()).size(t.s(14.0)).width(Length::Fill), buttons].spacing(10).align_y(Alignment::Center);
         let mut body = column![title, text(about).size(t.s(11.5)).color(t.muted_foreground)].spacing(8);
+        if let Some((signing, terminal)) = signing.zip(self.term_alone_view(t)) {
+            let words = match signing.ended {
+                true if s.checking => "Checking your account…",
+                true => "The sign-in ended.",
+                false if p == ProviderKind::Pi => "Type /login in the terminal below, and pick a provider.",
+                false => "Complete sign-in in the terminal below.",
+            };
+            let mut line = row![text(words).size(t.s(12.0)).width(Length::Fill)].spacing(8).align_y(Alignment::Center);
+            if signing.ended {
+                line = line.push(small_button(t, "Close", Msg::Setup(SetupMsg::SignInClose), false));
+            }
+            body = body.push(line).push(terminal);
+        }
         if let Some((_, note)) = s.note.as_ref().filter(|(k, _)| *k == p) {
             let command = format!("{} {}", p.binary(), setup::login_args(p).join(" ")).trim_end().to_owned();
             body = body.push(row![text(note.clone()).size(t.s(12.0)).width(Length::Fill), copy_button(t, "Copy command", command, self.copied.as_deref())].spacing(8).align_y(Alignment::Center));

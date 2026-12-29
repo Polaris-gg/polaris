@@ -290,11 +290,24 @@ impl Away {
         self.tabs.is_empty()
     }
 
-    /// This one is gone.
+    pub(crate) fn has(&self, tab: Surface) -> bool {
+        self.tabs.iter().any(|(_, s)| *s == tab)
+    }
+
+    /// One more, next to this one.
+    pub(crate) fn add_beside(&mut self, from: Surface, new: Surface) {
+        let Some(i) = self.tabs.iter().position(|(_, s)| *s == from) else { return };
+        let (_, after) = self.tabs.split_at_mut(i + 1);
+        after.iter_mut().for_each(|(at, _)| *at = at.saturating_add(1));
+        self.tabs.insert(i + 1, (self.tabs[i].0.saturating_add(1), new));
+    }
+
+    /// This one is gone, and those after it move up.
     pub(crate) fn forget(&mut self, gone: Surface) {
         for list in [&mut self.tabs, &mut self.stack] {
             if let Some(i) = list.iter().position(|(_, s)| *s == gone) {
                 list.remove(i);
+                list[i..].iter_mut().for_each(|(at, _)| *at = at.saturating_sub(1));
             }
         }
         self.active = self.active.filter(|s| *s != gone);
@@ -448,14 +461,8 @@ impl App {
     /// is not in sight in the tree of the project's files, and should be. A folder is shown there.
     pub(crate) fn open_file(&mut self, path: PathBuf, line: Option<usize>, find: bool) -> Task<Msg> {
         let Some(dir) = self.active_thread.as_deref().and_then(|id| self.thread_dir(id)) else { return Task::none() };
-        self.page = Page::Chat;
-        self.popup = None;
-        if !self.settings().show_right_panel {
-            self.store.state.settings.show_right_panel = true;
-            self.save_soon = true;
-        }
         if path.is_dir() {
-            self.panel.open(Surface::Files);
+            self.show_surface(Surface::Files);
             return self.show_in_tree(&path);
         }
         self.files.follow(Some(dir.clone()), &mut self.panel);
@@ -464,7 +471,7 @@ impl App {
         if !self.panel.stacked() && !self.settings().file.alone {
             self.panel.tabs.retain(|s| *s != Surface::Files);
         }
-        self.panel.open(Surface::File(id));
+        self.show_surface(Surface::File(id));
         if find { self.show_in_tree(&path) } else { Task::none() }
     }
 
@@ -684,8 +691,8 @@ mod tests {
     }
 
     #[test]
-    fn files_and_terminals_keep_their_places_among_each_other() {
-        use Surface::{Diff, File, Terminal};
+    fn files_terminals_and_pages_keep_their_places_among_each_other() {
+        use Surface::{Browser, Diff, File, Terminal};
         let (mut files, mut terms, mut panel) = (Files::default(), crate::terminals::Terms::default(), Panel::default());
         // As `files_sync` does it when another thread comes on screen.
         let mut go = |panel: &mut Panel, dir: &str, thread: &str| {
@@ -708,6 +715,18 @@ mod tests {
         panel.active = Some(File(2));
         go(&mut panel, "/p", "b");
         assert_eq!((panel.tabs, panel.active), (vec![File(1), Diff, File(2)], Some(File(2))));
+        // A page that is out of sight opens another one, and one of the two ends.
+        let mut panel = Panel { tabs: vec![Browser(6), Diff, Terminal(7)], active: Some(Browser(6)), ..Panel::default() };
+        let mut away = Away::take(&mut panel, |s| matches!(s, Browser(_) | Terminal(_)), Some(Browser(6)));
+        assert!(away.has(Browser(6)) && !away.has(Diff));
+        away.add_beside(Browser(6), Browser(8));
+        away.add_beside(Browser(5), Browser(9));
+        away.put_back(&mut panel);
+        assert_eq!((panel.tabs.clone(), panel.active), (vec![Browser(6), Browser(8), Diff, Terminal(7)], Some(Browser(6))));
+        let mut away = Away::take(&mut panel, |s| matches!(s, Browser(_)), Some(Browser(6)));
+        away.forget(Browser(6));
+        away.put_back(&mut panel);
+        assert_eq!((panel.tabs, panel.active), (vec![Browser(8), Diff, Terminal(7)], Some(Diff)));
     }
 
     #[test]

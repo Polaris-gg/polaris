@@ -7,8 +7,10 @@
 //!   touch the project folder.
 
 pub mod acp_registry;
+pub mod addresses;
 pub mod agy_usage;
 pub mod attachment;
+pub mod browser;
 pub mod catalog;
 pub mod changed;
 pub mod checkpoint;
@@ -35,6 +37,7 @@ pub mod notify;
 pub mod platform;
 #[cfg(target_os = "linux")]
 pub mod portal;
+pub mod ports;
 pub mod provider;
 pub mod pulls;
 pub mod plan;

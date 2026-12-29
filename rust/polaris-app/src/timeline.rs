@@ -509,7 +509,7 @@ pub fn thought_label(thought: &str, fallback: &str) -> String {
     /// More has no room on a line, in bytes.
     const READ: usize = 600;
     let start = &thought[..thought.floor_char_boundary(READ)];
-    let words = crate::mdtable::plain(iced::widget::markdown::Content::parse(start).items());
+    let words = crate::mdtable::plain(iced::widget::markdown::Content::parse(&crate::html::read(start)).items());
     let line = words.split_whitespace().collect::<Vec<_>>().join(" ");
     if line.is_empty() { fallback.to_owned() } else { line }
 }
