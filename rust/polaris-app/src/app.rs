@@ -273,6 +273,8 @@ pub enum PopupKind {
     /// Which changes the Diff tab shows, and what it compares a branch with.
     DiffScope,
     DiffBase,
+    /// The editors that an open file (its number) can be opened in.
+    FileEditors(u32),
 }
 
 #[derive(Clone, Debug)]
@@ -633,6 +635,7 @@ pub enum Msg {
     ShowFrom(String, usize),
     /// The panel's Diff tab (`diff_tab.rs`).
     Diff(crate::diff_tab::DiffMsg),
+    Files(crate::file_tab::FilesMsg),
     /// What was not committed as a turn began, where its folder could not be recorded (`turn_files.rs`).
     TurnPicture(String, u64, crate::turn_files::Picture),
     /// The files a turn changed.
@@ -734,6 +737,8 @@ pub enum Msg {
     Changes(crate::changes::ChangesMsg),
     /// The menu of a file.
     File(crate::file_menu::FileMsg),
+    /// A file that a text names.
+    Named(crate::named::NamedMsg),
     Lineage(crate::lineage::LineageMsg),
     /// Shows what a subagent did in the panel at the right: the thread it is of, and its id.
     OpenSubagent(String, String),
@@ -973,6 +978,8 @@ pub struct App {
     last_save: Instant,
     pub limits: HashMap<String, usize>,
     pub diffs: crate::diff_tab::DiffTab,
+    /// The files that are open in the right panel.
+    pub files: crate::file_tab::Files,
     /// What was not committed as a running turn began, where its folder could not be recorded.
     pub(crate) snapshots: HashMap<String, crate::turn_files::Picture>,
     /// Turns that are over and whose files are still being read: the thread, and when it began.
@@ -1227,6 +1234,7 @@ impl App {
             last_save: Instant::now(),
             limits: HashMap::new(),
             diffs: Default::default(),
+            files: Default::default(),
             snapshots: HashMap::new(),
             ending: HashSet::new(),
             active_doc: None,
@@ -1621,6 +1629,8 @@ impl App {
             A::Back => Some(Msg::NavBack),
             A::Forward => Some(Msg::NavForward),
             A::Palette => Some(Msg::Palette(crate::palette::PaletteMsg::Toggle)),
+            A::GoToFile => Some(Msg::Palette(crate::palette::PaletteMsg::Find(crate::palette::View::Files))),
+            A::FindText => Some(Msg::Palette(crate::palette::PaletteMsg::Find(crate::palette::View::Text))),
             A::Usage => Some(Msg::GoUsage),
             A::NewThread => Some(self.new_thread_msg(false)),
             A::NewThreadHere => Some(self.new_thread_msg(true)),
@@ -1774,7 +1784,7 @@ impl App {
             // A subagent's tab goes with the thread it was opened from.
             if self.sub_open.take().is_some() {
                 self.sub_md.clear();
-                let _ = self.panel_update(crate::panel::PanelMsg::Close(crate::panel::Surface::Subagent));
+                self.panel.close(crate::panel::Surface::Subagent);
             }
         }
         // While an agent's questions wait, what stands in the composer is the answer to the one
@@ -1787,7 +1797,7 @@ impl App {
         }
         self.quota_low.step(self.usage_left(), Instant::now());
         // Whatever moved the composer's caret may have opened, changed or closed its list.
-        let task = Task::batch([task, self.refresh_mention(), self.link_tell(), self.diff_sync()]);
+        let task = Task::batch([task, self.refresh_mention(), self.link_tell(), self.files_sync(), self.diff_sync()]);
         // The stash's list is a quick pick, not a panel: typing on, or anything else opening, ends it.
         if self.stash_menu.is_some() && (moved_on || self.mention.is_some() || self.popup_held() || self.modal_open()) {
             self.stash_menu = None;
@@ -1857,7 +1867,7 @@ impl App {
         let open = |layer| self.layer_open(layer);
         Some(match topmost(open)? {
             Layer::KeywordListen => Msg::Keyword(crate::keywords::KeywordMsg::Listen(None)),
-            Layer::Palette => Msg::Palette(crate::palette::PaletteMsg::Close),
+            Layer::Palette => Msg::Palette(crate::palette::PaletteMsg::Escape),
             Layer::Viewer => Msg::Viewer(crate::viewer::ViewerMsg::Close),
             Layer::Fresh => Msg::FreshClose,
             Layer::ModelMenu => Msg::CloseModelMenu,
@@ -1888,13 +1898,22 @@ impl App {
     /// The arrangement as it is now, in the form the state file keeps.
     fn layout(&self) -> Layout {
         use crate::pages::{ImportTab, UsageTab};
-        let mut open_dirs: Vec<PathBuf> = self.panel.open_dirs.iter().cloned().collect();
+        use crate::panel::Surface;
+        // A path that is no text would keep all of the state from being written.
+        let mut open_dirs: Vec<PathBuf> = self.panel.open_dirs.iter().filter(|dir| dir.to_str().is_some()).cloned().collect();
         open_dirs.sort();
+        let files = self.files.saved();
+        let key = |s: &Surface| match s {
+            Surface::Subagent => None,
+            Surface::File(id) => files.iter().position(|(file, _)| file == id).map(|at| format!("file:{at}")),
+            _ => Some(s.key().to_owned()),
+        };
         Layout {
             window: (self.window.width > 0.0 && self.window.height > 0.0).then_some((self.window.width, self.window.height)),
-            panel_tabs: self.panel.tabs.iter().filter(|s| **s != crate::panel::Surface::Subagent).map(|s| s.key().to_owned()).collect(),
-            panel_tab: self.panel.active.filter(|s| *s != crate::panel::Surface::Subagent).map(|s| s.key().to_owned()).unwrap_or_default(),
-            panel_stack: if self.panel.stacked() { self.panel.shown().iter().filter(|s| **s != crate::panel::Surface::Subagent).map(|s| s.key().to_owned()).collect() } else { vec![] },
+            panel_tabs: self.panel.tabs.iter().filter_map(key).collect(),
+            panel_tab: self.panel.active.as_ref().and_then(key).unwrap_or_default(),
+            panel_stack: if self.panel.stacked() { self.panel.shown().iter().filter_map(key).collect() } else { vec![] },
+            panel_files: files.iter().map(|(_, file)| file.clone()).collect(),
             panel_width: self.panel.width,
             open_dirs,
             show_settled: self.show_settled,
@@ -1920,10 +1939,17 @@ impl App {
     /// Puts a saved arrangement back (at startup).
     fn restore_layout(&mut self, l: &Layout) {
         use crate::pages::{ImportTab, UsageTab};
-        self.panel.tabs = l.panel_tabs.iter().filter_map(|k| crate::panel::Surface::from_key(k)).collect();
+        use crate::panel::Surface;
+        let files = self.files.restore(&l.panel_files);
+        let tab = |key: &String| match key.strip_prefix("file:") {
+            Some(at) => at.parse::<usize>().ok().and_then(|at| *files.get(at)?).map(Surface::File),
+            None => Surface::from_key(key),
+        };
+        self.panel.tabs = l.panel_tabs.iter().filter_map(tab).collect();
         self.panel.tabs.dedup();
-        self.panel.active = crate::panel::Surface::from_key(&l.panel_tab).filter(|s| self.panel.tabs.contains(s)).or(self.panel.tabs.first().copied());
-        self.panel.stack = l.panel_stack.iter().filter_map(|k| crate::panel::Surface::from_key(k)).filter(|s| self.panel.tabs.contains(s)).collect();
+        self.files.restored(&self.panel.tabs);
+        self.panel.active = tab(&l.panel_tab).filter(|s| self.panel.tabs.contains(s)).or(self.panel.tabs.first().copied());
+        self.panel.stack = l.panel_stack.iter().filter_map(tab).filter(|s| self.panel.tabs.contains(s)).collect();
         self.panel.width = l.panel_width;
         self.panel.open_dirs = l.open_dirs.iter().filter(|d| d.is_dir()).cloned().collect();
         self.show_settled |= l.show_settled;
@@ -2273,6 +2299,7 @@ impl App {
                 *shown = all.saturating_sub(at).max(*shown);
             }
             Msg::Diff(msg) => return self.diff_update(msg),
+            Msg::Files(msg) => return self.files_update(msg),
             Msg::TurnPicture(id, turn, picture) => {
                 if self.turns.current(&id, turn) {
                     self.snapshots.insert(id, picture);
@@ -2288,6 +2315,10 @@ impl App {
                 if kind == PopupKind::DiffBase {
                     self.diffs.query.clear();
                     return iced::widget::operation::focus(crate::diff_page::BASE_SEARCH_ID);
+                }
+                if matches!(kind, PopupKind::FileEditors(_)) {
+                    // An editor installed since the last look is in the list.
+                    return crate::open_in::look();
                 }
                 if kind == PopupKind::Model {
                     if let Some(t) = self.active_thread.as_deref().and_then(|id| self.thread(id)) {
@@ -2332,6 +2363,12 @@ impl App {
                 }
             }
             Msg::TypeAhead(txt) => {
+                // The palette comes into sight a moment late (see `Frost`): what is typed until
+                // then is meant for it.
+                if let Some(p) = &self.palette {
+                    let more = p.typed(&txt);
+                    return Task::batch([self.palette_update(more), iced::widget::operation::focus(crate::palette::INPUT_ID)]);
+                }
                 // With the right panel's list of surfaces in sight, a surface's letter opens it.
                 if let Some(s) = self.launcher_surface(&txt) {
                     return self.panel_update(crate::panel::PanelMsg::Open(s));
@@ -2346,10 +2383,8 @@ impl App {
                 let open = self.page == Page::Chat
                     && self.active_thread.is_some()
                     && !self.popup_held()
-                    && self.add.is_none()
-                    && self.new_pull.is_none()
-                    && self.menu.is_none()
-;
+                    && !self.modal_open()
+                    && self.menu.is_none();
                 if open {
                     use text_editor::{Action, Edit, Motion};
                     // Keep the draft and add to its end, as if the caret had been there.
@@ -2625,6 +2660,7 @@ impl App {
             }
             Msg::GitLoaded(id, g) => {
                 self.diff_stale(&id);
+                self.files.stale();
                 match g {
                     Some(g) => self.git.insert(id, g),
                     None => self.git.remove(&id),
@@ -3133,7 +3169,10 @@ impl App {
             Msg::WindowFocus(focused) => {
                 self.focused = focused;
                 // Who comes back may have changed files elsewhere.
-                self.diffs.stale |= focused;
+                if focused {
+                    self.diffs.stale = true;
+                    self.files.stale();
+                }
             }
             Msg::Note(msg) => return self.note_update(msg),
             Msg::Rewind(msg) => return self.rewind_update(msg),
@@ -3142,6 +3181,7 @@ impl App {
             Msg::OpenIn(msg) => return self.open_in_update(msg),
             Msg::Changes(msg) => return self.changes_update(msg),
             Msg::File(msg) => return self.file_update(msg),
+            Msg::Named(msg) => return self.named_update(msg),
             Msg::Lineage(msg) => return self.lineage_update(msg),
             Msg::SetFollowUp(how) => {
                 self.store.state.settings.follow_up = how;
@@ -3504,6 +3544,7 @@ impl App {
                     && let Some(project) = self.thread(&thread_id).map(|t| t.project_id.clone())
                 {
                     self.diff_stale(&project);
+                    self.files.stale();
                 }
                 self.apply_event(&thread_id, ev);
                 // A request for leave or a question that is new is told (`notes.rs`).
@@ -4731,17 +4772,16 @@ impl App {
                 t.messages.push(Message::Tool { id, name, summary, output: None, is_error: false });
                 cache.push(None);
             }
+            AgentEvent::ToolAbout { id, summary: words } => {
+                if let Some(Message::Tool { summary, .. }) = polaris_core::subagent::step(&mut t.messages, &id) {
+                    *summary = words;
+                }
+            }
             AgentEvent::ToolResult { id, output, is_error } => {
                 // A plan that was taken in is refused only so that the turn ends there: no failure.
                 let is_error = is_error && t.plan(&id).is_none();
-                for m in t.messages.iter_mut().rev() {
-                    if let Message::Tool { id: tid, output: o, is_error: e, .. } = m {
-                        if *tid == id {
-                            *o = Some(output);
-                            *e = is_error;
-                            break;
-                        }
-                    }
+                if let Some(Message::Tool { output: o, is_error: e, .. }) = polaris_core::subagent::step(&mut t.messages, &id) {
+                    (*o, *e) = (Some(output), is_error);
                 }
                 // The call that started a subagent: with its result a foreground agent is done.
                 t.sub_result(&id, is_error, now_secs());

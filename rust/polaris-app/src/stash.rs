@@ -252,8 +252,7 @@ impl App {
         };
         let drawer = self.composer_drawer(t, container(Column::new().push(head).push(body)).padding(4).into())?;
         // A click elsewhere puts it away, as with any menu.
-        let around = mouse_area(space().width(Length::Fill).height(Length::Fill)).on_press(Msg::Stash(StashMsg::Close)).on_right_press(Msg::Stash(StashMsg::Close));
-        Some(stack![around, drawer].into())
+        Some(stack![ui::around(Msg::Stash(StashMsg::Close)), drawer].into())
     }
 }
 

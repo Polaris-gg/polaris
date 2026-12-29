@@ -38,16 +38,14 @@ pub struct Picture {
 }
 
 impl Picture {
-    /// The picture a Markdown image shows, when it is a file on this machine: anything remote
-    /// stays a link.
-    pub fn of_url(url: &str, alt: &str) -> Option<Self> {
-        let path = Path::new(url.strip_prefix("file://").unwrap_or(url));
-        let picture = path.extension().and_then(|x| x.to_str()).is_some_and(|x| ["png", "jpg", "jpeg", "gif", "webp"].contains(&x.to_ascii_lowercase().as_str()));
-        if !(path.is_absolute() && picture && path.is_file()) {
-            return None;
-        }
+    /// The picture a Markdown image shows, when it is a file on this machine (named from `folder`
+    /// on, if there is one): anything remote stays a link.
+    pub fn of_url(url: &str, alt: &str, folder: Option<&Path>) -> Option<Self> {
+        let named = Path::new(url.split(['?', '#']).next()?);
+        named.extension().and_then(|x| x.to_str()).filter(|x| ["png", "jpg", "jpeg", "gif", "webp"].contains(&x.to_ascii_lowercase().as_str()))?;
+        let path = polaris_core::files::linked(url, folder)?;
         let name = if alt.trim().is_empty() { path.file_name()?.to_string_lossy().into_owned() } else { alt.trim().to_owned() };
-        Some(Self { path: path.to_owned(), name })
+        Some(Self { path, name })
     }
 }
 
@@ -95,7 +93,7 @@ fn file_size(path: &Path) -> Option<Size> {
 fn pictures(items: &[markdown::Item], out: &mut Vec<Picture>) {
     for item in items {
         match item {
-            markdown::Item::Image { url, alt, .. } => out.extend(Picture::of_url(url, &words(alt))),
+            markdown::Item::Image { url, alt, .. } => out.extend(Picture::of_url(url, &words(alt), None)),
             markdown::Item::List { bullets, .. } => {
                 for bullet in bullets {
                     let (markdown::Bullet::Point { items } | markdown::Bullet::Task { items, .. }) = bullet;

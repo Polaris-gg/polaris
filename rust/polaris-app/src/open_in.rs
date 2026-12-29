@@ -100,7 +100,7 @@ impl App {
                     return self.open_in_system(dir);
                 }
                 return Task::perform(
-                    async move { tokio::task::spawn_blocking(move || editors::open(id, &dir).map_err(|e| format!("{e:#}"))).await.unwrap_or_else(|e| Err(e.to_string())) },
+                    async move { tokio::task::spawn_blocking(move || editors::open(id, &dir, None).map_err(|e| format!("{e:#}"))).await.unwrap_or_else(|e| Err(e.to_string())) },
                     move |r| Msg::OpenIn(OpenInMsg::Opened(id, r)),
                 );
             }

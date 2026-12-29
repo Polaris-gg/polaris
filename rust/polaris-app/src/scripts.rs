@@ -15,7 +15,7 @@ use crate::theme::Tokens;
 use crate::ui::{self, IconBtn, Position, fade};
 use crate::uifont::{self, Wrapping, text};
 use crate::view::*;
-use iced::widget::{Column, Row, button, column, container, mouse_area, row, space, stack, text_editor};
+use iced::widget::{Column, Row, button, column, container, row, space, stack, text_editor};
 use iced::{Alignment, Background, Border, Color, Length, Padding, Task};
 use polaris_core::keywords::Combo;
 use polaris_core::model::*;
@@ -512,7 +512,7 @@ impl App {
     pub fn script_overlay<'a>(&'a self, t: Tokens, e: &'a Editing) -> El<'a> {
         let on = |m: ScriptMsg| Msg::Script(m);
         let close = || on(ScriptMsg::Close);
-        let backdrop = mouse_area(container(space()).width(Length::Fill).height(Length::Fill)).on_press(close());
+        let backdrop = ui::behind(close());
         if e.doubt {
             let buttons = vec![ui::btn("Cancel").on(on(ScriptMsg::Doubt(false))).el(t), ui::btn("Delete action").danger().on(on(ScriptMsg::Delete)).el(t)];
             let ask = ui::dialog(t, 420.0, format!("Delete action “{}”?", e.name.trim()), "This action cannot be undone.", None, buttons);

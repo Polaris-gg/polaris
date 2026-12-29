@@ -8,7 +8,7 @@ use crate::theme::Tokens;
 use crate::uifont::{self, text};
 use crate::ui;
 use crate::view::{El, solid, surface};
-use iced::widget::{Column, Row, column, container, mouse_area, row, space, stack};
+use iced::widget::{Column, Row, column, container, row, space, stack};
 use iced::{Alignment, Color, Length, Task};
 use polaris_core::roblox::{self, Server};
 
@@ -169,8 +169,7 @@ impl App {
         let width = t.s(560.0).min(self.window.width - 32.0).max(300.0);
         let card = container(body).padding(20).width(width).max_height(height).style(ui::dialog_style(t));
         let card = crate::winter::frost(card, ui::DIALOG_RADIUS);
-        let backdrop = mouse_area(container(space()).width(Length::Fill).height(Length::Fill)).on_press(close());
-        stack![backdrop, container(crate::anim::reveal(solid(card), t.card, ui::DIALOG_RADIUS).pop()).center(Length::Fill)].into()
+        stack![ui::behind(close()), container(crate::anim::reveal(solid(card), t.card, ui::DIALOG_RADIUS).pop()).center(Length::Fill)].into()
     }
 }
 

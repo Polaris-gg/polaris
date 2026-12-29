@@ -47,6 +47,15 @@ impl FileDiff {
         FileDiff { path, before: None, kind: Kind::Changed, binary: false, mode: false, added: 0, removed: 0, hunks: vec![], part: Part::All, lines: None }
     }
 
+    /// A file as it is: all its lines, none of them changed.
+    pub fn whole(path: String, text: &str) -> FileDiff {
+        let line = |(n, text): (usize, &str)| Line { side: Side::Both, old: n + 1, new: n + 1, text: text.strip_suffix('\r').unwrap_or(text).into(), last: false };
+        let lines: Vec<Line> = text.split_terminator('\n').enumerate().map(line).collect();
+        let count = Some(lines.len());
+        let hunks = if lines.is_empty() { vec![] } else { vec![Hunk { old: 1, new: 1, place: String::new(), lines }] };
+        FileDiff { hunks, lines: count, ..FileDiff::new(path) }
+    }
+
     /// Shows up to `most` more of the lines that stayed, at both ends of those left out above the
     /// hunk with this number, or after the last one. `text` is the file as it is now. `false`: it
     /// is not the one that was compared, as it is too short for the hunks.
@@ -408,6 +417,18 @@ mod tests {
         assert_eq!((f.hunks[0].start(), f.hunks[0].end()), ((3, 3), (4, 3)));
         assert!(f.reveal(0, 9, "1\r\n2\r\n4\r\n") && f.reveal(1, 9, "1\n2\n4\n"));
         assert_eq!(shown(&f), ["1/1:1 2/2:2 3/0:3 4/3:4"]);
+    }
+
+    #[test]
+    fn a_whole_file_has_all_its_lines() {
+        let mut f = FileDiff::whole("a".into(), "one\r\n\nthree");
+        assert_eq!((shown(&f), f.lines, f.hunks[0].end()), (vec!["1/1:one 2/2: 3/3:three".into()], Some(3), (4, 4)));
+        // There is nothing left to show more of.
+        let whole = f.clone();
+        assert!(f.reveal(0, 9, "one\r\n\nthree") && f.reveal(1, 9, "one\r\n\nthree") && f == whole);
+        assert_eq!(FileDiff::whole("b".into(), "one\n").lines, Some(1), "what ends the last line begins no new one");
+        let empty = FileDiff::whole("c".into(), "");
+        assert!(empty.hunks.is_empty() && empty.lines == Some(0));
     }
 
     #[test]

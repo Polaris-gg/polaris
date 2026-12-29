@@ -11,7 +11,7 @@ use crate::theme::Tokens;
 use crate::ui::{self, Position, fade};
 use crate::uifont::{self, Wrapping, text};
 use crate::view::{El, key_of, solid, surface};
-use iced::widget::{button, column, container, mouse_area, row, space, stack, text_editor};
+use iced::widget::{button, column, container, row, space, stack, text_editor};
 use iced::{Alignment, Background, Border, Color, Length, Padding, Point, Rectangle, Shadow, Size, Task, Vector};
 use polaris_core::context::{self, Quote};
 
@@ -323,8 +323,7 @@ impl App {
             true => place.padding(Padding { top: at.y + at.height + GAP, left, ..Padding::ZERO }),
             false => place.align_bottom(Length::Fill).padding(Padding { left, bottom: (self.window.height - at.y + GAP).max(0.0), ..Padding::ZERO }),
         };
-        let leave = mouse_area(space().width(Length::Fill).height(Length::Fill)).on_press(on(QuoteMsg::Leave)).on_right_press(on(QuoteMsg::Leave));
-        Some(stack![leave, place].into())
+        Some(stack![ui::around(on(QuoteMsg::Leave)), place].into())
     }
 }
 

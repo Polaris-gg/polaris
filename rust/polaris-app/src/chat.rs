@@ -14,6 +14,7 @@ use crate::fx;
 use crate::icons::icon;
 use crate::keys::{self, Action};
 use crate::mdtable::Align;
+use crate::named::{Apart, Span};
 use crate::orb::Orb;
 use crate::select::Sep;
 use crate::theme::Tokens;
@@ -706,7 +707,7 @@ impl App {
         let head = row![row![badge, title].spacing(8).align_y(Alignment::Center).width(Length::Fill), more].spacing(12).align_y(Alignment::Center);
         // Inside the row's 4 px, the card's line and its 20 px.
         let room = width - 8.0 - 2.0 - 40.0;
-        let draw = |r: &'a Reply| -> El<'a> { markdown::view_with(r.content.items(), md_settings(t), &CopyViewer::new(t, self.copied.as_deref()).card(&self.blocks, &r.tables, room)) };
+        let draw = |r: &'a Reply| -> El<'a> { markdown::view_with(r.content.items(), md_settings(t), &CopyViewer::new(t, self.copied.as_deref()).card(&self.blocks, r, room).within(self.thread_dir(&thread.id))) };
         let words: El<'a> = match md {
             Some(m) => draw(m.preview.as_ref().filter(|_| !open).unwrap_or(&m.full)),
             None => prose(t, plan::displayed(&p.markdown)).size(t.s(BODY)).line_height(BODY_LINE).color(fade(t.foreground, 0.8)).into(),
@@ -790,7 +791,7 @@ impl App {
         let width = t.s(576.0).min(self.window.width - 32.0).max(280.0);
         let card = container(stack![sheet, container(x).width(Length::Fill).align_x(Alignment::End).padding(8)]).padding(1).width(width).style(ui::dialog_style(t));
         // A click beside the dialog closes it, unless the plan is being written.
-        let backdrop = iced::widget::mouse_area(container(space()).width(Length::Fill).height(Length::Fill)).on_press(close.unwrap_or(Msg::Nothing));
+        let backdrop = ui::behind(close.unwrap_or(Msg::Nothing));
         stack![backdrop, container(crate::anim::reveal(solid(card), t.card, ui::DIALOG_RADIUS).pop()).center(Length::Fill)].into()
     }
 
@@ -1110,7 +1111,7 @@ impl App {
                 let md = self.md.get(thread_id).and_then(|c| c.get(idx)).and_then(|c| c.as_ref());
                 let body: El<'a> = match md {
                     Some(r) => {
-                        let viewer = CopyViewer::new(t, self.copied.as_deref()).reply(&self.blocks, &r.tables, width - 8.0, idx);
+                        let viewer = CopyViewer::new(t, self.copied.as_deref()).reply(&self.blocks, r, width - 8.0, idx).within(self.thread_dir(thread_id));
                         let settings = md_settings(t);
                         // A block that lands while the reply is written fades in
                         // (`.chat-markdown[data-streaming] > *`), unless motion is not wanted. One
@@ -1676,12 +1677,21 @@ impl App {
         // Answered, and the agent has not gone on yet: the buttons rest.
         let resting = self.is_answered(&thread.id, &ask.id);
         let say = |decision: Decision| (!resting).then(|| Msg::Answer(thread.id.clone(), ask.id.clone(), decision));
-        let mut head = row![text(ask.kind.label()).size(t.s(11.0)).font(uifont::medium()).color(t.warning_text)].align_y(Alignment::Center);
+        let mut head = row![text(ask.kind.label()).size(t.s(11.0)).font(uifont::medium()).color(t.warning_text)].spacing(8).align_y(Alignment::Center);
+        // An app is asked for in words, and by its name.
+        let app = ask.kind == AskKind::App;
+        if app {
+            head = head.push(fit(ask.tool.clone(), t.s(11.0)).color(t.muted_foreground).width(Length::Fill));
+        } else if waiting > 1 {
+            head = head.push(space::horizontal());
+        }
         if waiting > 1 {
-            head = head.push(space::horizontal()).push(text(format!("1/{waiting}")).size(t.s(11.0)).color(t.muted_foreground));
+            head = head.push(text(format!("1/{waiting}")).size(t.s(11.0)).color(t.muted_foreground));
         }
         // The thing itself, whole: it scrolls rather than being cut (`max-h-20`).
-        let detail = text(ask.detail.as_str()).size(t.s(12.0)).font(uifont::code_font()).color(t.foreground).wrapping(Wrapping::WordOrGlyph);
+        let detail = if ask.detail.is_empty() { ask.kind.label() } else { ask.detail.as_str() };
+        let detail = text(detail).size(t.s(12.0)).color(t.foreground).wrapping(Wrapping::WordOrGlyph);
+        let detail = if app { detail } else { detail.font(uifont::code_font()) };
         let detail = container(smooth_fit(t, detail, key_of(&("approval", &ask.id)))).max_height(t.s(80.0));
         let words = column![head, detail].spacing(4).width(Length::Fill);
         let open = self.popup.as_ref().is_some_and(|p| p.kind == PopupKind::Approval);
@@ -2049,16 +2059,21 @@ pub fn md_settings(t: Tokens) -> markdown::Settings {
 /// Gives every inline code span (it has a highlight) a link that copies its text, at the web's
 /// smaller size, in its own colour, with a no-break space at each side for the chip's padding (a
 /// span's own padding only widens what is painted, over its neighbours).
-fn copyable_spans(spans: &[iced::advanced::text::Span<'static, markdown::Uri>], code_ink: Color, code_size: f32) -> Vec<iced::advanced::text::Span<'static, markdown::Uri>> {
+///
+/// A line of smaller letters would be a lower line: they get the height that the text's lines have
+/// (`line`), and their chip the one it has in the browser, in the middle of that.
+fn copyable_spans(spans: Vec<Span>, code_ink: Color, code_size: f32, line: f32) -> Vec<Span> {
+    let around = (code_size * 1.3 + 5.2 - line) / 2.0;
     spans
-        .iter()
-        .cloned()
+        .into_iter()
         .map(|mut s| {
             if s.highlight.is_some() && s.link.is_none() {
                 s.link = Some(format!("{COPY_LINK}{}", s.text));
                 s.text = format!("\u{a0}{}\u{a0}", s.text).into();
                 s.color = Some(code_ink);
                 s.size = Some(iced::Pixels(code_size));
+                s.line_height = Some(iced::widget::text::LineHeight::Absolute(line.into()));
+                s.padding = Padding { top: around, bottom: around, ..s.padding };
             }
             s
         })
@@ -2066,7 +2081,7 @@ fn copyable_spans(spans: &[iced::advanced::text::Span<'static, markdown::Uri>], 
 }
 
 /// Bold runs in the app's own bold face (the default names a weight the font may not have).
-fn weighted(spans: Vec<iced::advanced::text::Span<'static, markdown::Uri>>) -> Vec<iced::advanced::text::Span<'static, markdown::Uri>> {
+fn weighted(spans: Vec<Span>) -> Vec<Span> {
     spans
         .into_iter()
         .map(|mut s| {
@@ -2096,20 +2111,34 @@ pub(crate) fn block_key(text: &str) -> u64 {
 }
 
 /// A reply's Markdown, parsed once: iced's items, and its tables read again for our own layout.
+#[derive(Debug)]
 pub struct Reply {
     pub content: markdown::Content,
     pub tables: Vec<crate::mdtable::Table>,
+    /// What tells the files of one name that it names apart.
+    pub apart: Apart,
 }
 
 impl Reply {
     pub fn parse(text: &str) -> Self {
-        Self { content: markdown::Content::parse(text), tables: crate::mdtable::tables(text, Vec::new()) }
+        let mut reply = Self { content: markdown::Content::parse(text), tables: crate::mdtable::tables(text, Vec::new()), apart: Apart::new() };
+        reply.tell_apart();
+        reply
     }
 
     /// More of the reply arrived: `chunk`, which made it `whole`.
     pub fn push_str(&mut self, chunk: &str, whole: &str) {
         self.content.push_str(chunk);
         self.tables = crate::mdtable::tables(whole, std::mem::take(&mut self.tables));
+        // The end of a piece of code, or of a link.
+        if chunk.contains(['`', ')']) {
+            self.tell_apart();
+        }
+    }
+
+    fn tell_apart(&mut self) {
+        let cells = self.tables.iter().flat_map(|table| table.head.iter().chain(table.rows.iter().flatten()));
+        self.apart = crate::named::apart(&self.content, cells);
     }
 }
 
@@ -2196,29 +2225,44 @@ pub(crate) struct CopyViewer<'b> {
     cell: Cell<Option<(bool, bool, bool)>>,
     /// The reply the text is part of (its place in the thread), for citing a selection.
     source: Option<u64>,
+    /// The folder that the text names files from, if they are on this computer.
+    folder: Option<std::path::PathBuf>,
+    apart: Option<&'b Apart>,
 }
 
 impl<'b> CopyViewer<'b> {
     pub(crate) fn new(t: Tokens, copied: Option<&'b str>) -> Self {
-        Self { t, copied, blocks: None, tables: &[], drawn: Cell::new(0), width: LANE - 8.0, indent: Cell::new(0.0), depth: Cell::new((0, 0)), cell: Cell::new(None), source: None }
+        Self { t, copied, blocks: None, tables: &[], drawn: Cell::new(0), width: LANE - 8.0, indent: Cell::new(0.0), depth: Cell::new((0, 0)), cell: Cell::new(None), source: None, folder: None, apart: None }
     }
 
     /// For a reply in the chat: its blocks can be switched, its tables are laid out to `width`.
-    pub(crate) fn reply(mut self, blocks: &'b Blocks, tables: &'b [crate::mdtable::Table], width: f32, at: usize) -> Self {
-        self.blocks = Some(blocks);
-        self.tables = tables;
-        self.width = width;
-        self.source = Some(at as u64);
-        self
+    pub(crate) fn reply(self, blocks: &'b Blocks, reply: &'b Reply, width: f32, at: usize) -> Self {
+        Self { source: Some(at as u64), ..self.card(blocks, reply, width) }
     }
 
     /// For Markdown in a card of the chat (a proposed plan): drawn as a reply's, but part of
     /// none, so a selection of it is not cited.
-    pub(crate) fn card(mut self, blocks: &'b Blocks, tables: &'b [crate::mdtable::Table], width: f32) -> Self {
+    pub(crate) fn card(mut self, blocks: &'b Blocks, md: &'b Reply, width: f32) -> Self {
         self.blocks = Some(blocks);
-        self.tables = tables;
+        self.tables = &md.tables;
+        self.apart = Some(&md.apart);
         self.width = width;
         self
+    }
+
+    /// The text names files from this folder on.
+    pub(crate) fn within(mut self, folder: Option<std::path::PathBuf>) -> Self {
+        self.folder = folder;
+        self
+    }
+
+    /// The files that a text names as chips. `at`: its size, and the height of its lines.
+    fn named(&self, text: &markdown::Text, settings: markdown::Settings, at: (f32, f32)) -> (Vec<Span>, Vec<crate::chips::Chip<'static, Msg>>) {
+        let spans = text.spans(settings.style).to_vec();
+        match (&self.folder, self.apart) {
+            (Some(folder), Some(apart)) => crate::named::chips(self.t, at, spans, folder, apart),
+            _ => (spans, Vec::new()),
+        }
     }
 
     /// The items of a list, each behind its mark in a gutter (`mark` gets the item's place, and
@@ -2286,11 +2330,13 @@ impl<'a, 'b: 'a> markdown::Viewer<'a, Msg> for CopyViewer<'b> {
     /// it is a cell: semibold in the header, on one line where cells are cut.
     fn paragraph(&self, settings: markdown::Settings, text: &markdown::Text) -> El<'a> {
         let size = settings.text_size.0;
-        let mut spans = weighted(copyable_spans(&text.spans(settings.style), self.t.foreground, self.t.s(12.0)));
+        let line = size * BODY_LINE;
+        let (spans, chips) = self.named(text, settings, (size, line));
+        let mut spans = weighted(copyable_spans(spans, self.t.foreground, self.t.s(12.0), line));
         let cell = self.cell.get();
         let (strong, wraps, _) = cell.unwrap_or((false, true, true));
         if strong {
-            for s in spans.iter_mut().filter(|s| s.highlight.is_none()) {
+            for (_, s) in spans.iter_mut().enumerate().filter(|(k, s)| s.highlight.is_none() && !chips.iter().any(|chip| chip.span == *k)) {
                 s.font = Some(uifont::semibold());
             }
         }
@@ -2310,6 +2356,7 @@ impl<'a, 'b: 'a> markdown::Viewer<'a, Msg> for CopyViewer<'b> {
             .beside(cell.is_some())
             .source(self.source)
             .on_link_click(Self::on_link_click)
+            .chips(chips)
             .into()
     }
 
@@ -2325,13 +2372,11 @@ impl<'a, 'b: 'a> markdown::Viewer<'a, Msg> for CopyViewer<'b> {
             H::H6 => settings.h6_size,
         };
         let ink = if matches!(level, H::H6) { self.t.muted_foreground } else { self.t.foreground };
-        let spans: Vec<_> = text.spans(settings.style).iter().cloned().map(|mut s| {
-            if s.highlight.is_none() {
-                s.font = Some(uifont::semibold());
-            }
-            s
-        }).collect();
-        container(crate::select::rich(spans, mark(self.t)).size(size).line_height(1.3).color(ink).source(self.source).on_link_click(Self::on_link_click))
+        let (mut spans, chips) = self.named(text, settings, (size.0, size.0 * 1.3));
+        for (_, s) in spans.iter_mut().enumerate().filter(|(k, s)| s.highlight.is_none() && !chips.iter().any(|chip| chip.span == *k)) {
+            s.font = Some(uifont::semibold());
+        }
+        container(crate::select::rich(spans, mark(self.t)).size(size).line_height(1.3).color(ink).source(self.source).on_link_click(Self::on_link_click).chips(chips))
             .padding(Padding { top: if index > 0 { 9.6 } else { 0.0 }, ..Padding::ZERO })
             .into()
     }
@@ -2339,7 +2384,7 @@ impl<'a, 'b: 'a> markdown::Viewer<'a, Msg> for CopyViewer<'b> {
     /// Pictures on this machine are shown; anything remote stays a link, so
     /// reading a reply never fetches from the network.
     fn image(&self, settings: markdown::Settings, url: &'a markdown::Uri, _title: &'a str, alt: &markdown::Text) -> El<'a> {
-        if let Some(picture) = crate::viewer::Picture::of_url(url, &crate::viewer::words(alt)) {
+        if let Some(picture) = crate::viewer::Picture::of_url(url, &crate::viewer::words(alt), self.folder.as_deref()) {
             let shown = container(iced::widget::image(iced::widget::image::Handle::from_path(&picture.path)).border_radius(10.0)).max_height(420).max_width(640);
             return iced::widget::mouse_area(shown).on_press(Msg::Viewer(crate::viewer::ViewerMsg::OpenIn(picture, self.source))).interaction(iced::mouse::Interaction::ZoomIn).into();
         }
@@ -2633,11 +2678,12 @@ mod tests {
         let mut code = iced::advanced::text::Span::<'static, markdown::Uri>::new("cargo test");
         code.highlight = Some(iced::advanced::text::Highlight { background: Background::Color(Color::BLACK), border: Border::default() });
         let plain = iced::advanced::text::Span::<'static, markdown::Uri>::new("run ");
-        let out = copyable_spans(&[plain, code], Color::WHITE, 12.0);
+        let out = copyable_spans(vec![plain, code], Color::WHITE, 12.0, 22.75);
         assert_eq!(out[0].link, None);
         assert_eq!(out[1].link.as_deref(), Some("polaris-copy:cargo test"), "the copy is the code alone");
         assert_eq!(out[1].text, "\u{a0}cargo test\u{a0}");
         assert_eq!(out[1].size, Some(iced::Pixels(12.0)));
+        assert_eq!(out[1].line_height, Some(iced::widget::text::LineHeight::Absolute(22.75.into())), "its line is as high as the others");
         assert!(matches!(<CopyViewer as markdown::Viewer<'_, Msg>>::on_link_click(out[1].link.clone().unwrap()), Msg::CopyCode(c) if c == "cargo test"));
     }
 }

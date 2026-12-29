@@ -6,7 +6,7 @@ use crate::app::*;
 use crate::icons::icon;
 use crate::theme::Tokens;
 use crate::view::*;
-use iced::widget::{button, column, container, mouse_area, row, space, stack};
+use iced::widget::{button, column, container, row, space, stack};
 use crate::uifont::text;
 use iced::{Alignment, Background, Border, Color, Length, Shadow, Vector};
 use polaris_core::clone::Host;
@@ -225,8 +225,7 @@ impl App {
                 ..Default::default()
             });
         stack![
-            mouse_area(container(space()).width(Length::Fill).height(Length::Fill))
-                .on_press(Msg::CloseAdd),
+            crate::ui::behind(Msg::CloseAdd),
             container(crate::anim::reveal(crate::view::solid(card), t.card, 16.0).pop()).center(Length::Fill)
         ]
         .into()

@@ -662,8 +662,13 @@ impl App {
         let start_open = self.settings().diff.open;
         let Some(shown) = &self.diffs.shown else { return Task::none() };
         let path = |file: usize| shown.files().get(file).map(|f| f.path.clone());
+        // A file by its name, unless it is gone.
+        if let Act::Name(file) = act
+            && let Some(path) = path(file).map(|path| shown.want.dir.join(path)).filter(|path| path.is_file())
+        {
+            return self.open_file(path, None, true);
+        }
         match act {
-            // Until files open in a tab of their own, the name does what the rest of the head does.
             Act::Toggle { file, .. } | Act::Name(file) => {
                 let Some(path) = path(file) else { return Task::none() };
                 let open = self.diffs.open.get(file) == Some(&true);
@@ -676,7 +681,7 @@ impl App {
             Act::Menu(file) => {
                 let Some(path) = path(file) else { return Task::none() };
                 let file = shown.want.dir.join(path);
-                return self.update_inner(Msg::File(crate::file_menu::FileMsg::Menu(file)));
+                return self.update_inner(Msg::File(crate::file_menu::FileMsg::Menu(file, crate::file_menu::Origin::Changed)));
             }
             Act::Reveal { file, hunk } => {
                 let Some(path) = path(file) else { return Task::none() };

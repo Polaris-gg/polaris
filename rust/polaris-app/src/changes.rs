@@ -112,7 +112,7 @@ impl App {
             };
             let item = quiet(face(line), msg, fade(t.accent, 0.6), 6.0);
             list = list.push(match folder.as_ref().filter(|_| r.node.inside.is_none()) {
-                Some(dir) => mouse_area(item).on_right_press(Msg::File(crate::file_menu::FileMsg::Menu(dir.join(&r.node.path)))).into(),
+                Some(dir) => mouse_area(item).on_right_press(Msg::File(crate::file_menu::FileMsg::Menu(dir.join(&r.node.path), crate::file_menu::Origin::Changed))).into(),
                 None => El::from(item),
             });
         }

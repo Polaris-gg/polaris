@@ -7,6 +7,8 @@
 
 use iced::Color;
 
+mod prose;
+
 /// What a run of code is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -71,6 +73,7 @@ enum Family {
     /// The same with `--` comments.
     Dash,
     Markup,
+    Markdown,
     Css,
     Diff,
     /// Nothing to tell apart.
@@ -163,6 +166,7 @@ impl Lang {
             "lua" | "haskell" | "hs" | "elm" | "ada" => lang(F::Dash, D::Other, C_KEYWORDS, C_DECLARES, C_TYPES),
             "rb" | "ruby" | "perl" | "pl" | "r" | "elixir" | "ex" | "exs" | "nim" | "julia" | "jl" | "tcl" | "nix" | "graphql" | "gql" | "terraform" | "tf" | "hcl" => lang(F::Hash, D::Other, C_KEYWORDS, C_DECLARES, C_TYPES),
             "html" | "xml" | "svg" | "vue" | "svelte" | "astro" | "xhtml" | "htm" | "plist" | "xaml" => lang(F::Markup, D::Other, &[], &[], &[]),
+            "md" | "markdown" | "mdx" | "mdc" => lang(F::Markdown, D::Other, &[], &[], &[]),
             "css" | "scss" | "less" | "sass" | "postcss" => lang(F::Css, D::Other, &[], &[], &[]),
             "diff" | "patch" => lang(F::Diff, D::Other, &[], &[], &[]),
             _ => lang(F::Text, D::Other, &[], &[], &[]),
@@ -171,6 +175,17 @@ impl Lang {
 
     fn has(&self, list: &[&str], word: &str) -> bool {
         if self.dialect == Dialect::Sql { list.iter().any(|k| k.eq_ignore_ascii_case(word)) } else { list.contains(&word) }
+    }
+
+    /// Cuts a line of it into runs. Markdown is read by `prose.rs`.
+    fn line(&self, line: &str, carry: &mut Carry, runs: &mut Runs) {
+        match self.family {
+            Family::Text | Family::Markdown => runs.push((0, line.len(), Kind::Plain)),
+            Family::Diff => runs.push((0, line.len(), diff_line(line))),
+            Family::Markup => markup(line, carry, runs),
+            Family::Css => css(line, carry, runs),
+            _ => words(self, line, carry, runs),
+        }
     }
 
     /// Plain names are variables in the grammar, so they take a color; elsewhere they stay plain.
@@ -247,16 +262,13 @@ pub fn language_of(path: &str) -> &str {
 pub fn lines<'a>(language: &str, code: &'a str) -> Vec<Vec<(&'a str, Kind)>> {
     let lang = Lang::of(language);
     let mut carry = Carry::default();
+    let prose = lang.family == Family::Markdown;
+    let mut block = if prose { prose::front(code) } else { None };
     code.lines()
-        .map(|line| {
+        .enumerate()
+        .map(|(i, line)| {
             let mut runs = Runs::new();
-            match lang.family {
-                Family::Text => runs.push((0, line.len(), Kind::Plain)),
-                Family::Diff => runs.push((0, line.len(), diff_line(line))),
-                Family::Markup => markup(line, &mut carry, &mut runs),
-                Family::Css => css(line, &mut carry, &mut runs),
-                _ => words(&lang, line, &mut carry, &mut runs),
-            }
+            if prose { prose::line(line, i == 0, &mut block, &mut carry, &mut runs) } else { lang.line(line, &mut carry, &mut runs) }
             // Neighbours of one kind become one run; white space joins what is before it.
             let mut out: Vec<(usize, usize, Kind)> = Vec::new();
             for (from, to, kind) in runs {
@@ -988,6 +1000,7 @@ mod tests {
             ("toml", "[package]\nname = \"polaris\"\nedition = 2024"),
             ("html", "<div class=\"a\" hidden>text <!-- note --></div>"),
             ("css", ".a:hover > b { color: #fff; margin: 0 auto !important; }"),
+            ("md", "---\na: b\n---\n# é **b*\n- [x] `a\n| é | --- |\n> [a](b) <c> _d_ \\* http://e.f, ü\n```\n~~~\n"),
             ("sql", "SELECT id FROM edits WHERE at > 10 -- newest"),
             ("diff", "@@ -1 +1 @@\n-old\n+new\n same"),
             ("", "plain text ünïcode"),

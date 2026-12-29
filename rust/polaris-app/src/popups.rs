@@ -85,8 +85,7 @@ impl App {
             // Under the tool's name in the title bar, their left edges in line.
             let r = self.pill_at.get(&popup.kind).copied().unwrap_or_default();
             let menu = self.tools_popup(t);
-            let close = mouse_area(space().width(Length::Fill).height(Length::Fill)).on_press(Msg::ClosePopup).on_right_press(Msg::ClosePopup);
-            return stack![close, container(menu).padding(Padding { top: r.y + r.height + 4.0, left: r.x.max(8.0), ..Padding::ZERO })].into();
+            return stack![ui::around(Msg::ClosePopup), container(menu).padding(Padding { top: r.y + r.height + 4.0, left: r.x.max(8.0), ..Padding::ZERO })].into();
         }
         let Some(thread) = self.active_thread.as_deref().and_then(|id| self.thread(id)) else {
             return space().into();
@@ -99,7 +98,7 @@ impl App {
             let left = (r.x + r.width - w).clamp(8.0, (self.window.width - w - 8.0).max(8.0));
             // There at once: the Electron app's details popover has no transition.
             let card = self.details_card(t, p);
-            return stack![mouse_area(space().width(Length::Fill).height(Length::Fill)).on_press(Msg::ClosePopup).on_right_press(Msg::ClosePopup), container(card).padding(Padding { top: r.y + r.height + 6.0, left, ..Padding::ZERO })].into();
+            return stack![ui::around(Msg::ClosePopup), container(card).padding(Padding { top: r.y + r.height + 6.0, left, ..Padding::ZERO })].into();
         }
         // What it shows, how wide it is, and the space inside its edge.
         let (content, w, pad): (El<'a>, f32, f32) = match popup.kind {
@@ -120,6 +119,7 @@ impl App {
             PopupKind::Implement => (ui::item("Implement in a new thread").on(Msg::Plan(PlanMsg::ImplementNew)).el(t), 208.0, ui::MENU_PAD),
             PopupKind::DiffScope => (self.diff_scope_popup(t, thread), crate::diff_page::SCOPE_W, ui::MENU_PAD),
             PopupKind::DiffBase => (self.diff_base_popup(t), crate::diff_page::BASE_W, ui::MENU_PAD),
+            PopupKind::FileEditors(id) => (self.file_editors_popup(t, id), t.s(200.0), ui::MENU_PAD),
             PopupKind::Details | PopupKind::Tools => return space().into(),
         };
         let meter = matches!(popup.kind, PopupKind::Usage | PopupKind::Context);
@@ -131,13 +131,13 @@ impl App {
             let left = (r.x + (r.width - w) / 2.0).clamp(8.0, (self.window.width - w - 8.0).max(8.0));
             let top = r.y + r.height + 6.0;
             let menu = container(boxed).max_height((self.window.height - top - 12.0).clamp(80.0, 320.0));
-            return stack![mouse_area(space().width(Length::Fill).height(Length::Fill)).on_press(Msg::ClosePopup), container(menu).padding(Padding { top, left, ..Padding::ZERO })].into();
+            return stack![ui::around(Msg::ClosePopup), container(menu).padding(Padding { top, left, ..Padding::ZERO })].into();
         }
         // The strip's menus hang under it; the composer's open over it when they fit there.
-        let below = matches!(popup.kind, PopupKind::Checkout | PopupKind::Branch | PopupKind::Surfaces | PopupKind::DiffScope | PopupKind::DiffBase) || r.is_some_and(|r| opens_below(r, self.window.height, self.popup_height(popup.kind, thread)));
+        let below = matches!(popup.kind, PopupKind::Checkout | PopupKind::Branch | PopupKind::Surfaces | PopupKind::DiffScope | PopupKind::DiffBase | PopupKind::FileEditors(_)) || r.is_some_and(|r| opens_below(r, self.window.height, self.popup_height(popup.kind, thread)));
         // Left edges line up with the button that opened it, except for the buttons at the right,
         // whose pop-ups end where they end.
-        let ends = meter || matches!(popup.kind, PopupKind::Branch | PopupKind::Approval | PopupKind::Implement);
+        let ends = meter || matches!(popup.kind, PopupKind::Branch | PopupKind::Approval | PopupKind::Implement | PopupKind::FileEditors(_));
         // The Electron app's menus and selects are there at once; its popovers (the model picker,
         // the usage card) grow from 98 %, away from the corner nearest their button.
         let boxed: El<'a> = if grows(popup.kind) { crate::anim::reveal(boxed, t.popover, radius).popover((if ends { 1.0 } else { 0.0 }, if below { 0.0 } else { 1.0 })).into() } else { boxed };
@@ -164,7 +164,7 @@ impl App {
         if popup.hover {
             return place.into();
         }
-        stack![mouse_area(space().width(Length::Fill).height(Length::Fill)).on_press(Msg::ClosePopup).on_right_press(Msg::ClosePopup), place].into()
+        stack![ui::around(Msg::ClosePopup), place].into()
     }
 
     /// The projects a new thread can go to, and Add project.
@@ -384,7 +384,7 @@ impl App {
                 2.0 * ui::MENU_PAD + 28.0 * rows as f32
             }
             PopupKind::Implement => 2.0 * ui::MENU_PAD + 28.0,
-            PopupKind::DraftProject | PopupKind::Checkout | PopupKind::Branch | PopupKind::Surfaces | PopupKind::Details | PopupKind::Tools | PopupKind::DiffScope | PopupKind::DiffBase => 0.0,
+            PopupKind::DraftProject | PopupKind::Checkout | PopupKind::Branch | PopupKind::Surfaces | PopupKind::Details | PopupKind::Tools | PopupKind::DiffScope | PopupKind::DiffBase | PopupKind::FileEditors(_) => 0.0,
         }
     }
 }
