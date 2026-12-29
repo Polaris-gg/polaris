@@ -1491,9 +1491,11 @@ impl App {
             };
             let key = (thread.id.clone(), STEP_KEY + i);
             let open = self.expanded.contains(&key);
+            // Opened, it says all that the tool was given.
+            let given = if open { crate::timeline::given(summary) } else { polaris_core::unseen::line(summary, 160) };
             let mut words = column![
                 row![fit(name.as_str(), t.s(13.0)).font(uifont::medium()).color(fade(t.foreground, 0.8)).width(Length::Fill), icon(ic, t.s(14.0), ink)].spacing(6).align_y(Alignment::Center),
-                text(summary.as_str()).size(t.s(12.0)).font(uifont::code_font()).color(fade(t.muted_foreground, 0.8)).wrapping(Wrapping::WordOrGlyph),
+                text(given).size(t.s(12.0)).font(uifont::code_font()).color(fade(t.muted_foreground, 0.8)).wrapping(Wrapping::WordOrGlyph),
             ]
             .spacing(2)
             .width(Length::Fill);

@@ -1,13 +1,13 @@
 //! The items of a Codex turn that are steps of the agent, and how a step is told to the app.
 
 use super::claude::{content_text, tool_summary};
-use super::{AgentEvent, short};
+use super::{AgentEvent, GIVEN, short, whole};
 use serde_json::Value;
 
 /// The item that stands for summing the talk up.
 pub(super) const COMPACTION: &str = "contextCompaction";
 
-/// How long a step's own words may get.
+/// How long the title of something found may get.
 const WIDE: usize = 160;
 
 /// A step: its id, the tool's name and what it is about. `None`: the item is none, as it is
@@ -15,10 +15,10 @@ const WIDE: usize = 160;
 pub(super) fn tool_item(item: &Value) -> Option<(String, String, String)> {
     let word = |v: &Value| v.as_str().map(str::trim).unwrap_or_default().to_owned();
     let (name, summary) = match item["type"].as_str()? {
-        "commandExecution" => ("Bash".to_owned(), short(&script(item["command"].as_str().unwrap_or_default()), WIDE)),
+        "commandExecution" => ("Bash".to_owned(), whole(&script(item["command"].as_str().unwrap_or_default()), GIVEN)),
         "fileChange" => {
             let paths: Vec<&str> = item["changes"].as_array().into_iter().flatten().filter_map(|c| c["path"].as_str()).collect();
-            ("Edit".to_owned(), short(&paths.join(", "), WIDE))
+            ("Edit".to_owned(), whole(&paths.join(", "), GIVEN))
         }
         // As Claude names the tools of an MCP server.
         "mcpToolCall" => (format!("mcp__{}__{}", word(&item["server"]), word(&item["tool"])), tool_summary(&item["arguments"])),
@@ -26,9 +26,9 @@ pub(super) fn tool_item(item: &Value) -> Option<(String, String, String)> {
             let names = [word(&item["namespace"]), word(&item["tool"])];
             (names.iter().filter(|n| !n.is_empty()).map(String::as_str).collect::<Vec<_>>().join("."), tool_summary(&item["arguments"]))
         }
-        "webSearch" => ("WebSearch".to_owned(), short(&looked_up(item), WIDE)),
+        "webSearch" => ("WebSearch".to_owned(), whole(&looked_up(item), GIVEN)),
         "imageView" => ("Read".to_owned(), word(&item["path"])),
-        "imageGeneration" => ("image_generation".to_owned(), short(&word(&item["revisedPrompt"]), WIDE)),
+        "imageGeneration" => ("image_generation".to_owned(), whole(&word(&item["revisedPrompt"]), GIVEN)),
         _ => return None,
     };
     Some((item["id"].as_str()?.to_owned(), name, summary))

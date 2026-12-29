@@ -8,6 +8,7 @@
 //! its last line says what is going on: the steps it is at, or "Thinking".
 
 use polaris_core::compaction;
+use polaris_core::lineage::Handoff;
 use polaris_core::model::{Message, Thread};
 use std::ops::Range;
 
@@ -89,7 +90,9 @@ pub fn fork_marks(thread: &Thread, all: &[Thread]) -> Vec<(usize, ForkMark)> {
     let from = thread.fork.as_ref().map(|f| (f.at, ForkMark::From(all.iter().any(|o| o.id == f.from).then(|| f.from.clone()))));
     let to = all.iter().filter_map(|o| o.fork.as_ref().filter(|f| f.from == thread.id && !f.detached).map(|f| (f.at, ForkMark::To(o.id.clone()))));
     let next = |at: usize| (at..thread.messages.len()).find(|&i| thread.messages[i].starts_turn()).unwrap_or(thread.messages.len());
-    let handed = thread.handoffs.iter().enumerate().map(|(k, h)| (next(h.at), ForkMark::Handoff(k)));
+    // Another agent that was picked for the thread takes it over with the next prompt, not before.
+    let taken = |h: &Handoff| h.from.is_some() || next(h.at) < thread.messages.len();
+    let handed = thread.handoffs.iter().enumerate().filter(|(_, h)| taken(h)).map(|(k, h)| (next(h.at), ForkMark::Handoff(k)));
     let mut out: Vec<(usize, ForkMark)> = from.into_iter().chain(to).chain(handed).collect();
     out.sort_by_key(|(at, _)| *at);
     out
@@ -457,11 +460,12 @@ pub fn summary(items: &[Message]) -> (&'static str, String) {
 
 /// One step in its own words (`workEntryDisplayLabel`): a command is its own text and an edit
 /// its file; the rest say what was done, "Read src/queue.ts" or "Searched drain". A tool this
-/// app has no words for keeps its name in front.
+/// app has no words for keeps its name in front. On one line, and no more than its beginning:
+/// the opened step shows it whole.
 pub fn label(name: &str, summary: &str) -> String {
-    let s = summary.trim();
+    let s = polaris_core::unseen::line(summary, 160);
     match (Action::of(name), s.is_empty()) {
-        (Action::Command | Action::Edit, false) => s.to_owned(),
+        (Action::Command | Action::Edit, false) => s,
         (Action::Command, true) => "Ran a command".to_owned(),
         (Action::Edit, true) => "Changed a file".to_owned(),
         (Action::Read, false) => format!("Read {s}"),
@@ -476,9 +480,19 @@ pub fn label(name: &str, summary: &str) -> String {
         (Action::Propose, _) => "Proposed a plan".to_owned(),
         (Action::Ask, false) => format!("Asked: {s}"),
         (Action::Ask, true) => "Asked a question".to_owned(),
-        (Action::Other, false) => format!("{name} {s}"),
-        (Action::Other, true) => name.to_owned(),
+        // Arguments as they are read badly on a line: the opened step has them ([`given`]).
+        (Action::Other, false) if !s.starts_with('{') => format!("{name} {s}"),
+        (Action::Other, _) => name.to_owned(),
     }
+}
+
+/// What a step was given, for the opened step: the arguments of a tool each on a line of its own,
+/// and signs that nobody sees written out.
+pub fn given(summary: &str) -> String {
+    let summary = summary.trim();
+    let listed = summary.starts_with('{').then(|| serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(summary).ok()).flatten();
+    let listed = listed.and_then(|all| serde_json::to_string_pretty(&all).ok());
+    polaris_core::unseen::written_out(listed.as_deref().unwrap_or(summary)).into_owned()
 }
 
 /// A tool call that stands alone (`singleToolCallLabel`): as in a list, but an edit says
@@ -516,8 +530,11 @@ pub fn thought_label(thought: &str, fallback: &str) -> String {
 
 /// The program a command line runs: "cargo" for `cd rust && RUSTFLAGS=-Dwarnings cargo test`. A
 /// part that only sets the scene (`cd`, `export`) is passed over while a later part runs something.
+/// A line that begins with a word of the shell's own (`if`, `for`) names none, as there is no
+/// telling what it will run.
 fn program(command: &str) -> Option<String> {
     const SCENE: [&str; 7] = ["cd", "pushd", "popd", "export", "set", "source", "."];
+    const SHELL: [&str; 17] = ["if", "for", "foreach", "while", "until", "case", "select", "function", "eval", "trap", "test", "[", "[[", "true", "false", "exit", "return"];
     const WRAP: [&str; 6] = ["sudo", "env", "time", "nohup", "exec", "command"];
     let assigns = |w: &str| w.split_once('=').is_some_and(|(k, _)| !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !k.starts_with(|c: char| c.is_ascii_digit()));
     let mut scene = None;
@@ -525,8 +542,11 @@ fn program(command: &str) -> Option<String> {
         let Some(word) = words(part).into_iter().find(|w| !assigns(w) && !WRAP.contains(&w.as_str())) else { continue };
         let name = word.rsplit(['/', '\\']).next().unwrap_or(&word);
         let name = name.strip_suffix(".exe").unwrap_or(name);
-        if name.is_empty() {
+        if name.is_empty() || word.starts_with('#') {
             continue;
+        }
+        if SHELL.contains(&name) || name.starts_with(['(', '{', '$', '`', '!', '&', '<', '>', '@', '%']) {
+            return None;
         }
         if !SCENE.contains(&name) {
             return Some(name.to_owned());
@@ -666,10 +686,7 @@ mod tests {
 
     #[test]
     fn a_handed_over_talk_is_marked_ahead_of_the_prompt_that_told_of_it() {
-        use polaris_core::{
-            lineage::{Handoff, Who},
-            model::ProviderKind,
-        };
+        use polaris_core::{lineage::Who, model::ProviderKind};
         let mut t = Thread::new("a".into(), "p".into(), ProviderKind::Claude, "a".into(), 0);
         let who = Who { provider: ProviderKind::Claude, model: None };
         let handoff = |at: usize| Handoff { from: Some("b".into()), at, upto: 9, by: who.clone(), to: who.clone(), text: "said".into(), heard: false };
@@ -679,6 +696,11 @@ mod tests {
         assert_eq!(fork_marks(&t, &[]), [(2, ForkMark::Handoff(0)), (4, ForkMark::Handoff(1)), (4, ForkMark::Handoff(2))]);
         t.messages.extend([user(), say("3")]);
         assert_eq!(fork_marks(&t, &[]), [(2, ForkMark::Handoff(0)), (4, ForkMark::Handoff(1)), (4, ForkMark::Handoff(2))]);
+        // Another agent that is picked for the thread has not taken over before it is sent something.
+        t.handoffs = vec![Handoff { from: None, ..handoff(6) }];
+        assert_eq!(fork_marks(&t, &[]), []);
+        t.messages.push(user());
+        assert_eq!(fork_marks(&t, &[]), [(6, ForkMark::Handoff(0))]);
     }
 
     fn think(s: &str) -> Message {
@@ -926,6 +948,12 @@ mod tests {
         // A tool this app has no words for keeps its name.
         assert_eq!(label("mcp__notes__list", "today"), "mcp__notes__list today");
         assert_eq!(label("mcp__notes__list", ""), "mcp__notes__list");
+        assert_eq!(label("mcp__notes__list", r#"{"day":"today"}"#), "mcp__notes__list");
+        assert_eq!(given(r#" {"day":"today","all":true} "#), "{\n  \"all\": true,\n  \"day\": \"today\"\n}");
+        assert_eq!((given("{ npm test; }"), given("echo \u{202e}x\n")), ("{ npm test; }".to_owned(), "echo \\u{202e}x".to_owned()));
+        // A long command is on one line, and that only begins it.
+        assert_eq!(label("Bash", "cd rust &&\n  cargo test"), "cd rust && cargo test");
+        assert_eq!(label("Bash", &"x".repeat(300)), format!("{}…", "x".repeat(160)));
         assert_eq!([label("Bash", ""), label("Read", ""), label("Edit", "")], ["Ran a command", "Read file", "Changed a file"]);
         // Alone, an edit reads as its summary would.
         assert_eq!(lone_label(&call("Edit", "src/math.ts")), "Changed 1 file");
@@ -939,6 +967,11 @@ mod tests {
         assert_eq!(live_label(&call("Bash", "sudo /usr/bin/apt-get update | tee log")), "Running apt-get");
         assert_eq!(live_label(&call("Bash", r#""C:\Program Files\Git\bin\git.exe" status"#)), "Running git");
         assert_eq!(live_label(&call("Bash", "cd rust")), "Running cd");
+        assert_eq!(live_label(&call("Bash", "# all of them\nset -e\ncd rust\nmake all")), "Running make");
+        for shell in ["for x in a b; do npm test; done", "cd rust && if [ -f a ]; then make; fi", "(cd rust; make)", "$tools = 5; make"] {
+            assert_eq!(live_label(&call("Bash", shell)), "Running command", "{shell}");
+        }
+        assert_eq!(live_label(&call("Bash", "$HOME/.bun/bin/bun test")), "Running bun");
         assert_eq!(live_label(&done("Bash")), "Running command");
         assert_eq!(live_label(&call("Read", "src/a.rs")), "Read src/a.rs");
         assert_eq!(live_label(&think("  The queue\n drains twice. ")), "The queue drains twice.");

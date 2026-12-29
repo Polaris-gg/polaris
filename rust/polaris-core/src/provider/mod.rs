@@ -28,6 +28,8 @@ pub enum AgentEvent {
     /// next, or the end of the turn, says the same.
     Said,
     Thinking(String),
+    /// A step begins. `summary`: what the tool was given, the command or the file, whole
+    /// ([`GIVEN`]); a row shows the first of it (`unseen::line`).
     ToolUse { id: String, name: String, summary: String },
     /// What the step `id` is about, where that was not known when it began.
     ToolAbout { id: String, summary: String },
@@ -97,7 +99,8 @@ pub struct Ask {
     pub kind: AskKind,
     /// The tool the agent wants to use.
     pub tool: String,
-    /// What it wants to do: the command, the file, what the provider says of it.
+    /// What it wants to do: the command, the file, what the provider says of it. Whole
+    /// ([`ASKED`]), as the user decides on what stands there.
     pub detail: String,
     /// What it wants to know from the user ([`AskKind::Questions`]).
     pub questions: Vec<Question>,
@@ -477,6 +480,7 @@ pub fn locate_name(name: &str) -> Option<PathBuf> {
 
 /// What a sub-agent is at, from the step it began: "Reading README.md".
 fn doing(tool: &str, summary: &str) -> String {
+    let summary = &short(summary, 160);
     let file = || summary.rsplit(['/', '\\']).next().unwrap_or(summary);
     match tool {
         "Read" => format!("Reading {}", file()),
@@ -489,19 +493,36 @@ fn doing(tool: &str, summary: &str) -> String {
     }
 }
 
+/// The first of a text, on one line.
 pub(crate) fn short(s: &str, max: usize) -> String {
-    let one_line = s.split_whitespace().collect::<Vec<_>>().join(" ");
-    if one_line.chars().count() <= max {
-        one_line
-    } else {
-        let cut: String = one_line.chars().take(max).collect();
-        format!("{cut}…")
+    crate::unseen::line(s, max)
+}
+
+/// So much of what a step was given is kept, and of what leave is asked for shown: far more than
+/// a command or a list of files needs.
+pub(crate) const GIVEN: usize = 8_000;
+pub(crate) const ASKED: usize = 20_000;
+
+/// A text as it is, with its line breaks. What is over `max` is left out, and it says so.
+pub(crate) fn whole(s: &str, max: usize) -> String {
+    let s = s.trim();
+    match s.char_indices().nth(max) {
+        None => s.to_owned(),
+        Some((at, _)) => format!("{}\n[… and {} more characters that are not shown]", &s[..at], s[at..].chars().count()),
     }
 }
 
 #[cfg(test)]
 mod heard_tests {
     use super::*;
+
+    #[test]
+    fn a_text_is_whole_or_says_that_it_is_not() {
+        assert_eq!(whole(" cd a &&\n  ls\n", 20), "cd a &&\n  ls");
+        assert_eq!(whole("größer", 6), "größer");
+        assert_eq!(whole("größer als", 6), "größer\n[… and 4 more characters that are not shown]");
+        assert_eq!(doing("Bash", &format!("cat <<'E'\n{}\nE", "x".repeat(500))), format!("Running cat <<'E' {}…", "x".repeat(150)));
+    }
 
     #[tokio::test]
     async fn a_prompt_waits_at_its_gate_until_the_key_opens_it() {
