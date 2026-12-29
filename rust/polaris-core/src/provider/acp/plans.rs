@@ -3,7 +3,8 @@
 //! or nothing at all, and is then told in words (`plan::in_words`). After the Electron app's
 //! `AcpAdapterV2`, which looks for a mode or a value called `plan` or `architect`.
 
-use super::{option_values, tool_output};
+use super::options::option_values;
+use super::steps::tool_output;
 use serde_json::Value;
 
 /// How the agent is told to plan first, where the app drives that.

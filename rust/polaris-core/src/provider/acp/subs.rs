@@ -5,7 +5,8 @@
 //! of a session that is not the turn's, with more in words of its own (`wakes.rs`). Cursor only
 //! says of one that it is done (`cursor/task`).
 
-use super::{Calls, Tools, map_update, tool_output, words};
+use super::steps::{Tools, map_update, tool_output};
+use super::{Calls, words};
 use crate::model::SubStatus;
 use crate::provider::{AgentEvent, SubState, doing, short};
 use serde_json::{Value, json};
@@ -309,7 +310,10 @@ fn state(session: &str, state: SubState) -> AgentEvent {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Asks, Turn, notification, tool_name, tool_summary, wakes::Wakes};
+    use super::super::Asks;
+    use super::super::steps::{tool_name, tool_summary};
+    use super::super::turn::{Turn, notification};
+    use super::super::wakes::Wakes;
     use super::*;
     use crate::catalog::Access;
     use crate::model::{Message, ProviderKind, Subagent, Thread};

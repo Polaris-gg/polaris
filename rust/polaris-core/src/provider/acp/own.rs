@@ -5,7 +5,8 @@
 //! plan becomes the thread's card, and the agent is told to stop there: what is to become of it
 //! goes to the agent with the next message, as with Claude Code.
 
-use super::{picked_of, words};
+use super::forms::picked_of;
+use super::words;
 use crate::provider::{Ask, AskKind, Choice, PLAN_CAPTURED, Question, short};
 use crate::todo::{Op, Status, Todo};
 use serde_json::{Map, Value, json};

@@ -4,7 +4,8 @@
 //! when that one reports, Grok goes on by itself in the session, under a prompt of its own. The
 //! turn stays for both ([`Wakes`]).
 
-use super::{FOLLOW_SETTLE, words};
+use super::conn::FOLLOW_SETTLE;
+use super::words;
 use crate::model::SubStatus;
 use serde_json::Value;
 use std::collections::HashSet;
