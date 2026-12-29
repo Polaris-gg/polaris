@@ -25,15 +25,16 @@ pub enum Who {
     ReviewRequested,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Checks {
+    #[default]
     None,
     Passing,
     Pending,
     Failing,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Pull {
     pub project_id: String,
     pub repository: String,
@@ -78,9 +79,31 @@ pub struct Detail {
 pub enum Action {
     Comment(String),
     Approve,
-    Merge,
+    /// A draft no longer.
+    Ready,
+    Merge(Method),
     Close,
     Reopen,
+}
+
+/// How a pull request is merged.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Method {
+    #[default]
+    Merge,
+    Squash,
+    Rebase,
+}
+
+impl Method {
+    /// As GitHub, Forgejo and their programs name it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Method::Merge => "merge",
+            Method::Squash => "squash",
+            Method::Rebase => "rebase",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -151,7 +174,7 @@ fn forgejo_of(dir: &Path, hosts: &[String]) -> Option<(String, String)> {
     crate::forgejo::remote_repo(&git_sync(dir, &["remote", "get-url", name])?, hosts)
 }
 
-fn check_state(c: &Value) -> Checks {
+pub(crate) fn check_state(c: &Value) -> Checks {
     // Check runs have status/conclusion; commit statuses have state.
     let verdict = c["conclusion"].as_str().filter(|s| !s.is_empty()).or(c["state"].as_str()).unwrap_or_default();
     match verdict {
@@ -166,7 +189,7 @@ fn rollup(list: &Value) -> Checks {
     [Checks::Failing, Checks::Pending, Checks::Passing].into_iter().find(|s| states.contains(s)).unwrap_or(Checks::None)
 }
 
-fn text(v: &Value) -> String {
+pub(crate) fn text(v: &Value) -> String {
     v.as_str().unwrap_or_default().to_owned()
 }
 
@@ -237,7 +260,7 @@ pub fn parse_detail(json: &str, url: &str, diff: String) -> Result<Detail> {
 }
 
 /// A Forgejo commit status (`success`, `pending`, `failure`, `error`, `warning`).
-fn forgejo_check(state: &str) -> Checks {
+pub(crate) fn forgejo_check(state: &str) -> Checks {
     match state {
         "success" | "warning" => Checks::Passing,
         "failure" | "error" => Checks::Failing,
@@ -246,11 +269,16 @@ fn forgejo_check(state: &str) -> Checks {
     }
 }
 
+/// A Forgejo pull request's title without what makes it a draft.
+fn without_wip(title: &str) -> &str {
+    ["WIP:", "[WIP]"].iter().find(|w| title.get(..w.len()).is_some_and(|start| start.eq_ignore_ascii_case(w))).map_or(title, |w| title[w.len()..].trim_start())
+}
+
 /// One pull request from a Forgejo list or read.
 pub fn parse_forgejo_pull(p: &Value, project_id: &str, repo: &str) -> Pull {
     let title = text(&p["title"]);
     // Older servers mark drafts with a "WIP:" title only.
-    let wip = ["WIP:", "[WIP]"].iter().any(|w| title.to_uppercase().starts_with(w));
+    let wip = without_wip(&title) != title;
     Pull {
         project_id: project_id.to_owned(),
         repository: repo.to_owned(),
@@ -371,7 +399,12 @@ async fn forgejo_act(host: &str, repo: &str, number: u64, action: Action) -> Res
     match action {
         Action::Comment(body) => json(host, "POST", &format!("{base}/issues/{number}/comments"), Some(&j!({ "body": body }))).await?,
         Action::Approve => json(host, "POST", &format!("{base}/pulls/{number}/reviews"), Some(&j!({ "event": "APPROVED", "body": "" }))).await?,
-        Action::Merge => json(host, "POST", &format!("{base}/pulls/{number}/merge"), Some(&j!({ "Do": "merge" }))).await?,
+        Action::Ready => {
+            // A draft is one by its title.
+            let title = text(&json(host, "GET", &format!("{base}/pulls/{number}"), None).await?["title"]);
+            json(host, "PATCH", &format!("{base}/pulls/{number}"), Some(&j!({ "title": without_wip(&title) }))).await?
+        }
+        Action::Merge(by) => json(host, "POST", &format!("{base}/pulls/{number}/merge"), Some(&j!({ "Do": by.name() }))).await?,
         Action::Close => json(host, "PATCH", &format!("{base}/pulls/{number}"), Some(&j!({ "state": "closed" }))).await?,
         Action::Reopen => json(host, "PATCH", &format!("{base}/pulls/{number}"), Some(&j!({ "state": "open" }))).await?,
     };
@@ -395,7 +428,7 @@ async fn forgejo_checkout(dir: &Path, host: &str, repo: &str, number: u64) -> Re
         .find(|r| git_sync(dir, &["remote", "get-url", r]).as_deref().and_then(|u| crate::forgejo::remote_repo(u, &hosts)).is_some_and(|(_, g)| g.eq_ignore_ascii_case(repo)))
         .with_context(|| format!("This folder has no remote for {repo} on {host}."))?
         .to_owned();
-    on_server(|| crate::git::command(dir), &Forge::Forgejo(host.to_owned()), &["fetch", &remote, &format!("refs/pull/{number}/head")]).await?;
+    on_server(|| crate::git::command(dir), &Forge::Forgejo(host.to_owned()), &["fetch", &remote, &format!("refs/pull/{number}/head")], 180).await?;
     switch_to_fetched(dir, &branch).await
 }
 
@@ -419,17 +452,17 @@ async fn fetch_isolated(dir: &Path, forge: &Forge, server: &str, repo: &str, num
     // The address of a remote can be one for SSH.
     let remotes = git_sync(dir, &["remote"]).unwrap_or_default();
     let address = remotes.lines().filter_map(|r| git_sync(dir, &["remote", "get-url", r])).find(|url| goes_to(url, forge, repo));
-    relay_fetch(dir, forge, &address.unwrap_or_else(|| format!("https://{server}/{repo}.git")), number).await
+    relay_fetch(dir, forge, &address.unwrap_or_else(|| format!("https://{server}/{repo}.git")), &format!("refs/pull/{number}/head")).await
 }
 
-/// Leaves the pull request in `FETCH_HEAD`, as `git fetch` does.
-async fn relay_fetch(dir: &Path, forge: &Forge, address: &str, number: u64) -> Result<()> {
+/// Leaves what the server has at `what` (`refs/pull/1/head`) in `FETCH_HEAD`, as `git fetch` does.
+pub(crate) async fn relay_fetch(dir: &Path, forge: &Forge, address: &str, what: &str) -> Result<()> {
     let relay = crate::git::Relay::for_fetch(dir)?;
     let folder = relay.folder.to_str().context("the folder of Polaris has an unusual name")?;
     // The sign-in that `gh pr checkout` uses.
     let sign_in: &[&str] = if forge.is_github() { &["-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential"] } else { &[] };
-    let what = format!("refs/pull/{number}/head:refs/heads/pull");
-    on_server(|| Ok(relay.command()), forge, &[sign_in, &["fetch", "--no-tags", "--no-recurse-submodules", address, &what]].concat()).await?;
+    let what = format!("{what}:refs/heads/pull");
+    on_server(|| Ok(relay.command()), forge, &[sign_in, &["fetch", "--no-tags", "--no-recurse-submodules", address, &what]].concat(), 180).await?;
     // The agent can have made commands run in here: nothing outside uses the relay after this.
     let here = ["-c", "protocol.file.allow=always", "fetch", "--no-tags", "--no-recurse-submodules", folder, "refs/heads/pull"];
     finish(crate::git::command_with(dir, &[&relay.folder])?, &here, 180, &[], None).await?;
@@ -451,11 +484,11 @@ async fn switch_to_fetched(dir: &Path, branch: &str) -> Result<()> {
     Ok(())
 }
 
-async fn gh(dir: &Path, args: &[&str], stdin: Option<&str>) -> Result<String> {
+pub(crate) async fn gh(dir: &Path, args: &[&str], stdin: Option<&str>) -> Result<String> {
     gh_env(dir, args, stdin, vec![]).await
 }
 
-async fn gh_env(dir: &Path, args: &[&str], stdin: Option<&str>, env: Vec<(String, std::ffi::OsString)>) -> Result<String> {
+pub(crate) async fn gh_env(dir: &Path, args: &[&str], stdin: Option<&str>, env: Vec<(String, std::ffi::OsString)>) -> Result<String> {
     let program = crate::sandbox::find_in_path("gh", &std::env::var("PATH").unwrap_or_default()).context("The GitHub CLI (gh) is not installed.")?;
     // In the folder gh runs git, by settings that the agent of an isolated project can have made.
     let folder = if crate::sandbox::is_isolated(dir) { crate::platform::home() } else { dir.to_owned() };
@@ -581,7 +614,8 @@ pub async fn act(dir: PathBuf, url: String, action: Action) -> Result<()> {
     match action {
         Action::Comment(body) => gh(&dir, &["pr", "comment", url, "--body-file", "-"], Some(&body)).await?,
         Action::Approve => gh(&dir, &["pr", "review", url, "--approve"], None).await?,
-        Action::Merge => gh(&dir, &["pr", "merge", url, "--merge"], None).await?,
+        Action::Ready => gh(&dir, &["pr", "ready", url], None).await?,
+        Action::Merge(by) => gh(&dir, &["pr", "merge", url, &format!("--{}", by.name())], None).await?,
         Action::Close => gh(&dir, &["pr", "close", url], None).await?,
         Action::Reopen => gh(&dir, &["pr", "reopen", url], None).await?,
     };
@@ -698,7 +732,7 @@ pub fn branch_from_title(title: &str) -> String {
     out.trim_end_matches('-').to_owned()
 }
 
-fn git_sync(dir: &Path, args: &[&str]) -> Option<String> {
+pub(crate) fn git_sync(dir: &Path, args: &[&str]) -> Option<String> {
     let out = crate::git::command(dir).ok()?.args(args).output().ok()?;
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
@@ -720,7 +754,7 @@ fn git_list(dir: &Path, args: &[&str]) -> Result<Vec<String>> {
 
 /// Each uncommitted change in the folder, sorted by path (a renamed file is one gone and one new),
 /// and how many more the repository has: outside the folder, or repositories of their own in it.
-fn uncommitted(dir: &Path) -> Result<(Vec<crate::model::FileChange>, usize)> {
+pub(crate) fn uncommitted(dir: &Path) -> Result<(Vec<crate::model::FileChange>, usize)> {
     // The list the project panel shows (`git::uncommitted`), so both name the same files.
     let (files, nested) = crate::git::uncommitted(dir)?;
     let elsewhere = git_list(dir, &["status", "--porcelain", "-z", "--untracked-files=normal", "--no-renames", "--ignore-submodules=dirty", "--", ":(top)", ":(exclude)."])?.len();
@@ -730,7 +764,12 @@ fn uncommitted(dir: &Path) -> Result<(Vec<crate::model::FileChange>, usize)> {
 /// `refs/remotes/origin/HEAD` → `main`, for `remote` `origin`.
 fn default_branch(dir: &Path, remote: &str, bases: &[String]) -> String {
     let head = git_sync(dir, &["symbolic-ref", "--quiet", "--short", &format!("refs/remotes/{remote}/HEAD")]);
-    if let Some(b) = head.as_deref().and_then(|h| h.strip_prefix(&format!("{remote}/"))) {
+    default_of(head.as_deref().and_then(|h| h.strip_prefix(&format!("{remote}/"))), bases)
+}
+
+/// The one that the remote's HEAD names, else the likeliest of its branches.
+pub(crate) fn default_of(head: Option<&str>, bases: &[String]) -> String {
+    if let Some(b) = head {
         return b.to_owned();
     }
     ["main", "master", "trunk", "develop"].into_iter().find(|b| bases.iter().any(|x| x == b)).map(str::to_owned).or_else(|| bases.first().cloned()).unwrap_or_else(|| "main".into())
@@ -1045,7 +1084,7 @@ pub fn remote_for(dir: &Path, repo: &str) -> Option<String> {
 
 /// Whether git goes to `repo` on the forge with this address, over HTTPS or SSH, and nowhere else.
 /// Stricter than [`forge_repo`], which reads addresses that you wrote: an agent can have written this.
-fn goes_to(address: &str, forge: &Forge, repo: &str) -> bool {
+pub(crate) fn goes_to(address: &str, forge: &Forge, repo: &str) -> bool {
     let host = if let Forge::Forgejo(host) = forge { host } else { "github.com" };
     let address = address.trim_end_matches('/');
     let address = address.strip_suffix(".git").unwrap_or(address);
@@ -1149,7 +1188,7 @@ fn parse_ident(line: &str) -> Option<(String, String)> {
 }
 
 /// Who git would sign a commit in `dir` as: its author, then its committer.
-fn own_idents(dir: &Path) -> Vec<(String, String)> {
+pub(crate) fn own_idents(dir: &Path) -> Vec<(String, String)> {
     ["GIT_AUTHOR_IDENT", "GIT_COMMITTER_IDENT"].iter().filter_map(|v| parse_ident(&git_sync(dir, &["var", v])?)).collect()
 }
 
@@ -1167,12 +1206,12 @@ fn exposed_emails(log: &str, own: &[String]) -> Vec<String> {
 /// The name and email the pull request's commit is signed with, or `None` to leave it to git.
 /// A commit pushed to GitHub is public with its address, so there a real one is replaced by the
 /// account's private one; the name stays git's. Without an answer from GitHub nothing is committed.
-async fn commit_identity(dir: &Path, forge: &Forge, given: Option<&(String, String)>) -> Result<Option<(String, String)>> {
+async fn commit_identity(dir: &Path, github: bool, given: Option<&(String, String)>) -> Result<Option<(String, String)>> {
     if let Some((name, email)) = given {
         return Ok(Some((name.trim().to_owned(), email.trim().to_owned())));
     }
     let own = own_idents(dir);
-    if !forge.is_github() || own.iter().all(|(_, e)| is_private_email(e)) {
+    if !github || own.iter().all(|(_, e)| is_private_email(e)) {
         return Ok(None);
     }
     let (name, email) = github_identity(dir.to_owned()).await.context("Git would sign this commit with your real email address, and GitHub could not be asked for your private one, so nothing was committed")?;
@@ -1187,6 +1226,32 @@ pub async fn github_identity(dir: PathBuf) -> Result<(String, String)> {
     let id = v["id"].as_u64().context("GitHub did not say who you are")?;
     let name = Some(text(&v["name"])).filter(|n| !n.trim().is_empty()).unwrap_or_else(|| login.clone());
     Ok((name, format!("{id}+{login}@users.noreply.github.com")))
+}
+
+/// Git's variables for signing a commit, asked for before anything changes. They go by the
+/// environment, which wins over every kind of git settings; none leaves it to git. A name and address
+/// that were `given` can be kept for every repository.
+pub(crate) async fn signed(dir: &Path, github: bool, given: Option<&(String, String)>, keep: bool) -> Result<Vec<(&'static str, String)>> {
+    let ident = match commit_identity(dir, github, given).await? {
+        Some((name, email)) => vec![("GIT_AUTHOR_NAME", name.clone()), ("GIT_AUTHOR_EMAIL", email.clone()), ("GIT_COMMITTER_NAME", name), ("GIT_COMMITTER_EMAIL", email)],
+        None => vec![],
+    };
+    git_run_env(dir, &["var", "GIT_COMMITTER_IDENT"], 10, &by_name(&ident)).await.map_err(|_| anyhow::anyhow!("Git has no name and email to sign the commit with: fill them in."))?;
+    if let Some((name, email)) = given.filter(|_| keep) {
+        for (key, value) in [("user.name", name), ("user.email", email)] {
+            finish(crate::git::own(), &["config", "--global", key, value.trim()], 10, &[], None).await?;
+        }
+    }
+    Ok(ident)
+}
+
+pub(crate) fn by_name<'a>(ident: &'a [(&'static str, String)]) -> Vec<(&'a str, &'a str)> {
+    ident.iter().map(|(name, value)| (*name, value.as_str())).collect()
+}
+
+/// Whether git takes this as a branch's name.
+pub(crate) async fn check_branch_name(dir: &Path, name: &str) -> Result<()> {
+    git_run(dir, &["check-ref-format", "--branch", name], 10).await.map(|_| ()).map_err(|_| anyhow::anyhow!("{name} is not a valid branch name."))
 }
 
 /// Why a plan cannot run, before anything is changed.
@@ -1228,7 +1293,7 @@ pub fn check_plan(outline: &Outline, plan: &Plan) -> Result<(), String> {
     Ok(())
 }
 
-async fn git_run(dir: &Path, args: &[&str], secs: u64) -> Result<String> {
+pub(crate) async fn git_run(dir: &Path, args: &[&str], secs: u64) -> Result<String> {
     git_run_env(dir, args, secs, &[]).await
 }
 
@@ -1239,21 +1304,21 @@ fn needs_sign_in(error: &str) -> bool {
 
 /// Runs a git command that talks to the forge's server: with git's own sign-in first, then, when it
 /// has none that works for a Forgejo server, with the one `fj` keeps.
-async fn on_server(git: impl Fn() -> Result<std::process::Command>, forge: &Forge, args: &[&str]) -> Result<String> {
-    let (refused, host) = match (finish(git()?, args, 180, &[], None).await, forge) {
+pub(crate) async fn on_server(git: impl Fn() -> Result<std::process::Command>, forge: &Forge, args: &[&str], secs: u64) -> Result<String> {
+    let (refused, host) = match (finish(git()?, args, secs, &[], None).await, forge) {
         (Err(e), Forge::Forgejo(host)) if needs_sign_in(&e.to_string()) => (e, host),
         (done, _) => return done,
     };
     let token = crate::forgejo::working_token(host).await.map_err(|e| anyhow::anyhow!("{refused:#}. The fj sign-in did not work either: {e:#}"))?;
     let sign_in = crate::forgejo::git_sign_in(host);
     let args: Vec<&str> = sign_in.iter().map(String::as_str).chain(args.iter().copied()).collect();
-    finish(git()?, &args, 180, &[(crate::forgejo::GIT_TOKEN_ENV, &token)], None).await
+    finish(git()?, &args, secs, &[(crate::forgejo::GIT_TOKEN_ENV, &token)], None).await
 }
 
 /// `git push -u <remote> HEAD:refs/heads/<branch>`, where the remote is `repo` on the forge.
 async fn push(dir: &Path, forge: &Forge, remote: &str, repo: &str, branch: &str) -> Result<()> {
     if !crate::sandbox::is_isolated(dir) {
-        on_server(|| crate::git::command(dir), forge, &["push", "-u", remote, &format!("HEAD:refs/heads/{branch}")]).await?;
+        on_server(|| crate::git::command(dir), forge, &["push", "-u", remote, &format!("HEAD:refs/heads/{branch}")], HOOKS).await?;
         return Ok(());
     }
     let address = git_sync(dir, &["remote", "get-url", "--push", remote]).unwrap_or_default();
@@ -1264,11 +1329,11 @@ async fn push(dir: &Path, forge: &Forge, remote: &str, repo: &str, branch: &str)
 }
 
 /// The same for an isolated project, given the address of the remote.
-async fn relay_push(dir: &Path, forge: &Forge, remote: &str, address: &str, branch: &str) -> Result<()> {
+pub(crate) async fn relay_push(dir: &Path, forge: &Forge, remote: &str, address: &str, branch: &str) -> Result<()> {
     let commit = git_sync(dir, &["rev-parse", "--verify", "HEAD^{commit}"]).filter(|id| id.chars().all(|c| c.is_ascii_hexdigit())).context("There is no commit to push.")?;
     let relay = crate::git::Relay::new(dir)?;
     finish(relay.copy_objects(dir)?, &[], 600, &[], None).await.map_err(|e| anyhow::anyhow!("Nothing was pushed, because the project's commits could not be copied for that: {e:#}"))?;
-    on_server(|| Ok(relay.command()), forge, &["push", address, &format!("{commit}:refs/heads/{branch}")])
+    on_server(|| Ok(relay.command()), forge, &["push", address, &format!("{commit}:refs/heads/{branch}")], 180)
         .await
         .map_err(|e| anyhow::anyhow!("{e:#} (This project is isolated: the push went by your own git settings, without the project's and without hooks.)"))?;
     // What `-u` does. The push itself worked.
@@ -1277,6 +1342,9 @@ async fn relay_push(dir: &Path, forge: &Forge, remote: &str, address: &str, bran
     let _ = crate::git::set(dir, &[(&of("remote"), remote), (&of("merge"), &format!("refs/heads/{branch}"))]);
     Ok(())
 }
+
+/// How long a command may take that runs the project's hooks, which can be its tests.
+pub(crate) const HOOKS: u64 = 1800;
 
 async fn git_run_env(dir: &Path, args: &[&str], secs: u64, env: &[(&str, &str)]) -> Result<String> {
     git_run_input(dir, args, secs, env, None).await
@@ -1309,16 +1377,41 @@ async fn finish(git: std::process::Command, args: &[&str], secs: u64, env: &[(&s
     if !out.status.success() {
         // Git says some things ("nothing to commit") on stdout.
         let text = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-        let line = text.lines().rev().find(|l| !l.trim().is_empty() && !l.starts_with("hint:")).unwrap_or("git failed").trim().to_owned();
-        let step = args.iter().find(|a| !a.starts_with('-') && !a.contains('=')).map(|step| format!("git {step}: ")).unwrap_or_default();
-        bail!("{step}{line}");
+        let step = args.iter().find(|a| !a.starts_with('-') && !a.contains('=')).copied().unwrap_or_default();
+        let before = if step.is_empty() { String::new() } else { format!("git {step}: ") };
+        bail!("{before}{}", reason(&text, step == "commit"));
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// Why git failed, from all that it wrote: the last line, unless that says little by itself. A
+/// server's refusal comes with its reason, a list of files with what is wrong with them, and of a
+/// commit's hooks (`hooks`) the end of what they wrote is kept.
+fn reason(text: &str, hooks: bool) -> String {
+    let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with("hint:")).collect();
+    let Some(last) = lines.last() else { return "git failed".into() };
+    // ` ! [rejected]        HEAD -> main (fetch first)`
+    if let Some(refused) = lines.iter().find(|l| l.starts_with("! [")) {
+        let why = refused.rsplit_once('(').map_or(*refused, |(_, why)| why.trim_end_matches(')'));
+        if ["fetch first", "non-fast-forward", "stale info"].contains(&why) {
+            return "The remote has commits that are not here. Pull them first.".into();
+        }
+        let told: Vec<&str> = lines.iter().filter_map(|l| l.strip_prefix("remote:")).map(str::trim).filter(|l| l.to_ascii_lowercase().contains("error")).collect();
+        return if told.is_empty() { why.to_owned() } else { format!("{} ({why})", told.join(" ")) };
+    }
+    if *last == "Aborting"
+        && let Some(at) = lines.iter().position(|l| l.starts_with("error:"))
+    {
+        return lines[at..lines.len() - 1].join(" ");
+    }
+    if hooks { lines[lines.len().saturating_sub(HOOK_LINES)..].join("\n") } else { (*last).to_owned() }
+}
+
+const HOOK_LINES: usize = 8;
+
 /// Commits these files as they are in the folder now, and no others: what else is staged stays
 /// staged. Nothing to do when none of them has a change left (a second try after a failed push).
-async fn commit_files(dir: &Path, files: &[crate::model::FileChange], message: &str, ident: &[(&str, &str)]) -> Result<()> {
+pub(crate) async fn commit_files(dir: &Path, files: &[crate::model::FileChange], message: &str, ident: &[(&str, &str)]) -> Result<()> {
     // It would count as merged, without what the merge changed in other files.
     if git_run(dir, &["rev-parse", "--verify", "--quiet", "MERGE_HEAD"], 10).await.is_ok() {
         bail!("A merge is not finished in this folder. Commit or abort it first.");
@@ -1330,12 +1423,15 @@ async fn commit_files(dir: &Path, files: &[crate::model::FileChange], message: &
     // In an index of our own: the last commit, with these files changed.
     let index = crate::checkpoint::TempIndex::new(dir)?;
     let env = [&[("GIT_INDEX_FILE", index.0.to_str().context("the folder of the git index has an unusual name")?)], ident].concat();
-    git_run_env(dir, &["read-tree", "--reset", "-i", "HEAD"], 60, &env).await?;
+    // Before the first commit there is none to go by: git knows the tree with nothing in it.
+    let nothing = crate::git::unborn(dir);
+    let last = nothing.as_deref().unwrap_or("HEAD");
+    git_run_env(dir, &["read-tree", "--reset", "-i", last], 60, &env).await?;
     git_run_input(dir, &["update-index", "--add", "--remove", "--replace", "-z", "--stdin"], 60, &env, Some(&take.join("\0"))).await?;
     git_run_input(dir, &["update-index", "--force-remove", "-z", "--stdin"], 60, &env, Some(&gone.join("\0"))).await?;
-    if git_run_env(dir, &["diff-index", "--cached", "--quiet", "HEAD"], 60, &env).await.is_err() {
+    if git_run_env(dir, &["diff-index", "--cached", "--quiet", last], 60, &env).await.is_err() {
         // Git's cleaning up would go by this index and not see what is staged in the real one.
-        git_run_env(dir, &["-c", "gc.auto=0", "-c", "maintenance.auto=false", "commit", "-m", message], 60, &env).await.map_err(|e| match crate::sandbox::is_isolated(dir) {
+        git_run_env(dir, &["-c", "gc.auto=0", "-c", "maintenance.auto=false", "commit", "-m", message], HOOKS, &env).await.map_err(|e| match crate::sandbox::is_isolated(dir) {
             true => anyhow::anyhow!("{e:#} (This project is isolated: commit hooks and signing ran without your home folder and the network. If they need those, commit in a terminal.)"),
             false => e,
         })?;
@@ -1359,26 +1455,11 @@ pub async fn create(dir: PathBuf, outline: Outline, plan: Plan) -> Result<String
     check_plan(&outline, &plan).map_err(anyhow::Error::msg)?;
     let commit = plan.commit && !outline.uncommitted.is_empty();
     // Everything that can be checked is checked before anything changes.
-    let ident = if commit { commit_identity(&dir, &outline.forge, plan.identity.as_ref()).await? } else { None };
     check_head(&dir, outline.commits.first().map(|c| c.hash.as_str()).or(outline.fork_point.as_deref()).unwrap_or_default())?;
-    // Through the environment, which wins over every kind of git config.
-    let ident: Vec<(&str, &str)> = match &ident {
-        Some((name, email)) => vec![("GIT_AUTHOR_NAME", name), ("GIT_AUTHOR_EMAIL", email), ("GIT_COMMITTER_NAME", name), ("GIT_COMMITTER_EMAIL", email)],
-        None => vec![],
-    };
     if let Some(b) = &plan.new_branch {
-        git_run(&dir, &["check-ref-format", "--branch", b], 10).await.map_err(|_| anyhow::anyhow!("{b} is not a valid branch name."))?;
+        check_branch_name(&dir, b).await?;
     }
-    if commit {
-        git_run_env(&dir, &["var", "GIT_COMMITTER_IDENT"], 10, &ident).await.map_err(|_| anyhow::anyhow!("Git has no name and email to sign the commit with: fill them in."))?;
-        if plan.save_identity
-            && let Some((name, email)) = &plan.identity
-        {
-            for (key, value) in [("user.name", name), ("user.email", email)] {
-                finish(crate::git::own(), &["config", "--global", key, value.trim()], 10, &[], None).await?;
-            }
-        }
-    }
+    let ident = if commit { signed(&dir, outline.forge.is_github(), plan.identity.as_ref(), plan.save_identity).await? } else { vec![] };
     let mut branch = outline.branch.clone();
     if let Some(b) = &plan.new_branch {
         git_run(&dir, &["switch", "-c", b], 30).await?;
@@ -1386,7 +1467,7 @@ pub async fn create(dir: PathBuf, outline: Outline, plan: Plan) -> Result<String
     }
     let moved = |e: anyhow::Error| if plan.new_branch.is_some() { anyhow::anyhow!("{e:#} (You are now on branch {branch}; your changes are kept. Try again.)") } else { e };
     if commit {
-        commit_files(&dir, &outline.uncommitted, plan.title.trim(), &ident).await.map_err(moved)?;
+        commit_files(&dir, &outline.uncommitted, plan.title.trim(), &by_name(&ident)).await.map_err(moved)?;
     }
     let push_repo = outline.push_repo.clone().unwrap_or_default();
     if let Forge::Forgejo(host) = &outline.forge {
@@ -1476,7 +1557,7 @@ pub fn describe_diff(dir: &Path, outline: &Outline, base: &str, with_uncommitted
     cap(out, DESCRIBE_DIFF_MAX)
 }
 
-fn cap(mut s: String, max: usize) -> String {
+pub(crate) fn cap(mut s: String, max: usize) -> String {
     if s.len() > max {
         let mut end = max;
         while !s.is_char_boundary(end) {
@@ -1683,11 +1764,11 @@ mod tests {
             git_sync(&dir, args).unwrap();
         }
         let given = ("Bo".to_owned(), " b@o.io ".to_owned());
-        assert_eq!(rt.block_on(commit_identity(&dir, &Forge::GitHub, Some(&given))).unwrap(), Some(("Bo".into(), "b@o.io".into())));
-        assert_eq!(rt.block_on(commit_identity(&dir, &Forge::Forgejo("git.x.y".into()), None)).unwrap(), None, "another server: git's own");
+        assert_eq!(rt.block_on(commit_identity(&dir, true, Some(&given))).unwrap(), Some(("Bo".into(), "b@o.io".into())));
+        assert_eq!(rt.block_on(commit_identity(&dir, false, None)).unwrap(), None, "another server: git's own");
         // Already private (unless this machine's environment overrides it): nothing to look up.
         if own_idents(&dir).iter().all(|(_, e)| is_private_email(e)) {
-            assert_eq!(rt.block_on(commit_identity(&dir, &Forge::GitHub, None)).unwrap(), None);
+            assert_eq!(rt.block_on(commit_identity(&dir, true, None)).unwrap(), None);
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1711,6 +1792,24 @@ mod tests {
         assert!(parse_fork(deep, "up/p").is_ok() && parse_fork(deep, "mid/p").is_ok());
         assert!(parse_fork(r#"{"full_name":"me/x","owner":{"login":"me"}}"#, "up/p").unwrap_err().contains("not a fork"));
         assert!(parse_fork("{}", "up/p").is_err());
+    }
+
+    #[test]
+    fn a_refusal_comes_with_its_reason() {
+        let push = "To https://github.com/harbor/app\n ! [rejected]        HEAD -> main (fetch first)\nerror: failed to push some refs to 'https://github.com/harbor/app'\nhint: Updates were rejected because the remote\n";
+        assert_eq!(reason(push, false), "The remote has commits that are not here. Pull them first.");
+        let hidden = "remote: error: GH007: Your push would publish a private email address.\nremote: You can make your email public or disable this protection\nTo github.com:harbor/app\n ! [remote rejected] HEAD -> main (push declined due to email privacy restrictions)\nerror: failed to push some refs\n";
+        assert_eq!(reason(hidden, false), "error: GH007: Your push would publish a private email address. (push declined due to email privacy restrictions)");
+        let merge = "error: Your local changes to the following files would be overwritten by merge:\n\ta.txt\nPlease commit your changes or stash them before you merge.\nAborting\n";
+        assert_eq!(reason(merge, false), "error: Your local changes to the following files would be overwritten by merge: a.txt Please commit your changes or stash them before you merge.");
+        assert_eq!(reason("On branch main\nnothing to commit\n\n", false), "nothing to commit");
+        assert_eq!(reason("1\n2\n3\n4\n5\n6\n7\n8\nhook failed\n", true), "2\n3\n4\n5\n6\n7\n8\nhook failed");
+        assert_eq!(reason("\n", true), "git failed");
+    }
+
+    #[test]
+    fn a_draft_is_ready_without_its_mark() {
+        assert_eq!([without_wip("WIP: Tides"), without_wip("[wip] Tides"), without_wip("Tides"), without_wip("é")], ["Tides", "Tides", "Tides", "é"]);
     }
 
     #[test]
@@ -1869,10 +1968,10 @@ mod tests {
         assert!(refused.contains("not to o/r"), "{refused}");
         wait.block_on(relay_push(&dir, &forge, "origin", address, "feature")).unwrap();
         assert_eq!(run(&server, &["rev-parse", "refs/heads/feature"]), mine);
-        let _ = wait.block_on(relay_fetch(&dir, &forge, address, 1));
+        let _ = wait.block_on(relay_fetch(&dir, &forge, address, "refs/pull/1/head"));
         assert_eq!(std::fs::read_to_string(&theirs).unwrap(), "yours", "git wrote through the link");
         std::fs::remove_file(dir.join(".git/FETCH_HEAD")).unwrap();
-        wait.block_on(relay_fetch(&dir, &forge, address, 1)).unwrap();
+        wait.block_on(relay_fetch(&dir, &forge, address, "refs/pull/1/head")).unwrap();
         assert!(!ran.exists(), "a command got out");
         // Git works in the repository that it borrows from, unless it is told what that has.
         let (relay, trace) = (crate::git::Relay::for_fetch(&dir).unwrap(), root.join("trace"));
@@ -1892,7 +1991,7 @@ mod tests {
         assert_eq!(run(&server, &["rev-parse", "refs/heads/feature"]), again);
         assert_eq!(run(&dir, &["rev-parse", "feature@{upstream}"]), again);
         assert_eq!(file(), before, "a run that has the settings locked keeps them locked only while they are the same file");
-        wait.block_on(relay_fetch(&dir, &forge, address, 1)).unwrap();
+        wait.block_on(relay_fetch(&dir, &forge, address, "refs/pull/1/head")).unwrap();
         assert_eq!(run(&dir, &["rev-parse", "FETCH_HEAD"]), proposed);
         crate::sandbox::set_isolated(&dir, false);
 
@@ -1904,7 +2003,7 @@ mod tests {
         crate::sandbox::set_isolated(&dir, true);
         wait.block_on(relay_push(&dir, &forge, "origin", address, "feature")).unwrap();
         assert_eq!(run(&server, &["rev-parse", "refs/heads/feature"]), run(&dir, &["rev-parse", "HEAD"]));
-        wait.block_on(relay_fetch(&dir, &forge, address, 1)).unwrap();
+        wait.block_on(relay_fetch(&dir, &forge, address, "refs/pull/1/head")).unwrap();
         crate::sandbox::set_isolated(&dir, false);
         std::fs::remove_dir_all(root).ok();
     }

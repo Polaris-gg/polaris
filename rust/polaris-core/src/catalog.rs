@@ -431,6 +431,18 @@ pub fn default_model(p: ProviderKind) -> &'static ModelInfo {
     MODELS.iter().chain(OPENCODE_MODELS).chain(ANTIGRAVITY_MODELS).chain(LISTED_DEFAULTS).chain([&CODEX_FALLBACK, &ACP_FALLBACK]).find(|m| m.provider == p).expect("every provider has a model")
 }
 
+/// An agent's model for small jobs, such as the message of a commit, where it is known to have one
+/// (`DEFAULT_TEXT_GENERATION_MODEL_BY_PROVIDER`).
+pub fn small_model(p: ProviderKind) -> Option<ModelInfo> {
+    let words: &[&str] = match p {
+        ProviderKind::Claude => &["haiku"],
+        ProviderKind::Codex => &["luna", "mini"],
+        _ => &[],
+    };
+    let all = models();
+    words.iter().find_map(|w| all.iter().find(|m| m.provider == p && m.id.contains(w)).copied())
+}
+
 /// A reported model id without what a CLI adds to the listed one: a context tag
 /// (`claude-opus-5-5[1m]`) or a snapshot date (`claude-sonnet-5-5-20261001`).
 fn base_id(id: &str) -> &str {
@@ -755,6 +767,7 @@ mod tests {
         use super::{ProviderKind, model_name};
         assert_eq!(model_name(ProviderKind::Claude, Some("claude-opus-5-5[1m]")), "Claude Opus 5.5");
         assert_eq!(model_name(ProviderKind::Claude, Some("claude-haiku-5-5-20261001")), "Claude Haiku 5.5");
+        assert!(small_model(ProviderKind::Claude).unwrap().id.contains("haiku") && small_model(ProviderKind::OpenCode).is_none());
         // One that no list has yet is named after its id.
         let named = |id: &str| model_name(ProviderKind::Claude, Some(id));
         assert_eq!([named("claude-mystery-9"), named("claude-mystery-9-1[1m]"), named("claude-mystery-9-1-20270101")], ["Claude Mystery 9", "Claude Mystery 9.1", "Claude Mystery 9.1"]);

@@ -163,6 +163,7 @@ impl App {
                     ),
                     toggle("In-app notifications", "Show a toast when another thread finishes, fails, or needs input or approval while this app has focus.", st.in_app_notifications, Flag::InAppNotifications),
                     toggle("Show skills in slash menu", "Also include skills in the / command menu. Skills always appear when you type $.", st.slash_skills, Flag::SlashSkills),
+                    self.text_model_row(t),
                 ]
             ),
             self.keywords_card(t),
@@ -184,6 +185,16 @@ impl App {
             card(t, Some("About"), vec![setting_row(t, "Polaris Rust", concat!("Version ", env!("CARGO_PKG_VERSION")), space().into())]),
             self.legacy_section(t),
         ]
+    }
+
+    /// The model for commit messages and descriptions.
+    fn text_model_row(&self, t: Tokens) -> El<'_> {
+        let mut models = vec![crate::tasks::Choice(String::new(), "Automatic".into())];
+        models.extend(self.writer_choices());
+        let set = self.settings().text_model.clone().unwrap_or_default();
+        let picked = models.iter().find(|c| c.0 == set).or(models.first()).cloned();
+        let pick = ghost_pick(t, models, picked, |c: crate::tasks::Choice| Msg::SetTextModel(c.0)).width(t.s(220.0));
+        setting_row(t, "Text generation model", "Writes commit messages and descriptions of pull requests. Automatic takes one of the open thread's agent.", pick.into())
     }
 
     /// "Legacy features" (`LegacyFeaturesSection`), the last part of the page: it stays folded
@@ -623,6 +634,7 @@ const SEARCHABLE: &[(&str, Section)] = &[
     ("Thread notifications", Section::General),
     ("In-app notifications", Section::General),
     ("Show skills in slash menu", Section::General),
+    ("Text generation model", Section::General),
     ("Settle quiet threads", Section::General),
     ("Open last thread on launch", Section::General),
     ("Confirm before deleting a project", Section::General),

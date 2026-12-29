@@ -59,24 +59,24 @@ pub struct Pulls {
     pub note: Option<Result<&'static str, String>>,
 }
 
-fn checks_icon(t: Tokens, c: Checks) -> Option<El<'static>> {
+pub(crate) fn check_icon<'a>(t: Tokens, c: Checks, size: f32) -> Option<El<'a>> {
     let (name, color) = match c {
         Checks::None => return None,
         Checks::Passing => ("circle-check", t.primary_text),
         Checks::Pending => ("circle-dot", t.warning),
         Checks::Failing => ("circle-x", t.error),
     };
-    Some(icon(name, t.s(13.0), color).into())
+    Some(icon(name, t.s(size), color).into())
 }
 
-fn state_icon<'a>(t: Tokens, p: &Pull) -> El<'a> {
+pub(crate) fn state_icon<'a>(t: Tokens, p: &Pull, size: f32) -> El<'a> {
     let (name, color) = match (p.state.as_str(), p.draft) {
         ("merged", _) => ("git-merge", Color::from_rgb8(0xa7, 0x8b, 0xfa)),
         ("closed", _) => ("git-pull-request-closed", t.error),
         (_, true) => ("git-pull-request-draft", t.muted_foreground),
         _ => ("git-pull-request", t.primary_text),
     };
-    icon(name, t.s(15.0), color).into()
+    icon(name, t.s(size), color).into()
 }
 
 impl App {
@@ -173,7 +173,8 @@ impl App {
                 let said = match action {
                     Action::Comment(_) => "Comment posted.",
                     Action::Approve => "Approved.",
-                    Action::Merge => "Merged.",
+                    Action::Ready => "Ready for review.",
+                    Action::Merge(_) => "Merged.",
                     Action::Close => "Closed.",
                     Action::Reopen => "Reopened.",
                 };
@@ -235,10 +236,10 @@ impl App {
                     let mut meta = row![text(ellipsize(&format!("{name} #{} · {} · {}", p.number, p.author, ago(p.updated_at)), 44)).size(t.s(11.5)).color(t.muted_foreground).wrapping(Wrapping::None).width(Length::Fill)]
                         .spacing(6)
                         .align_y(Alignment::Center);
-                    if let Some(i) = checks_icon(t, p.checks) {
+                    if let Some(i) = check_icon(t, p.checks, 13.0) {
                         meta = meta.push(i);
                     }
-                    let line = row![state_icon(t, p), column![text(ellipsize(&p.title, 44)).size(t.s(13.5)).wrapping(Wrapping::None), meta].spacing(4)].spacing(10);
+                    let line = row![state_icon(t, p, 15.0), column![text(ellipsize(&p.title, 44)).size(t.s(13.5)).wrapping(Wrapping::None), meta].spacing(4)].spacing(10);
                     list = list.push(button(line).on_press(Msg::Pr(PrMsg::Open(p.url.clone()))).width(Length::Fill).padding([8, 10]).clip(true).flat(on.then_some(t.accent), t.accent, t.foreground, 8.0));
                 }
                 if l.pulls.is_empty() {
@@ -307,7 +308,8 @@ impl App {
             let what = match action {
                 Action::Comment(_) => "Post this comment",
                 Action::Approve => "Approve",
-                Action::Merge => "Merge (merge commit)",
+                Action::Ready => "Mark as ready for review",
+                Action::Merge(_) => "Merge (merge commit)",
                 Action::Close => "Close",
                 Action::Reopen => "Reopen",
             };
@@ -333,7 +335,7 @@ impl App {
         if !d.checks.is_empty() {
             let mut list = column![text(format!("Checks ({})", d.checks.len())).size(t.s(12.0)).color(t.muted_foreground)].spacing(6);
             for (name, state) in &d.checks {
-                let mark = checks_icon(t, *state).unwrap_or_else(|| space().into());
+                let mark = check_icon(t, *state, 13.0).unwrap_or_else(|| space().into());
                 list = list.push(row![mark, text(name.clone()).size(t.s(12.5))].spacing(8).align_y(Alignment::Center));
             }
             col = col.push(boxed(list.into()));
@@ -360,7 +362,7 @@ impl App {
                     space::horizontal(),
                     act("Close", Some(Action::Close)),
                     act("Approve", Some(Action::Approve)),
-                    act("Merge", (!p.draft && d.mergeable != "CONFLICTING").then_some(Action::Merge)),
+                    act("Merge", (!p.draft && d.mergeable != "CONFLICTING").then_some(Action::Merge(Default::default()))),
                 ]
                 .spacing(8),
             );

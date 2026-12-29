@@ -14,6 +14,7 @@ use crate::view::*;
 use iced::widget::{Column, button, column, container, row, space, stack, text_editor};
 use iced::futures::{SinkExt, future};
 use iced::{Alignment, Background, Border, Color, Length, Shadow, Task, Vector};
+use polaris_core::catalog::ModelInfo;
 use polaris_core::provider::{AgentEvent, TurnRequest};
 use polaris_core::pulls::{Outline, Plan, RepoCheck};
 use std::path::PathBuf;
@@ -145,15 +146,43 @@ fn wrap(m: NewPullMsg) -> Msg {
     Msg::NewPull(m)
 }
 
+/// One turn that only writes: it may look around the project and never change it, and nobody is
+/// asked. Its prompt is still to be set.
+pub(crate) fn writing_turn(model: ModelInfo, project_dir: PathBuf, sandbox: bool) -> TurnRequest {
+    let provider = model.provider;
+    TurnRequest {
+        provider,
+        project_dir,
+        prompt: String::new(),
+        command: None,
+        attachments: vec![],
+        session_id: None,
+        model: Some(model.id.to_owned()).filter(|id| provider != polaris_core::model::ProviderKind::Codex || *id != polaris_core::catalog::CODEX_FALLBACK.id),
+        effort: None,
+        service_tier: (provider == polaris_core::model::ProviderKind::Codex).then(|| "default".to_owned()),
+        access: polaris_core::catalog::Access::Supervised,
+        sandbox,
+        remote: None,
+        acp: None,
+        // What would need leave is refused.
+        answers: None,
+        allowed: vec![],
+        plan: false,
+        hold: None,
+        seat: None,
+        mcp: None,
+    }
+}
+
 impl App {
     /// Local projects a pull request can come from.
     fn pull_projects(&self) -> Vec<Choice> {
         self.store.state.projects.iter().filter(|p| !p.hidden && !p.computer && p.remote.is_none()).map(|p| Choice(p.id.clone(), p.name.clone())).collect()
     }
 
-    /// Models that can write a description: every model whose agent is installed
-    /// (ACP agents left out).
-    fn writer_choices(&self) -> Vec<Choice> {
+    /// Models that can write a description or the message of a commit: every model whose agent is
+    /// installed (ACP agents left out).
+    pub(crate) fn writer_choices(&self) -> Vec<Choice> {
         polaris_core::catalog::models()
             .into_iter()
             .filter(|m| m.provider != polaris_core::model::ProviderKind::Acp && self.provider_available(m.provider))
@@ -161,11 +190,13 @@ impl App {
             .collect()
     }
 
-    /// The open thread's model when it can write, else its agent's default, else the first.
-    fn default_writer(&self) -> Option<String> {
+    /// The model from the settings, else the open thread's when it can write, else its agent's
+    /// default, else the first.
+    pub(crate) fn default_writer(&self) -> Option<String> {
         let choices = self.writer_choices();
         let thread = self.active_thread.as_deref().and_then(|id| self.thread(id));
-        let wanted = thread.and_then(|t| t.model.clone()).into_iter().chain(thread.map(|t| polaris_core::catalog::default_model(t.provider).id.to_owned()));
+        let of_thread = thread.and_then(|t| t.model.clone()).into_iter().chain(thread.map(|t| polaris_core::catalog::default_model(t.provider).id.to_owned()));
+        let wanted = self.settings().text_model.clone().into_iter().chain(of_thread);
         wanted.into_iter().find(|w| choices.iter().any(|c| &c.0 == w)).or_else(|| choices.first().map(|c| c.0.clone()))
     }
 
@@ -181,30 +212,7 @@ impl App {
         let plan = plan_of(np, &outline);
         let branch = plan.new_branch.clone().unwrap_or_else(|| outline.branch.clone());
         let (base, title, with_uncommitted) = (plan.base, plan.title, plan.commit);
-        let provider = model.provider;
-        let req = TurnRequest {
-            provider,
-            project_dir: dir.clone(),
-            prompt: String::new(),
-            command: None,
-            attachments: vec![],
-            session_id: None,
-            model: Some(model.id.to_owned()).filter(|id| provider != polaris_core::model::ProviderKind::Codex || *id != polaris_core::catalog::CODEX_FALLBACK.id),
-            effort: None,
-            service_tier: (provider == polaris_core::model::ProviderKind::Codex).then(|| "default".to_owned()),
-            // Read-only: it may look around the project, never change it.
-            access: polaris_core::catalog::Access::Supervised,
-            sandbox: isolated,
-            remote: None,
-            acp: None,
-            // Nobody is asked: what would need leave is refused.
-            answers: None,
-            allowed: vec![],
-            plan: false,
-            hold: None,
-            seat: None,
-            mcp: None,
-        };
+        let req = writing_turn(model, dir.clone(), isolated);
         np.error = None;
         np.written.clear();
         let stream = iced::stream::channel(64, async move |mut out: iced::futures::channel::mpsc::Sender<Msg>| {
@@ -512,6 +520,10 @@ impl App {
                 // The branch, commits and changes moved: the panel reads them again,
                 // and after a failure the form does too, so a second try starts from what is there now.
                 let (id, failed) = (np.project_id.clone(), np.done.is_none());
+                if let Some(dir) = np.dir.clone().filter(|_| !failed) {
+                    self.ship.stale(&dir);
+                }
+                let Some(np) = &self.new_pull else { return Task::none() };
                 if failed && matches!(np.outline, Some(Ok(_))) {
                     let base = Some(np.base.clone());
                     return Task::batch([self.panel_update(crate::panel::PanelMsg::Refresh(id.clone())), self.load_outline(base)]);
@@ -997,7 +1009,7 @@ fn set_text(content: &mut text_editor::Content, s: &str) {
     content.perform(text_editor::Action::Edit(edit));
 }
 
-fn plural(n: usize) -> &'static str {
+pub(crate) fn plural(n: usize) -> &'static str {
     if n == 1 { "" } else { "s" }
 }
 
@@ -1038,7 +1050,7 @@ fn primary_button<'a>(t: Tokens, label: &str, msg: Option<Msg>) -> El<'a> {
 }
 
 /// A repository's name in the folder picker: its path inside the project folder.
-fn repo_label(root: &std::path::Path, dir: &std::path::Path) -> String {
+pub(crate) fn repo_label(root: &std::path::Path, dir: &std::path::Path) -> String {
     match dir.strip_prefix(root) {
         Ok(rel) if rel.as_os_str().is_empty() => "project folder".into(),
         Ok(rel) => rel.display().to_string(),

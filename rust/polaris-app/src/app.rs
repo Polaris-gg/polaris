@@ -523,6 +523,8 @@ pub enum Msg {
     SetAutoSettle(u32),
     /// Where the projects folder is (`clone::IN_DOCUMENTS` or `clone::IN_HOME`).
     SetProjectsIn(String),
+    /// The model that writes commit messages and descriptions; empty for one of the thread's agent.
+    SetTextModel(String),
     /// Show or hide the confirmation for moving active projects into the projects folder.
     ImportArm(bool),
     /// Move them.
@@ -748,6 +750,8 @@ pub enum Msg {
     Rewind(crate::rewind::RewindMsg),
     Roblox(crate::roblox_view::RobloxMsg),
     Script(crate::scripts::ScriptMsg),
+    /// Committing, pushing, pulling, and the branch's pull request.
+    Ship(crate::shipping::ShipMsg),
     OpenIn(crate::open_in::OpenInMsg),
     /// The card of the files a turn changed.
     Changes(crate::changes::ChangesMsg),
@@ -983,6 +987,7 @@ pub struct App {
     pub roblox_runs: u64,
     /// The projects' actions: the card's list, the dialog, worktrees being set up.
     pub scripts: crate::scripts::Scripts,
+    pub ship: crate::shipping::Shipping,
     /// The editors a project can be opened in (`open_in.rs`).
     pub open_in: crate::open_in::OpenIn,
     /// The window has the keyboard: what happens is told inside it, not by the system.
@@ -1254,6 +1259,7 @@ impl App {
             roblox: None,
             roblox_runs: 0,
             scripts: Default::default(),
+            ship: Default::default(),
             open_in: Default::default(),
             focused: true,
             rail: Rail::Of(ProviderKind::Claude),
@@ -1721,8 +1727,8 @@ impl App {
             } else {
                 Subscription::none()
             },
-            // The clock of a worktree that is being set up.
-            if self.scripts.at_work() { iced::time::every(std::time::Duration::from_secs(1)).map(|_| Msg::Nothing) } else { Subscription::none() },
+            // The clock of a worktree that is being set up, and of a commit, push or pull.
+            if self.scripts.at_work() || self.ship.at_work() { iced::time::every(std::time::Duration::from_secs(1)).map(|_| Msg::Nothing) } else { Subscription::none() },
             iced::window::resize_events().map(|(_, size)| Msg::WindowResized(size)),
             // Alt+F4, the taskbar, the session ending: the same way out as the window's own button.
             iced::window::close_requests().map(|_| Msg::CloseWindow),
@@ -1777,7 +1783,7 @@ impl App {
     /// A dialog (new chat, add project, new pull request, palette, saving a plan, going back to
     /// before a prompt) is open.
     pub fn modal_open(&self) -> bool {
-        self.fresh_open || self.add.is_some() || self.new_pull.is_some() || self.palette.is_some() || self.plan_save.is_some() || self.rewind.is_some() || self.terms.asked.is_some() || self.roblox.is_some() || self.scripts.editing.is_some()
+        self.fresh_open || self.add.is_some() || self.new_pull.is_some() || self.palette.is_some() || self.plan_save.is_some() || self.rewind.is_some() || self.terms.asked.is_some() || self.roblox.is_some() || self.scripts.editing.is_some() || self.ship.dialog.is_some()
     }
 
     /// Every message goes through here: when a dialog opens, the window is
@@ -1886,6 +1892,7 @@ impl App {
             Layer::Roblox => self.roblox.is_some(),
             Layer::ScriptListen => self.scripts.listening(),
             Layer::Script => self.scripts.editing.is_some(),
+            Layer::Ship => self.ship.dialog.is_some(),
             Layer::NewPull => self.new_pull.is_some(),
             Layer::Add => self.add.is_some(),
             Layer::PlanMenu => self.plan_menu.is_some(),
@@ -1943,6 +1950,7 @@ impl App {
             Layer::PlanMenu => Msg::Plan(PlanMsg::CloseMenu),
             Layer::NewPull if self.new_pull.as_ref().is_some_and(|np| np.busy) => return None,
             Layer::NewPull => Msg::NewPull(crate::new_pull::NewPullMsg::Close),
+            Layer::Ship => Msg::Ship(crate::shipping::ShipMsg::Close),
             Layer::Add => Msg::CloseAdd,
             Layer::Filter => Msg::FilterMenu(false),
             Layer::ThreadMenu if self.panel.tab_menu.is_some() => Msg::Panel(crate::panel::PanelMsg::CloseTabMenu),
@@ -2173,7 +2181,7 @@ impl App {
                 _ => {}
             },
             Msg::SelectThread(id) => {
-                (self.panel.note, self.panel.picking) = (None, false);
+                (self.panel.note, self.panel.picking, self.ship.open) = (None, false, false);
                 self.open_in.picking = false;
                 self.adding_agent = false;
                 // A thread with several agents opens on the tab seen last.
@@ -3248,6 +3256,7 @@ impl App {
             Msg::Rewind(msg) => return self.rewind_update(msg),
             Msg::Roblox(msg) => return self.roblox_update(msg),
             Msg::Script(msg) => return self.script_update(msg),
+            Msg::Ship(msg) => return self.ship_update(msg),
             Msg::OpenIn(msg) => return self.open_in_update(msg),
             Msg::Changes(msg) => return self.changes_update(msg),
             Msg::File(msg) => return self.file_update(msg),
@@ -3270,6 +3279,11 @@ impl App {
             Msg::Tests(m) => return self.tests_update(m),
             Msg::SetAutoSettle(days) => {
                 self.store.state.settings.auto_settle_days = days;
+                let r = self.store.save();
+                self.report(r);
+            }
+            Msg::SetTextModel(id) => {
+                self.store.state.settings.text_model = Some(id).filter(|id| !id.is_empty());
                 let r = self.store.save();
                 self.report(r);
             }
@@ -3581,6 +3595,7 @@ impl App {
                 let signing_in = if self.setup.tick() { self.setup_update(crate::providers_view::SetupMsg::Check) } else { Task::none() };
                 // Scheduled tasks are checked every 15 s.
                 let tasks = if self.ticks % 3 == 0 { self.run_due_tasks() } else { Task::none() };
+                let tasks = Task::batch([tasks, self.pull_beat()]);
                 // The composer glow and usage button need fresh limits without opening the popup.
                 if self.ticks % 60 == 0 {
                     return Task::batch([tasks, signing_in, self.fetch_usage(), self.fetch_quota(false), self.load_history()]);
@@ -4539,6 +4554,10 @@ impl App {
 
     /// The turn is over. `stopped`: by the user.
     fn finish_turn(&mut self, thread_id: &str, stopped: bool) {
+        // Its agent can have pushed, or made a pull request.
+        if let Some(dir) = self.thread_dir(thread_id) {
+            self.ship.stale(&dir);
+        }
         self.stream_end(thread_id);
         self.task_turn_ended(thread_id);
         // A turn that ends out of sight is news in the sidebar until its thread is opened.
@@ -4610,6 +4629,9 @@ impl App {
         }
         if self.scripts.editing.is_some() {
             return crate::scripts::focus_name();
+        }
+        if matches!(self.ship.dialog, Some(crate::shipping::Dialog::Commit(_))) {
+            return iced::widget::operation::focus(crate::shipping::MESSAGE);
         }
         Task::none()
     }
@@ -5136,6 +5158,8 @@ enum Layer {
     /// The dialog that adds or edits a project's action.
     Script,
     PlanSave,
+    /// Commit, push or merge: a question before it.
+    Ship,
     NewPull,
     Add,
     PlanMenu,
@@ -5165,7 +5189,7 @@ enum Layer {
 /// closes.
 fn topmost(open: impl Fn(Layer) -> bool) -> Option<Layer> {
     use Layer::*;
-    [KeywordListen, ScriptListen, Palette, Viewer, Fresh, ModelMenu, Popup, Script, Roblox, TermClose, Rewind, PlanSave, NewPull, Add, PlanMenu, Filter, PageList, TermMenu, FileMenu, LinkMenu, ThreadMenu, ProjectMenu, KeywordMenu, Comment, Stash, PageAsk, KeywordField].into_iter().find(|layer| open(*layer))
+    [KeywordListen, ScriptListen, Palette, Viewer, Fresh, ModelMenu, Popup, Script, Roblox, TermClose, Rewind, PlanSave, Ship, NewPull, Add, PlanMenu, Filter, PageList, TermMenu, FileMenu, LinkMenu, ThreadMenu, ProjectMenu, KeywordMenu, Comment, Stash, PageAsk, KeywordField].into_iter().find(|layer| open(*layer))
 }
 
 #[cfg(test)]

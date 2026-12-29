@@ -35,6 +35,7 @@ pub mod lineage;
 pub mod instance;
 pub mod model;
 pub mod notify;
+pub mod own_pull;
 pub mod platform;
 #[cfg(target_os = "linux")]
 pub mod portal;
@@ -57,6 +58,7 @@ pub mod scripts;
 pub mod setup;
 pub mod schedule;
 pub mod settle;
+pub mod ship;
 pub mod skills;
 pub mod snapshot;
 pub mod stash;

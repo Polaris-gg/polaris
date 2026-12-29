@@ -212,14 +212,43 @@ fn close_tab(tabs: &mut Vec<Surface>, active: Option<Surface>, closed: Surface) 
 /// What git says about a project, read in the background.
 #[derive(Debug, Clone, Default)]
 pub struct GitFacts {
+    /// The folder it is about: the project's, or a worktree of it.
+    pub dir: PathBuf,
+    /// It is in a repository.
+    pub repo: bool,
+    /// How its branch stands with the remote.
+    pub standing: polaris_core::ship::Standing,
     pub branches: Vec<String>,
     pub commits: Vec<Commit>,
     /// Each uncommitted file.
     pub changes: Vec<FileChange>,
-    /// Commits ahead of and behind the upstream, from the last fetch.
-    pub ahead_behind: Option<(usize, usize)>,
     /// The repository's page on GitHub or a Forgejo server.
     pub web: Option<String>,
+    /// The repositories in a folder that is none itself, by their paths from it.
+    pub inside: Vec<String>,
+}
+
+/// What git knows about a folder. Blocking: each part of it starts git, some more than once.
+/// `search`: a folder that is no repository may be searched for some.
+fn read_facts(dir: PathBuf, search: bool) -> GitFacts {
+    use polaris_core::{git, pulls, ship};
+    if !dir.ancestors().any(|d| d.join(".git").exists()) {
+        let found = if search { pulls::repos_in(&dir) } else { vec![] };
+        return GitFacts { inside: found.iter().map(|d| crate::new_pull::repo_label(&dir, d)).collect(), dir, ..Default::default() };
+    }
+    let facts = std::thread::scope(|s| {
+        let (branches, commits, changes, web) = (s.spawn(|| git::branches(&dir)), s.spawn(|| git::commits(&dir, COMMITS)), s.spawn(|| git::changes(&dir)), s.spawn(|| pulls::web_page(&dir)));
+        GitFacts {
+            repo: true,
+            standing: ship::standing(&dir),
+            branches: branches.join().unwrap_or_default(),
+            commits: commits.join().unwrap_or_default(),
+            changes: changes.join().unwrap_or_default(),
+            web: web.join().unwrap_or_default(),
+            ..Default::default()
+        }
+    });
+    GitFacts { dir, ..facts }
 }
 
 #[derive(Debug, Clone)]
@@ -437,19 +466,10 @@ impl App {
             return Task::none();
         }
         let (id, dir) = (p.id.clone(), self.checkout_path(p).clone());
-        let d = dir.clone();
+        // The Computer project is the whole home folder.
+        let (d, search) = (dir.clone(), !p.computer);
         let git = Task::perform(
-            async move {
-                tokio::task::spawn_blocking(move || GitFacts {
-                    branches: polaris_core::git::branches(&d),
-                    commits: polaris_core::git::commits(&d, COMMITS),
-                    changes: polaris_core::git::changes(&d),
-                    ahead_behind: polaris_core::git::ahead_behind(&d),
-                    web: polaris_core::pulls::web_page(&d),
-                })
-                .await
-                .unwrap_or_default()
-            },
+            async move { tokio::task::spawn_blocking(move || read_facts(d, search)).await.unwrap_or_default() },
             move |facts| Msg::Panel(PanelMsg::Loaded(id.clone(), facts)),
         );
         // Open folders are read again too, so the tree follows the agent's edits.
@@ -675,7 +695,8 @@ impl App {
             }
             PanelMsg::Reveal(dir) => return self.show_in_tree(&dir),
             PanelMsg::Loaded(id, facts) => {
-                self.panel.git.insert(id, facts);
+                self.panel.git.insert(id.clone(), facts);
+                return self.pull_facts(&id);
             }
             PanelMsg::PickBranch => self.panel.picking = !self.panel.picking,
             PanelMsg::Switch(id, branch) => {
@@ -734,7 +755,7 @@ impl App {
         Task::none()
     }
 
-    fn panel_refresh(&self, id: &str) -> Task<Msg> {
+    pub(crate) fn panel_refresh(&self, id: &str) -> Task<Msg> {
         let Some(p) = self.project(id) else { return Task::none() };
         let (pid, dir) = (p.id.clone(), self.checkout_path(p).clone());
         Task::batch([
@@ -1275,8 +1296,8 @@ impl App {
         let branch = g.branch.clone().unwrap_or_else(|| "detached".into());
         let label = if self.panel.switching { "Switching…".to_owned() } else { branch.clone() };
         let mut branch_row = row![icon("git-branch", t.s(14.0), t.muted_foreground), fit(label, t.s(13.0)).font(uifont::medium()).color(fade(t.foreground, 0.8)).width(Length::Fill)].spacing(8).align_y(Alignment::Center);
-        if let Some((ahead, behind)) = facts.and_then(|f| f.ahead_behind) {
-            let sync = crate::details::sync_words(ahead, behind);
+        if let Some(s) = facts.map(|f| &f.standing).filter(|s| s.copy.is_some() || s.ahead > 0) {
+            let sync = crate::details::sync_words(s.ahead, s.behind);
             branch_row = branch_row.push(text(if sync.is_empty() { "in sync".to_owned() } else { sync }).size(t.s(12.0)).color(fade(t.muted_foreground, 0.7)).wrapping(Wrapping::None));
         }
         branch_row = branch_row.push(icon(if self.panel.picking { "chevron-up" } else { "chevron-down" }, t.s(14.0), t.muted_foreground));
@@ -1585,6 +1606,26 @@ mod tests {
         assert_eq!(nearest(0.0, 200.0, (180.0, 280.0)), Some(80.0), "until its end shows");
         assert_eq!(nearest(80.0, 200.0, (0.0, 60.0)), Some(0.0), "back until its start shows");
         assert_eq!(nearest(0.0, 100.0, (300.0, 460.0)), Some(300.0), "of one that is wider than the strip the start");
+    }
+
+    #[test]
+    fn a_folder_of_repositories_is_told_from_an_empty_one() {
+        let dir = std::env::temp_dir().join(format!("polaris-facts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("notes")).unwrap();
+        let bare = read_facts(dir.clone(), true);
+        assert!(!bare.repo && bare.inside.is_empty() && bare.dir == dir);
+        let deeper = PathBuf::from("shore").join("buoy");
+        for repo in [Path::new("anchor"), &deeper] {
+            std::fs::create_dir_all(dir.join(repo).join(".git")).unwrap();
+        }
+        let several = read_facts(dir.clone(), true);
+        assert!(!several.repo);
+        assert_eq!(several.inside, ["anchor".to_owned(), deeper.display().to_string()]);
+        assert!(read_facts(dir.clone(), false).inside.is_empty(), "nobody looks through a whole home folder");
+        let one = read_facts(dir.join("anchor"), true);
+        assert!(one.repo && one.inside.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

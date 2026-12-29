@@ -15,7 +15,7 @@ use crate::ui::{self, IconBtn, Position, fade};
 use crate::uifont::{self, Wrapping, text};
 use crate::view::{El, surface};
 use iced::widget::{Column, column, container, row, space, stack, text_editor};
-use iced::{Alignment, Background, Border, Color, Length, Padding, Task};
+use iced::{Alignment, Color, Length, Padding, Task};
 use polaris_core::context::Quote;
 use polaris_core::diff::{FileDiff, Side};
 use polaris_core::remark::{self, Spot};
@@ -246,17 +246,7 @@ fn form_face<'a>(t: Tokens, form: &'a Form) -> El<'a> {
             }
             text_editor::Binding::from_key_press(kp)
         })
-        .style(move |_, status| {
-            let bg = if t.dark { Color { a: 0.035, ..Color::WHITE } } else { t.card };
-            let lit = matches!(status, text_editor::Status::Focused { .. });
-            text_editor::Style {
-                background: Background::Color(bg),
-                border: Border { color: crate::theme::edge(bg, if lit { fade(t.primary_text, 0.75) } else { t.input }), width: 1.0, radius: ui::RADIUS.into() },
-                placeholder: fade(t.muted_foreground, 0.8),
-                value: t.foreground,
-                selection: t.primary_subtle,
-            }
-        });
+        .style(move |_, status| ui::editor_style(t, status));
     let field = crate::fields::editor(field, &format!("{section}:{:?}", form.ends), &form.words, act(section.clone()));
     let hint = if cfg!(target_os = "macos") { "⌘ Enter to add" } else { "Ctrl Enter to add" };
     let foot = row![

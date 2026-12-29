@@ -18,15 +18,16 @@ use polaris_core::git::GitInfo;
 use polaris_core::model::*;
 use std::borrow::Cow;
 
-/// Every row of the card is this high.
+/// Every row of the card is this high, and a line of a list that opens under one.
 pub(crate) const ROW: f32 = 32.0;
+pub(crate) const LINE: f32 = 28.0;
 /// Changed files and commits listed in the Project tab; the Git tab has them all.
 const FILES: usize = 6;
 const COMMITS: usize = 3;
 /// The space round a section's rows.
 const SECTION: Padding = Padding { top: 8.0, right: 8.0, bottom: 10.0, left: 8.0 };
 
-fn glyph<'a>(t: Tokens, name: &str, ink: Color) -> El<'a> {
+pub(crate) fn glyph<'a>(t: Tokens, name: &str, ink: Color) -> El<'a> {
     container(icon(name, t.s(16.0), ink)).center_x(t.s(16.0)).into()
 }
 
@@ -45,11 +46,29 @@ pub(crate) fn press<'a>(t: Tokens, parts: Row<'a, Msg>, msg: Option<Msg>) -> El<
     crate::anim::hover(button(face(t, parts)).padding(0).width(Length::Fill).on_press_maybe(msg).style(|_, _| button::Style::default()), lit, 10.0).into()
 }
 
-/// The narrow second button at a row's end, after a hairline.
-pub(crate) fn more<'a>(t: Tokens, name: &str, hint: &'a str, msg: impl Into<Option<Msg>>) -> El<'a> {
+/// A line of a list that opened under a row.
+pub(crate) fn line<'a>(t: Tokens, parts: Row<'a, Msg>, msg: Option<Msg>) -> El<'a> {
+    let face = container(parts.spacing(10).align_y(Alignment::Center)).center_y(t.s(LINE)).padding([0, 10]).width(Length::Fill);
+    let lit = if msg.is_some() { t.accent } else { Color::TRANSPARENT };
+    crate::anim::hover(button(face).padding(0).width(Length::Fill).on_press_maybe(msg).style(|_, _| button::Style::default()), lit, 8.0).into()
+}
+
+/// A second button at a row's end, after a hairline.
+pub(crate) fn tail<'a>(t: Tokens, content: impl Into<El<'a>>, msg: Option<Msg>) -> El<'a> {
     let rule = container(space().width(1).height(16)).style(move |_| surface(fade(t.foreground, 0.04), Color::TRANSPARENT, 0.0));
-    let b = crate::anim::hover(button(container(icon(name, t.s(16.0), t.muted_foreground)).center(t.s(ROW))).padding(0).on_press_maybe(msg.into()).style(|_, _| button::Style::default()), t.accent, 10.0);
-    row![rule, ui::tip(t, b, hint, None, Position::Bottom)].align_y(Alignment::Center).into()
+    let lit = if msg.is_some() { t.accent } else { Color::TRANSPARENT };
+    row![rule, crate::anim::hover(button(content).padding(0).on_press_maybe(msg).style(|_, _| button::Style::default()), lit, 10.0)].align_y(Alignment::Center).into()
+}
+
+/// The narrow one with an icon.
+pub(crate) fn more<'a>(t: Tokens, name: &str, hint: &'a str, msg: impl Into<Option<Msg>>) -> El<'a> {
+    ui::tip(t, tail(t, container(icon(name, t.s(16.0), t.muted_foreground)).center(t.s(ROW)), msg.into()), hint, None, Position::Bottom)
+}
+
+/// The way to the dialog for a new pull request. It asks which repository, when the folder holds some.
+pub(crate) fn new_pull<'a>(t: Tokens, p: &Project) -> El<'a> {
+    let msg = Msg::NewPull(crate::new_pull::NewPullMsg::Open(Some(p.id.clone())));
+    press(t, row![glyph(t, "git-pull-request", t.muted_foreground), label(t, "Create pull request", 1.0)], Some(msg))
 }
 
 /// "↑2 ↓1" for a branch that is ahead of or behind its upstream; nothing when it is level.
@@ -78,11 +97,14 @@ impl App {
         }
         let mut all = column![container(workspace).padding(SECTION)];
 
-        // Version control: the branch, a pull request, the uncommitted changes.
-        if p.remote.is_none()
-            && let Some(g) = self.git.get(&p.id)
-        {
-            all = all.push(ui::rule_of(hair)).push(container(self.version_control(t, p, g)).padding(SECTION));
+        // Version control: the branch, what to do with it, its pull request, the uncommitted changes.
+        let git = match self.git.get(&p.id) {
+            _ if p.remote.is_some() => None,
+            Some(g) => Some(self.version_control(t, p, g)),
+            None => self.bare_rows(t, p),
+        };
+        if let Some(git) = git {
+            all = all.push(ui::rule_of(hair)).push(container(git).padding(SECTION));
         }
 
         // Lineage: the threads this one belongs with, and the agents it started.
@@ -103,13 +125,14 @@ impl App {
     }
 
     /// The rows about a project's repository, on the card and in the Project tab: the branch (a
-    /// click lists the others), a pull request, and the uncommitted changes.
+    /// click lists the others), the step that comes next for it, its pull request, and the
+    /// uncommitted changes.
     fn version_control<'a>(&'a self, t: Tokens, p: &'a Project, g: &'a GitInfo) -> Column<'a, Msg> {
         let facts = self.panel.git.get(&p.id);
         let branch = g.branch.clone().unwrap_or_else(|| "detached".into());
         let shown = if self.panel.switching { "Switching…".to_owned() } else { branch.clone() };
         let mut head = row![glyph(t, "git-branch", fade(t.muted_foreground, 0.7)), label(t, shown, 1.0)];
-        let sync = facts.and_then(|f| f.ahead_behind).map(|(a, b)| sync_words(a, b)).unwrap_or_default();
+        let sync = self.standing(p).map(|s| sync_words(s.ahead, s.behind)).unwrap_or_default();
         if !sync.is_empty() {
             head = head.push(text(sync).size(t.s(11.0)).font(uifont::code_font()).color(t.muted_foreground));
         }
@@ -124,27 +147,22 @@ impl App {
             }
             for b in branches {
                 let current = *b == branch;
-                let line = row![
+                let parts = row![
                     container(icon("check", t.s(12.0), if current { t.primary_text } else { Color::TRANSPARENT })).center_x(t.s(16.0)),
                     fit(b.as_str(), t.s(12.0)).font(uifont::code_font()).color(fade(t.foreground, 0.8)).width(Length::Fill),
-                ]
-                .spacing(10)
-                .align_y(Alignment::Center);
-                let msg = (!current).then(|| Msg::Panel(PanelMsg::Switch(p.id.clone(), b.clone())));
-                let lit = if current { Color::TRANSPARENT } else { t.accent };
-                list = list.push(crate::anim::hover(
-                    button(container(line).center_y(t.s(28.0)).padding([0, 10]).width(Length::Fill)).padding(0).width(Length::Fill).on_press_maybe(msg).style(|_, _| button::Style::default()),
-                    lit,
-                    8.0,
-                ));
+                ];
+                list = list.push(line(t, parts, (!current).then(|| Msg::Panel(PanelMsg::Switch(p.id.clone(), b.clone())))));
             }
             git = git.push(container(smooth_fit(t, list, key_of(&("branches", &p.id)))).max_height(t.s(172.0)));
         }
-        git = git.push(press(
-            t,
-            row![glyph(t, "git-pull-request", t.muted_foreground), label(t, "Create pull request", 1.0)],
-            Some(Msg::NewPull(crate::new_pull::NewPullMsg::Open(Some(p.id.clone())))),
-        ));
+        let (steps, proposes) = self.step_rows(t, p, g);
+        git = git.push(steps);
+        let (own, open) = self.own_pull_row(t, p).unzip();
+        git = git.push(own);
+        // Not twice: neither under the same step, nor under the pull request that is there.
+        if !proposes && open != Some(true) {
+            git = git.push(new_pull(t, p));
+        }
         let k = if g.files == 0 { 0.64 } else { 1.0 };
         let stat = |sign: char, n: String, ink: Color| text(format!("{sign}{n}")).size(t.s(11.0)).font(uifont::code_font()).color(fade(ink, k));
         git = git.push(press(
@@ -195,7 +213,7 @@ impl App {
             col = col.push(sub(t, "Version control"));
             match self.git.get(&p.id) {
                 Some(g) => col = self.repository(t, p, g, col),
-                None => col = col.push(face(t, row![text("Not a git repository.").size(t.s(12.0)).color(quiet_ink)])),
+                None => col = col.push(self.bare_rows(t, p).map_or_else(|| face(t, row![text("Not a git repository.").size(t.s(12.0)).color(quiet_ink)]).into(), El::from)),
             }
         }
 
