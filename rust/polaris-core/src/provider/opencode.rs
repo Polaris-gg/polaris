@@ -19,7 +19,7 @@
 //! closes while a turn runs tells it first (`acp::left`).
 
 use super::acp::{self, AcpSpec};
-use super::{AgentEvent, TurnRequest, short};
+use super::{AgentEvent, GIVEN, TurnRequest, short, whole};
 use crate::catalog::Access;
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
@@ -516,10 +516,10 @@ fn tool_name(tool: &str) -> String {
 fn summary(input: &Value) -> String {
     for key in ["command", "filePath", "pattern", "path", "url", "description"] {
         if let Some(s) = input[key].as_str() {
-            return short(s, 160);
+            return whole(s, GIVEN);
         }
     }
-    if input.is_null() { String::new() } else { short(&input.to_string(), 120) }
+    if input.is_null() { String::new() } else { whole(&input.to_string(), GIVEN) }
 }
 
 #[cfg(test)]

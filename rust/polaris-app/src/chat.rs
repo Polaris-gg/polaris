@@ -25,6 +25,7 @@ use crate::view::*;
 use iced::widget::{Column, Row, button, canvas, column, container, markdown, row, space, stack, text_editor};
 use iced::{Alignment, Background, Border, Color, Length, Padding, Shadow, Vector};
 use polaris_core::model::*;
+use polaris_core::unseen;
 use std::cell::Cell;
 
 /// The chat's column, which the messages and the composer share (the web's 46rem).
@@ -319,7 +320,7 @@ fn step_details<'a>(t: Tokens, given: &str, output: Option<&str>, said: &str) ->
     let mut col = Column::new().spacing(8);
     let given = given.trim();
     if !given.is_empty() && given != said.trim() {
-        col = col.push(mono(given.to_owned(), fade(t.foreground, 0.85)));
+        col = col.push(mono(crate::timeline::given(given), fade(t.foreground, 0.85)));
     }
     col = col.push(match output.map(str::trim_end) {
         None => mono("No output yet.".to_owned(), t.muted_foreground),
@@ -1692,12 +1693,23 @@ impl App {
         if waiting > 1 {
             head = head.push(text(format!("1/{waiting}")).size(t.s(11.0)).color(t.muted_foreground));
         }
-        // The thing itself, whole: it scrolls rather than being cut (`max-h-20`).
+        // The composer's surface with a wash and an edge of the warning color.
+        let bg = crate::theme::mix_pub(Color { a: 1.0, ..t.card }, t.warning, 0.08);
+        let bg = Color { a: t.popover.a, ..bg };
+        // The thing itself, whole: it scrolls rather than being cut. Twice as much of it is in
+        // sight as in the Electron app (`max-h-20`), and that there is more shows.
         let detail = if ask.detail.is_empty() { ask.kind.label() } else { ask.detail.as_str() };
-        let detail = text(detail).size(t.s(12.0)).color(t.foreground).wrapping(Wrapping::WordOrGlyph);
-        let detail = if app { detail } else { detail.font(uifont::code_font()) };
-        let detail = container(smooth_fit(t, detail, key_of(&("approval", &ask.id)))).max_height(t.s(80.0));
-        let words = column![head, detail].spacing(4).width(Length::Fill);
+        let hides = unseen::holds(detail);
+        // Signs that nobody sees could make it read as something else: they are written out.
+        let spans = unseen::pieces(detail).into_iter().map(|(piece, hidden)| iced::widget::span::<(), iced::Font>(piece).color_maybe(hidden.then_some(t.error_text)));
+        let detail = iced::widget::rich_text(spans.collect::<Vec<_>>()).size(t.s(12.0)).color(t.foreground).wrapping(Wrapping::WordOrGlyph);
+        let detail = detail.font(if app { uifont::current() } else { uifont::code_font() });
+        let detail = container(detail).padding(Padding { right: 12.0, ..Padding::ZERO });
+        let detail = container(smooth_whole(t, detail, key_of(&("approval", &ask.id)), bg)).max_height(t.s(160.0).min(self.window.height * 0.3));
+        let mut words = column![head, detail].spacing(4).width(Length::Fill);
+        if hides {
+            words = words.push(text("Has hidden characters, written out in red.").size(t.s(11.0)).color(t.error_text));
+        }
         let open = self.popup.as_ref().is_some_and(|p| p.kind == PopupKind::Approval);
         // The answers the request can take (`ComposerPendingApprovalActions.tsx`): declining
         // and approving are buttons, the others stand in the menu beside them.
@@ -1720,9 +1732,6 @@ impl App {
         }
         let shield = container(icon("shield", t.s(16.0), t.warning_text)).center_x(t.s(28.0)).padding(Padding { top: 2.0, ..Padding::ZERO });
         let line = row![shield, words, actions].spacing(8).align_y(Alignment::Center);
-        // The composer's surface with a wash and an edge of the warning color.
-        let bg = crate::theme::mix_pub(Color { a: 1.0, ..t.card }, t.warning, 0.08);
-        let bg = Color { a: t.popover.a, ..bg };
         let strip = container(line).padding(12).width(Length::Fill).style(move |_| container::Style {
             background: Some(Background::Color(bg)),
             border: Border { color: fade(t.warning, 0.28), width: 1.0, radius: iced::border::top(16.0) },
@@ -1743,9 +1752,9 @@ impl App {
         let folded = state.folded == Some(at);
         // The answers went, and the agent has not gone on yet: the options rest.
         let resting = self.is_answered(&thread.id, &ask.id);
-        let mut title = row![space().width(t.s(28.0)), text(q.header.as_str()).size(t.s(12.0)).font(uifont::medium()).color(muted).wrapping(Wrapping::None)].spacing(4).align_y(Alignment::Center);
+        let mut title = row![space().width(t.s(28.0)), text(unseen::written_out(&q.header)).size(t.s(12.0)).font(uifont::medium()).color(muted).wrapping(Wrapping::None)].spacing(4).align_y(Alignment::Center);
         title = match folded {
-            true => title.push(fit(q.question.clone(), t.s(12.0)).color(muted).width(Length::Fill)),
+            true => title.push(fit(unseen::written_out(&q.question).into_owned(), t.s(12.0)).color(muted).width(Length::Fill)),
             false => title.push(space::horizontal()),
         };
         if ask.questions.len() > 1 {
@@ -1757,7 +1766,7 @@ impl App {
         let head = quiet(container(title).center_y(t.s(24.0)).width(Length::Fill), Msg::Question(QuestionMsg::Fold), Color::TRANSPARENT, 6.0);
         let mut list = Column::new().push(head);
         if !folded {
-            let mut body = column![text(q.question.as_str()).size(t.s(14.0)).color(fade(t.foreground, 0.85)).wrapping(Wrapping::WordOrGlyph)];
+            let mut body = column![text(unseen::written_out(&q.question)).size(t.s(14.0)).color(fade(t.foreground, 0.85)).wrapping(Wrapping::WordOrGlyph)];
             if q.multi {
                 body = body.push(container(text("Select one or more options.").size(t.s(12.0)).color(muted)).padding(Padding { top: 4.0, ..Padding::ZERO }));
             }
@@ -1769,9 +1778,9 @@ impl App {
             for (i, o) in q.options.iter().enumerate() {
                 let on = !own && picked.contains(&o.label);
                 let ink = if on { t.foreground } else { fade(t.foreground, 0.85) };
-                let mut words = column![text(o.label.as_str()).size(t.s(14.0)).font(uifont::medium()).color(ink).wrapping(Wrapping::WordOrGlyph)].spacing(2).width(Length::Fill);
+                let mut words = column![text(unseen::written_out(&o.label)).size(t.s(14.0)).font(uifont::medium()).color(ink).wrapping(Wrapping::WordOrGlyph)].spacing(2).width(Length::Fill);
                 if !o.description.is_empty() && o.description != o.label {
-                    words = words.push(text(o.description.as_str()).size(t.s(11.0)).color(muted).wrapping(Wrapping::WordOrGlyph));
+                    words = words.push(text(unseen::written_out(&o.description)).size(t.s(11.0)).color(muted).wrapping(Wrapping::WordOrGlyph));
                 }
                 // Picked: a check. Else the digit that picks it, for the first nine.
                 let mark: El<'a> = match (on, i < 9) {

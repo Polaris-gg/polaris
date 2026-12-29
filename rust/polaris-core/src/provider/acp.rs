@@ -15,7 +15,7 @@
 //! while they are at a turn ([`left`]): a turn that goes on in a session waits for the agent of
 //! the turn before, and an app that closes waits for them all.
 
-use super::{AgentEvent, Answer, Ask, AskKind, Choice, Decision, Offer, Question, SubState, TurnRequest, doing, next_answer, short};
+use super::{ASKED, AgentEvent, Answer, Ask, AskKind, Choice, Decision, GIVEN, Offer, Question, SubState, TurnRequest, doing, next_answer, short, whole};
 use crate::catalog::Access;
 use crate::compaction::Compaction;
 use crate::model::SubStatus;
@@ -1392,7 +1392,43 @@ fn ask_of(params: &Value, rpc: &Value, asks: Asks) -> Ask {
         _ => AskKind::Command,
     };
     let id = call["toolCallId"].as_str().filter(|id| !id.is_empty()).map_or_else(|| format!("permission-{rpc}"), str::to_owned);
-    Ask { id, kind, tool: tool_name(call), detail: tool_summary(call), questions: vec![], offers: offers_of(params, asks) }
+    Ask { id, kind, tool: tool_name(call), detail: whole(&asked_for(call), ASKED), questions: vec![], offers: offers_of(params, asks) }
+}
+
+/// What leave is asked for: a command; else what the agent calls it and, where that does not say
+/// it already, the files, the address or the arguments as they are.
+fn asked_for(call: &Value) -> String {
+    let (kind, given) = (call["kind"].as_str(), &call["rawInput"]);
+    if let Some(command) = command_of(call).filter(|_| kind == Some("execute")) {
+        return command;
+    }
+    let mut what: Vec<String> = vec![];
+    if changes_files(kind) || kind == Some("fetch") {
+        let paths = |list: &str| call[list].as_array().into_iter().flatten().filter_map(|part| part["path"].as_str());
+        let named = ["path", "file_path", "filePath", "url"].iter().filter_map(|key| given[*key].as_str());
+        for one in paths("locations").chain(paths("content")).chain(named).map(str::trim) {
+            if !one.is_empty() && !what.iter().any(|known| known == one) {
+                what.push(one.to_owned());
+            }
+        }
+    }
+    if what.is_empty() {
+        what.push(match given.as_object() {
+            // One argument needs no name: a query, a script.
+            Some(all) if all.len() == 1 && let Some(only) = all.values().find_map(Value::as_str) => only.trim().to_owned(),
+            Some(all) if !all.is_empty() => given.to_string(),
+            _ => tool_output(call).trim().to_owned(),
+        });
+    }
+    let title = match (call["title"].as_str().map(str::trim).unwrap_or_default(), kind) {
+        ("", Some("delete")) => "Delete",
+        ("", Some("move")) => "Move",
+        // The bare name of a tool says no more than the request's heading.
+        (title, Some("edit" | "fetch")) if !title.contains(char::is_whitespace) && !what[0].is_empty() => "",
+        (title, _) => title,
+    };
+    let rest = what.iter().map(String::as_str).filter(|one| !title.contains(one));
+    std::iter::once(title).filter(|title| !title.is_empty()).chain(rest).collect::<Vec<_>>().join("\n")
 }
 
 /// Antigravity's questions share the permission method: their choices are not approvals.
@@ -1689,17 +1725,24 @@ fn tool_name(u: &Value) -> String {
     }
 }
 
+/// What a step was given (see [`AgentEvent::ToolUse`]).
 fn tool_summary(u: &Value) -> String {
     let raw = &u["rawInput"];
     for key in ["command", "CommandLine", "command_line", "commandLine", "pattern", "path", "file_path", "filePath", "url", "query", "description", "code"] {
         if let Some(s) = raw[key].as_str().filter(|s| !s.is_empty()) {
-            return short(s, 160);
+            return whole(s, GIVEN);
         }
     }
     if let Some(path) = u["locations"][0]["path"].as_str() {
-        return short(path, 160);
+        return whole(path, GIVEN);
     }
-    short(u["title"].as_str().unwrap_or_default(), 160)
+    let title = u["title"].as_str().unwrap_or_default();
+    // A step that has its name from the title says more with what it was given.
+    match raw.as_object() {
+        Some(all) if tool_name(u) == title && !all.is_empty() => whole(&raw.to_string(), GIVEN),
+        _ if tool_name(u) == title => String::new(),
+        _ => whole(title, GIVEN),
+    }
 }
 
 fn tool_output(u: &Value) -> String {
@@ -1893,6 +1936,38 @@ mod tests {
         turn.forget();
         let events: Vec<AgentEvent> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
         assert_eq!(events.last(), Some(&AgentEvent::AskGone("t1".into())));
+    }
+
+    #[test]
+    fn a_request_says_all_that_leave_is_asked_for() {
+        let asked = |call: Value| ask_of(&json!({"toolCall": call}), &json!(1), Asks::Plain).detail;
+        let script = format!("cat > run.sh <<'E'\n{}\nE\nsh run.sh", "echo tide\n".repeat(200));
+        assert_eq!(asked(json!({"kind":"execute","title":"Execute a script","rawInput":{"command":script}})), script);
+        assert_eq!(asked(json!({"kind":"execute","rawInput":{"command":["git","push"]}})), "git push");
+        // A command that is told without its words.
+        assert_eq!(asked(json!({"kind":"execute","title":"Write probe file","content":[{"type":"content","content":{"type":"text","text":"Write .probe.txt"}}]})), "Write probe file\nWrite .probe.txt");
+        // Changes to files: how the agent calls them, and each file it did not name there.
+        assert_eq!(asked(json!({"kind":"edit","title":"Write `/p/a.txt`","rawInput":{"variant":"Write","file_path":"/p/a.txt","content":"x"}})), "Write `/p/a.txt`");
+        assert_eq!(asked(json!({"kind":"edit","title":"edit","locations":[{"path":"/p/a.rs"},{"path":"/p/b.rs"}],"rawInput":{"filePath":"/p/a.rs"}})), "/p/a.rs\n/p/b.rs");
+        assert_eq!(asked(json!({"kind":"edit","title":"patch","content":[{"type":"diff","path":"/p/c.rs","newText":"x"}]})), "/p/c.rs");
+        assert_eq!(asked(json!({"kind":"delete","locations":[{"path":"/p/a.rs"}]})), "Delete\n/p/a.rs", "it is not taken for an edit");
+        assert_eq!(asked(json!({"kind":"move","title":"move","rawInput":{"from":"a","to":"b"}})), r#"move
+{"from":"a","to":"b"}"#);
+        assert_eq!(asked(json!({"kind":"fetch","title":"webfetch","rawInput":{"url":"https://example.com/a","format":"text"}})), "https://example.com/a");
+        // Any other tool by its name, with all it is given.
+        assert_eq!(asked(json!({"kind":"other","title":"Look at the tides","rawInput":{"prompt":"Run 'sleep 20'.","description":"Look at the tides"}})), r#"Look at the tides
+{"description":"Look at the tides","prompt":"Run 'sleep 20'."}"#);
+        assert_eq!(asked(json!({"kind":"other","title":"ssh_run","rawInput":{"command":"reboot","host":"prod"}})), r#"ssh_run
+{"command":"reboot","host":"prod"}"#);
+        assert_eq!(asked(json!({"kind":"other","title":"execute","rawInput":{"code":"print(1)\nprint(2)"}})), "execute\nprint(1)\nprint(2)");
+        assert_eq!((asked(json!({"kind":"other","title":"todo"})), asked(json!({}))), ("todo".to_owned(), String::new()));
+    }
+
+    #[test]
+    fn a_step_keeps_the_whole_command() {
+        let command = format!("cd /p &&\n  npm test -- {}", "tide ".repeat(60).trim_end());
+        let start = json!({"sessionUpdate":"tool_call","toolCallId":"t1","kind":"execute","rawInput":{"command":command}});
+        assert_eq!(map_update(&start, &mut tools()), [AgentEvent::ToolUse { id: "t1".into(), name: "Bash".into(), summary: command }]);
     }
 
     #[test]
@@ -2214,7 +2289,10 @@ done"#;
         assert_eq!(tool_name(&call("task", "think", json!({}))), "Task");
         assert_eq!(tool_name(&call("ponder", "think", json!({}))), "Think", "another tool of that kind is no subagent");
         assert_eq!(shown(&call("edit", "edit", json!({"path":"/repo/a.rs","oldString":"a","newString":"b"}))), ("Edit".into(), "/repo/a.rs".into()));
-        assert_eq!(shown(&call("execute", "other", json!({"code":"print(1)\nprint(2)"}))), ("execute".into(), "print(1) print(2)".into()));
+        assert_eq!(shown(&call("execute", "other", json!({"code":"print(1)\nprint(2)"}))), ("execute".into(), "print(1)\nprint(2)".into()));
+        // A tool of another kind has its name once, and what it was given beside it.
+        assert_eq!(shown(&call("harbor_book", "other", json!({"boat":"Heron","days":3}))), ("harbor_book".into(), r#"{"boat":"Heron","days":3}"#.into()));
+        assert_eq!(shown(&call("todo", "other", Value::Null)), ("todo".into(), String::new()));
         // An agent that names no tool keeps ACP's kinds.
         assert_eq!(tool_name(&json!({"kind":"think","title":"Thinking"})), "Think");
 

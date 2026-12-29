@@ -73,6 +73,7 @@ pub mod terminal;
 pub mod themes;
 pub mod thread_usage;
 pub mod todo;
+pub mod unseen;
 pub mod update;
 pub mod usage;
 pub mod worktree;
