@@ -655,7 +655,10 @@ mod tests {
     fn a_program_without_a_shell_leaves_what_it_said() {
         let (tell, news) = channel();
         let tell = Mutex::new(tell);
-        let program = if cfg!(windows) { (crate::scripts::powershell(), vec!["-NoProfile", "-Command", "'buoy ' + 6 * 7"]) } else { ("/bin/sh".into(), vec!["-c", "echo buoy $((6 * 7))"]) };
+        #[cfg(windows)]
+        let program = (crate::scripts::powershell(), vec!["-NoProfile", "-Command", "'buoy ' + 6 * 7"]);
+        #[cfg(not(windows))]
+        let program = (PathBuf::from("/bin/sh"), vec!["-c", "echo buoy $((6 * 7))"]);
         let gone = (std::env::temp_dir().join("polaris-no-such-program"), vec![]);
         let terminal = Terminal::of(vec![gone, program], &std::env::temp_dir(), &[], SIZE, palette(), move |n| drop(tell.lock().unwrap().send(n))).unwrap();
         let until = Instant::now() + Duration::from_secs(60);
