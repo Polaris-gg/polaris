@@ -5,7 +5,9 @@
 //! Here: what the tab is to show, and when that is read (`review.rs` does it, off the window's
 //! thread). `diff_page.rs` draws the tab, `diff_view.rs` the files in it.
 
+use crate::anim::To;
 use crate::app::*;
+use crate::diff_page::turns;
 use crate::diff_view::Act;
 use crate::notes::Tone;
 use crate::panel::{PanelMsg, Surface};
@@ -14,6 +16,7 @@ use iced::Task;
 use polaris_core::changed::{self, Node};
 use polaris_core::diff::{FileDiff, Hunk, Part};
 use polaris_core::model::*;
+use polaris_core::remark::{self, Spot};
 use polaris_core::review::{self, Branches, Since};
 use polaris_core::{checkpoint, rewind};
 use std::collections::{HashMap, HashSet};
@@ -164,6 +167,18 @@ pub struct Shown {
     again: HashSet<String>,
 }
 
+/// Something of a file that is to come into sight.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Seen {
+    /// Another number for each time.
+    pub n: u64,
+    pub path: String,
+    /// The comment under this line of it, and where that is to stand; else its head, at the top.
+    pub note: Option<(Spot, To)>,
+    /// Without a glide.
+    pub at_once: bool,
+}
+
 struct Reading {
     n: u64,
     want: Want,
@@ -191,10 +206,10 @@ pub struct DiffTab {
     pub open: Vec<bool>,
     /// The request for one file, and its path.
     one: Option<(u64, String)>,
-    /// The file to be brought to the top: another number for each time, its path, and whether at once.
-    pub seen: Option<(u64, String, bool)>,
-    /// The file that is to be brought there as soon as it is in the list.
-    seek: Option<String>,
+    /// What was brought into sight last.
+    pub seen: Option<Seen>,
+    /// The file that is to be brought there as soon as it is in the list, and a comment in it.
+    seek: Option<(String, Option<(Spot, To)>)>,
     /// The file picked last in the tree.
     pub picked: Option<String>,
     /// The folders of the tree that are closed.
@@ -405,7 +420,7 @@ impl DiffTab {
         let files = shown.files();
         let wanted = |i: &usize| self.open.get(*i) == Some(&true) && files.get(*i).is_some_and(|f| f.part == Part::None || shown.again.contains(&f.path));
         // The one that was asked for goes first.
-        let asked = self.seen.as_ref().and_then(|(_, path, _)| shown.place(path)).filter(wanted);
+        let asked = self.seen.as_ref().and_then(|seen| shown.place(&seen.path)).filter(wanted);
         let Some(at) = asked.or_else(|| (0..files.len()).find(wanted)) else { return Task::none() };
         let (file, dir, since, hide) = (files[at].clone(), shown.want.dir.clone(), shown.answer.since.clone(), shown.want.hide_space);
         self.count += 1;
@@ -427,13 +442,14 @@ impl DiffTab {
             self.open = open;
             self.version += 1;
         }
-        if let Some(path) = self.seek.take_if(|path| shown.place(path).is_some()) {
-            self.show(path, false);
+        if let Some((path, note)) = self.seek.take_if(|(path, _)| shown.place(path).is_some()) {
+            self.show(path, note, false);
         }
     }
 
-    fn show(&mut self, path: String, at_once: bool) {
-        self.seen = Some((self.seen.as_ref().map_or(0, |(n, ..)| *n) + 1, path, at_once));
+    fn show(&mut self, path: String, note: Option<(Spot, To)>, at_once: bool) {
+        self.count += 1;
+        self.seen = Some(Seen { n: self.count, path, note, at_once });
     }
 
     /// Opens or closes a file of the list.
@@ -446,6 +462,32 @@ impl DiffTab {
 
 fn later(wait: Duration) -> Task<Msg> {
     Task::perform(tokio::time::sleep(wait), |()| Msg::Diff(DiffMsg::Look))
+}
+
+/// What comments on lines of these changes are kept under, and what an agent reads about where
+/// they were made (`sectionId`, `sectionTitle`). A turn is told by its number.
+pub fn section_of(scope: &Scope, messages: &[Message]) -> (String, String) {
+    match scope {
+        Scope::Changes => ("branch".into(), "Changes".into()),
+        Scope::Uncommitted => ("unstaged".into(), "Uncommitted".into()),
+        Scope::Commit { hash, .. } => (format!("commit:{hash}"), format!("Commit {}", hash.get(..7).unwrap_or(hash))),
+        Scope::Turn(sent) => {
+            let n = turns(messages).iter().find(|(_, at)| at == sent).map_or(0, |(n, _)| *n);
+            (format!("turn:{n}"), format!("Turn {n}"))
+        }
+    }
+}
+
+/// The changes that a section is of. `None`: that turn is not in the talk any more.
+fn scope_of(section: &str, messages: &[Message]) -> Option<Scope> {
+    if let Some(n) = section.strip_prefix("turn:") {
+        return turns(messages).into_iter().find(|(turn, _)| turn.to_string() == n).map(|(_, sent)| Scope::Turn(sent));
+    }
+    match section {
+        "branch" => Some(Scope::Changes),
+        "unstaged" => Some(Scope::Uncommitted),
+        _ => section.strip_prefix("commit:").map(|hash| Scope::Commit { hash: hash.to_owned(), subject: String::new() }),
+    }
 }
 
 impl App {
@@ -512,7 +554,7 @@ impl App {
     pub(crate) fn diff_update(&mut self, msg: DiffMsg) -> Task<Msg> {
         let start_open = self.settings().diff.open;
         match msg {
-            DiffMsg::Show(scope, file) => return self.show_diff(scope, file),
+            DiffMsg::Show(scope, file) => return self.show_diff(scope, file.map(|path| (path, None))),
             DiffMsg::Flip => {
                 if self.page != Page::Chat || !self.settings().show_right_panel || !self.panel.shown().contains(&Surface::Diff) {
                     return self.show_diff(Scope::Changes, None);
@@ -603,7 +645,7 @@ impl App {
             }
             DiffMsg::File(path) => {
                 self.diffs.picked = Some(path.clone());
-                self.diffs.seek = Some(path.clone());
+                self.diffs.seek = Some((path.clone(), None));
                 self.diffs.set_open(&path, true, start_open);
             }
             DiffMsg::Refresh => (self.diffs.stale, self.diffs.asked, self.diffs.rest) = (true, true, None),
@@ -612,8 +654,22 @@ impl App {
         Task::none()
     }
 
-    /// Opens the tab with these changes, at this file.
-    fn show_diff(&mut self, scope: Scope, file: Option<String>) -> Task<Msg> {
+    /// Brings a comment into sight that stands under a line of a file, in the changes of a section.
+    pub(crate) fn diff_note(&mut self, section: &str, path: &str, at: Spot, to: To) -> Task<Msg> {
+        let Some(thread) = self.active_thread.as_deref().and_then(|id| self.thread(id)) else { return Task::none() };
+        // Those on show are known by more than the section says.
+        let now = Some(self.diff_scope(thread)).filter(|now| section_of(now, &thread.messages).0 == section);
+        match now.or_else(|| scope_of(section, &thread.messages)) {
+            Some(scope) => self.show_diff(scope, Some((path.to_owned(), Some((at, to))))),
+            None => {
+                self.say(Tone::Info, "These changes are not there any more", "The turn they were made in was taken back.");
+                Task::none()
+            }
+        }
+    }
+
+    /// Opens the tab with these changes, at this file, or at a comment in it.
+    fn show_diff(&mut self, scope: Scope, file: Option<(String, Option<(Spot, To)>)>) -> Task<Msg> {
         let Some(id) = self.active_thread.clone() else { return Task::none() };
         self.page = Page::Chat;
         self.popup = None;
@@ -622,17 +678,17 @@ impl App {
             self.save_soon = true;
         }
         self.pick_diff(&id, scope.clone());
-        if let Some(path) = file {
+        self.panel.open(Surface::Diff);
+        if let Some((path, note)) = file {
             let all = self.settings().diff.open;
             self.diffs.view(&id).open.entry(scope).or_insert_with(|| Open { all, ..Open::default() }).set(&path, true);
             self.diffs.picked = Some(path.clone());
-            self.diffs.seek = Some(path);
+            self.diffs.seek = Some((path, note));
             // It may be on show already.
             if self.diff_want().is_some_and(|want| self.diffs.shown.as_ref().is_some_and(|s| s.want == want)) {
                 self.diffs.arrange(all);
             }
         }
-        self.panel.open(Surface::Diff);
         Task::none()
     }
 
@@ -675,7 +731,7 @@ impl App {
                 self.diffs.set_open(&path, !open, start_open);
                 // Its lines were under its head at the top of the list: the head stays there.
                 if matches!(act, Act::Toggle { stuck: true, .. }) {
-                    self.diffs.show(path, true);
+                    self.diffs.show(path, None, true);
                 }
             }
             Act::Menu(file) => {
@@ -688,6 +744,12 @@ impl App {
                 let (dir, since, version) = (shown.want.dir.clone(), shown.answer.since.clone(), self.diffs.version);
                 let text = async move { tokio::task::spawn_blocking(move || review::text(&dir, &since, &path)).await.ok().flatten().map(Arc::from) };
                 return Task::perform(text, move |text| Msg::Diff(DiffMsg::Text(version, file, hunk, text)));
+            }
+            Act::Remark((file, first, last)) => {
+                let Some(messages) = self.thread(&shown.want.thread).map(|t| &t.messages) else { return Task::none() };
+                let (section, title) = section_of(&shown.want.scope, messages);
+                let about = shown.files().get(file).and_then(|f| remark::on_diff(&section, &title, f, first, last, ""));
+                return about.map_or_else(Task::none, |about| self.remark_begin(about, (first, last)));
             }
         }
         Task::none()
@@ -787,6 +849,19 @@ mod tests {
     }
 
     #[test]
+    fn a_comment_leads_back_to_the_changes_it_was_made_in() {
+        let prompt = |at: u64| Message::User { text: "go".into(), attachments: vec![], at: Some(at), steer: false };
+        let talk = [prompt(20), prompt(30)];
+        let there = |scope: Scope| section_of(&scope, &talk);
+        assert_eq!(there(Scope::Turn(30)), ("turn:2".into(), "Turn 2".into()));
+        for scope in [Scope::Changes, Scope::Uncommitted, Scope::Turn(20), Scope::Turn(30), Scope::Commit { hash: "0123456789".into(), subject: String::new() }] {
+            assert_eq!(scope_of(&there(scope.clone()).0, &talk), Some(scope));
+        }
+        assert_eq!(there(Scope::Commit { hash: "0123456789".into(), subject: "Fix it".into() }).1, "Commit 0123456");
+        assert_eq!((scope_of("turn:2", &talk[..1]), scope_of("file:a.rs", &talk)), (None, None));
+    }
+
+    #[test]
     fn files_are_open_all_or_none_but_for_some() {
         let mut open = Open::default();
         open.set("a", true);
@@ -803,13 +878,15 @@ mod tests {
         let mut tab = DiffTab { shown: Some(Shown::new(want(), answer(vec![file("src/a.rs", vec![]), file("src/b.rs", vec![])]))), ..DiffTab::default() };
         tab.arrange(false);
         assert_eq!((tab.open.as_slice(), tab.version, &tab.seen), (&[false, false][..], 1, &None));
-        tab.seek = Some("src/b.rs".into());
+        let seen = |n: u64, note: Option<(Spot, To)>| Some(Seen { n, path: "src/b.rs".into(), note, at_once: false });
+        tab.seek = Some(("src/b.rs".into(), None));
         tab.set_open("src/b.rs", true, false);
-        assert_eq!((tab.open.as_slice(), tab.version, &tab.seen), (&[false, true][..], 2, &Some((1, "src/b.rs".into(), false))));
-        // Asked for once more, it comes once more.
-        tab.seek = Some("src/b.rs".into());
+        assert_eq!((tab.open.as_slice(), tab.version, &tab.seen), (&[false, true][..], 2, &seen(1, None)));
+        // Asked for once more, it comes once more, or a comment in it.
+        let note = Some(((Side::New, 4), To::Middle));
+        tab.seek = Some(("src/b.rs".into(), note));
         tab.arrange(false);
-        assert_eq!((tab.version, &tab.seen), (2, &Some((2, "src/b.rs".into(), false))));
+        assert_eq!((tab.version, &tab.seen), (2, &seen(2, note)));
         assert_eq!(folders(&tab.shown.as_ref().unwrap().tree), HashSet::from(["src".to_owned()]));
     }
 }

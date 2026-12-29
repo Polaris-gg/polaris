@@ -1,7 +1,9 @@
 //! Starting a fresh chat: a compact summary of an old thread, and the /init prompt.
 
 use crate::model::{Answered, Message, Plan, Thread};
+use crate::remark::{self, Lines};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 
 /// What `/init` does in Claude Code: have the agent learn the project and write it down.
 pub const INIT_PROMPT: &str = "Look through this project and write down what a future session needs to know: what it is, how it is laid out, how to build, run and test it, and the conventions to follow. Save it as CLAUDE.md (or AGENTS.md if the project already uses that name), updating the file if it exists. Keep it short and concrete.";
@@ -22,7 +24,7 @@ pub fn compact(thread: &Thread) -> String {
     let mut files: Vec<String> = vec![];
     for m in &thread.messages {
         match m {
-            Message::User { text, .. } => asks.push((clip(text, 300), String::new())),
+            Message::User { text, .. } => asks.push((clip(&readable(text), 300), String::new())),
             Message::Assistant { text, .. } => {
                 if let Some(last) = asks.last_mut() {
                     last.1 = clip(text, 500); // the last reply of a request wins
@@ -182,15 +184,18 @@ const QUOTE: &str = "> Assistant quote:";
 /// Ahead of what the user says about the quote over it.
 const COMMENT: &str = "Comment: ";
 
-/// A reply, or a part of one, that a prompt answers, and what the user says about just that.
+/// A reply, or a part of one, that a prompt answers, or lines of a file it is about, and what the
+/// user says about just that.
 ///
-/// The state file keeps it as text: the words alone, or with the comment after them as an agent
-/// reads it. A version that knows no comments takes the whole for the quote.
+/// The state file keeps it as text: the words alone, or with the comment as an agent reads it. A
+/// version that knows no comments takes the whole for the quote.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(from = "String", into = "String")]
 pub struct Quote {
     pub text: String,
     pub comment: String,
+    /// The text is code: where it stands.
+    pub lines: Option<Lines>,
 }
 
 impl Quote {
@@ -199,17 +204,24 @@ impl Quote {
         if self.comment.is_empty() { &self.text } else { &self.comment }
     }
 
-    /// Sets the comment. Its empty lines go: one ends it in a prompt.
+    /// Sets the comment. That on a reply loses its empty lines: one ends it in a prompt.
     pub fn say(&mut self, comment: &str) {
+        if self.lines.is_some() {
+            comment.trim().clone_into(&mut self.comment);
+            return;
+        }
         self.comment = comment.lines().map(str::trim_end).filter(|l| !l.is_empty()).collect::<Vec<_>>().join("\n").trim().to_owned();
     }
 }
 
 impl From<String> for Quote {
     fn from(kept: String) -> Self {
+        if let Some((quote, "")) = remark::read(&kept) {
+            return quote;
+        }
         match kept.rsplit_once(&format!("\n\n{COMMENT}")) {
-            Some((text, comment)) => Quote { text: text.to_owned(), comment: comment.to_owned() },
-            None => Quote { text: kept, comment: String::new() },
+            Some((text, comment)) => Quote { text: text.to_owned(), comment: comment.to_owned(), lines: None },
+            None => Quote { text: kept, ..Quote::default() },
         }
     }
 }
@@ -222,7 +234,11 @@ impl From<&str> for Quote {
 
 impl From<Quote> for String {
     fn from(q: Quote) -> Self {
-        if q.comment.is_empty() { q.text } else { format!("{}\n\n{COMMENT}{}", q.text, q.comment) }
+        match &q.lines {
+            Some(lines) => remark::write(&q, lines),
+            None if q.comment.is_empty() => q.text,
+            None => format!("{}\n\n{COMMENT}{}", q.text, q.comment),
+        }
     }
 }
 
@@ -240,10 +256,10 @@ pub fn excerpt(reply: &str) -> String {
 }
 
 /// A prompt with the quotes it answers ahead of it, each a block of its own with what the user
-/// says about it under it.
+/// says about it under it, and with the comments on lines after it.
 pub fn with_quotes(quotes: &[Quote], typed: &str) -> String {
     let mut out = String::new();
-    for quote in quotes {
+    for quote in quotes.iter().filter(|q| q.lines.is_none()) {
         out.push_str(QUOTE);
         for line in quote.text.lines() {
             out.push_str(if line.is_empty() { "\n>" } else { "\n> " });
@@ -257,10 +273,17 @@ pub fn with_quotes(quotes: &[Quote], typed: &str) -> String {
         }
     }
     out.push_str(typed);
-    out.trim_end().to_owned()
+    out.truncate(out.trim_end().len());
+    for (quote, lines) in quotes.iter().filter_map(|q| Some((q, q.lines.as_ref()?))) {
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        out.push_str(&remark::write(quote, lines));
+    }
+    out
 }
 
-/// The quotes a prompt opens with, and the words after them: what [`with_quotes`] put together.
+/// The quotes of a prompt, and its words: what [`with_quotes`] put together.
 pub fn split_quotes(text: &str) -> (Vec<Quote>, &str) {
     let (mut quotes, mut rest) = (vec![], text);
     while let Some(after) = rest.strip_prefix(QUOTE).filter(|a| a.is_empty() || a.starts_with('\n')) {
@@ -276,9 +299,33 @@ pub fn split_quotes(text: &str) -> (Vec<Quote>, &str) {
             (comment, rest) = said.split_once("\n\n").unwrap_or((said, ""));
             rest = rest.trim_start_matches('\n');
         }
-        quotes.push(Quote { text: lines.join("\n"), comment: comment.to_owned() });
+        quotes.push(Quote { text: lines.join("\n"), comment: comment.to_owned(), lines: None });
     }
-    (quotes, rest)
+    let (comments, words) = remark::split(rest);
+    quotes.extend(comments);
+    (quotes, words)
+}
+
+/// A prompt as a person reads it where there is only text: of a comment on lines it says which
+/// lines, and leaves the code out.
+pub fn readable(prompt: &str) -> Cow<'_, str> {
+    let (comments, words) = remark::split(prompt);
+    if comments.is_empty() {
+        return prompt.into();
+    }
+    let said = comments.iter().filter_map(|q| Some(format!("{}: {}", q.lines.as_ref()?.label(), q.comment)));
+    Some(words.to_owned()).filter(|w| !w.is_empty()).into_iter().chain(said).collect::<Vec<_>>().join("\n\n").into()
+}
+
+/// What a thread that begins with this prompt is about: what was typed, or else what is
+/// commented on or quoted.
+pub fn headline(prompt: &str) -> Cow<'_, str> {
+    let (quotes, words) = split_quotes(prompt);
+    match quotes.first().filter(|_| words.trim().is_empty()) {
+        Some(Quote { lines: Some(lines), .. }) => format!("Review: {}", lines.label()).into(),
+        Some(quote) => quote.label().to_owned().into(),
+        None => words.into(),
+    }
 }
 
 // ------------------------------------------------------------- where a quote was taken from
@@ -437,6 +484,18 @@ mod tests {
     }
 
     #[test]
+    fn a_prompt_with_comments_can_be_read_and_names_its_thread() {
+        let file = crate::diff::FileDiff::whole("/p/src/queue.ts".into(), "one\ntwo\nthree");
+        let comments = [remark::on_file("src/queue.ts", &file, 1, 2, "Why two?"), remark::on_file("src/queue.ts", &file, 3, 3, "Name it.")];
+        let sent = with_quotes(&comments, "Look at these.");
+        assert_eq!(readable(&sent), "Look at these.\n\nqueue.ts L1 to L2: Why two?\n\nqueue.ts L3: Name it.");
+        assert_eq!((readable("Just words."), headline(&sent)), ("Just words.".into(), "Look at these.".into()));
+        assert_eq!(headline(&with_quotes(&comments, "")), "Review: queue.ts L1 to L2");
+        assert_eq!(headline(&with_quotes(&["the plan".into()], "")), "the plan");
+        assert!(compact(&Thread { messages: vec![user(&sent, false)], ..Thread::new("t".into(), "p".into(), crate::model::ProviderKind::Claude, "T".into(), 0) }).contains("- Asked: Look at these. queue.ts L1 to L2: Why two? queue.ts L3: Name it.\n"));
+    }
+
+    #[test]
     fn quotes_go_ahead_of_the_prompt_and_come_back_out() {
         let quotes: Vec<Quote> = vec!["first line\n\nthird line".into(), "another".into()];
         let sent = with_quotes(&quotes, "what about this?");
@@ -470,7 +529,7 @@ mod tests {
     fn the_state_file_keeps_a_quote_as_text() {
         let plain: Quote = "Use a mutex.".into();
         assert_eq!(serde_json::to_string(&plain).unwrap(), "\"Use a mutex.\"", "as before there were comments");
-        let said = Quote { text: "Use a mutex.\n\nOr two.".into(), comment: "Why?".into() };
+        let said = Quote { text: "Use a mutex.\n\nOr two.".into(), comment: "Why?".into(), lines: None };
         let kept = serde_json::to_string(&said).unwrap();
         assert_eq!(kept, "\"Use a mutex.\\n\\nOr two.\\n\\nComment: Why?\"");
         assert_eq!(serde_json::from_str::<Quote>(&kept).unwrap(), said);

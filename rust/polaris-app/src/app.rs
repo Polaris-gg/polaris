@@ -275,6 +275,8 @@ pub enum PopupKind {
     DiffBase,
     /// The editors that an open file (its number) can be opened in.
     FileEditors(u32),
+    /// What is in a folder of its path: the file's number, and that of the part.
+    Crumb(u32, usize),
 }
 
 #[derive(Clone, Debug)]
@@ -708,6 +710,8 @@ pub enum Msg {
     Cite,
     /// The quotes in the composer and over sent messages (`citations.rs`).
     Quote(crate::citations::QuoteMsg),
+    /// Comments on lines of a file or a diff (`remarks.rs`).
+    Remark(crate::remarks::RemarkMsg),
     /// Sends the other way while a turn runs: steers where sending queues, queues where it steers.
     SendOther,
     /// Sends one way, whatever the setting says (the scripted sends of a screenshot run).
@@ -876,10 +880,13 @@ pub struct App {
     pub attachments: Vec<polaris_core::attachment::Attachment>,
     /// Attachments picked in other threads and not sent yet (kept until the app closes).
     pub(crate) attachments_of: HashMap<String, Vec<polaris_core::attachment::Attachment>>,
-    /// Replies quoted in the composer: they go ahead of the next prompt (`context::with_quotes`).
+    /// Replies quoted in the composer, and comments on lines: they go with the next prompt
+    /// (`context::with_quotes`).
     pub quotes: Vec<Quote>,
     /// What the user is saying about one of them.
     pub comment: Option<crate::citations::Comment>,
+    /// Comments on lines that are being written.
+    pub(crate) remarks: Vec<crate::remarks::Form>,
     /// Selected text of a reply that can be cited, and the button for it.
     pub cite: Option<CiteAt>,
     cite_n: u64,
@@ -1142,6 +1149,7 @@ impl App {
             attachments_of: HashMap::new(),
             quotes: vec![],
             comment: None,
+            remarks: vec![],
             cite: None,
             cite_n: 0,
             queue_open: true,
@@ -1797,7 +1805,7 @@ impl App {
         }
         self.quota_low.step(self.usage_left(), Instant::now());
         // Whatever moved the composer's caret may have opened, changed or closed its list.
-        let task = Task::batch([task, self.refresh_mention(), self.link_tell(), self.files_sync(), self.diff_sync()]);
+        let task = Task::batch([task, self.refresh_mention(), self.link_tell(), self.files_sync(), self.diff_sync(), self.strip_sync()]);
         // The stash's list is a quick pick, not a panel: typing on, or anything else opening, ends it.
         if self.stash_menu.is_some() && (moved_on || self.mention.is_some() || self.popup_held() || self.modal_open()) {
             self.stash_menu = None;
@@ -3278,6 +3286,7 @@ impl App {
                     }
                     self.md.remove(g);
                     self.diffs.forget(g);
+                    self.remarks.retain(|f| !f.is_of(g));
                     self.streams.forget(g);
                     self.plan_md.remove(g);
                     self.todos.remove(g);
@@ -3451,6 +3460,7 @@ impl App {
             }
             Msg::Cite => return self.cite_selection(),
             Msg::Quote(m) => return self.quote_update(m),
+            Msg::Remark(m) => return self.remark_update(m),
             Msg::RemoveAttachment(i) => {
                 if i < self.attachments.len() {
                     self.attachments.remove(i);
@@ -4279,7 +4289,7 @@ impl App {
         self.keep_files_place(&thread_id);
         if let Some(t) = self.store.thread_mut(&thread_id) {
             if t.messages.is_empty() {
-                t.title = if prompt.is_empty() { attachments.first().map(|a| a.name.clone()).unwrap_or_default() } else { provider_title(&prompt) };
+                t.title = if prompt.is_empty() { attachments.first().map(|a| a.name.clone()).unwrap_or_default() } else { provider_title(&polaris_core::context::headline(&prompt)) };
             }
             t.revive();
             t.messages.push(Message::User { text: prompt.clone(), attachments, at: Some(sent), steer });

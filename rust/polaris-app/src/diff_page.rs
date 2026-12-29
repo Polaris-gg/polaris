@@ -5,7 +5,7 @@
 use crate::anim::{Show, To};
 use crate::app::*;
 use crate::chat::quiet;
-use crate::diff_tab::{DiffMsg, Scope, Shown, Why};
+use crate::diff_tab::{DiffMsg, Scope, Shown, Why, section_of};
 use crate::diff_view::{color_of, diff_view};
 use crate::fit::fit;
 use crate::icons::{self, icon};
@@ -35,7 +35,7 @@ const REFS: usize = 200;
 const TURNS: usize = 200;
 
 /// The turns of a thread: the number of each, and when its prompt went. The latest first.
-fn turns(messages: &[Message]) -> Vec<(usize, u64)> {
+pub(crate) fn turns(messages: &[Message]) -> Vec<(usize, u64)> {
     let prompts = messages.iter().filter(|m| m.starts_turn()).enumerate();
     let mut out: Vec<(usize, u64)> = prompts.filter_map(|(i, m)| if let Message::User { at: Some(at), .. } = m { Some((i + 1, *at)) } else { None }).collect();
     out.reverse();
@@ -81,7 +81,7 @@ impl App {
                 }
                 Err(Why::Failed(why)) => middle(t, why.clone(), t.error_text, None, fits),
                 Ok(files) if files.is_empty() => middle(t, "No net changes in this selection.".into(), quiet_ink, None, fits),
-                Ok(_) => self.diff_list(t, s, room, fits),
+                Ok(_) => self.diff_list(t, s, thread, room, fits),
             },
         };
         column![crate::panel::subheader(t, self.diff_bar(t, thread, &scope, shown, room)), body].into()
@@ -138,11 +138,22 @@ impl App {
         row![container(left).width(Length::Fill).clip(true), right]
     }
 
-    fn diff_list<'a>(&'a self, t: Tokens, shown: &'a Shown, room: f32, fits: bool) -> El<'a> {
+    fn diff_list<'a>(&'a self, t: Tokens, shown: &'a Shown, thread: &'a Thread, room: f32, fits: bool) -> El<'a> {
         let (look, tab) = (self.settings().diff, &self.diffs);
         let list = key_of(&("diff", &shown.want.thread, &shown.want.scope));
-        let view = diff_view(t, shown.files(), &tab.open, (list, tab.version), |act| Msg::Diff(DiffMsg::Act(act))).split(look.split).wrap(!look.straight).reveals(true);
-        let seen = tab.seen.as_ref().and_then(|(n, path, at_once)| Some(Show { n: *n, at: shown.place(path)?, to: To::Top, at_once: *at_once }));
+        let files = shown.files();
+        let notes = self.remark_notes(t, &section_of(&shown.want.scope, &thread.messages).0, files, &tab.open, |path| shown.place(path));
+        let seen = tab.seen.as_ref().and_then(|seen| {
+            let file = shown.place(&seen.path)?;
+            let (at, to) = match seen.note {
+                None => (file, To::Top),
+                // A comment has a place as soon as the lines of its file are here.
+                Some((line, to)) => (files.len() + notes.at(file, line).filter(|_| tab.open.get(file) == Some(&true))?, to),
+            };
+            Some(Show { n: seen.n, at, to, at_once: seen.at_once })
+        });
+        let view = diff_view(t, files, &tab.open, (list, tab.version), |act| Msg::Diff(DiffMsg::Act(act)));
+        let view = view.split(look.split).wrap(!look.straight).reveals(true).notes(notes.notes).picked(notes.picked).remarks(notes.free);
         let thumb = Color { a: 0.5, ..t.muted_foreground };
         let list = crate::anim::smooth_scroll_show(view, list, thumb, seen, fits);
         if !look.tree {

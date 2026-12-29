@@ -62,7 +62,7 @@ pub fn briefing(mates: &[Mate]) -> Option<String> {
         };
         s.push_str(&format!("- \"{}\" ({}), {state}", clip(&m.thread.title, 60), provider_name(m.thread.provider)));
         if let Some(r) = last_request(m.thread) {
-            s.push_str(&format!(". Asked: {}", clip(r, 220)));
+            s.push_str(&format!(". Asked: {}", clip(&crate::context::readable(r), 220)));
         }
         let files = changed_files(m.thread);
         if !files.is_empty() {

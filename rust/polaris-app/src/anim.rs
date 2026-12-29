@@ -799,10 +799,17 @@ impl<M: Clone + 'static, T, R: iced::advanced::Renderer> Widget<M, T, R> for Hov
 /// under it, so it belongs around pop-ups only.
 pub struct Keys<'a, M, T, R> {
     content: Element<'a, M, T, R>,
+    /// What the left arrow does.
+    left: Option<M>,
 }
 
 pub fn keys<'a, M: Clone + 'static, T: 'a, R: iced::advanced::Renderer + 'a>(content: impl Into<Element<'a, M, T, R>>) -> Element<'a, M, T, R> {
-    Element::new(Keys { content: content.into() })
+    keys_left(content, None)
+}
+
+/// The same, with something to do for the left arrow.
+pub fn keys_left<'a, M: Clone + 'static, T: 'a, R: iced::advanced::Renderer + 'a>(content: impl Into<Element<'a, M, T, R>>, left: Option<M>) -> Element<'a, M, T, R> {
+    Element::new(Keys { content: content.into(), left })
 }
 
 /// The menu rows under `tree` in the order they are laid out, each with the scrolling list it is
@@ -904,6 +911,13 @@ impl<M: Clone + 'static, T, R: iced::advanced::Renderer> Widget<M, T, R> for Key
                 Named::ArrowDown | Named::ArrowUp => {
                     if light(&mut tree.children[0], if *key == Named::ArrowDown { 1 } else { -1 }) {
                         shell.request_redraw();
+                        shell.capture_event();
+                        return;
+                    }
+                }
+                Named::ArrowLeft => {
+                    if let Some(msg) = &self.left {
+                        shell.publish(msg.clone());
                         shell.capture_event();
                         return;
                     }
@@ -1665,18 +1679,33 @@ impl<M, T, R: iced::advanced::Renderer> Widget<M, T, R> for Sweep<'_, M, T, R> {
 pub struct Probe<'a, M, T, R> {
     content: Element<'a, M, T, R>,
     on_bounds: Box<dyn Fn(Rectangle) -> M + 'a>,
+    in_list: bool,
+}
+
+#[derive(Default)]
+struct Probed {
+    /// The bounds it told last.
+    told: Option<Rectangle>,
+    /// How far the list is scrolled that it is in.
+    scrolled: Vector,
 }
 
 pub fn probe<'a, M: 'a, T: 'a, R: iced::advanced::Renderer + 'a>(content: impl Into<Element<'a, M, T, R>>, on_bounds: impl Fn(Rectangle) -> M + 'a) -> Element<'a, M, T, R> {
-    Element::new(Probe { content: content.into(), on_bounds: Box::new(on_bounds) })
+    Element::new(Probe { content: content.into(), on_bounds: Box::new(on_bounds), in_list: false })
+}
+
+/// The same for something in a list that scrolls. How far that is scrolled is known as soon as the
+/// pointer moves over it, so before it can be clicked.
+pub fn probe_in_list<'a, M: 'a, T: 'a, R: iced::advanced::Renderer + 'a>(content: impl Into<Element<'a, M, T, R>>, on_bounds: impl Fn(Rectangle) -> M + 'a) -> Element<'a, M, T, R> {
+    Element::new(Probe { content: content.into(), on_bounds: Box::new(on_bounds), in_list: true })
 }
 
 impl<M, T, R: iced::advanced::Renderer> Widget<M, T, R> for Probe<'_, M, T, R> {
     fn tag(&self) -> tree::Tag {
-        tree::Tag::of::<Option<Rectangle>>()
+        tree::Tag::of::<Probed>()
     }
     fn state(&self) -> tree::State {
-        tree::State::new(None::<Rectangle>)
+        tree::State::new(Probed::default())
     }
     fn children(&self) -> Vec<Tree> {
         vec![Tree::new(&self.content)]
@@ -1708,11 +1737,18 @@ impl<M, T, R: iced::advanced::Renderer> Widget<M, T, R> for Probe<'_, M, T, R> {
         viewport: &Rectangle,
     ) {
         self.content.as_widget_mut().update(&mut tree.children[0], event, layout, cursor, renderer, clipboard, shell, viewport);
-        let b = layout.bounds();
-        let st = tree.state.downcast_mut::<Option<Rectangle>>();
-        let moved = st.is_none_or(|old| (old.y - b.y).abs() > 0.5 || (old.x - b.x).abs() > 0.5 || (old.width - b.width).abs() > 0.5);
+        let st = tree.state.downcast_mut::<Probed>();
+        // The event has the pointer's place in the window, `cursor` the one among what scrolls.
+        if self.in_list
+            && let Event::Mouse(mouse::Event::CursorMoved { position }) = event
+            && let Some(inside) = cursor.position()
+        {
+            st.scrolled = inside - *position;
+        }
+        let b = layout.bounds() - st.scrolled;
+        let moved = st.told.is_none_or(|old| (old.y - b.y).abs() > 0.5 || (old.x - b.x).abs() > 0.5 || (old.width - b.width).abs() > 0.5);
         if moved {
-            *st = Some(b);
+            st.told = Some(b);
             shell.publish((self.on_bounds)(b));
         }
     }

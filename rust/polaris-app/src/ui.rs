@@ -311,7 +311,12 @@ pub(crate) fn tip_noted<'a>(t: Tokens, content: impl Into<El<'a>>, hint: impl In
         Some(note) => iced::widget::column![line, text(note).size(t.s(12.0)).color(t.muted_foreground)].spacing(2).into(),
         None => line.into(),
     };
-    tooltip(content, bubble(t, words, 320.0), at).gap(5).padding(0).delay(crate::chips::REST).into()
+    tip_of(t, content, words, 320.0, at)
+}
+
+/// [`tip`] with more to say than a line.
+pub(crate) fn tip_of<'a>(t: Tokens, content: impl Into<El<'a>>, face: El<'a>, width: f32, at: Position) -> El<'a> {
+    tooltip(content, bubble(t, face, width), at).gap(5).padding(0).delay(crate::chips::REST).into()
 }
 
 /// What the words of a tip stand on, `width` at the most.

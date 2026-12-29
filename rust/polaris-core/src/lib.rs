@@ -42,6 +42,7 @@ pub mod questions;
 pub mod queue;
 pub mod quota;
 pub mod recall;
+pub mod remark;
 pub mod remote;
 pub mod review;
 pub mod rewind;

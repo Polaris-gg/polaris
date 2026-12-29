@@ -1,12 +1,14 @@
 //! Quotes of a reply (`AssistantCitationChip.tsx`). "Cite" and "Reply" put them in the composer,
 //! where they stand as chips, as they do over the sent message. What the user says about one is
 //! written in a field at it (`AssistantCitationCommentEditor.tsx`), and a click on one goes to
-//! the reply it was taken from (`useAssistantCitationTarget.ts`).
+//! the reply it was taken from (`useAssistantCitationTarget.ts`). Comments on lines are kept with
+//! them and have chips of the same kind (`remarks.rs`).
 
 use crate::app::{App, COMPOSER_ID, Msg, Page};
 use crate::chat::clip_chars;
 use crate::fit::fit;
 use crate::icons::icon;
+use crate::remarks::{self, RemarkMsg};
 use crate::theme::Tokens;
 use crate::ui::{self, Position, fade};
 use crate::uifont::{self, Wrapping, text};
@@ -93,10 +95,10 @@ fn add(quotes: &mut Vec<Quote>, words: &str) -> Option<(usize, bool)> {
     if words.is_empty() || words.chars().count() > CITE_MAX {
         return None;
     }
-    if let Some(at) = quotes.iter().position(|q| q.text == words) {
+    if let Some(at) = quotes.iter().position(|q| q.lines.is_none() && q.text == words) {
         return Some((at, false));
     }
-    quotes.push(Quote { text: words.to_owned(), comment: String::new() });
+    quotes.push(Quote { text: words.to_owned(), ..Quote::default() });
     Some((quotes.len() - 1, true))
 }
 
@@ -137,17 +139,30 @@ impl Chip {
 }
 
 /// A quote as a chip (`ContextChip` of kind "citation"), which leads to its reply. In the
-/// composer it has a pencil for the comment on it, and a button that drops it.
+/// composer it has a pencil for the comment on it, and a button that drops it. A comment on lines
+/// (kind "review-comment") says which, and leads to them.
 pub(crate) fn chip<'a>(t: Tokens, quote: &Quote, place: Place) -> El<'a> {
-    let look = Chip::of(t, 0.16, 259.0);
-    let words = container(fit(label(quote), t.s(12.0)).font(uifont::medium()).color(look.ink).line(t.s(15.0))).max_width(t.s(192.0));
-    let face = row![icon("quote", t.s(14.0), look.ink), words].spacing(4).align_y(Alignment::Center);
+    let lines = quote.lines.as_ref();
+    let look = Chip::of(t, 0.16, if lines.is_some() { 292.0 } else { 259.0 });
+    let label = lines.map_or_else(|| label(quote), |lines| lines.label());
+    let words = container(fit(label, t.s(12.0)).font(uifont::medium()).color(look.ink).line(t.s(15.0))).max_width(t.s(192.0));
+    let face = row![icon(if lines.is_some() { "message-circle" } else { "quote" }, t.s(14.0), look.ink), words].spacing(4).align_y(Alignment::Center);
     let (thread, at, sent) = match place {
         Place::Sent(thread, at) => (thread, at, true),
         Place::Composer(thread, ..) => (thread, usize::MAX, false),
     };
-    let open = Msg::Quote(QuoteMsg::Open(thread.to_owned(), at, quote.text.clone()));
+    let open = match (lines, &place) {
+        (None, _) => Msg::Quote(QuoteMsg::Open(thread.to_owned(), at, quote.text.clone())),
+        (Some(_), Place::Composer(_, i, _)) => Msg::Remark(RemarkMsg::Show(*i)),
+        (Some(lines), Place::Sent(..)) => Msg::Remark(RemarkMsg::Open(lines.path.clone(), remarks::line_of(quote))),
+    };
     let mut all = row![look.part(face, open, [false, sent])].spacing(4).align_y(Alignment::Center);
+    if let Some(lines) = lines {
+        if let Place::Composer(_, i, _) = place {
+            all = all.push(look.act(t, "x", 11.0, Msg::DropQuote(i), false));
+        }
+        return ui::tip_of(t, look.around(all), remarks::details(t, quote, lines), remarks::DETAILS_W, Position::Top);
+    }
     if let Place::Composer(_, i, writing) = place {
         let pencil = look.act(t, "pencil", 10.0, Msg::Quote(QuoteMsg::Comment(i)), writing);
         let pencil = if writing { crate::anim::probe(pencil, |r| Msg::Quote(QuoteMsg::At(r))) } else { ui::tip(t, pencil, if quote.comment.is_empty() { "Add a comment" } else { "Edit the comment" }, None, Position::Top) };
@@ -338,7 +353,7 @@ mod tests {
         let long = label(&"word ".repeat(40).as_str().into());
         assert_eq!(long.chars().count(), 65, "64 characters and an ellipsis");
         // A comment stands for the words it is about, as it was written.
-        let said = Quote { text: "Use a mutex".into(), comment: "Why *not*\na channel?".into() };
+        let said = Quote { text: "Use a mutex".into(), comment: "Why *not*\na channel?".into(), lines: None };
         assert_eq!(label(&said), "Why *not* a channel?");
     }
 

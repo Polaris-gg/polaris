@@ -166,7 +166,7 @@ fn some(s: &str) -> String {
 
 fn message(m: &Message) -> wire::Message {
     match m {
-        Message::User { text, attachments, steer, .. } => wire::Message::User { text: some(text), files: attachments.iter().map(|a| a.name.clone()).collect(), steer: *steer },
+        Message::User { text, attachments, steer, .. } => wire::Message::User { text: some(&polaris_core::context::readable(text)), files: attachments.iter().map(|a| a.name.clone()).collect(), steer: *steer },
         Message::Assistant { text, .. } => wire::Message::Assistant { text: some(text) },
         Message::Thinking { text } => wire::Message::Thinking { text: some(text) },
         Message::Tool { id, name, summary, output, is_error } => {
