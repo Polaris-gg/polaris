@@ -3,12 +3,14 @@
 //!
 //! Where the user can be asked, Codex asks before it acts as the access mode says: the
 //! app-server then sends requests of its own (`codex_asks.rs`), which wait over the composer until
-//! they are answered (the Electron app's `CodexAdapterV2`).
+//! they are answered (the Electron app's `CodexAdapterV2`). What the user says while the turn runs
+//! goes to that turn (`codex_steer.rs`).
 
 use super::codex_agents::Agents;
 use super::codex_asks::{Pending, ask_of, at_once, later, ours, reply};
 use super::codex_items::{COMPACTION, tool_item, tool_result};
-use super::{AgentEvent, Answer, Decision, TurnRequest, next_answer, short};
+use super::codex_steer::{Aside, Stage, input};
+use super::{AgentEvent, Answer, Decision, TurnRequest, next_answer, next_steer, short};
 use crate::catalog::Access;
 use crate::compaction::Compaction;
 use anyhow::{Context, Result, bail};
@@ -16,7 +18,7 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::process::Stdio;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::time::{Instant, sleep_until};
 
@@ -49,7 +51,8 @@ impl Tally {
 }
 
 /// How long Codex may still go on by itself when an agent that outlived the turn is done: it
-/// hears of that and may have something to say.
+/// hears of that and may have something to say. No longer is waited for its word on what the user
+/// said to a turn that is over, either.
 const GOES_ON: Duration = Duration::from_secs(2);
 
 /// A turn as Codex tells of it, and what the app is told of that.
@@ -159,6 +162,8 @@ impl Turn {
                         out.push(AgentEvent::ToolResult { id: ask.id.clone(), output: String::new(), is_error: false });
                         out.push(AgentEvent::Ask(ask));
                     }
+                } else if item["type"] == "reasoning" {
+                    out.push(AgentEvent::Said);
                 } else if item["type"] == COMPACTION {
                     // Codex does not say how much room it made.
                     out.push(AgentEvent::Compaction(Compaction::Done { before: None, after: None }));
@@ -197,6 +202,19 @@ impl Turn {
     fn helper(&self, p: &Value) -> Option<String> {
         let thread = p["threadId"].as_str().or(p["conversationId"].as_str())?;
         (!self.own.is_empty() && thread != self.own).then(|| thread.to_owned())
+    }
+
+    fn stage(&self) -> Stage<'_> {
+        match &self.id {
+            _ if self.over => Stage::Over,
+            Some(id) => Stage::On(id),
+            None => Stage::Ahead,
+        }
+    }
+
+    /// Another turn was asked for.
+    fn begins(&mut self) {
+        (self.id, self.over, self.outlived) = (None, false, false);
     }
 
     /// How long to wait for more once the turn is over. `None`: until something comes, as it is
@@ -246,179 +264,234 @@ fn mode(req: &TurnRequest, model: &Value, effort: &Value) -> Option<Value> {
 pub async fn run(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>) -> Result<()> {
     let program = super::program(req)
         .context("`codex` was not found on PATH. Install Codex first.")?;
-    let mut cmd = super::spawn_command(req, &program, &["app-server".into()], &[])?;
-    let mut child = cmd
+    let mut child = super::spawn_command(req, &program, &["app-server".into()], &[])?
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .context("could not start codex")?;
-    let mut stdin = child.stdin.take().unwrap();
-    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
-
-    async fn send(stdin: &mut tokio::process::ChildStdin, v: Value) -> Result<()> {
-        let mut s = v.to_string();
-        s.push('\n');
-        stdin.write_all(s.as_bytes()).await?;
-        Ok(stdin.flush().await?)
-    }
-
-    send(&mut stdin, hello()).await?;
-
-    // Codex's own sandbox cannot nest inside ours, so inside bubblewrap it runs
-    // unrestricted; outside, it keeps its workspace-write sandbox.
-    let sandbox_mode = req.access.codex_sandbox(req.sandbox);
-    let (policy, reviewer) = approval(req);
-    let cwd = req.project_dir.to_string_lossy().into_owned();
-    // What Codex asked and still waits for, by the name the app knows the request under.
-    let mut asked: HashMap<String, Pending> = HashMap::new();
-    let mut answering = req.two_way();
-    let mut turn = Turn::default();
-    // The turn is over, and nothing comes any more after this.
-    let mut leave: Option<Instant> = None;
-
-    loop {
-        let line = tokio::select! {
-            line = lines.next_line() => line?,
-            answer = next_answer(req), if answering => {
-                // Nobody is left to answer: what is asked from now on stays open.
-                let Some(answer) = answer else { answering = false; continue };
-                let Some(pending) = asked.remove(&answer.id) else { continue };
-                send(&mut stdin, json!({"id": pending.rpc, "result": reply(&pending.kind, &answer)})).await?;
-                if answer.decision == Decision::ApproveForSession && !pending.rules.is_empty() {
-                    let _ = tx.send(AgentEvent::Allowed(pending.rules));
-                }
-                let _ = tx.send(AgentEvent::AskGone(answer.id));
-                continue;
-            }
-            () = sleep_until(leave.unwrap_or_else(Instant::now)), if leave.is_some() => break,
-        };
-        let Some(line) = line else { break };
-        let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
-
-        // A request from the server: for leave to act, or with questions. Anything else is
-        // refused instead of left hanging.
-        if let (Some(method), Some(rpc)) = (msg["method"].as_str(), msg.get("id")) {
-            if let Some(answer) = at_once(method, &msg["params"]) {
-                send(&mut stdin, json!({"id": rpc, "result": answer})).await?;
-                continue;
-            }
-            let Some((mut ask, kind, rules)) = ask_of(method, rpc, &msg["params"], &turn.files) else {
-                send(&mut stdin, json!({"id": rpc, "error": {"code": -32601, "message": "not supported"}})).await?;
-                continue;
-            };
-            ask.helper = turn.helper(&msg["params"]);
-            match ours(req, ask.kind, &rules) {
-                Some(decision) => {
-                    let answer = Answer { id: ask.id, decision, answers: vec![] };
-                    send(&mut stdin, json!({"id": rpc, "result": reply(&kind, &answer)})).await?;
-                }
-                None => {
-                    asked.insert(ask.id.clone(), Pending { rpc: rpc.clone(), kind, rules });
-                    let _ = tx.send(AgentEvent::Ask(ask));
-                }
-            }
-            continue;
-        }
-
-        if let Some(err) = msg.get("error") {
-            bail!("codex: {}", err["message"].as_str().unwrap_or("request failed"));
-        }
-
-        match msg["id"].as_u64() {
-            Some(1) => {
-                send(&mut stdin, json!({"method":"initialized"})).await?;
-                // The reviewer is named even where it is the user: a thread that is taken up
-                // again would keep the one it had. The list of steps is a tool that Codex has
-                // had to be asked for since 0.152.
-                let mut params = json!({
-                    "cwd": cwd, "sandbox": sandbox_mode, "approvalPolicy": policy, "approvalsReviewer": reviewer,
-                    "config": {"tools.update_plan.enabled": true},
-                });
-                if let Some(m) = &req.model {
-                    params["model"] = json!(m);
-                }
-                let (method, params) = match &req.session_id {
-                    Some(id) => {
-                        params["threadId"] = json!(id);
-                        ("thread/resume", params)
-                    }
-                    None => ("thread/start", params),
-                };
-                send(&mut stdin, json!({"id":2,"method":method,"params":params})).await?;
-            }
-            Some(2) => {
-                let id = msg["result"]["thread"]["id"].as_str().context("codex returned no thread id")?;
-                let _ = tx.send(AgentEvent::Session(id.to_owned()));
-                turn.own = id.to_owned();
-                if req.compacts() {
-                    // Not a prompt: a request of its own, which runs as a turn does.
-                    req.ready().await;
-                    send(&mut stdin, json!({"id":3,"method":"thread/compact/start","params":{"threadId":id}})).await?;
-                    continue;
-                }
-                // Each attachment is named by path; images also go inline as data URLs.
-                let prompt = crate::attachment::prompt_with_paths(&req.prompt, &req.attachments);
-                // Every model tells what it thinks only when it is asked to.
-                let mut start = json!({
-                    "threadId": id, "summary": "detailed",
-                    "input":[{"type":"text","text":prompt,"text_elements":[]}],
-                });
-                for a in req.attachments.iter().filter(|a| a.inline_image()) {
-                    start["input"].as_array_mut().unwrap().push(json!({"type":"image","url":a.data_url()?}));
-                }
-                if let Some(tier) = &req.service_tier {
-                    start["serviceTier"] = json!(tier);
-                }
-                let level = req.effort.as_deref().unwrap_or(crate::catalog::DEFAULT_LEVEL);
-                if let (Some(e), _) = crate::catalog::effort_args(req.provider, level) {
-                    start["effort"] = json!(e);
-                }
-                if let (_, Some(k)) = crate::catalog::effort_args(req.provider, level) {
-                    start["input"][0]["text"] = json!(format!("{k}\n\n{prompt}"));
-                }
-                match mode(req, &msg["result"]["model"], &start["effort"]) {
-                    Some(mode) => start["collaborationMode"] = mode,
-                    None if req.plan => bail!("this version of Codex has no plan mode"),
-                    None => {}
-                }
-                req.ready().await;
-                send(&mut stdin, json!({"id":3,"method":"turn/start","params":start})).await?;
-            }
-            _ => {}
-        }
-
-        let (Some(method), p) = (msg["method"].as_str(), &msg["params"]) else { continue };
-        // A request was settled without us: it timed out, or the turn was stopped.
-        if method == "serverRequest/resolved" {
-            let gone: Vec<String> = asked.iter().filter(|(_, pending)| pending.rpc == p["requestId"]).map(|(id, _)| id.clone()).collect();
-            for id in gone {
-                asked.remove(&id);
-                let _ = tx.send(AgentEvent::AskGone(id));
-            }
-        }
-        for event in turn.told(method, p) {
-            let _ = tx.send(event);
-        }
-        match turn.left() {
-            Some(Duration::ZERO) => break,
-            Some(more) => leave = leave.or_else(|| Some(Instant::now() + more)),
-            None => leave = None,
-        }
-    }
-    if turn.over && !turn.failed {
-        // Codex reports no price here; the turn is still counted under its model.
-        for (model, input_tokens, output_tokens) in turn.spent(req.model.as_deref().unwrap_or("codex")) {
-            let _ = tx.send(AgentEvent::Cost { model, cost_usd: 0.0, input_tokens, output_tokens });
-        }
-    }
-    // With the turn over nothing waits for an answer any more.
-    for (id, _) in asked.drain() {
-        let _ = tx.send(AgentEvent::AskGone(id));
-    }
-    drop(stdin);
+    let stdout = BufReader::new(child.stdout.take().unwrap());
+    Talk::new(req, tx, child.stdin.take().unwrap()).run(stdout).await?;
     let _ = child.kill().await;
     Ok(())
+}
+
+/// The talk with the app-server that a turn takes.
+struct Talk<'a, W> {
+    req: &'a TurnRequest,
+    tx: &'a UnboundedSender<AgentEvent>,
+    stdin: W,
+    turn: Turn,
+    /// What Codex asked and still waits for, by the name the app knows the request under.
+    asked: HashMap<String, Pending>,
+    /// What the user said to the turn.
+    aside: Aside,
+    /// What the turn was asked for with. What comes too late for it gets one of the same kind.
+    start: Value,
+}
+
+impl<'a, W: AsyncWrite + Unpin> Talk<'a, W> {
+    fn new(req: &'a TurnRequest, tx: &'a UnboundedSender<AgentEvent>, stdin: W) -> Self {
+        Talk { req, tx, stdin, turn: Turn::default(), asked: HashMap::new(), aside: Aside::default(), start: json!({}) }
+    }
+
+    async fn send(&mut self, v: Value) -> Result<()> {
+        let mut s = v.to_string();
+        s.push('\n');
+        self.stdin.write_all(s.as_bytes()).await?;
+        Ok(self.stdin.flush().await?)
+    }
+
+    fn tell(&self, event: AgentEvent) {
+        let _ = self.tx.send(event);
+    }
+
+    /// Goes on until the turn is over, and all that was said to it is heard.
+    async fn run(mut self, stdout: impl AsyncBufRead + Unpin) -> Result<()> {
+        let req = self.req;
+        let mut lines = stdout.lines();
+        self.send(hello()).await?;
+        let (mut answering, mut hearing) = (req.two_way(), true);
+        // The turn is over, and nothing comes any more after this.
+        let mut leave: Option<Instant> = None;
+        loop {
+            tokio::select! {
+                line = lines.next_line() => {
+                    let Some(line) = line? else { break };
+                    if let Ok(msg) = serde_json::from_str::<Value>(&line) {
+                        self.hear(&msg).await?;
+                    }
+                }
+                answer = next_answer(req), if answering => match answer {
+                    Some(answer) => self.answer(answer).await?,
+                    // Nobody is left to answer: what is asked from now on stays open.
+                    None => answering = false,
+                },
+                said = next_steer(req), if hearing => match said {
+                    Some(said) => {
+                        // What Codex says next is a reply to it, and stands apart.
+                        self.turn.writing = None;
+                        self.aside.say(said);
+                    }
+                    None => hearing = false,
+                },
+                () = sleep_until(leave.unwrap_or_else(Instant::now)), if leave.is_some() => {
+                    if self.turn.failed || !self.aside.last_words(req.steers.as_ref()) {
+                        break;
+                    }
+                }
+            }
+            // One that failed would fail again.
+            if !self.turn.failed {
+                for request in self.aside.requests(&self.turn.own, self.turn.stage(), &self.start) {
+                    if request["method"] == "turn/start" {
+                        self.turn.begins();
+                    }
+                    self.send(request).await?;
+                }
+            }
+            leave = self.turn.left().map(|wait| {
+                let wait = if self.aside.unsure() && !self.turn.failed { wait.max(GOES_ON) } else { wait };
+                let at = Instant::now() + wait;
+                leave.map_or(at, |was| was.min(at))
+            });
+        }
+        if self.turn.over && !self.turn.failed {
+            // Codex reports no price here; the turn is still counted under its model.
+            for (model, input_tokens, output_tokens) in self.turn.spent(req.model.as_deref().unwrap_or("codex")) {
+                self.tell(AgentEvent::Cost { model, cost_usd: 0.0, input_tokens, output_tokens });
+            }
+        }
+        // With the turn over nothing waits for an answer any more.
+        for id in std::mem::take(&mut self.asked).into_keys() {
+            self.tell(AgentEvent::AskGone(id));
+        }
+        Ok(())
+    }
+
+    /// The user answered something that Codex asked.
+    async fn answer(&mut self, answer: Answer) -> Result<()> {
+        let Some(pending) = self.asked.remove(&answer.id) else { return Ok(()) };
+        self.send(json!({"id": pending.rpc, "result": reply(&pending.kind, &answer)})).await?;
+        if answer.decision == Decision::ApproveForSession && !pending.rules.is_empty() {
+            self.tell(AgentEvent::Allowed(pending.rules));
+        }
+        self.tell(AgentEvent::AskGone(answer.id));
+        Ok(())
+    }
+
+    /// One message of the app-server's.
+    async fn hear(&mut self, msg: &Value) -> Result<()> {
+        if let (Some(method), Some(rpc)) = (msg["method"].as_str(), msg.get("id")) {
+            return self.requested(method, rpc, &msg["params"]).await;
+        }
+        let (name, error) = (msg["id"].as_u64(), msg.get("error"));
+        if name.is_some_and(|name| self.aside.answered(name, error.is_some())) {
+            return Ok(());
+        }
+        if let Some(err) = error {
+            bail!("codex: {}", err["message"].as_str().unwrap_or("request failed"));
+        }
+        match name {
+            Some(1) => return self.open().await,
+            Some(2) => return self.begin(&msg["result"]).await,
+            _ => {}
+        }
+        let (Some(method), p) = (msg["method"].as_str(), &msg["params"]) else { return Ok(()) };
+        // A request was settled without us: it timed out, or the turn was stopped.
+        if method == "serverRequest/resolved" {
+            let gone: Vec<String> = self.asked.iter().filter(|(_, pending)| pending.rpc == p["requestId"]).map(|(id, _)| id.clone()).collect();
+            for id in gone {
+                self.asked.remove(&id);
+                self.tell(AgentEvent::AskGone(id));
+            }
+        }
+        for event in self.turn.told(method, p) {
+            self.tell(event);
+        }
+        Ok(())
+    }
+
+    /// A request from the server: for leave to act, or with questions. Anything else is refused
+    /// instead of left hanging.
+    async fn requested(&mut self, method: &str, rpc: &Value, p: &Value) -> Result<()> {
+        if let Some(answer) = at_once(method, p) {
+            return self.send(json!({"id": rpc, "result": answer})).await;
+        }
+        let Some((mut ask, kind, rules)) = ask_of(method, rpc, p, &self.turn.files) else {
+            return self.send(json!({"id": rpc, "error": {"code": -32601, "message": "not supported"}})).await;
+        };
+        ask.helper = self.turn.helper(p);
+        if let Some(decision) = ours(self.req, ask.kind, &rules) {
+            let answer = Answer { id: ask.id, decision, answers: vec![] };
+            return self.send(json!({"id": rpc, "result": reply(&kind, &answer)})).await;
+        }
+        self.asked.insert(ask.id.clone(), Pending { rpc: rpc.clone(), kind, rules });
+        self.tell(AgentEvent::Ask(ask));
+        Ok(())
+    }
+
+    /// The server is there: a thread of Codex's begins, or goes on.
+    async fn open(&mut self) -> Result<()> {
+        let req = self.req;
+        self.send(json!({"method":"initialized"})).await?;
+        // Codex's own sandbox cannot nest inside ours, so inside bubblewrap it runs
+        // unrestricted; outside, it keeps its workspace-write sandbox.
+        let sandbox_mode = req.access.codex_sandbox(req.sandbox);
+        let (policy, reviewer) = approval(req);
+        // The reviewer is named even where it is the user: a thread that is taken up
+        // again would keep the one it had. The list of steps is a tool that Codex has
+        // had to be asked for since 0.152.
+        let mut params = json!({
+            "cwd": req.project_dir.to_string_lossy(), "sandbox": sandbox_mode, "approvalPolicy": policy, "approvalsReviewer": reviewer,
+            "config": {"tools.update_plan.enabled": true},
+        });
+        if let Some(m) = &req.model {
+            params["model"] = json!(m);
+        }
+        let method = match &req.session_id {
+            Some(id) => {
+                params["threadId"] = json!(id);
+                "thread/resume"
+            }
+            None => "thread/start",
+        };
+        self.send(json!({"id":2,"method":method,"params":params})).await
+    }
+
+    /// The thread is there: its turn begins.
+    async fn begin(&mut self, thread: &Value) -> Result<()> {
+        let req = self.req;
+        let id = thread["thread"]["id"].as_str().context("codex returned no thread id")?;
+        self.tell(AgentEvent::Session(id.to_owned()));
+        self.turn.own = id.to_owned();
+        if req.compacts() {
+            // Not a prompt: a request of its own, which runs as a turn does.
+            req.ready().await;
+            return self.send(json!({"id":3,"method":"thread/compact/start","params":{"threadId":id}})).await;
+        }
+        // Every model tells what it thinks only when it is asked to.
+        let mut start = json!({"threadId": id, "summary": "detailed"});
+        if let Some(tier) = &req.service_tier {
+            start["serviceTier"] = json!(tier);
+        }
+        let (effort, keyword) = crate::catalog::effort_args(req.provider, req.effort.as_deref().unwrap_or(crate::catalog::DEFAULT_LEVEL));
+        if let Some(e) = effort {
+            start["effort"] = json!(e);
+        }
+        match mode(req, &thread["model"], &start["effort"]) {
+            Some(mode) => start["collaborationMode"] = mode,
+            None if req.plan => bail!("this version of Codex has no plan mode"),
+            None => {}
+        }
+        self.start = start.clone();
+        start["input"] = json!(input(&req.prompt, &req.attachments));
+        if let Some(k) = keyword {
+            start["input"][0]["text"] = json!(format!("{k}\n\n{}", start["input"][0]["text"].as_str().unwrap_or_default()));
+        }
+        req.ready().await;
+        self.send(json!({"id":3,"method":"turn/start","params":start})).await
+    }
 }
 
 /// What Codex is told about asking, by the access mode: its approval policy, and who looks at
@@ -510,6 +583,177 @@ mod tests {
 
     fn request(access: Access, somebody_answers: bool) -> TurnRequest {
         super::super::test_request(crate::model::ProviderKind::Codex, access, somebody_answers)
+    }
+
+    /// A turn with an app-server that `says` something to each message it gets: what that got, how
+    /// the turn ended, and what the app was told.
+    async fn talk(req: &TurnRequest, mut says: impl FnMut(&Value) -> Vec<Value>) -> (Vec<Value>, Result<()>, Vec<AgentEvent>) {
+        let (ours, theirs) = tokio::io::duplex(1 << 16);
+        let ((out, stdin), (tx, mut rx)) = (tokio::io::split(ours), tokio::sync::mpsc::unbounded_channel());
+        let server = async {
+            let (read, mut write) = tokio::io::split(theirs);
+            let (mut lines, mut got) = (BufReader::new(read).lines(), vec![]);
+            while let Some(line) = lines.next_line().await.unwrap() {
+                let msg = serde_json::from_str(&line).unwrap();
+                for said in says(&msg) {
+                    write.write_all(format!("{said}\n").as_bytes()).await.unwrap();
+                }
+                got.push(msg);
+            }
+            got
+        };
+        let both = async { tokio::join!(server, Talk::new(req, &tx, stdin).run(BufReader::new(out))) };
+        let (got, ended) = tokio::time::timeout(Duration::from_secs(30), both).await.expect("the talk came to an end");
+        drop(tx);
+        let mut told = vec![];
+        while let Some(event) = rx.recv().await {
+            told.push(event);
+        }
+        (got, ended, told)
+    }
+
+    /// What the app-server says to the requests that every turn begins with, and to the end of
+    /// one. The turns are called "u1", "u2" and so on.
+    fn usual(msg: &Value, turns: &mut u32) -> Vec<Value> {
+        let answer = |result: Value| json!({"id": msg["id"], "result": result});
+        match msg["method"].as_str() {
+            Some("initialize") => vec![answer(json!({}))],
+            Some("thread/start" | "thread/resume") => vec![answer(json!({"thread": {"id": "t"}, "model": "m"}))],
+            Some("turn/start") => {
+                *turns += 1;
+                let turn = json!({"id": format!("u{turns}"), "status": "inProgress"});
+                vec![answer(json!({"turn": turn})), json!({"method": "turn/started", "params": {"threadId": "t", "turn": turn}})]
+            }
+            _ => vec![],
+        }
+    }
+
+    fn over(turn: u32, status: &str) -> Value {
+        json!({"method": "turn/completed", "params": {"threadId": "t", "turn": {"id": format!("u{turn}"), "status": status}}})
+    }
+
+    fn says(text: &str, item: &str) -> [Value; 2] {
+        [
+            json!({"method": "item/agentMessage/delta", "params": {"threadId": "t", "itemId": item, "delta": text}}),
+            json!({"method": "item/completed", "params": {"threadId": "t", "item": {"type": "agentMessage", "id": item, "text": text}}}),
+        ]
+    }
+
+    /// The requests of a talk after its first three messages, with the words that went along.
+    fn asked(got: &[Value]) -> Vec<(&str, String)> {
+        let words = |msg: &Value| msg["params"]["input"].as_array().into_iter().flatten().filter_map(|part| part["text"].as_str()).collect::<Vec<_>>().join(" + ");
+        got[3..].iter().map(|msg| (msg["method"].as_str().unwrap_or("answer"), words(msg))).collect()
+    }
+
+    /// A request of a thread that goes on, and the end the user speaks at.
+    fn spoken_to() -> (TurnRequest, UnboundedSender<super::super::Steer>) {
+        let (tx, steers) = super::super::Steers::channel();
+        (TurnRequest { session_id: Some("t".into()), effort: Some("high".into()), steers: Some(steers), ..request(Access::Full, true) }, tx)
+    }
+
+    fn steer(words: &str) -> super::super::Steer {
+        super::super::Steer { prompt: words.into(), attachments: vec![] }
+    }
+
+    #[tokio::test]
+    async fn a_turn_that_runs_hears_what_the_user_says() {
+        let (req, tx) = spoken_to();
+        let mut turns = 0;
+        let (got, ended, told) = talk(&req, |msg| {
+            let mut out = usual(msg, &mut turns);
+            match msg["method"].as_str() {
+                Some("turn/start") => {
+                    out.extend(says("On it.", "m1"));
+                    tx.send(steer("in main.rs")).unwrap();
+                }
+                Some("turn/steer") => {
+                    assert_eq!(msg["params"]["expectedTurnId"], "u1");
+                    out.push(json!({"id": msg["id"], "result": {"turnId": "u1"}}));
+                    out.extend(says("In main.rs, then.", "m2"));
+                    out.push(over(1, "completed"));
+                }
+                _ => {}
+            }
+            out
+        })
+        .await;
+        ended.unwrap();
+        assert_eq!(asked(&got), [("turn/start", "hi".to_owned()), ("turn/steer", "in main.rs".to_owned())]);
+        // Whatever came first, nothing goes between the two that the app would show.
+        let words: String = told.iter().filter_map(|e| if let AgentEvent::Text(text) = e { Some(text.trim()) } else { None }).collect();
+        assert_eq!(words, "On it.In main.rs, then.");
+        assert!(tx.send(steer("hello?")).is_err(), "nobody listens any more");
+    }
+
+    #[tokio::test]
+    async fn what_comes_too_late_for_a_turn_gets_the_next() {
+        let (req, tx) = spoken_to();
+        let mut turns = 0;
+        let (got, ended, told) = talk(&req, |msg| {
+            let mut out = usual(msg, &mut turns);
+            match msg["method"].as_str() {
+                Some("turn/start") => {
+                    out.push(over(turns, "completed"));
+                    if turns == 1 {
+                        tx.send(steer("one more")).unwrap();
+                    }
+                }
+                Some("turn/steer") => out.push(json!({"id": msg["id"], "error": {"code": -32600, "message": "no active turn to steer"}})),
+                _ => {}
+            }
+            out
+        })
+        .await;
+        ended.unwrap();
+        // It may have been on its way when the turn ended.
+        let asked: Vec<_> = asked(&got).into_iter().filter(|(method, _)| *method == "turn/start").collect();
+        assert_eq!(asked, [("turn/start", "hi".to_owned()), ("turn/start", "one more".to_owned())]);
+        assert_eq!(got.last().unwrap()["params"]["effort"], "high", "it runs as the first one did");
+        assert!(!told.iter().any(|e| matches!(e, AgentEvent::Error(_))));
+    }
+
+    #[tokio::test]
+    async fn a_turn_that_takes_nothing_in_is_stopped_and_the_next_does() {
+        let (req, tx) = spoken_to();
+        let mut turns = 0;
+        let (got, ended, _) = talk(&req, |msg| {
+            let mut out = usual(msg, &mut turns);
+            match msg["method"].as_str() {
+                Some("turn/start") if turns == 1 => tx.send(steer("not that")).unwrap(),
+                Some("turn/start") => out.push(over(2, "completed")),
+                Some("turn/steer") => out.push(json!({"id": msg["id"], "error": {"code": -32600, "message": "cannot steer a review turn"}})),
+                Some("turn/interrupt") => {
+                    assert_eq!(msg["params"], json!({"threadId": "t", "turnId": "u1"}));
+                    out.extend([json!({"id": msg["id"], "result": {}}), over(1, "interrupted")]);
+                }
+                _ => {}
+            }
+            out
+        })
+        .await;
+        ended.unwrap();
+        let words = |s: &str| s.to_owned();
+        assert_eq!(asked(&got), [("turn/start", words("hi")), ("turn/steer", words("not that")), ("turn/interrupt", words("")), ("turn/start", words("not that"))]);
+    }
+
+    #[tokio::test]
+    async fn a_turn_that_fails_is_the_last() {
+        let (req, tx) = spoken_to();
+        let mut turns = 0;
+        let (got, ended, told) = talk(&req, |msg| {
+            let mut out = usual(msg, &mut turns);
+            if msg["method"] == "turn/start" {
+                let mut end = over(1, "failed");
+                end["params"]["turn"]["error"] = json!({"message": "You've hit your usage limit."});
+                out.push(end);
+                tx.send(steer("go on")).unwrap();
+            }
+            out
+        })
+        .await;
+        ended.unwrap();
+        assert_eq!(asked(&got).iter().filter(|(method, _)| *method == "turn/start").count(), 1);
+        assert_eq!(told.iter().filter(|e| matches!(e, AgentEvent::Error(_))).count(), 1);
     }
 
     #[test]

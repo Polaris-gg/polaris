@@ -166,6 +166,7 @@ pub(crate) fn writing_turn(model: ModelInfo, project_dir: PathBuf, sandbox: bool
         acp: None,
         // What would need leave is refused.
         answers: None,
+        steers: None,
         allowed: vec![],
         plan: false,
         planning: None,

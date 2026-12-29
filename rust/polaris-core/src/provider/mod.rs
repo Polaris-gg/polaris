@@ -8,6 +8,7 @@ pub mod codex;
 mod codex_agents;
 mod codex_asks;
 mod codex_items;
+mod codex_steer;
 pub mod cursor;
 mod elicit;
 pub mod grok;
@@ -24,9 +25,9 @@ pub enum AgentEvent {
     /// The provider's own session id (save it to resume later).
     Session(String),
     Text(String),
-    /// The agent finished the piece of text it was writing, which more may follow: what it
-    /// wrote shows whole from here (`crate::streaming`). Not every agent tells; what it does
-    /// next, or the end of the turn, says the same.
+    /// The agent finished the piece of text it was writing, or the thought, which more may
+    /// follow: what it wrote shows whole from here (`crate::streaming`). Not every agent tells;
+    /// what it does next, or the end of the turn, says the same.
     Said,
     Thinking(String),
     /// A step begins. `summary`: what the tool was given, the command or the file, whole
@@ -232,26 +233,65 @@ pub struct Answer {
     pub answers: Vec<(String, String)>,
 }
 
-/// Where a running turn gets the user's answers from.
-#[derive(Clone)]
-pub struct Answers(std::sync::Arc<tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<Answer>>>);
+/// Something the user says to an agent at work. The turn that runs goes on with it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Steer {
+    pub prompt: String,
+    pub attachments: Vec<crate::attachment::Attachment>,
+}
 
-impl Answers {
-    /// The two ends: the app keeps the first and answers through it, the turn gets the second.
-    pub fn channel() -> (UnboundedSender<Answer>, Answers) {
+/// Whether an agent hears what is said while it works, as far as its driver can hand that on
+/// (`supportsActiveSteering` in the Electron app, which has it for more of them). The others are
+/// stopped for it, and go on in the same session.
+pub fn hears(provider: ProviderKind) -> bool {
+    provider == ProviderKind::Codex
+}
+
+/// What comes from the user while a turn runs, at the turn's end of the line.
+pub struct Inbox<T>(std::sync::Arc<tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<T>>>);
+
+/// Where a running turn gets the user's answers from.
+pub type Answers = Inbox<Answer>;
+
+/// Where it hears what the user says to it.
+pub type Steers = Inbox<Steer>;
+
+impl<T> Inbox<T> {
+    /// The two ends: the app keeps the first and speaks through it, the turn gets the second.
+    pub fn channel() -> (UnboundedSender<T>, Inbox<T>) {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        (tx, Answers(std::sync::Arc::new(tokio::sync::Mutex::new(rx))))
+        (tx, Inbox(std::sync::Arc::new(tokio::sync::Mutex::new(rx))))
     }
 
-    /// The next answer. `None`: nobody is left to give one.
-    pub async fn next(&self) -> Option<Answer> {
+    /// The next thing. `None`: nobody is left to say one.
+    pub async fn next(&self) -> Option<T> {
         self.0.lock().await.recv().await
+    }
+
+    /// What came and was not taken yet.
+    pub(crate) fn left(&self) -> Vec<T> {
+        let Ok(mut rx) = self.0.try_lock() else { return vec![] };
+        std::iter::from_fn(|| rx.try_recv().ok()).collect()
+    }
+
+    /// Nothing more is taken, and who sends something is told so. What came before that is left.
+    pub(crate) fn close(&self) -> Vec<T> {
+        if let Ok(mut rx) = self.0.try_lock() {
+            rx.close();
+        }
+        self.left()
     }
 }
 
-impl std::fmt::Debug for Answers {
+impl<T> Clone for Inbox<T> {
+    fn clone(&self) -> Self {
+        Inbox(self.0.clone())
+    }
+}
+
+impl<T> std::fmt::Debug for Inbox<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Answers")
+        f.write_str("Inbox")
     }
 }
 
@@ -308,6 +348,8 @@ pub struct TurnRequest {
     /// The user's answers to what the agent asks. `None`: nobody can be asked, and what needs
     /// leave is refused.
     pub answers: Option<Answers>,
+    /// What the user says while the turn runs, for an agent that [`hears`] it.
+    pub steers: Option<Steers>,
     /// What the user allowed for the session in earlier turns (see [`AgentEvent::Allowed`]).
     pub allowed: Vec<String>,
     /// Plan first: the agent looks around and proposes a plan, and builds nothing (the
@@ -381,6 +423,7 @@ pub(crate) fn test_request(provider: ProviderKind, access: crate::catalog::Acces
         remote: None,
         acp: None,
         answers: somebody_answers.then(|| Answers::channel().1),
+        steers: None,
         allowed: vec![],
         plan: false,
         planning: None,
@@ -401,6 +444,14 @@ pub(crate) fn own_rule(rule: &str) -> bool {
 pub(crate) async fn next_answer(req: &TurnRequest) -> Option<Answer> {
     match &req.answers {
         Some(answers) => answers.next().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// What the user says next to the turn that runs, or never anything.
+pub(crate) async fn next_steer(req: &TurnRequest) -> Option<Steer> {
+    match &req.steers {
+        Some(steers) => steers.next().await,
         None => std::future::pending().await,
     }
 }
