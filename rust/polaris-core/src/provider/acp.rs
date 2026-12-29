@@ -2491,7 +2491,7 @@ mod tests {
 printf '%s\n' "$L1"
 for i in 1 2; do read -r line; printf '%s\n' "$line" >> "$1"; done
 printf '%s\n' "$L2" '{"jsonrpc":"2.0","id":1,"result":{"stopReason":"cancelled"}}'
-cat > /dev/null"#;
+while read -r line; do :; done"#;
         let lines = [json!({"jsonrpc":"2.0","id":70,"method":"session/request_permission","params":way_out(Some("switch_mode"))}), json!({"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call_update","toolCallId":"exit-1","status":"failed"}}})];
         let mut agent = scripted(script, lines).arg(&log).spawn().unwrap();
         let mut conn = Conn::new(&mut agent).unwrap();
@@ -2577,6 +2577,8 @@ cat > /dev/null"#;
 
     /// `sh` running `script`, which finds `lines` as `$L1`, `$L2`, …: a line of JSON handed
     /// over as an argument does not arrive whole under Git's `sh`.
+    /// What reads on to the end of its input does so without `cat`: Git's `sh` cannot always start
+    /// another program on a busy computer, and then neither goes on nor ends.
     fn scripted(script: &str, lines: impl IntoIterator<Item = Value>) -> tokio::process::Command {
         let mut agent = tokio::process::Command::new("sh");
         agent.args(["-c", script, "sh"]).stdin(Stdio::piped()).stdout(Stdio::piped()).kill_on_drop(true);
@@ -2616,7 +2618,7 @@ cat > /dev/null"#;
         let done = |session: &str, why: &str| json!({"method": "_x.ai/session/prompt_complete", "params": {"sessionId": session, "stopReason": why}});
         let lines = [say("child", "not mine"), done("child", "refusal"), say("s", "mine"), done("s", "end_turn"), say("s", " too")];
         // No answer to the request ever comes: the agent only stays for as long as it is listened to.
-        let mut child = scripted("printf '%s\\n' \"$L1\" \"$L2\" \"$L3\" \"$L4\" \"$L5\"; cat > /dev/null", lines).spawn().unwrap();
+        let mut child = scripted("printf '%s\\n' \"$L1\" \"$L2\" \"$L3\" \"$L4\" \"$L5\"; while read -r line; do :; done", lines).spawn().unwrap();
         let mut conn = Conn::new(&mut child).unwrap();
         let result = conn.call("session/prompt", json!({}), &mut turn).await.unwrap();
         assert_eq!(result["stopReason"], "end_turn");
@@ -2643,7 +2645,7 @@ cat > /dev/null"#;
         }
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let failure = async |asks: Asks, code: i64, message: &str| {
-            let mut child = scripted("printf '%s\\n' \"$L1\"; cat > /dev/null", [json!({"jsonrpc": "2.0", "id": 1, "error": {"code": code, "message": message}})]).spawn().unwrap();
+            let mut child = scripted("printf '%s\\n' \"$L1\"; while read -r line; do :; done", [json!({"jsonrpc": "2.0", "id": 1, "error": {"code": code, "message": message}})]).spawn().unwrap();
             let mut turn = Turn { asks, ..Turn::new(&tx, Access::Full) };
             format!("{:#}", Conn::new(&mut child).unwrap().call("session/prompt", json!({}), &mut turn).await.unwrap_err())
         };
@@ -2863,7 +2865,7 @@ echo left >> "$1""#;
         }
         let log = std::env::temp_dir().join(format!("polaris-acp-leave-{}", std::process::id()));
         let _ = std::fs::remove_file(&log);
-        let child = scripted("cat > /dev/null; echo left >> \"$1\"", []).arg(&log).spawn().unwrap();
+        let child = scripted("while read -r line; do :; done; echo left >> \"$1\"", []).arg(&log).spawn().unwrap();
         Link::new(child, Stop::Cancel).unwrap().close().await;
         assert_eq!(std::fs::read_to_string(&log).unwrap_or_default(), "left\n");
     }
@@ -3003,7 +3005,7 @@ touch "$1/follow-session"; rm -f "$1/follow-child"
 printf '%s\n' "$L3" "$L4"
 sleep 0.4
 rm -f "$1/follow-session"
-cat > /dev/null"#;
+while read -r line; do :; done"#;
         let lines = [child("follow-child", "running"), says("follow-session", "agent_message_chunk", "m1", "I will say what it finds."), child("follow-child", "completed"), says("follow-session", "agent_message_chunk", "m2", "It found the line.")];
         let mut agent = scripted(script, lines).arg(marks()).spawn().unwrap();
         let mut conn = Conn::new(&mut agent).unwrap();
@@ -3036,7 +3038,7 @@ read -r line; say '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"command-sessio
 read -r line; [ -z "$WORKS" ] || touch "$1/command-session"
 say "$ANSWER"
 if [ -n "$WORKS" ]; then sleep 0.5; say "$SAYS"; rm -f "$1/command-session"; fi
-cat > /dev/null"#;
+while read -r line; do :; done"#;
         let turned = async |prompt: &str, works: &str, answer: &str| {
             let mut req = super::super::test_request(crate::model::ProviderKind::OpenCode, Access::Full, false);
             req.prompt = prompt.into();
@@ -3083,7 +3085,7 @@ read -r line; [ -z "$FIRST" ] || printf '%s\n' "$FIRST"
 printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn","usage":{"inputTokens":10,"outputTokens":2}}}'
 [ -z "$THEN" ] || { sleep 1; printf '%s\n' "$THEN"; }
 [ -z "$LAST" ] || { sleep 1; printf '%s\n' "$LAST"; }
-cat > /dev/null"#;
+while read -r line; do :; done"#;
         // What was asked by whom, what was said, the tokens, and how long it took.
         let turned = async |lines: [&[Value]; 3], decision: Decision| {
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
