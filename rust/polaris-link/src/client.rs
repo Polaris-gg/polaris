@@ -61,8 +61,11 @@ impl Client {
     }
 
     async fn greet(endpoint: &Endpoint, place: &Place, hello: Hello, waiting: impl FnOnce(&str)) -> Result<(Client, mpsc::Receiver<ToDevice>)> {
+        let relayed = crate::relayed(endpoint);
         // The connection only comes about with the holder of the key in `place`.
-        let connection = tokio::time::timeout(FIND, endpoint.connect(place.addr()?, crate::ALPN)).await.ok().context(match crate::relayed(endpoint) {
+        let found = tokio::time::timeout(FIND, endpoint.connect(place.addr()?, crate::ALPN)).await;
+        let stands = *relayed.borrow();
+        let connection = found.ok().context(match stands {
             _ if place.relay().is_none() => "The computer does not answer. It must be awake with Polaris open, and on the same network.",
             Relayed::Refused => "The relay does not take the token this device has. Connect once on the computer's own network to get the new one.",
             Relayed::Away => "Neither the computer nor the relay answers. Is this device online?",

@@ -1,0 +1,19 @@
+# A relay for your own devices behind a Cloudflare tunnel: /etc/iroh-relay/iroh-relay.toml. The
+# keys are those of iroh-relay 1.7. Change what is marked CHANGE. Without a tunnel: iroh-relay.toml.
+
+# Only who has one of these tokens is served. With none in it the relay does not start.
+access.shared_token = [] # CHANGE
+
+# Only the tunnel reaches it, and the tunnel has the certificate.
+http_bind_addr = "127.0.0.1:3340"
+
+# The relay's address for your devices, which they sign when they sign in: a signature made for
+# this relay is worth nothing at another one.
+relay_urls = ["https://relay.example.com/"] # CHANGE
+min_protocol_version = "iroh-relay-v3"
+
+# Needs UDP, which a tunnel does not carry.
+enable_quic_addr_discovery = false
+
+# No numbers for others to read.
+enable_metrics = false

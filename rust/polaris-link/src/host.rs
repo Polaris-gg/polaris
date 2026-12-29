@@ -155,6 +155,7 @@ struct Inner {
 pub struct Host {
     endpoint: Endpoint,
     inner: Arc<Inner>,
+    relayed: watch::Receiver<Relayed>,
     tasks: [tokio::task::JoinHandle<()>; 3],
     runtime: tokio::runtime::Handle,
     taken: Option<u16>,
@@ -267,20 +268,17 @@ impl Host {
                 }
             }
         });
+        let relayed = crate::relayed(&endpoint);
         let relaying = tokio::spawn({
-            let (mut status, inner) = (endpoint.home_relay_status(), inner.clone());
+            let (mut relayed, inner) = (relayed.clone(), inner.clone());
             async move {
-                let mut before = crate::standing(&status.get());
-                while let Ok(now) = status.updated().await {
-                    let now = crate::standing(&now);
-                    if std::mem::replace(&mut before, now) != now {
-                        let _ = inner.events.send(HostEvent::Relay);
-                    }
+                while relayed.changed().await.is_ok() {
+                    let _ = inner.events.send(HostEvent::Relay);
                 }
             }
         });
         let runtime = tokio::runtime::Handle::current();
-        Ok((Host { endpoint, inner, tasks: [accepting, moving, relaying], runtime, taken }, heard))
+        Ok((Host { endpoint, inner, relayed, tasks: [accepting, moving, relaying], runtime, taken }, heard))
     }
 
     /// Ends all connections and listens no more. The port is free once the host is dropped.
@@ -321,7 +319,7 @@ impl Host {
     /// How this computer stands with the relay it was started with. Without one it is
     /// [`Relayed::Away`].
     pub fn relayed(&self) -> Relayed {
-        crate::relayed(&self.endpoint)
+        *self.relayed.borrow()
     }
 
     /// The service that has notifications shown on phones.

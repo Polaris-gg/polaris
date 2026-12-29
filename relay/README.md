@@ -4,7 +4,7 @@ Your devices reach your computer directly: on the same network, or through a pri
 
 The relay cannot read or change what they say: that is encrypted between the two, and only paired devices get into Polaris. It does see which devices talk, from which addresses, when and how much. Who has its **token** can use it, and nothing more.
 
-This is [`iroh-relay`](https://github.com/n0-computer/iroh/tree/v1.7.0/iroh-relay) 1.7.0 on Ubuntu 24.04 (x86_64). Replace `relay.example.com` everywhere. It needs TCP port 443 and UDP port 7842, and leaves port 80 alone.
+This is [`iroh-relay`](https://github.com/n0-computer/iroh/tree/v1.7.0/iroh-relay) 1.7.0 on Ubuntu 24.04 (x86_64). Replace `relay.example.com` everywhere. It needs TCP port 443 and UDP port 7842, and leaves port 80 alone. If the server has [`cloudflared`](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/), it also works without an open port: see [_Behind a Cloudflare tunnel_](#behind-a-cloudflare-tunnel).
 
 ## 1. Name
 
@@ -90,6 +90,48 @@ RELAY_TOKEN=wrong cargo run -p polaris-link --example host -- /tmp/computer http
 
 `Away` means that the relay does not answer. For the way through it, type `pair` in the first one, and open the link on a machine in another network with the `remote` example (`rust/README.md`, _Polaris Link_).
 
+## Behind a Cloudflare tunnel
+
+Instead of steps 1 and 4: no open port, no certificate, and the server's address stays hidden. In exchange:
+
+- Address discovery needs UDP, which a tunnel does not carry. Your devices find a direct way less often, and more goes through the relay.
+- The connection to the relay ends at Cloudflare. What your devices say stays encrypted between the two, but Cloudflare can see what the relay sees, and the token.
+
+The domain has to be at Cloudflare. Do step 2, and step 3 with [`iroh-relay.tunnel.toml`](iroh-relay.tunnel.toml) in place of `iroh-relay.toml` (on the server it is `/etc/iroh-relay/iroh-relay.toml` too). Then give the relay a tunnel of its own:
+
+```sh
+sudo cloudflared tunnel login                     # once on a server: choose the domain
+sudo cloudflared tunnel create polaris-relay      # shows the tunnel's id
+sudo install -d -m 755 /etc/cloudflared
+sudo nano /etc/cloudflared/polaris-relay.yml
+```
+
+```yaml
+tunnel: <id>
+credentials-file: /root/.cloudflared/<id>.json
+
+ingress:
+  - hostname: relay.example.com
+    service: http://127.0.0.1:3340
+  - service: http_status:404
+```
+
+```sh
+sudo cloudflared --config /etc/cloudflared/polaris-relay.yml tunnel route dns polaris-relay relay.example.com
+```
+
+This makes the DNS record. Look at the `tunnelID` it answers with: it has to be the new one. Without `--config` the record goes to the tunnel in `~/.cloudflared/config.yml`, if there is one, whatever the name in the command. (`--overwrite-dns` after `route dns` puts it right.)
+
+With [`cloudflared-polaris-relay.service`](cloudflared-polaris-relay.service) from this folder:
+
+```sh
+sudo install -m 644 cloudflared-polaris-relay.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now iroh-relay cloudflared-polaris-relay
+```
+
+Check it as in step 6.
+
 ## Change the token
 
 Do this when a device is lost, or a pairing link got into the wrong hands: the token is in it. Remove the device in Polaris as well.
@@ -118,4 +160,11 @@ sudo systemctl daemon-reload
 sudo userdel iroh-relay
 ```
 
-Delete the DNS records and the firewall rules (`sudo ufw delete allow 443/tcp`, `sudo ufw delete allow 7842/udp`) as well.
+Delete the DNS records and the firewall rules (`sudo ufw delete allow 443/tcp`, `sudo ufw delete allow 7842/udp`) as well. With a tunnel there are no rules, but the tunnel itself:
+
+```sh
+sudo systemctl disable --now cloudflared-polaris-relay
+sudo cloudflared tunnel delete polaris-relay
+sudo rm /etc/systemd/system/cloudflared-polaris-relay.service /etc/cloudflared/polaris-relay.yml
+sudo systemctl daemon-reload
+```

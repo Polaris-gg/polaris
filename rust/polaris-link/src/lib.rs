@@ -29,6 +29,7 @@ use iroh::dns::DnsResolver;
 use iroh::endpoint::{BindOpts, Connection, Endpoint, NetReportConfig, PortmapperConfig, RelayStatus, presets};
 use iroh::{RelayMode, SecretKey, Watcher};
 use relay::{Relay, Relayed};
+use tokio::sync::watch;
 
 #[cfg(feature = "phone")]
 uniffi::setup_scaffolding!();
@@ -63,15 +64,34 @@ async fn endpoint(key: SecretKey, port: u16, listen: bool, relay: Option<&Relay>
     b.bind().await.context("could not open a network port")
 }
 
-/// How an endpoint stands with its relay.
-fn relayed(endpoint: &Endpoint) -> Relayed {
-    standing(&endpoint.home_relay_status().get())
+/// How an endpoint stands with its relay, kept up to date while somebody has this. Must be called
+/// in a tokio runtime.
+fn relayed(endpoint: &Endpoint) -> watch::Receiver<Relayed> {
+    let mut status = endpoint.home_relay_status();
+    let (tell, relayed) = watch::channel(standing(&status.get(), Relayed::Away));
+    tokio::spawn(async move {
+        loop {
+            let status = tokio::select! {
+                status = status.updated() => status,
+                () = tell.closed() => break,
+            };
+            let Ok(status) = status else { break };
+            tell.send_if_modified(|now| {
+                let next = standing(&status, *now);
+                std::mem::replace(now, next) != next
+            });
+        }
+    });
+    relayed
 }
 
-fn standing(status: &[RelayStatus]) -> Relayed {
+/// `before`: how it stood until now. A relay that does not take the token is called again and
+/// again, and that it is being called says nothing new.
+fn standing(status: &[RelayStatus], before: Relayed) -> Relayed {
     match status.first() {
         Some(r) if r.is_connected() => Relayed::Connected,
         Some(r) if r.auth_denied_reason().is_some() => Relayed::Refused,
+        Some(r) if r.last_error().is_none() && before == Relayed::Refused => Relayed::Refused,
         _ => Relayed::Away,
     }
 }
