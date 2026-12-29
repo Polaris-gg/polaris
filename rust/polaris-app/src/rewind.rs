@@ -7,9 +7,9 @@ use crate::notes::Tone;
 use crate::theme::Tokens;
 use crate::ui;
 use crate::uifont::{self, text};
-use crate::view::{El, solid};
-use iced::widget::{column, container, row, space, stack, text_editor};
-use iced::{Background, Border, Color, Length, Task};
+use crate::view::El;
+use iced::widget::{column, row, text_editor};
+use iced::Task;
 use polaris_core::context::Quote;
 use polaris_core::model::Message;
 use polaris_core::rewind;
@@ -235,7 +235,6 @@ impl App {
         if let Some(why) = &r.error {
             head = head.push(text(why.as_str()).size(t.s(13.0)).line_height(18.0 / 13.0).color(t.error_text));
         }
-        let head = container(head).padding(24).width(Length::Fill);
         let free = |msg: RewindMsg| (!r.busy).then_some(Msg::Rewind(msg));
         let buttons = row![
             ui::btn("Cancel").large().on_maybe(free(RewindMsg::Close)).el(t),
@@ -243,18 +242,7 @@ impl App {
             ui::btn("Revert and keep changes").primary().large().on_maybe(free(RewindMsg::Go(false))).el(t),
         ]
         .spacing(8);
-        // The foot stands on a tint that ends in the dialog's own corners (`AlertDialogFooter`).
-        let tint = Color { a: 0.72 * t.muted.a, ..t.muted };
-        let foot = container(row![space::horizontal(), buttons]).padding([16, 24]).width(Length::Fill).style(move |_| container::Style {
-            background: Some(Background::Color(tint)),
-            border: Border { radius: iced::border::Radius { top_left: 0.0, top_right: 0.0, bottom_right: ui::DIALOG_RADIUS - 1.0, bottom_left: ui::DIALOG_RADIUS - 1.0 }, ..Default::default() },
-            ..Default::default()
-        });
-        // `max-w-lg`
-        let width = t.s(512.0).min(self.window.width - 32.0).max(280.0);
-        let card = container(column![head, ui::line(t), foot].width(Length::Fill)).padding(1).width(width).style(ui::dialog_style(t));
-        // An alert stays until it is answered: a click beside it does nothing.
-        stack![ui::behind(Msg::Nothing), container(crate::anim::reveal(solid(card), t.card, ui::DIALOG_RADIUS).pop()).center(Length::Fill)].into()
+        ui::alert(t, self.window, head, buttons)
     }
 }
 

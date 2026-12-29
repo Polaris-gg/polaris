@@ -1,20 +1,21 @@
 //! Comments on lines: what the user says about lines of a file, or of what changed in it, and how
-//! an agent reads that (the Electron app's `reviewCommentContext.ts`).
+//! an agent reads that (the Electron app's `reviewCommentContext.ts`). Lines of a terminal are
+//! handed over the same way, with nothing said about them (`composerContextLegacySend.ts`).
 
 use crate::context::Quote;
 use crate::diff::{FileDiff, Line, Side};
 
-/// Where the lines stand that a comment is about.
+/// Where the lines stand that a comment is about, or an excerpt of a terminal.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Lines {
     /// What they were picked in: `branch`, `unstaged`, `turn:<number>` or `commit:<hash>` for a
-    /// diff, `file:<path>` for a file.
+    /// diff, `file:<path>` for a file, and `terminal`.
     pub section: String,
-    /// The same for people: "Uncommitted", "Turn 3", "File comment".
+    /// The same for people: "Uncommitted", "Turn 3", "File comment", "Terminal".
     pub title: String,
-    /// The file, from the project's folder.
+    /// The file, from the project's folder. The terminal's name.
     pub path: String,
-    /// "+12 to +15", "-3", "L5".
+    /// "+12 to +15", "-3", "L5". "line 5" or "lines 5-7" of a terminal.
     pub range: String,
     /// The first and the last of them from 0: rows of the file's diff, or lines of the file.
     pub from: usize,
@@ -29,10 +30,20 @@ pub type Spot = (Side, usize);
 /// The most of the lines that goes along (`COMPOSER_CONTEXT_REVIEW_DIFF_MAX_CHARS`).
 const CODE_MAX: usize = 32_000;
 const CUT: &str = "\n… truncated …";
+/// The section of what stands in a terminal.
+const TERMINAL: &str = "terminal";
 
 impl Lines {
-    /// "queue.ts L12 to L15": what a chip calls them.
+    /// They were written in a terminal.
+    pub fn in_terminal(&self) -> bool {
+        self.section == TERMINAL
+    }
+
+    /// "queue.ts L12 to L15", "Terminal 1 line 5": what a chip calls them.
     pub fn label(&self) -> String {
+        if self.in_terminal() {
+            return format!("{} {}", self.path, self.range);
+        }
         let name = self.path.rsplit(['/', '\\']).next().unwrap_or(&self.path);
         let range = match self.range.strip_prefix(['+', '-']) {
             Some(range) => format!("L{}{}", range.replace(" to +", " to L").replace(" to -", " to L"), if self.range.starts_with('-') { " (before)" } else { "" }),
@@ -41,8 +52,11 @@ impl Lines {
         format!("{name} {range}")
     }
 
-    /// The first and the last of them. `code`: what the comment holds of them.
+    /// The first and the last of them in their file. `code`: what the comment holds of them.
     pub fn ends(&self, code: &str) -> Option<(Spot, Spot)> {
+        if self.in_terminal() {
+            return None;
+        }
         if self.section.starts_with("file:") {
             return Some(((Side::New, self.from + 1), (Side::New, self.to + 1)));
         }
@@ -159,15 +173,40 @@ pub fn on_diff(section: &str, title: &str, file: &FileDiff, a: Spot, b: Spot, co
     Some(Quote { text: cut(code.join("\n")), comment: comment.trim().to_owned(), lines: Some(lines) })
 }
 
+/// Lines of a terminal with this name: the first and the last of them, from 1.
+pub fn on_terminal(name: &str, text: &str, (first, last): (usize, usize)) -> Quote {
+    let range = if first == last { format!("line {first}") } else { format!("lines {first}-{last}") };
+    let lines = Lines { section: TERMINAL.into(), title: "Terminal".into(), path: name.into(), range, from: first.saturating_sub(1), to: last.saturating_sub(1), fence: String::new() };
+    Quote { text: cut(text.to_owned()), comment: String::new(), lines: Some(lines) }
+}
+
 // ------------------------------------------------------------------------- as an agent reads it
 
+/// Around the excerpts of terminals, which are one list.
+const LIST: &str = "<terminal_context>\n";
+const LIST_END: &str = "\n</terminal_context>";
 const OPEN: &str = "<review_comment ";
 const CLOSE: &str = "</review_comment>";
 /// The first is written first, and read last.
 const MARKS: [(char, &str); 4] = [('&', "&amp;"), ('<', "&lt;"), ('>', "&gt;"), ('"', "&quot;")];
 
+/// What there is about lines among `quotes`: the excerpts of terminals, then each comment.
+pub(crate) fn write(quotes: &[Quote]) -> String {
+    let about = quotes.iter().filter_map(|quote| Some((quote, quote.lines.as_ref()?)));
+    let (excerpts, comments): (Vec<_>, Vec<_>) = about.partition(|(_, at)| at.in_terminal());
+    let list = excerpts.into_iter().map(|(quote, at)| excerpt(quote, at)).collect::<Vec<_>>().join("\n");
+    let list = (!list.is_empty()).then(|| format!("{LIST}{list}{LIST_END}"));
+    list.into_iter().chain(comments.into_iter().map(|(quote, at)| comment(quote, at))).collect::<Vec<_>>().join("\n\n")
+}
+
+/// An entry of the list: the terminal and the lines, then each with its number.
+fn excerpt(quote: &Quote, at: &Lines) -> String {
+    let lines = quote.text.lines().enumerate().map(|(n, line)| format!("\n  {} | {line}", at.from + 1 + n));
+    format!("- {}:{}", at.label(), lines.collect::<String>())
+}
+
 /// What the user says, then the lines as code.
-pub(crate) fn write(quote: &Quote, at: &Lines) -> String {
+fn comment(quote: &Quote, at: &Lines) -> String {
     let value = |s: &str| MARKS.iter().fold(s.to_owned(), |s, (mark, name)| s.replace(*mark, name));
     // Longer than any in what it holds, so the first of its kind ends it.
     let ticks = |s: &str| s.split(|c| c != '`').map(str::len).max().unwrap_or(0);
@@ -179,8 +218,37 @@ pub(crate) fn write(quote: &Quote, at: &Lines) -> String {
     )
 }
 
-/// The comment that `text` begins with, and what follows it.
-pub(crate) fn read(text: &str) -> Option<(Quote, &str)> {
+/// What `text` begins with, the list or a comment, and what follows it.
+pub(crate) fn read(text: &str) -> Option<(Vec<Quote>, &str)> {
+    let Some(list) = text.strip_prefix(LIST) else {
+        let (quote, rest) = read_comment(text)?;
+        return Some((vec![quote], rest));
+    };
+    let (list, rest) = list.split_once(LIST_END)?;
+    Some((excerpts(list)?, rest))
+}
+
+/// The excerpts in such a list. `None`: somebody else wrote it.
+fn excerpts(list: &str) -> Option<Vec<Quote>> {
+    let mut found: Vec<Quote> = vec![];
+    for line in list.split('\n') {
+        if let Some(line) = line.strip_prefix("  ") {
+            let (number, line) = line.split_once(" | ")?;
+            number.parse::<usize>().ok()?;
+            let text = &mut found.last_mut()?.text;
+            text.extend(["\n", line]);
+            continue;
+        }
+        let (name, numbers) = line.strip_prefix("- ")?.strip_suffix(':')?.rsplit_once(' ')?;
+        let (name, _) = name.rsplit_once(" line")?;
+        let (first, last) = numbers.split_once('-').unwrap_or((numbers, numbers));
+        found.push(on_terminal(name, "", (first.parse().ok()?, last.parse().ok()?)));
+    }
+    found.iter_mut().for_each(|quote| drop(quote.text.drain(..quote.text.len().min(1))));
+    Some(found)
+}
+
+fn read_comment(text: &str) -> Option<(Quote, &str)> {
     let (tag, inside) = text.strip_prefix(OPEN)?.split_once(">\n")?;
     let value = |name: &str| {
         let (_, after) = tag.split_once(&format!("{name}=\""))?;
@@ -207,19 +275,20 @@ pub(crate) fn read(text: &str) -> Option<(Quote, &str)> {
     None
 }
 
-/// The comments that a prompt ends with, and what stands ahead of them.
+/// What a prompt ends with that is about lines, and what stands ahead of it.
 pub(crate) fn split(text: &str) -> (Vec<Quote>, &str) {
     let all = |mut rest: &str| {
         let mut found = vec![];
         while !rest.is_empty() {
-            let (quote, after) = read(rest)?;
-            found.push(quote);
+            let (quotes, after) = read(rest)?;
+            found.extend(quotes);
             rest = after.trim_start_matches('\n');
         }
         Some(found)
     };
-    let begins = text.match_indices(OPEN).map(|(at, _)| at).filter(|&at| at == 0 || text[..at].ends_with("\n\n"));
-    begins.filter_map(|at| Some((all(&text[at..])?, text[..at].trim_end()))).next().unwrap_or((vec![], text))
+    let mut begins: Vec<usize> = [LIST, OPEN].iter().flat_map(|mark| text.match_indices(mark)).map(|(at, _)| at).filter(|&at| at == 0 || text[..at].ends_with("\n\n")).collect();
+    begins.sort_unstable();
+    begins.into_iter().find_map(|at| Some((all(&text[at..])?, text[..at].trim_end()))).unwrap_or((vec![], text))
 }
 
 #[cfg(test)]
@@ -315,6 +384,30 @@ mod tests {
         // One that the user wrote on after is theirs.
         let more = format!("{alone}\n\nand this");
         assert_eq!(split_quotes(&more), (vec![], more.as_str()));
+    }
+
+    #[test]
+    fn excerpts_of_terminals_go_in_one_list_ahead_of_the_comments() {
+        let one = on_terminal("Terminal 1", "$ npm test\n\n  2 failed | 1 passed", (12, 14));
+        // It went over two rows.
+        let two = on_terminal("My: line 2", "- a long line:", (3, 4));
+        let three = on_terminal("Terminal 1", "done", (20, 20));
+        assert_eq!([&one, &two, &three].map(|q| q.lines.as_ref().unwrap().label()), ["Terminal 1 lines 12-14", "My: line 2 lines 3-4", "Terminal 1 line 20"]);
+        assert_eq!(one.lines.as_ref().unwrap().ends("+ no line of a file"), None);
+        let comment = on((Side::Old, 4), (Side::Old, 4));
+        let sent = with_quotes(&[comment.clone(), one.clone(), "Use a mutex.".into(), two.clone(), three.clone()], "Why?");
+        let (words, about) = sent.split_once("\n\nWhy?\n\n").unwrap();
+        assert_eq!(words, "> Assistant quote:\n> Use a mutex.");
+        let list = "<terminal_context>\n- Terminal 1 lines 12-14:\n  12 | $ npm test\n  13 | \n  14 |   2 failed | 1 passed\n- My: line 2 lines 3-4:\n  3 | - a long line:\n- Terminal 1 line 20:\n  20 | done\n</terminal_context>\n\n<review_comment ";
+        assert!(about.starts_with(list), "{about}");
+        assert_eq!(split_quotes(&sent), (vec!["Use a mutex.".into(), one.clone(), two, three, comment], "Why?"));
+        // One by itself, as the state file keeps it.
+        assert_eq!(split_quotes(&with_quotes(std::slice::from_ref(&one), "")), (vec![one.clone()], ""));
+        assert_eq!(serde_json::from_str::<Quote>(&serde_json::to_string(&one).unwrap()).unwrap(), one);
+        // Somebody else's list stays what it is: words.
+        for words in ["<terminal_context>\n- Terminal 1 line 2:\nno\n</terminal_context>", "<terminal_context>\n  1 | no\n</terminal_context>", "<terminal_context>\nnot closed"] {
+            assert_eq!(split_quotes(words), (vec![], words));
+        }
     }
 
     #[test]

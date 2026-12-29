@@ -371,6 +371,24 @@ pub fn behind<'a>(close: Msg) -> El<'a> {
     opaque(mouse_area(space().width(Length::Fill).height(Length::Fill)).on_press(close))
 }
 
+/// A question that stays until it is answered (`AlertDialog`): what it says, and its buttons on a
+/// tint under it.
+pub fn alert<'a>(t: Tokens, window: iced::Size, head: impl Into<El<'a>>, buttons: impl Into<El<'a>>) -> El<'a> {
+    let head = container(head).padding(24).width(Length::Fill);
+    // The foot's tint ends in the dialog's own corners (`AlertDialogFooter`).
+    let tint = Color { a: 0.72 * t.muted.a, ..t.muted };
+    let foot = container(row![space::horizontal(), buttons.into()]).padding([16, 24]).width(Length::Fill).style(move |_| container::Style {
+        background: Some(Background::Color(tint)),
+        border: Border { radius: iced::border::bottom(DIALOG_RADIUS - 1.0), ..Default::default() },
+        ..Default::default()
+    });
+    // `max-w-lg`
+    let width = t.s(512.0).min(window.width - 32.0).max(280.0);
+    let card = container(column![head, line(t), foot].width(Length::Fill)).padding(1).width(width).style(dialog_style(t));
+    // A click beside it does nothing.
+    stack![behind(Msg::Nothing), container(crate::anim::reveal(crate::view::solid(card), t.card, DIALOG_RADIUS).pop()).center(Length::Fill)].into()
+}
+
 /// Where a box of `size` opened at `at` goes so that it stays inside the window, 8 px from its edges.
 pub fn place_in(window: iced::Size, at: iced::Point, size: iced::Size) -> (f32, f32) {
     let within = |at: f32, size: f32, room: f32| at.min(room - size - 8.0).max(8.0);

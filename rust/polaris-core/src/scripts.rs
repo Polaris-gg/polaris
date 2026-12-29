@@ -241,7 +241,7 @@ impl Place {
 
     /// What the command finds in its environment: the names the Electron app uses, so that a
     /// repository's scripts work in both.
-    fn env(&self) -> Vec<(&'static str, &Path)> {
+    pub fn env(&self) -> Vec<(&'static str, &Path)> {
         let mut env = vec![("T3CODE_PROJECT_ROOT", self.root.as_path())];
         env.extend(self.worktree.as_deref().map(|w| ("T3CODE_WORKTREE_PATH", w)));
         env
@@ -263,7 +263,7 @@ const TO_THE_END: &str = "$c = $env:POLARIS_ACTION; Remove-Item Env:POLARIS_ACTI
 
 /// PowerShell 7 where it is installed: 5.1 knows no `&&`.
 #[cfg(windows)]
-fn powershell() -> PathBuf {
+pub(crate) fn powershell() -> PathBuf {
     let path = std::env::var("PATH").unwrap_or_default();
     let own = || std::env::var_os("SystemRoot").map(|r| Path::new(&r).join(r"System32\WindowsPowerShell\v1.0\powershell.exe")).filter(|p| p.is_file());
     crate::sandbox::find_in_path("pwsh.exe", &path).or_else(own).unwrap_or_else(|| "powershell.exe".into())

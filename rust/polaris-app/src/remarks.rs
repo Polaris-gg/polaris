@@ -20,8 +20,9 @@ use polaris_core::context::Quote;
 use polaris_core::diff::{FileDiff, Side};
 use polaris_core::remark::{self, Spot};
 
-/// How much of the code the details of a comment show.
+/// How much of the code the details of a comment show, and those of an excerpt (`max-h-80`).
 const CODE_LINES: usize = 12;
+const EXCERPT_LINES: usize = 15;
 pub(crate) const DETAILS_W: f32 = 380.0;
 
 /// A comment that is being written. One at a time in each list of lines.
@@ -270,6 +271,9 @@ fn form_face<'a>(t: Tokens, form: &'a Form) -> El<'a> {
 /// What the chip of a comment has to say: where the lines are, what is said about them, and how
 /// they begin (`ComposerReviewCommentDetails`).
 pub(crate) fn details<'a>(t: Tokens, quote: &Quote, lines: &remark::Lines) -> El<'a> {
+    if lines.in_terminal() {
+        return excerpt(t, quote, lines);
+    }
     let head = column![
         fit(lines.path.clone(), t.s(12.0)).font(uifont::medium()).color(t.foreground).keep_end(),
         text(format!("{} · {}", lines.title, lines.range)).size(t.s(11.0)).color(t.muted_foreground),
@@ -291,6 +295,23 @@ pub(crate) fn details<'a>(t: Tokens, quote: &Quote, lines: &remark::Lines) -> El
     let code = container(Column::with_children(code)).padding([6, 8]).width(Length::Fill);
     all = all.push(code.style(move |_| surface(fade(t.foreground, 0.04), crate::theme::edge(t.popover, fade(t.border, 0.7)), 6.0)));
     container(all).padding([4, 2]).width(t.s(DETAILS_W - 20.0)).into()
+}
+
+/// The same of lines of a terminal (`TerminalContextInlineChip.tsx`).
+fn excerpt<'a>(t: Tokens, quote: &Quote, lines: &remark::Lines) -> El<'a> {
+    let edge = crate::theme::edge(t.popover, fade(t.border, 0.7));
+    let range = lines.range.replacen('l', "L", 1).replace('-', "\u{2013}");
+    let head = row![
+        icon("terminal", t.s(16.0), t.success_text),
+        fit(lines.path.clone(), t.s(14.0)).font(uifont::medium()).color(t.foreground).width(Length::Fill),
+        text(range).size(t.s(12.0)).color(t.muted_foreground),
+    ];
+    let shown = quote.text.lines().take(EXCERPT_LINES);
+    let code = shown.map(|line| fit(line.replace('\t', "    "), t.s(12.0)).font(uifont::code_font()).color(t.foreground).line(t.s(19.5)).into());
+    let code = container(Column::with_children(code)).padding(12).width(Length::Fill).style(move |_| container::Style { background: Some(t.muted.into()), ..Default::default() });
+    let all = column![container(head.spacing(8).align_y(Alignment::Center)).padding([8, 12]), ui::rule_of(edge), code];
+    let around = container(all).padding(1).width(t.s(DETAILS_W - 20.0)).style(move |_| surface(Color::TRANSPARENT, edge, 6.0));
+    container(around).padding([4, 0]).into()
 }
 
 #[cfg(test)]

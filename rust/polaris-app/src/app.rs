@@ -6,6 +6,7 @@ use iced::widget::{markdown, text_editor};
 use iced::{Color, Point, Subscription, Task, event, mouse};
 use crate::add_project::{AddProject, AddSource};
 use crate::notes::Tone;
+use crate::terminals::TermMsg;
 use polaris_core::platform::Pick;
 use polaris_core::catalog::{self, Access};
 use polaris_core::compaction;
@@ -573,6 +574,9 @@ pub enum Msg {
     Palette(crate::palette::PaletteMsg),
     Viewer(crate::viewer::ViewerMsg),
     Diagram(crate::diagrams::DiagramMsg),
+    Term(crate::terminals::TermMsg),
+    /// Enter, where no field took it.
+    Confirm,
     /// Swallows clicks on a card so they do not close its backdrop.
     Nothing,
     HideFirstSteps,
@@ -988,6 +992,7 @@ pub struct App {
     pub diffs: crate::diff_tab::DiffTab,
     /// The files that are open in the right panel.
     pub files: crate::file_tab::Files,
+    pub terms: crate::terminals::Terms,
     /// What was not committed as a running turn began, where its folder could not be recorded.
     pub(crate) snapshots: HashMap<String, crate::turn_files::Picture>,
     /// Turns that are over and whose files are still being read: the thread, and when it began.
@@ -1244,6 +1249,7 @@ impl App {
             limits: HashMap::new(),
             diffs: Default::default(),
             files: Default::default(),
+            terms: Default::default(),
             snapshots: HashMap::new(),
             ending: HashSet::new(),
             active_doc: None,
@@ -1645,7 +1651,7 @@ impl App {
             A::NewThreadHere => Some(self.new_thread_msg(true)),
             A::NewComputerThread => Some(Msg::NewComputerThread),
             A::OpenIn => project.map(|id| Msg::OpenIn(crate::open_in::OpenInMsg::Favorite(id))),
-            A::Terminal => thread.map(Msg::Terminal),
+            A::Terminal => thread.map(|_| Msg::Term(TermMsg::Flip)),
             A::RightPanel => chat.then_some(Msg::Toggle(Flag::RightPanel)),
             // Closes the tab in view, as in the Electron app; with none open the key is left alone.
             A::CloseRightPanel => self.panel.active.filter(|_| chat && self.settings().show_right_panel).map(|s| Msg::Panel(crate::panel::PanelMsg::Close(s))),
@@ -1745,7 +1751,7 @@ impl App {
     /// A dialog (new chat, add project, new pull request, palette, saving a plan, going back to
     /// before a prompt) is open.
     pub fn modal_open(&self) -> bool {
-        self.fresh_open || self.add.is_some() || self.new_pull.is_some() || self.palette.is_some() || self.plan_save.is_some() || self.rewind.is_some() || self.roblox.is_some() || self.scripts.editing.is_some()
+        self.fresh_open || self.add.is_some() || self.new_pull.is_some() || self.palette.is_some() || self.plan_save.is_some() || self.rewind.is_some() || self.terms.asked.is_some() || self.roblox.is_some() || self.scripts.editing.is_some()
     }
 
     /// Every message goes through here: when a dialog opens, the window is
@@ -1753,6 +1759,10 @@ impl App {
     pub(crate) fn update(&mut self, msg: Msg) -> Task<Msg> {
         // On the way out nothing is taken in any more: see `closing`.
         if self.closing && !matches!(msg, Msg::Closed) {
+            return Task::none();
+        }
+        // It comes many times a second: the window is drawn anew, and there is nothing else to do.
+        if matches!(msg, Msg::Term(TermMsg::News(_, polaris_core::terminal::News::Fresh))) {
             return Task::none();
         }
         if matches!(msg, Msg::CursorMoved(_) | Msg::Editor(_) | Msg::DocEditor(_) | Msg::Send | Msg::SendOther) { self.companion.control(crate::companion::Control::Activity); }
@@ -1806,7 +1816,7 @@ impl App {
         }
         self.quota_low.step(self.usage_left(), Instant::now());
         // Whatever moved the composer's caret may have opened, changed or closed its list.
-        let task = Task::batch([task, self.refresh_mention(), self.link_tell(), self.files_sync(), self.diff_sync(), self.strip_sync()]);
+        let task = Task::batch([task, self.refresh_mention(), self.link_tell(), self.files_sync(), self.terms_sync(), self.diff_sync(), self.strip_sync()]);
         // The stash's list is a quick pick, not a panel: typing on, or anything else opening, ends it.
         if self.stash_menu.is_some() && (moved_on || self.mention.is_some() || self.popup_held() || self.modal_open()) {
             self.stash_menu = None;
@@ -1846,6 +1856,7 @@ impl App {
             Layer::Popup => self.popup.is_some(),
             Layer::PlanSave => self.plan_save.is_some(),
             Layer::Rewind => self.rewind.is_some(),
+            Layer::TermClose => self.terms.asked.is_some(),
             Layer::Roblox => self.roblox.is_some(),
             Layer::ScriptListen => self.scripts.listening(),
             Layer::Script => self.scripts.editing.is_some(),
@@ -1856,6 +1867,7 @@ impl App {
             // A thread's menu or that of a tab of the panel: a click beside one closes it, so never both.
             Layer::ThreadMenu => self.thread_menu.is_some() || self.panel.tab_menu.is_some(),
             Layer::FileMenu => self.file_menu.is_some(),
+            Layer::TermMenu => self.terms.menu_open(),
             Layer::ProjectMenu => self.menu.is_some(),
             Layer::KeywordMenu => self.keywords.menu.is_some(),
             Layer::Comment => self.comment.is_some(),
@@ -1868,6 +1880,16 @@ impl App {
     /// of the page).
     pub fn covered(&self) -> bool {
         topmost(|layer| layer != Layer::KeywordField && self.layer_open(layer)).is_some()
+    }
+
+    /// The same of what takes the keys: a pop-up does not that only comes with the pointer.
+    pub(crate) fn keys_taken(&self) -> bool {
+        let takes = |layer| match layer {
+            Layer::KeywordField => false,
+            Layer::Popup => self.popup_held(),
+            layer => self.layer_open(layer),
+        };
+        topmost(takes).is_some()
     }
 
     /// What Escape does: closes the topmost thing open over the window with that thing's own
@@ -1885,6 +1907,7 @@ impl App {
             Layer::PlanSave => Msg::Plan(PlanMsg::SaveClose),
             Layer::Rewind if self.rewind.as_ref().is_some_and(|r| r.busy) => return None,
             Layer::Rewind => Msg::Rewind(crate::rewind::RewindMsg::Close),
+            Layer::TermClose => Msg::Term(TermMsg::Answer(false)),
             Layer::Roblox => Msg::Roblox(crate::roblox_view::RobloxMsg::Close),
             Layer::ScriptListen => Msg::Script(crate::scripts::ScriptMsg::Listen(false)),
             Layer::Script => Msg::Script(crate::scripts::ScriptMsg::Close),
@@ -1896,6 +1919,7 @@ impl App {
             Layer::ThreadMenu if self.panel.tab_menu.is_some() => Msg::Panel(crate::panel::PanelMsg::CloseTabMenu),
             Layer::ThreadMenu => Msg::CloseThreadMenu,
             Layer::FileMenu => Msg::File(crate::file_menu::FileMsg::Close),
+            Layer::TermMenu => Msg::Term(TermMsg::CloseMenu),
             Layer::ProjectMenu => Msg::CloseMenu,
             Layer::KeywordMenu => Msg::Keyword(crate::keywords::KeywordMsg::CloseMenu),
             Layer::Comment => Msg::Quote(crate::citations::QuoteMsg::Cancel),
@@ -1913,7 +1937,7 @@ impl App {
         open_dirs.sort();
         let files = self.files.saved();
         let key = |s: &Surface| match s {
-            Surface::Subagent => None,
+            Surface::Subagent | Surface::Terminal(_) => None,
             Surface::File(id) => files.iter().position(|(file, _)| file == id).map(|at| format!("file:{at}")),
             _ => Some(s.key().to_owned()),
         };
@@ -1924,6 +1948,7 @@ impl App {
             panel_stack: if self.panel.stacked() { self.panel.shown().iter().filter_map(key).collect() } else { vec![] },
             panel_files: files.iter().map(|(_, file)| file.clone()).collect(),
             panel_width: self.panel.width,
+            drawer_height: self.terms.height,
             open_dirs,
             show_settled: self.show_settled,
             show_snoozed: self.show_snoozed,
@@ -1960,6 +1985,7 @@ impl App {
         self.panel.active = tab(&l.panel_tab).filter(|s| self.panel.tabs.contains(s)).or(self.panel.tabs.first().copied());
         self.panel.stack = l.panel_stack.iter().filter_map(tab).filter(|s| self.panel.tabs.contains(s)).collect();
         self.panel.width = l.panel_width;
+        self.terms.height = l.drawer_height;
         self.panel.open_dirs = l.open_dirs.iter().filter(|d| d.is_dir()).cloned().collect();
         self.show_settled |= l.show_settled;
         self.show_snoozed |= l.show_snoozed;
@@ -2777,6 +2803,9 @@ impl App {
                 if self.panel.dragging {
                     return self.panel_update(crate::panel::PanelMsg::DragTo(p.x));
                 }
+                if self.terms.held() {
+                    return self.term_update(TermMsg::Drag(p.y));
+                }
             }
             Msg::OpenMenu(project_id) => {
                 self.menu = Some(ProjectMenu { project_id, at: self.cursor, mode: Menu::Main });
@@ -3123,6 +3152,9 @@ impl App {
             Msg::Palette(msg) => return self.palette_update(msg),
             Msg::Viewer(msg) => return self.viewer_update(msg),
             Msg::Diagram(msg) => return self.diagram_update(msg),
+            Msg::Term(msg) => return self.term_update(msg),
+            Msg::Confirm if self.terms.asked.is_some() => return self.term_update(TermMsg::Answer(true)),
+            Msg::Confirm => {}
             Msg::Nothing => {}
             Msg::HideFirstSteps => {
                 self.store.state.settings.first_steps_hidden = true;
@@ -4988,11 +5020,16 @@ async fn write_plan(file: PathBuf, words: String, relative: String) -> Result<St
 /// both for the keys of its script, so a scripted key goes the way a real one does.
 pub(crate) fn hear_keys(ev: event::Event, status: event::Status, _window: iced::window::Id) -> Option<Msg> {
     match ev {
+        // A terminal with the focus owns all keys but a few.
+        event::Event::Keyboard(iced::keyboard::Event::KeyPressed { key, modifiers, repeat, .. }) if crate::term_view::focused().is_some() => {
+            crate::term_keys::own(&key, modifiers).filter(|_| !repeat).map(|own| Msg::Term(TermMsg::Key(own)))
+        }
         event::Event::Keyboard(iced::keyboard::Event::KeyPressed { key, modifiers, text, repeat, .. }) => match key.as_ref() {
             // A key held down goes on as a shortcut of the app, not as a keyword's: a
             // sentence put in twenty times is nobody's wish.
             iced::keyboard::Key::Character(_) => crate::keys::combo(&key, modifiers, text.as_deref()).map(|combo| Msg::Combo(combo, status == event::Status::Ignored && !repeat)),
             // The one shortcut on a key without a character. Held down it sends one message.
+            iced::keyboard::Key::Named(iced::keyboard::key::Named::Enter) if modifiers.is_empty() => (status == event::Status::Ignored && !repeat).then_some(Msg::Confirm),
             iced::keyboard::Key::Named(iced::keyboard::key::Named::Enter) => (modifiers.command() && !repeat).then(|| crate::keys::action_for("Enter", modifiers.shift(), modifiers.alt())).flatten().map(Msg::Shortcut),
             iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape) => Some(Msg::Escape),
             iced::keyboard::Key::Named(iced::keyboard::key::Named::ArrowDown) => Some(Msg::Palette(crate::palette::PaletteMsg::Move(1))),
@@ -5055,6 +5092,8 @@ enum Layer {
     Popup,
     /// "Edit from here?"
     Rewind,
+    /// "Close terminal?"
+    TermClose,
     /// "Connect Roblox Studio".
     Roblox,
     /// The dialog of a project's action is listening for its shortcut.
@@ -5068,6 +5107,8 @@ enum Layer {
     Filter,
     /// The menu of a file.
     FileMenu,
+    /// That of a terminal.
+    TermMenu,
     ThreadMenu,
     ProjectMenu,
     /// The menu of a keyword's chip.
@@ -5084,7 +5125,7 @@ enum Layer {
 /// closes.
 fn topmost(open: impl Fn(Layer) -> bool) -> Option<Layer> {
     use Layer::*;
-    [KeywordListen, ScriptListen, Palette, Viewer, Fresh, ModelMenu, Popup, Script, Roblox, Rewind, PlanSave, NewPull, Add, PlanMenu, Filter, FileMenu, ThreadMenu, ProjectMenu, KeywordMenu, Comment, Stash, KeywordField].into_iter().find(|layer| open(*layer))
+    [KeywordListen, ScriptListen, Palette, Viewer, Fresh, ModelMenu, Popup, Script, Roblox, TermClose, Rewind, PlanSave, NewPull, Add, PlanMenu, Filter, TermMenu, FileMenu, ThreadMenu, ProjectMenu, KeywordMenu, Comment, Stash, KeywordField].into_iter().find(|layer| open(*layer))
 }
 
 #[cfg(test)]

@@ -61,6 +61,7 @@ pub mod streaming;
 pub mod subagent;
 pub mod table;
 pub mod team;
+pub mod terminal;
 pub mod themes;
 pub mod thread_usage;
 pub mod todo;
