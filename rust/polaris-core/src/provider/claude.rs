@@ -1,6 +1,9 @@
-//! Claude Code: `claude -p --output-format stream-json`, one process per turn,
-//! continued with `--resume <session>`, or from an earlier point of one in a copy of it
-//! (`--resume-session-at`, `--fork-session`; see `marks.rs`).
+//! Claude Code: `claude -p --output-format stream-json`. A turn starts the program, which goes on
+//! with `--resume <session>`, or from an earlier point of one in a copy of it
+//! (`--resume-session-at`, `--fork-session`; see `marks.rs`). The program leaves with the turn,
+//! or stays for what it has going in the background and takes the prompts to come (`talk.rs`).
+//! What the user says while it works goes into its turn, and one that is stopped is told so
+//! (`program.rs`).
 //!
 //! Where somebody can answer, the CLI puts what it needs from the user to us
 //! (`--permission-prompt-tool stdio`, the way the Claude Agent SDK's `canUseTool` gets it):
@@ -13,7 +16,15 @@
 //! it: the CLI's own description of its input says that "initialize is optional", and that
 //! "closing the stream tells the CLI to finish the current turn and exit".
 
-use super::{ASKED, AgentEvent, Ask, AskKind, Choice, Decision, GIVEN, PLAN_CAPTURED, Question, SubState, TurnRequest, next_answer, session_gone, short, whole};
+mod owed;
+mod program;
+mod talk;
+mod tasks;
+
+use self::program::Program;
+use self::talk::Talk;
+use super::leaving::{Held, SESSION_LIMIT};
+use super::{ASKED, AgentEvent, Ask, AskKind, Choice, Decision, GIVEN, Inbox, Prompt, Question, SubState, TurnRequest, session_gone, short, whole};
 use crate::catalog::Access;
 use crate::compaction::Compaction;
 use crate::marks::Point;
@@ -23,6 +34,7 @@ use serde_json::Value;
 use std::ffi::OsString;
 use std::path::Path;
 use std::process::Stdio;
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -38,9 +50,7 @@ pub fn args(req: &TurnRequest) -> Vec<OsString> {
     .iter()
     .map(Into::into)
     .collect();
-    // Plan mode takes the place of the access mode's own, whichever that is (the Electron app's
-    // `permissionModeForClaudeRuntimePolicy`). What the user is asked stays as the access says.
-    a.push(if req.plan { "plan" } else { req.access.claude_mode() }.into());
+    a.push(mode_of(req).into());
     if let Some(m) = &req.model {
         a.extend(["--model".into(), m.into()]);
     }
@@ -54,7 +64,7 @@ pub fn args(req: &TurnRequest) -> Vec<OsString> {
     } else if let Some(s) = &req.session_id {
         a.extend(["--resume".into(), s.into()]);
     }
-    if !req.attachments.is_empty() {
+    if !req.attachments.is_empty() || later_files(req) {
         // The copies live outside the project; let the agent read them.
         a.extend(["--add-dir".into(), crate::attachment::dir().into()]);
     }
@@ -73,6 +83,18 @@ pub fn args(req: &TurnRequest) -> Vec<OsString> {
         a.extend(["--input-format".into(), "stream-json".into()]);
     }
     a
+}
+
+/// The permission mode a turn begins in. Plan mode takes the place of the access mode's own,
+/// whichever that is (the Electron app's `permissionModeForClaudeRuntimePolicy`). What the user is
+/// asked stays as the access says.
+fn mode_of(req: &TurnRequest) -> &'static str {
+    if req.plan { "plan" } else { req.access.claude_mode() }
+}
+
+/// Files can come with something that is said to the program once it runs.
+fn later_files(req: &TurnRequest) -> bool {
+    req.two_way() && req.remote.is_none() && (req.steers.is_some() || req.next.is_some())
 }
 
 /// The prompt goes in as a message with parts, not as plain text.
@@ -274,9 +296,28 @@ pub fn error_response(id: &str, why: &str) -> String {
     line
 }
 
-/// The first user message in `--input-format stream-json`: images, then the text. A command is
-/// the last of its texts, as Claude Code runs it nowhere else; what is said before it comes first.
-pub fn user_message(text: &str, command: Option<&str>, attachments: &[crate::attachment::Attachment]) -> Result<String> {
+/// What the user says, and the command to run behind it, as Claude Code gets them. Every
+/// attachment is named by its path (the agent can open it).
+fn words(req: &TurnRequest, said: &Prompt) -> (String, Option<String>) {
+    let last = crate::attachment::prompt_with_paths(said.command.as_deref().unwrap_or(&said.text), &said.attachments);
+    let (text, command) = if said.command.is_some() { (said.text.clone(), Some(last)) } else { (last, None) };
+    // A keyword level (ultrathink, ultracode) is a word at the start of the prompt. In front of
+    // "/compact" it would make that a prompt like any other.
+    let level = req.effort.as_deref().filter(|_| !crate::compaction::asked(&said.text, said.attachments.len()));
+    match level.and_then(|level| crate::catalog::effort_args(req.provider, level).1) {
+        Some(keyword) => (format!("{keyword}\n\n{text}"), command),
+        None => (text, command),
+    }
+}
+
+fn message(req: &TurnRequest, said: &Prompt) -> Result<Value> {
+    let (text, command) = words(req, said);
+    user_message(&text, command.as_deref(), &said.attachments)
+}
+
+/// A user message in `--input-format stream-json`: images, then the text. A command is the last
+/// of its texts, as Claude Code runs it nowhere else; what is said before it comes first.
+pub fn user_message(text: &str, command: Option<&str>, attachments: &[crate::attachment::Attachment]) -> Result<Value> {
     let mut content: Vec<Value> = vec![];
     if command.is_some() && !text.trim().is_empty() {
         content.push(serde_json::json!({"type": "text", "text": text}));
@@ -288,14 +329,11 @@ pub fn user_message(text: &str, command: Option<&str>, attachments: &[crate::att
         }));
     }
     content.push(serde_json::json!({"type": "text", "text": command.unwrap_or(text)}));
-    let mut line = serde_json::json!({
+    Ok(serde_json::json!({
         "type": "user",
         "message": {"role": "user", "content": content},
         "parent_tool_use_id": null,
-    })
-    .to_string();
-    line.push('\n');
-    Ok(line)
+    }))
 }
 
 /// The agent ended in failure before the turn began: nothing of it has happened.
@@ -336,8 +374,16 @@ fn instead(req: &TurnRequest, failed: &Unheard) -> Option<TurnRequest> {
         return Some(anew);
     }
     // A Claude Code that does not take the two-way flags ends before it says anything. The turn
-    // is then started the plain way: it works, without questions and approvals.
-    (failed.silent && req.two_way()).then(|| TurnRequest { answers: None, ..req.clone() })
+    // is then started the plain way: it works, without questions and approvals, and nothing can
+    // be said to it. What was said to it in this moment goes along.
+    (failed.silent && req.two_way()).then(|| {
+        let mut plain = TurnRequest { answers: None, steers: None, next: None, ..req.clone() };
+        for said in [&req.steers, &req.next].into_iter().flatten().flat_map(Inbox::close) {
+            plain.prompt = format!("{}\n\n{}", plain.prompt, said.text);
+            plain.attachments.extend(said.attachments);
+        }
+        plain
+    })
 }
 
 /// Whether a turn began: `init` opens it. Without the session it is to go on with, Claude Code
@@ -366,162 +412,81 @@ fn failure(v: &Value) -> String {
     v["result"].as_str().or_else(listed).unwrap_or("the turn failed").to_owned()
 }
 
+/// How long the last words of a program that has ended may take to arrive.
+const LAST_WORDS: Duration = Duration::from_secs(3);
+
 async fn turn(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>) -> Result<()> {
     let program = super::program(req)
         .context("`claude` was not found on PATH. Install Claude Code first.")?;
-    let mut cmd = super::spawn_command(req, &program, &args(req), &[])?;
+    let held = Held::new();
+    if let Some(session) = req.from.as_ref().map(|from| &from.session).or(req.session_id.as_ref()) {
+        // The program of a turn that was stopped may still write to it.
+        held.alone_in(session, SESSION_LIMIT).await;
+    }
+    if later_files(req) {
+        let _ = std::fs::create_dir_all(crate::attachment::dir());
+    }
+    drive(req, tx, held, super::spawn_command(req, &program, &args(req), &[])?).await
+}
+
+/// Starts the program and talks with it until it has left.
+async fn drive(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>, held: Held, mut cmd: tokio::process::Command) -> Result<()> {
     let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .context("could not start claude")?;
-
-    // The prompt goes over stdin so it can never be mistaken for a flag. A
-    // keyword level (ultrathink, ultracode) is a word at its start.
-    // In front of a command it would make it a prompt like any other.
-    let keyword = req.effort.as_deref().filter(|_| !req.compacts()).and_then(|l| crate::catalog::effort_args(req.provider, l).1);
-    let mut stdin = child.stdin.take().unwrap();
-    // Every attachment is named by path (the agent can open it); images also go inline.
-    let last = crate::attachment::prompt_with_paths(req.command.as_deref().unwrap_or(&req.prompt), &req.attachments);
-    let (prompt, command) = if req.command.is_some() { (req.prompt.clone(), Some(last)) } else { (last, None) };
-    let two_way = req.two_way();
-    // The program starts while the prompt may still have to wait.
-    req.ready().await;
-    // A program that ended at once takes no prompt: why it ended is told below.
-    let mut unsent = None;
-    if in_messages(req) {
-        let text = match keyword {
-            Some(k) => format!("{k}\n\n{prompt}"),
-            None => prompt,
-        };
-        unsent = stdin.write_all(user_message(&text, command.as_deref(), &req.attachments)?.as_bytes()).await.err();
-    } else {
-        if let Some(k) = keyword {
-            stdin.write_all(format!("{k}\n\n").as_bytes()).await?;
-        }
-        stdin.write_all(prompt.as_bytes()).await?;
-    }
-    // The end of the input is the end of the prompt, unless answers are to follow: then the
-    // input stays open until the turn's result has come.
-    let mut stdin = two_way.then_some(stdin);
-
-    let mut stderr = child.stderr.take().unwrap();
-    let err_task = tokio::spawn(async move {
+    let mut stderr = child.stderr.take().context("no stderr")?;
+    let errors = tokio::spawn(async move {
         let mut s = String::new();
         tokio::io::AsyncReadExt::read_to_string(&mut stderr, &mut s).await.ok();
         s
     });
+    // Dropped while it is still there, it is seen off.
+    let mut program = Program::new(child, held)?;
+    // The program starts while the prompt may still have to wait.
+    req.ready().await;
 
-    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
-    let mut words = Words::default();
-    let mut start = Start::default();
-    let mut saw_result_error = false;
-    let mut heard = false;
-    // What the CLI asked and still waits for, by the request's id.
-    let mut asked: std::collections::HashMap<String, Value> = Default::default();
-    let mut answering = two_way;
-    loop {
-        tokio::select! {
-            line = lines.next_line() => {
-                let Some(line) = line? else { break };
-                let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
-                heard = true;
-                match control(&v) {
-                    Some(Control::Ask { id }) => {
-                        let request = &v["request"];
-                        let ask = ask_of(&id, request);
-                        // What needs no user: a plan, which is kept for them while the agent is
-                        // told to stop; questions nobody could read; and, where the mode does
-                        // not ask, leave to use a tool.
-                        let ours = match ask.kind {
-                            _ if ask.tool == PLAN_TOOL => Some(match plan_of(&request["input"]) {
-                                Some(markdown) => {
-                                    let _ = tx.send(AgentEvent::Plan { id: str_of(&request["tool_use_id"]), markdown });
-                                    refusal(&id, request, PLAN_CAPTURED)
-                                }
-                                None => refusal(&id, request, NO_PLAN),
-                            }),
-                            AskKind::Questions => ask.questions.is_empty().then(|| refusal(&id, request, NO_QUESTIONS)),
-                            _ => (!asks(req.access)).then(|| allow_response(&id, request)),
-                        };
-                        match (ours, stdin.as_mut()) {
-                            (Some(line), Some(stdin)) => {
-                                stdin.write_all(line.as_bytes()).await?;
-                                stdin.flush().await?;
-                            }
-                            (Some(_), None) => {}
-                            (None, _) => {
-                                let _ = tx.send(AgentEvent::Ask(ask));
-                                asked.insert(id, request.clone());
-                            }
-                        }
-                    }
-                    Some(Control::Cancel { id }) => {
-                        if asked.remove(&id).is_some() {
-                            let _ = tx.send(AgentEvent::AskGone(id));
-                        }
-                    }
-                    Some(Control::Other { id, subtype }) => {
-                        if let Some(stdin) = stdin.as_mut() {
-                            stdin.write_all(error_response(&id, &format!("Polaris does not answer {subtype} requests.")).as_bytes()).await?;
-                            stdin.flush().await?;
-                        }
-                    }
-                    None => {
-                        // With the turn's result nothing more is asked: the CLI may go.
-                        if v["type"] == "result" {
-                            stdin = None;
-                            for (id, _) in asked.drain() {
-                                let _ = tx.send(AgentEvent::AskGone(id));
-                            }
-                        }
-                        if !start.goes_on(&v) {
-                            continue;
-                        }
-                        if let Some(whole) = words.untold(&v) {
-                            let _ = tx.send(AgentEvent::Text(whole));
-                        }
-                        for ev in parse_value(&v) {
-                            if matches!(ev, AgentEvent::Error(_)) {
-                                saw_result_error = true;
-                            }
-                            let _ = tx.send(ev);
-                        }
-                    }
-                }
-            }
-            answer = next_answer(req), if answering && stdin.is_some() => {
-                // Nobody is left to answer: what is asked from now on stays open.
-                let Some(answer) = answer else { answering = false; continue };
-                let (Some(request), Some(stdin)) = (asked.remove(&answer.id), stdin.as_mut()) else { continue };
-                let question = request["tool_name"] == QUESTION_TOOL;
-                let line = match answer.decision {
-                    Decision::Approve | Decision::ApproveForSession if question => answers_response(&answer.id, &request, &answer.answers),
-                    decision => permission_response(&answer.id, &request, decision),
-                };
-                stdin.write_all(line.as_bytes()).await?;
-                stdin.flush().await?;
-                if answer.decision == Decision::ApproveForSession && !question {
-                    let _ = tx.send(AgentEvent::Allowed(allowed_rules(&request)));
-                }
-                let _ = tx.send(AgentEvent::AskGone(answer.id));
-            }
+    let Program { child: Some(child), lines: Some(lines), input, held: Some(held) } = &mut program else { unreachable!("it was just started") };
+    let mut talk = Talk::new(req, tx, held, input);
+    // The prompt goes over stdin so it can never be mistaken for a flag. The end of the input is
+    // the end of the prompt, unless answers or more prompts can follow.
+    let first = Prompt { text: req.prompt.clone(), command: req.command.clone(), attachments: req.attachments.clone() };
+    if req.two_way() {
+        if !talk.prompt(&first) {
+            talk.close();
         }
+    } else if in_messages(req) {
+        talk.only(format!("{}\n", message(req, &first)?));
+    } else {
+        talk.only(words(req, &first).0);
     }
+    tokio::select! {
+        ended = talk.run(lines) => ended?,
+        // What it started can hold its output open when it is gone itself.
+        () = async { let _ = child.wait().await; tokio::time::sleep(LAST_WORDS).await } => {}
+    }
+    talk.close();
     let status = child.wait().await?;
-    let stderr = err_task.await.unwrap_or_default();
+    let Talk { start, heard, failed, written, .. } = talk;
+    program.child = None;
+
     if let Some(why) = start.refused {
         return Err(Unheard { why, silent: false }.into());
     }
-    if !status.success() && !saw_result_error {
+    if !status.success() && !failed {
+        let stderr = tokio::time::timeout(LAST_WORDS, errors).await.ok().and_then(Result::ok).unwrap_or_default();
         let why = format!("claude exited with {status}: {}", short(&stderr, 400));
         if !start.begun {
             return Err(Unheard { why, silent: !heard }.into());
         }
         anyhow::bail!(why);
     }
-    if let Some(e) = unsent {
+    // One that ended well, and at once, may not have taken the prompt at all.
+    if let Some(written) = written.filter(|_| !start.begun)
+        && let Ok(Ok(Err(e))) = tokio::time::timeout(LAST_WORDS, written).await
+    {
         return Err(e).context("claude did not take the prompt");
     }
     Ok(())
@@ -619,14 +584,47 @@ fn ask_args(in_folder: bool) -> Vec<&'static str> {
     a
 }
 
+/// What the turns of one program cost. Its results say what all of them have cost so far.
+#[derive(Default)]
+struct Costs {
+    /// Money, and the tokens that went in and came out.
+    models: std::collections::HashMap<String, (f64, u64, u64)>,
+    all: f64,
+}
+
+impl Costs {
+    /// What was spent since the result before `v`.
+    fn since(&mut self, v: &Value) -> Vec<AgentEvent> {
+        let all = v["total_cost_usd"].as_f64();
+        let before = all.map_or(0.0, |all| std::mem::replace(&mut self.all, all));
+        let Some(models) = v["modelUsage"].as_object().filter(|m| !m.is_empty()) else {
+            // With less than before, it began to count anew.
+            let cost_usd = |all: f64| if all < before { all } else { all - before };
+            let tokens = |key: &str| v["usage"][key].as_u64().unwrap_or(0);
+            return all.map(|all| AgentEvent::Cost { model: "claude".into(), cost_usd: cost_usd(all), input_tokens: tokens("input_tokens"), output_tokens: tokens("output_tokens") }).into_iter().collect();
+        };
+        let mut out = vec![];
+        for (model, u) in models {
+            let now = (u["costUSD"].as_f64().unwrap_or(0.0), u["inputTokens"].as_u64().unwrap_or(0), u["outputTokens"].as_u64().unwrap_or(0));
+            let before = self.models.insert(model.clone(), now);
+            if before == Some(now) {
+                continue;
+            }
+            let before = before.filter(|b| b.0 <= now.0 && b.1 <= now.1 && b.2 <= now.2).unwrap_or_default();
+            out.push(AgentEvent::Cost { model: model.clone(), cost_usd: now.0 - before.0, input_tokens: now.1 - before.1, output_tokens: now.2 - before.2 });
+        }
+        out
+    }
+}
+
 /// Turns one stream-json line into events. Text and thinking come from the
 /// partial-message deltas; complete `assistant` messages only add tool calls.
 pub fn parse_line(line: &str) -> Vec<AgentEvent> {
-    serde_json::from_str::<Value>(line).map(|v| parse_value(&v)).unwrap_or_default()
+    serde_json::from_str::<Value>(line).map(|v| parse(&v, &mut Costs::default())).unwrap_or_default()
 }
 
-/// [`parse_line`] for a line that was read already.
-pub fn parse_value(v: &Value) -> Vec<AgentEvent> {
+/// [`parse_line`] for a line that was read already. `costs`: those of the results before it.
+fn parse(v: &Value, costs: &mut Costs) -> Vec<AgentEvent> {
     let mut out = vec![];
     match v["type"].as_str() {
         Some("system") if v["subtype"] == "init" => {
@@ -642,26 +640,10 @@ pub fn parse_value(v: &Value) -> Vec<AgentEvent> {
             }
         }
         Some("result") if v["is_error"].as_bool() != Some(true) => {
-            if let Some(models) = v["modelUsage"].as_object().filter(|m| !m.is_empty()) {
-                if let Some(window) = models.values().filter_map(|u| u["contextWindow"].as_u64()).max() {
-                    out.push(AgentEvent::Context { used: None, window: Some(window) });
-                }
-                for (model, u) in models {
-                    out.push(AgentEvent::Cost {
-                        model: model.clone(),
-                        cost_usd: u["costUSD"].as_f64().unwrap_or(0.0),
-                        input_tokens: u["inputTokens"].as_u64().unwrap_or(0),
-                        output_tokens: u["outputTokens"].as_u64().unwrap_or(0),
-                    });
-                }
-            } else if let Some(cost) = v["total_cost_usd"].as_f64() {
-                out.push(AgentEvent::Cost {
-                    model: "claude".into(),
-                    cost_usd: cost,
-                    input_tokens: v["usage"]["input_tokens"].as_u64().unwrap_or(0),
-                    output_tokens: v["usage"]["output_tokens"].as_u64().unwrap_or(0),
-                });
+            if let Some(window) = v["modelUsage"].as_object().into_iter().flatten().filter_map(|(_, u)| u["contextWindow"].as_u64()).max() {
+                out.push(AgentEvent::Context { used: None, window: Some(window) });
             }
+            out.extend(costs.since(v));
         }
         Some("system") if v["subtype"] == "status" => match (v["status"].as_str(), v["compact_result"].as_str()) {
             (Some("compacting"), _) => out.push(AgentEvent::Compaction(Compaction::Running)),
@@ -839,6 +821,7 @@ pub(super) fn tool_summary(input: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::provider::PLAN_CAPTURED;
 
     fn request(access: Access, somebody_answers: bool) -> TurnRequest {
         super::super::test_request(crate::model::ProviderKind::Claude, access, somebody_answers)
@@ -1121,7 +1104,7 @@ mod tests {
 
     #[test]
     fn a_command_is_the_last_text_of_its_message() {
-        let content = |line: String| serde_json::from_str::<Value>(&line).unwrap()["message"]["content"].clone();
+        let content = |line: Value| line["message"]["content"].clone();
         let text = |words: &str| serde_json::json!({"type": "text", "text": words});
         assert_eq!(content(user_message("fix it", None, &[]).unwrap()), serde_json::json!([text("fix it")]));
         assert_eq!(content(user_message("", Some("/review the last commit"), &[]).unwrap()), serde_json::json!([text("/review the last commit")]));
@@ -1253,7 +1236,99 @@ mod tests {
         // An earlier point can be out of reach in many ways.
         let from = Some(Point { session: "s1".into(), last: "u7".into() });
         assert_eq!(then(&TurnRequest { from: from.clone(), ..req.clone() }, failed("No message found with message.uuid of: u7", false)), anew());
-        assert_eq!(then(&TurnRequest { from, anew: None, ..req }, failed(why, false)), None, "there is nothing to tell it");
+        assert_eq!(then(&TurnRequest { from, anew: None, ..req.clone() }, failed(why, false)), None, "there is nothing to tell it");
+
+        // Started the plain way it hears nothing more: who says something is told so, and what
+        // was said by then goes along.
+        let ((steers, steered), (next, prompts)) = (crate::provider::Prompts::channel(), crate::provider::Prompts::channel());
+        steers.send(Prompt { text: "and the tests".into(), ..Default::default() }).unwrap();
+        let req = TurnRequest { steers: Some(steered), next: Some(prompts), ..req };
+        let plain = instead(&req, &failed("error: unknown option", true)).unwrap();
+        assert_eq!((plain.prompt.as_str(), plain.steers.is_none(), plain.next.is_none()), ("hi\n\nand the tests", true, true));
+        assert!(steers.is_closed() && next.is_closed());
+    }
+
+    /// `sh` in place of Claude Code, for a turn in `session`; what it hears and does is noted in
+    /// a file. Where there is no `sh` (Windows without Git's) such a test has nothing to run.
+    fn scripted(script: &str, session: &str) -> Option<(TurnRequest, tokio::process::Command, std::path::PathBuf)> {
+        if cfg!(windows) && std::env::var_os("POLARIS_TEST_SH").is_none() {
+            return None;
+        }
+        let log = std::env::temp_dir().join(format!("polaris-claude-{}-{session}", std::process::id()));
+        let _ = std::fs::remove_file(&log);
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.args(["-c", script, "sh"]).arg(&log).kill_on_drop(true);
+        cmd.env("INIT", serde_json::json!({"type": "system", "subtype": "init", "session_id": session}).to_string());
+        cmd.env("OVER", r#"{"type":"result","subtype":"success","is_error":false,"result":""}"#);
+        Some((TurnRequest { session_id: Some(session.into()), ..request(Access::Full, true) }, cmd, log))
+    }
+
+    /// A turn that is stopped is not cut off: its program hears of it, ends what it is at, and
+    /// is waited for before anything else begins in its session.
+    #[tokio::test]
+    async fn a_program_is_told_of_a_stop_and_leaves() {
+        let script = r#"while read -r line; do
+  case "$line" in
+    *'"interrupt"'*) echo stop >> "$1"; sleep 0.3; printf '{"type":"control_response","response":{"subtype":"success","request_id":"polaris-stop"}}\n';;
+    *) echo prompt >> "$1"; printf '%s\n' "$INIT";;
+  esac
+done
+echo left >> "$1""#;
+        let Some((req, cmd, log)) = scripted(script, "stop-told") else { return };
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let begun = async {
+            while let Some(event) = rx.recv().await {
+                if matches!(event, AgentEvent::Session(_)) {
+                    return true;
+                }
+            }
+            false
+        };
+        let stopped = tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::select! {
+                _ = drive(&req, &tx, Held::new(), cmd) => false,
+                begun = begun => begun,
+            }
+        });
+        assert_eq!(stopped.await, Ok(true), "the turn began");
+        let next = Held::new();
+        assert!(!next.alone_in("stop-told", Duration::from_millis(20)).await, "it is still there");
+        assert!(next.alone_in("stop-told", Duration::from_secs(30)).await);
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "prompt\nstop\nleft\n");
+        let _ = std::fs::remove_file(log);
+    }
+
+    /// What a program started can hold its output open for hours: the turn is over all the same.
+    #[tokio::test]
+    async fn a_turn_ends_with_its_program() {
+        let script = r#"read -r line; printf '%s\n' "$INIT" "$OVER"; (sleep 8; echo woke >> "$1") & read -r line; echo left >> "$1""#;
+        let Some((req, cmd, log)) = scripted(script, "ends-alone") else { return };
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::time::timeout(Duration::from_secs(30), drive(&req, &tx, Held::new(), cmd)).await.unwrap().unwrap();
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "left\n");
+        let _ = std::fs::remove_file(log);
+    }
+
+    #[test]
+    fn a_turn_costs_what_was_spent_since_the_last() {
+        let result = |models: Value, all: f64| serde_json::json!({"type": "result", "is_error": false, "total_cost_usd": all, "modelUsage": models, "usage": {"input_tokens": 7, "output_tokens": 3}});
+        let model = |cost: f64, input: u64, output: u64| serde_json::json!({"costUSD": cost, "inputTokens": input, "outputTokens": output});
+        let mut costs = Costs::default();
+        let mut spent = |v: Value| {
+            let each = |event| if let AgentEvent::Cost { model, cost_usd, input_tokens, output_tokens } = event { (model, cost_usd, input_tokens, output_tokens) } else { panic!("{event:?}") };
+            costs.since(&v).into_iter().map(each).collect::<Vec<_>>()
+        };
+        let cost = |model: &str, cost: f64, input: u64, output: u64| (model.to_owned(), cost, input, output);
+        assert_eq!(spent(result(serde_json::json!({"a": model(0.5, 10, 2)}), 0.5)), [cost("a", 0.5, 10, 2)]);
+        // Its results count on. What nothing was spent on is left out.
+        assert_eq!(spent(result(serde_json::json!({"a": model(0.5, 10, 2), "b": model(0.25, 4, 1)}), 0.75)), [cost("b", 0.25, 4, 1)]);
+        assert_eq!(spent(result(serde_json::json!({"a": model(1.5, 30, 6), "b": model(0.25, 4, 1)}), 1.75)), [cost("a", 1.0, 20, 4)]);
+        // It began to count anew.
+        assert_eq!(spent(result(serde_json::json!({"a": model(0.5, 5, 1)}), 0.5)), [cost("a", 0.5, 5, 1)]);
+        // One that does not tell the models apart says what the turn took in, and what all cost.
+        assert_eq!(spent(result(Value::Null, 0.75)), [cost("claude", 0.25, 7, 3)]);
+        assert_eq!(spent(result(Value::Null, 1.0)), [cost("claude", 0.25, 7, 3)]);
+        assert_eq!(spent(result(Value::Null, 0.5)), [cost("claude", 0.5, 7, 3)]);
     }
 
     #[test]

@@ -309,7 +309,7 @@ async fn alone() {
     let words = |text: &str| AgentEvent::Text(text.into());
     desk.agent(&four, 5, AgentEvent::Thinking("It is **about".into()));
     assert!(desk.during(phone.ask(aside("in main.rs"))).await.is_ok());
-    assert_eq!(heard_four.try_recv().unwrap().prompt, "in main.rs");
+    assert_eq!(heard_four.try_recv().unwrap().text, "in main.rs");
     desk.agent(&four, 5, AgentEvent::Thinking(" the queue**".into()));
     desk.agent(&four, 5, AgentEvent::Said);
     desk.agent(&four, 5, AgentEvent::Thinking("Only main.rs".into()));
@@ -330,7 +330,7 @@ async fn alone() {
     desk.agent(&four, 5, step("m-1"));
     desk.agent(&four, 5, which("m-1", true));
     assert!(desk.during(tablet.ask(give(&four, "m-1", "Blue"))).await.is_ok());
-    let heard: Vec<String> = std::iter::from_fn(|| heard_four.try_recv().ok()).map(|said| said.prompt).collect();
+    let heard: Vec<String> = std::iter::from_fn(|| heard_four.try_recv().ok()).map(|said| said.text).collect();
     assert_eq!(heard, ["quickly", "only that", "Which color?\nBlue"]);
     assert!(desk.app.thread(&four).unwrap().queued.is_empty());
     // A turn does not change what it runs with: with another model picked it is stopped, and

@@ -3,7 +3,7 @@
 //! (`turn/steer`). What came too late for that gets a turn of its own right after: nothing that
 //! was said is lost.
 
-use super::{Steer, Steers};
+use super::{Prompt, Prompts};
 use crate::attachment::Attachment;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -25,9 +25,9 @@ pub(super) enum Stage<'a> {
 /// with, which is given in the order in which it was said.
 #[derive(Default)]
 pub(super) struct Aside {
-    waiting: BTreeMap<u64, Steer>,
+    waiting: BTreeMap<u64, Prompt>,
     /// On its way to the turn that runs.
-    sent: BTreeMap<u64, Steer>,
+    sent: BTreeMap<u64, Prompt>,
     /// The turn that runs takes nothing in. `Some`: it was asked to stop for what waits.
     deaf: Option<Option<u64>>,
     /// The request for the last turn that began here.
@@ -36,7 +36,7 @@ pub(super) struct Aside {
 }
 
 impl Aside {
-    pub(super) fn say(&mut self, said: Steer) {
+    pub(super) fn say(&mut self, said: Prompt) {
         let name = self.name();
         self.waiting.insert(name, said);
     }
@@ -60,8 +60,8 @@ impl Aside {
         match (stage, self.deaf) {
             (Stage::Ahead, _) | (Stage::On(_), Some(Some(_))) => vec![],
             (Stage::On(turn), None) => {
-                let asked = |(name, said): (&u64, &Steer)| {
-                    json!({"id": name, "method": "turn/steer", "params": {"threadId": thread, "expectedTurnId": turn, "input": input(&said.prompt, &said.attachments)}})
+                let asked = |(name, said): (&u64, &Prompt)| {
+                    json!({"id": name, "method": "turn/steer", "params": {"threadId": thread, "expectedTurnId": turn, "input": input(&said.text, &said.attachments)}})
                 };
                 let all = self.waiting.iter().map(asked).collect();
                 self.sent.append(&mut self.waiting);
@@ -78,7 +78,7 @@ impl Aside {
                 let name = self.name();
                 (self.deaf, self.start) = (None, Some(name));
                 let mut next = start.clone();
-                next["input"] = std::mem::take(&mut self.waiting).into_values().flat_map(|said| input(&said.prompt, &said.attachments)).collect();
+                next["input"] = std::mem::take(&mut self.waiting).into_values().flat_map(|said| input(&said.text, &said.attachments)).collect();
                 vec![json!({"id": name, "method": "turn/start", "params": next})]
             }
         }
@@ -98,7 +98,7 @@ impl Aside {
 
     /// Before nobody listens to the user any more: true if there is something that Codex does not
     /// know of, said in the last moment or never answered.
-    pub(super) fn last_words(&mut self, steers: Option<&Steers>) -> bool {
+    pub(super) fn last_words(&mut self, steers: Option<&Prompts>) -> bool {
         self.waiting.append(&mut self.sent);
         if let Some(steers) = steers {
             steers.left().into_iter().for_each(|said| self.say(said));
@@ -122,8 +122,8 @@ pub(super) fn input(prompt: &str, attachments: &[Attachment]) -> Vec<Value> {
 mod tests {
     use super::*;
 
-    fn said(words: &str) -> Steer {
-        Steer { prompt: words.into(), attachments: vec![] }
+    fn said(words: &str) -> Prompt {
+        Prompt { text: words.into(), ..Default::default() }
     }
 
     fn words(request: &Value) -> Vec<&str> {
@@ -192,7 +192,7 @@ mod tests {
 
     #[test]
     fn what_is_said_in_the_last_moment_is_heard() {
-        let (tx, steers) = Steers::channel();
+        let (tx, steers) = Prompts::channel();
         let mut aside = Aside::default();
         tx.send(said("one more")).unwrap();
         assert!(aside.last_words(Some(&steers)));

@@ -16,7 +16,7 @@
 //! turn is going, takes a turn whose process just died for unfinished work, and goes on with
 //! it the next time its background service starts in that folder, with nobody there to see.
 //! A turn that was told to stop is recorded as interrupted and stays stopped. An app that
-//! closes while a turn runs tells it first (`acp::left`).
+//! closes while a turn runs tells it first (`leaving.rs`).
 
 use super::acp::{self, AcpSpec};
 use super::{AgentEvent, GIVEN, TurnRequest, short, whole};
@@ -655,7 +655,7 @@ mod tests {
             session_id: None, access: Default::default(), sandbox: false, remote: None, acp: None,
             from: None,
             anew: None,
-            answers: None, steers: None, allowed: vec![], plan: false, planning: None, hold: None, seat: None, mcp: None,
+            answers: None, steers: None, next: None, allowed: vec![], plan: false, planning: None, hold: None, seat: None, mcp: None,
         };
         assert!(args(&req, true).iter().any(|arg| arg == "opencode-go/example#none"));
         assert!(args(&req, false).windows(2).any(|pair| pair[0] == "--variant" && pair[1] == "none"));

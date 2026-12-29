@@ -412,7 +412,7 @@ impl Store {
     /// files stay as they are.
     pub fn rewind_thread(&mut self, thread_id: &str, at: usize, files_kept: bool) -> Result<Rewound> {
         let t = self.thread_mut(thread_id).context("That thread no longer exists.")?;
-        if !t.messages.get(at).is_some_and(Message::starts_turn) {
+        if !t.messages.get(at).is_some_and(Message::is_prompt) {
             // The Electron app's words (`waitForRevertedMessage`).
             anyhow::bail!("The message to rewind is no longer available.");
         }
@@ -446,7 +446,7 @@ impl Store {
             }
         }
         self.save()?;
-        let sent = gone.iter().filter_map(|m| if let Message::User { at: Some(at), steer: false, .. } = m { Some(*at) } else { None }).collect();
+        let sent = gone.iter().filter_map(Message::began).collect();
         match gone.into_iter().next() {
             Some(Message::User { text, attachments, at, .. }) => Ok(Rewound { text, attachments, at, sent }),
             _ => unreachable!("the message at `at` began a turn"),
@@ -617,6 +617,8 @@ mod tests {
                 user("now the tests", 300, false),
                 reply("Tests pass."),
             ];
+            // Then the agent went on by itself.
+            t.messages.push(crate::background::notice(&t.messages, &[], 360));
             t.subagents = vec![sub("s1"), sub("s2")];
             // Two steps left a question open, one in each of the first two turns.
             t.open_questions = ["s1", "s2"].map(|id| crate::questions::Open { id: id.into(), questions: vec![] }).into();
@@ -631,14 +633,14 @@ mod tests {
         assert!(s.state.threads.iter().all(|t| t.id == id || t.open_questions.is_empty()), "a question is answered where it was put");
 
         // Only a prompt that began a turn can be gone back to.
-        for at in [3, 7, 99] {
+        for at in [3, 7, 11, 99] {
             assert_eq!(s.rewind_thread(&id, at, true).unwrap_err().to_string(), "The message to rewind is no longer available.");
         }
         assert!(s.rewind_thread("thread-gone", 0, true).is_err());
 
         let back = s.rewind_thread(&id, 5, true).unwrap();
         assert_eq!((back.text.as_str(), back.attachments.len(), back.at), ("carry it out", 1, Some(200)), "the prompt returns with its files");
-        assert_eq!(back.sent, [200, 300], "the prompts that began the turns that are gone; the one that steered began none");
+        assert_eq!(back.sent, [200, 300, 360], "when the turns began that are gone; the prompt that steered began none");
         let t = s.state.threads.iter().find(|t| t.id == id).unwrap().clone();
         assert_eq!(t.messages.len(), 5);
         assert_eq!((t.session_id.as_deref(), t.unread), (None, false), "a session of its own again");

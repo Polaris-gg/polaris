@@ -12,8 +12,11 @@ mod codex_steer;
 pub mod cursor;
 mod elicit;
 pub mod grok;
+mod leaving;
 pub mod opencode;
 pub mod pi;
+
+pub use leaving::left;
 
 use crate::model::ProviderKind;
 use serde::{Deserialize, Serialize};
@@ -69,6 +72,15 @@ pub enum AgentEvent {
     /// Its session was told to plan, or (`None`) to build again: what the way back takes, for
     /// the turns to come ([`TurnRequest::planning`]).
     Planning(Option<crate::model::Planning>),
+    /// What the agent has going in the background now (`background.rs`): all of it, each time.
+    Work(Vec<crate::background::Work>),
+    /// The turn is over, and the agent's program stays, for what it has going in the background.
+    /// From here it takes the next prompt ([`TurnRequest::next`]), or goes on by itself. It has
+    /// left with [`AgentEvent::Done`].
+    Rests,
+    /// After its turn the agent goes on by itself, because of these. With none it does not say of
+    /// what, or it goes on with something the user said just as the turn ended.
+    Wakes(Vec<crate::background::Report>),
     Done,
     Error(String),
 }
@@ -235,10 +247,13 @@ pub struct Answer {
     pub answers: Vec<(String, String)>,
 }
 
-/// Something the user says to an agent at work. The turn that runs goes on with it.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Steer {
-    pub prompt: String,
+/// Something the user says to an agent whose program runs: while it works ([`TurnRequest::steers`]),
+/// or after its turn ([`TurnRequest::next`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Prompt {
+    pub text: String,
+    /// See [`TurnRequest::command`].
+    pub command: Option<String>,
     pub attachments: Vec<crate::attachment::Attachment>,
 }
 
@@ -246,7 +261,13 @@ pub struct Steer {
 /// (`supportsActiveSteering` in the Electron app, which has it for more of them). The others are
 /// stopped for it, and go on in the same session.
 pub fn hears(provider: ProviderKind) -> bool {
-    provider == ProviderKind::Codex
+    matches!(provider, ProviderKind::Claude | ProviderKind::Codex)
+}
+
+/// Whether an agent's program stays after its turn while it has something going in the background
+/// ([`AgentEvent::Rests`]), as far as its driver knows of that.
+pub fn stays(provider: ProviderKind) -> bool {
+    provider == ProviderKind::Claude
 }
 
 /// What comes from the user while a turn runs, at the turn's end of the line.
@@ -255,8 +276,8 @@ pub struct Inbox<T>(std::sync::Arc<tokio::sync::Mutex<tokio::sync::mpsc::Unbound
 /// Where a running turn gets the user's answers from.
 pub type Answers = Inbox<Answer>;
 
-/// Where it hears what the user says to it.
-pub type Steers = Inbox<Steer>;
+/// Where its program hears what the user says to it.
+pub type Prompts = Inbox<Prompt>;
 
 impl<T> Inbox<T> {
     /// The two ends: the app keeps the first and speaks through it, the turn gets the second.
@@ -357,7 +378,10 @@ pub struct TurnRequest {
     /// leave is refused.
     pub answers: Option<Answers>,
     /// What the user says while the turn runs, for an agent that [`hears`] it.
-    pub steers: Option<Steers>,
+    pub steers: Option<Prompts>,
+    /// The prompts of the turns after this one, for a program that [`stays`] for work in the
+    /// background. `None`: it leaves with the end of the turn, and what it has going ends with it.
+    pub next: Option<Prompts>,
     /// What the user allowed for the session in earlier turns (see [`AgentEvent::Allowed`]).
     pub allowed: Vec<String>,
     /// Plan first: the agent looks around and proposes a plan, and builds nothing (the
@@ -441,6 +465,7 @@ pub(crate) fn test_request(provider: ProviderKind, access: crate::catalog::Acces
         acp: None,
         answers: somebody_answers.then(|| Answers::channel().1),
         steers: None,
+        next: None,
         allowed: vec![],
         plan: false,
         planning: None,
@@ -475,9 +500,17 @@ pub(crate) async fn next_answer(req: &TurnRequest) -> Option<Answer> {
 }
 
 /// What the user says next to the turn that runs, or never anything.
-pub(crate) async fn next_steer(req: &TurnRequest) -> Option<Steer> {
+pub(crate) async fn next_steer(req: &TurnRequest) -> Option<Prompt> {
     match &req.steers {
         Some(steers) => steers.next().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// The prompt of the next turn, or never one.
+async fn next_prompt(req: &TurnRequest) -> Option<Prompt> {
+    match &req.next {
+        Some(next) => next.next().await,
         None => std::future::pending().await,
     }
 }

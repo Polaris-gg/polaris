@@ -4,8 +4,10 @@
 use crate::app::*;
 use crate::mention::MentionMsg;
 use iced::Task;
+use polaris_core::attachment::Attachment;
 use polaris_core::commands::{self, Book, Command, Form};
 use polaris_core::model::{Project, ProviderKind, Thread, now_secs};
+use polaris_core::provider::Prompt;
 use polaris_core::skills;
 
 /// What is known of them. It is read from the disk when it is first needed.
@@ -93,6 +95,15 @@ impl App {
             vec![]
         };
         commands::form(said, thread.provider, &known, &self.own_commands(&thread.id), ahead)
+    }
+
+    /// What the user says to a thread's agent while it works.
+    pub(crate) fn as_said(&mut self, thread_id: &str, text: &str, attachments: &[Attachment]) -> Option<Prompt> {
+        let thread = self.thread(thread_id)?.clone();
+        let project = self.project(&thread.project_id)?.clone();
+        let form = self.form_of(text, &thread, &project, false);
+        let sent = put_together(text.to_owned(), form, "");
+        Some(Prompt { text: sent.prompt, command: sent.command, attachments: attachments.to_vec() })
     }
 }
 

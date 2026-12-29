@@ -60,7 +60,7 @@ pub fn give(t: &mut Thread, to: Who, running: bool) {
 
 /// Whether `h` gave the thread to an agent that nothing was sent to since.
 fn idle(messages: &[Message], h: &Handoff) -> bool {
-    h.from.is_none() && !messages.iter().skip(h.at).any(Message::starts_turn)
+    h.from.is_none() && !messages.iter().skip(h.at).any(Message::is_prompt)
 }
 
 /// The handoff to the agent that has the thread, while nothing was sent to it.
@@ -218,6 +218,13 @@ mod tests {
         }
         assert_eq!((t.session_id.as_deref(), t.handoffs.len(), t.parts.len(), t.seed.as_deref()), (Some("c1"), 0, 0, None));
         assert_eq!(t.messages.len(), before.messages.len());
+        // Nor does it if the agent goes on by itself meanwhile: the other one was sent nothing.
+        give(&mut t, who(Codex), false);
+        t.messages.push(crate::background::notice(&t.messages, &[], 5));
+        turn_over(&mut t, &who(Claude), false);
+        assert_eq!((t.parts[0].upto, t.handoffs.len()), (t.messages.len(), 1));
+        give(&mut t, who(Claude), false);
+        assert_eq!((t.session_id.as_deref(), t.handoffs.len()), (Some("c1"), 0));
         // Another model of the same agent goes on with its session.
         give(&mut t, Who { provider: Claude, model: Some("claude-haiku-5-5".into()) }, false);
         assert_eq!((t.session_id.as_deref(), t.model.as_deref(), t.handoffs.len()), (Some("c1"), Some("claude-haiku-5-5"), 0));

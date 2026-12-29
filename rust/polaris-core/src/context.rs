@@ -72,10 +72,10 @@ fn cut(s: &str, max: usize) -> String {
     }
 }
 
-/// Where the turn that message `at` is part of ends: at the next prompt that began a turn (one
-/// that steered a turn is part of it), or at the end of the list.
+/// Where the turn that message `at` is part of ends: where the next one starts (a prompt that
+/// steered a turn is part of it), or at the end of the list.
 pub fn turn_end(messages: &[Message], at: usize) -> usize {
-    (at + 1..messages.len()).find(|&i| matches!(messages[i], Message::User { steer: false, .. })).unwrap_or(messages.len())
+    (at + 1..messages.len()).find(|&i| messages[i].starts_turn()).unwrap_or(messages.len())
 }
 
 /// What a forked chat tells its agent about the conversation it came from: the messages that
@@ -159,7 +159,10 @@ fn told(intro: String, messages: &[Message], plans: &[Plan], answered: &[Answere
             continue;
         }
         if let Message::Tool { id, name, summary, .. } = m {
-            if let Some(plan) = plans.iter().find(|p| p.id == *id) {
+            if crate::background::is(m) {
+                flush(&mut steps, &mut parts);
+                parts.push(format!("In the background: {summary}"));
+            } else if let Some(plan) = plans.iter().find(|p| p.id == *id) {
                 flush(&mut steps, &mut parts);
                 parts.push(format!("Assistant proposed this plan:\n{}", cut(&plan.markdown, CARRY_ONE)));
             } else if let Some(a) = answered.iter().find(|a| a.id == *id) {

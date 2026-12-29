@@ -151,9 +151,22 @@ pub enum Message {
 }
 
 impl Message {
-    /// A prompt that starts a turn. One sent to steer a running turn is part of that turn.
+    /// A turn starts here: with a prompt, or with what woke the agent (`background.rs`).
     pub fn starts_turn(&self) -> bool {
+        self.is_prompt() || crate::background::is(self)
+    }
+
+    /// A prompt that starts a turn. One sent to steer a running turn is part of that turn.
+    pub fn is_prompt(&self) -> bool {
         matches!(self, Message::User { steer: false, .. })
+    }
+
+    /// When the turn began that starts here, as far as that was kept.
+    pub fn began(&self) -> Option<u64> {
+        match self {
+            Message::User { at, steer: false, .. } => *at,
+            m => crate::background::at(m),
+        }
     }
 
     /// A card that was kept free for the files of a turn that changed none: nothing shows.
@@ -270,6 +283,10 @@ pub struct Thread {
     /// How full the context window of the agent's session was when it last said so.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<ContextUse>,
+    /// What the agent has going in the background, in words for the agent (`background::kept`).
+    /// Without its program this is lost, and the next prompt tells it so.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub background: Vec<String>,
 }
 
 /// A session of an agent that speaks ACP and was put into plan mode (`provider/acp/plans.rs`).
@@ -476,7 +493,7 @@ pub struct WorktreeRef {
 impl Thread {
     /// An empty thread.
     pub fn new(id: String, project_id: String, provider: ProviderKind, title: String, updated_at: u64) -> Thread {
-        Thread { id, project_id, provider, title, session_id: None, model: None, effort: None, fast: false, access: Default::default(), messages: vec![], updated_at, seed: None, base: None, settled: None, snoozed_until: None, snoozed_at: None, draft: String::new(), lead: None, worktree: None, unread: false, fork: None, queued: vec![], queue_held: false, subagents: vec![], plans: vec![], plan_mode: false, planning: None, answered: vec![], open_questions: vec![], put_by: String::new(), handoffs: vec![], parts: vec![], marks: vec![], back: None, context: None }
+        Thread { id, project_id, provider, title, session_id: None, model: None, effort: None, fast: false, access: Default::default(), messages: vec![], updated_at, seed: None, base: None, settled: None, snoozed_until: None, snoozed_at: None, draft: String::new(), lead: None, worktree: None, unread: false, fork: None, queued: vec![], queue_held: false, subagents: vec![], plans: vec![], plan_mode: false, planning: None, answered: vec![], open_questions: vec![], put_by: String::new(), handoffs: vec![], parts: vec![], marks: vec![], back: None, background: vec![], context: None }
     }
 
     /// The plan that the tool call under `id` proposed.
@@ -1082,9 +1099,30 @@ pub fn new_id(prefix: &str) -> String {
     format!("{prefix}-{nanos:x}-{:x}", N.fetch_add(1, Ordering::Relaxed))
 }
 
+/// A random name in the form of a UUID (version 4), for a program that takes no other.
+pub fn new_uuid() -> String {
+    use std::hash::{BuildHasher, Hasher, RandomState};
+    // Each hasher starts from keys of its own, which the standard library takes from chance.
+    let half = || RandomState::new().build_hasher().finish();
+    let (a, b) = (half(), half());
+    format!("{:08x}-{:04x}-4{:03x}-{:04x}-{:012x}", a >> 32, a >> 16 & 0xffff, a & 0xfff, 0x8000 | b >> 48 & 0x3fff, b & 0xffff_ffff_ffff)
+}
+
 #[cfg(test)]
 mod layout_tests {
     use super::*;
+
+    #[test]
+    fn a_uuid_is_one_and_never_the_same() {
+        let all: std::collections::HashSet<String> = (0..500).map(|_| new_uuid()).collect();
+        assert_eq!(all.len(), 500);
+        for id in all {
+            let parts: Vec<&str> = id.split('-').collect();
+            assert_eq!(parts.iter().map(|p| p.len()).collect::<Vec<_>>(), [8, 4, 4, 4, 12], "{id}");
+            assert!(parts.iter().all(|p| p.bytes().all(|b| b.is_ascii_hexdigit())), "{id}");
+            assert!(parts[2].starts_with('4') && matches!(parts[3].as_bytes()[0], b'8' | b'9' | b'a' | b'b'), "{id}");
+        }
+    }
 
     #[test]
     fn project_picker_only_moves_independent_drafts() {
