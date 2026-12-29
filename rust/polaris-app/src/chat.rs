@@ -153,7 +153,7 @@ fn bar_toggle<'a>(t: Tokens, name: &str, hint: &'a str, keys: Option<&'static st
 }
 
 /// A 24 px icon button of a message: copy, open the diff.
-fn mini<'a>(t: Tokens, name: &str, hint: &'a str, ink: Color, msg: Msg) -> El<'a> {
+pub(crate) fn mini<'a>(t: Tokens, name: &str, hint: &'a str, ink: Color, msg: Msg) -> El<'a> {
     let face = quiet(container(icon(name, t.s(12.0), ink)).center(t.s(24.0)), msg, t.accent, 8.0);
     ui::tip(t, face, hint, None, Position::Top)
 }
@@ -168,7 +168,7 @@ fn edit_mini<'a>(t: Tokens, thread_id: &str, idx: usize, free: bool) -> El<'a> {
 }
 
 /// Copies `words`; a check while they are the last thing copied.
-fn copy_mini<'a>(t: Tokens, words: &str, copied: Option<&str>, hint: &'a str) -> El<'a> {
+pub(crate) fn copy_mini<'a>(t: Tokens, words: &str, copied: Option<&str>, hint: &'a str) -> El<'a> {
     if copied == Some(words) {
         mini(t, "check", "Copied", t.primary_text, Msg::CopyText(words.to_owned()))
     } else {
@@ -277,7 +277,7 @@ fn mark(t: Tokens) -> Color {
 }
 
 /// Text in one style that the pointer can select, in the interface font.
-fn prose<'a>(t: Tokens, content: impl Into<std::borrow::Cow<'a, str>>) -> crate::select::Rich<'a, std::convert::Infallible, Msg> {
+pub(crate) fn prose<'a>(t: Tokens, content: impl Into<std::borrow::Cow<'a, str>>) -> crate::select::Rich<'a, std::convert::Infallible, Msg> {
     crate::select::plain(content, mark(t)).font(uifont::current())
 }
 
@@ -1111,7 +1111,7 @@ impl App {
                 let md = self.md.get(thread_id).and_then(|c| c.get(idx)).and_then(|c| c.as_ref());
                 let body: El<'a> = match md {
                     Some(r) => {
-                        let viewer = CopyViewer::new(t, self.copied.as_deref()).reply(&self.blocks, r, width - 8.0, idx).within(self.thread_dir(thread_id));
+                        let viewer = CopyViewer::new(t, self.copied.as_deref()).reply(&self.blocks, r, width - 8.0, idx).within(self.thread_dir(thread_id)).writing(streaming);
                         let settings = md_settings(t);
                         // A block that lands while the reply is written fades in
                         // (`.chat-markdown[data-streaming] > *`), unless motion is not wanted. One
@@ -2100,6 +2100,8 @@ pub struct Blocks {
     pub unwrapped: std::collections::HashSet<u64>,
     /// Tables whose cells are cut to one line.
     pub collapsed: std::collections::HashSet<u64>,
+    /// The diagrams, and which of them show their code.
+    pub diagrams: crate::diagrams::Diagrams,
 }
 
 /// What tells one block of a reply from the others: its text.
@@ -2210,9 +2212,11 @@ fn tick<'a>(t: Tokens, done: bool) -> El<'a> {
 pub(crate) struct CopyViewer<'b> {
     pub t: Tokens,
     pub copied: Option<&'b str>,
-    /// The switches of single blocks. Without them code wraps, cells are whole, and neither has
-    /// a switch.
+    /// The switches of single blocks. Without them code wraps, cells are whole, diagrams are code,
+    /// and none has a switch.
     blocks: Option<&'b Blocks>,
+    /// More of the text is still to come: its diagrams wait until it is whole.
+    writing: bool,
     /// The reply's tables, and how many of them are drawn.
     tables: &'b [crate::mdtable::Table],
     drawn: Cell<usize>,
@@ -2232,7 +2236,7 @@ pub(crate) struct CopyViewer<'b> {
 
 impl<'b> CopyViewer<'b> {
     pub(crate) fn new(t: Tokens, copied: Option<&'b str>) -> Self {
-        Self { t, copied, blocks: None, tables: &[], drawn: Cell::new(0), width: LANE - 8.0, indent: Cell::new(0.0), depth: Cell::new((0, 0)), cell: Cell::new(None), source: None, folder: None, apart: None }
+        Self { t, copied, blocks: None, writing: false, tables: &[], drawn: Cell::new(0), width: LANE - 8.0, indent: Cell::new(0.0), depth: Cell::new((0, 0)), cell: Cell::new(None), source: None, folder: None, apart: None }
     }
 
     /// For a reply in the chat: its blocks can be switched, its tables are laid out to `width`.
@@ -2247,6 +2251,11 @@ impl<'b> CopyViewer<'b> {
         self.tables = &md.tables;
         self.apart = Some(&md.apart);
         self.width = width;
+        self
+    }
+
+    pub(crate) fn writing(mut self, writing: bool) -> Self {
+        self.writing = writing;
         self
     }
 
@@ -2394,7 +2403,8 @@ impl<'a, 'b: 'a> markdown::Viewer<'a, Msg> for CopyViewer<'b> {
     }
 
     /// A code block (`MarkdownCodeBlock`): its file or its language at the top left, line wrap and
-    /// Copy at the top right, the code under them in the syntax theme's colors.
+    /// Copy at the top right, the code under them in the syntax theme's colors. A diagram is shown
+    /// as such, until its code is asked for (`MarkdownMermaidCodeBlock`).
     fn code_block(&self, settings: markdown::Settings, language: Option<&'a str>, code: &'a str, _lines: &'a [markdown::Text]) -> El<'a> {
         let t = self.t;
         let source = code.trim_end_matches('\n');
@@ -2402,6 +2412,12 @@ impl<'a, 'b: 'a> markdown::Viewer<'a, Msg> for CopyViewer<'b> {
         let wraps = self.blocks.is_none_or(|b| !b.unwrapped.contains(&key));
         let (language, file) = crate::code::fence(language.unwrap_or_default());
         let mut tools = Row::new().spacing(2).align_y(Alignment::Center);
+        if let Some(blocks) = self.blocks.filter(|_| !self.writing && language.eq_ignore_ascii_case("mermaid") && !source.trim().is_empty()) {
+            if !blocks.diagrams.as_code(key) {
+                return crate::diagrams::shown(t, &blocks.diagrams, source, self.copied, (self.width - self.indent.get()).max(1.0));
+            }
+            tools = tools.push(mini(t, "workflow", "Show diagram", t.muted_foreground, Msg::Diagram(crate::diagrams::DiagramMsg::Switch(key))));
+        }
         if self.blocks.is_some() {
             tools = tools.push(press_mini(t, "text-wrap", if wraps { "Disable line wrap" } else { "Wrap lines" }, wraps, Msg::ToggleWrap(key)));
         }

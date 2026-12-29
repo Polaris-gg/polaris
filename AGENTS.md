@@ -6,7 +6,7 @@ Read this file first, then `rust/README.md` (what the app does and where).
 
 ## Commands
 
-Run from `rust/`. Rust 1.91 or later (`iroh`, which Polaris Link uses, needs it).
+Run from `rust/`. Rust 1.95 or later (`merman`, which draws diagrams, needs it).
 
 | Command                                  | What it does                      |
 | ---------------------------------------- | --------------------------------- |

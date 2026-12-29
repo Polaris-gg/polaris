@@ -161,6 +161,11 @@ pub fn current() -> Font {
     styled(0)
 }
 
+/// The name of its family.
+pub fn family() -> &'static str {
+    CURRENT.read().unwrap().family
+}
+
 /// For what you act on: titles in lists, buttons, labels of settings.
 pub fn medium() -> Font {
     styled(1)

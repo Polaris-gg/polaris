@@ -572,6 +572,7 @@ pub enum Msg {
     GoPulls,
     Palette(crate::palette::PaletteMsg),
     Viewer(crate::viewer::ViewerMsg),
+    Diagram(crate::diagrams::DiagramMsg),
     /// Swallows clicks on a card so they do not close its backdrop.
     Nothing,
     HideFirstSteps,
@@ -3121,6 +3122,7 @@ impl App {
             Msg::GoPulls => return self.open_pulls_page(),
             Msg::Palette(msg) => return self.palette_update(msg),
             Msg::Viewer(msg) => return self.viewer_update(msg),
+            Msg::Diagram(msg) => return self.diagram_update(msg),
             Msg::Nothing => {}
             Msg::HideFirstSteps => {
                 self.store.state.settings.first_steps_hidden = true;
