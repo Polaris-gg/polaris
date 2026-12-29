@@ -158,6 +158,7 @@ impl App {
         self.plan_md.remove(thread_id);
         self.markdown_for(thread_id);
         self.todos.remove(thread_id);
+        self.reopen_questions(thread_id);
         self.expanded.retain(|(id, _)| id != thread_id);
         self.changed_folders.retain(|(id, _), _| id != thread_id);
         self.recall = None;
@@ -199,9 +200,13 @@ impl App {
                 held_files.push(file);
             }
         }
-        if !on_screen {
+        // While a question waits there, the composer takes the answer to it: what goes into it
+        // waits with what was put by.
+        let asked = self.questions.contains_key(thread_id);
+        if !on_screen || asked {
             if let Some(t) = self.store.thread_mut(thread_id) {
-                t.draft = joined(&t.draft, words);
+                let text = if asked { &mut t.put_by } else { &mut t.draft };
+                *text = joined(text, words);
             }
             self.persist();
             return Task::none();

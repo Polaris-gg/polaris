@@ -123,10 +123,11 @@ pub fn control(v: &Value) -> Option<Control> {
 pub fn ask_of(id: &str, request: &Value) -> Ask {
     let tool = str_of(&request["tool_name"]);
     let input = &request["input"];
+    let helper = request["agent_id"].as_str().filter(|id| !id.is_empty()).map(str::to_owned);
     if tool == QUESTION_TOOL {
         let questions = questions_of(input);
         let detail = questions.first().map(|q| q.question.clone()).unwrap_or_default();
-        return Ask { id: id.to_owned(), kind: AskKind::Questions, tool, detail, questions, offers: vec![] };
+        return Ask { id: id.to_owned(), kind: AskKind::Questions, tool, helper, detail, questions, ..Default::default() };
     }
     // The thing itself: the command, the file, or the arguments as they are. What an argument
     // of an MCP server's tool stands for, only its name can tell.
@@ -139,7 +140,7 @@ pub fn ask_of(id: &str, request: &Value) -> Ask {
         Some(said) => format!("{said}\n{what}"),
         None => what,
     };
-    Ask { id: id.to_owned(), kind: kind_of(&tool), tool, detail: whole(&detail, ASKED), questions: vec![], offers: vec![] }
+    Ask { id: id.to_owned(), kind: kind_of(&tool), tool, helper, detail: whole(&detail, ASKED), ..Default::default() }
 }
 
 /// The questions in the input of an `AskUserQuestion` call (`claudeUserInputQuestions`): a
@@ -859,7 +860,7 @@ mod tests {
         let v: Value = serde_json::from_str(ASK).unwrap();
         assert_eq!(control(&v), Some(Control::Ask { id: "req_1".into() }));
         let ask = ask_of("req_1", &v["request"]);
-        assert_eq!(ask, Ask { id: "req_1".into(), kind: AskKind::Command, tool: "Bash".into(), detail: "npm test".into(), questions: vec![], offers: vec![] });
+        assert_eq!(ask, Ask { id: "req_1".into(), kind: AskKind::Command, tool: "Bash".into(), detail: "npm test".into(), ..Default::default() });
         // What the CLI says of the request comes first; the thing itself follows unless named.
         let titled = serde_json::json!({"tool_name": "Write", "input": {"file_path": "src/a.rs", "content": "x"}, "title": "Claude wants to write a file"});
         let ask = ask_of("r", &titled);

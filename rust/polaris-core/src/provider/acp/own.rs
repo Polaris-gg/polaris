@@ -103,7 +103,7 @@ pub(super) fn ask_of(whose: Whose, params: &Value, rpc: &Value) -> Option<Ask> {
         return None;
     }
     let id = words(&params["toolCallId"]).map_or_else(|| format!("question#{rpc}"), str::to_owned);
-    Some(Ask { id, kind: AskKind::Questions, tool: "question".into(), detail: String::new(), questions, offers: vec![] })
+    Some(Ask { id, kind: AskKind::Questions, tool: "question".into(), questions, ..Default::default() })
 }
 
 /// Questions the user turned down, or that nobody is there to answer.

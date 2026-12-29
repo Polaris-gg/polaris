@@ -174,6 +174,16 @@ mod tests {
     }
 
     #[test]
+    fn a_request_says_which_subagent_it_comes_from() {
+        let mut t = thread();
+        t.sub_state("call1", SubState { task: Some("child-7".into()), ..started("Audit math.ts") }, 10);
+        let ask = |helper: Option<&str>| crate::provider::Ask { helper: helper.map(str::to_owned), ..Default::default() };
+        assert_eq!(t.asked_by(&ask(None)), None, "the agent itself");
+        assert_eq!(t.asked_by(&ask(Some("child-7"))), Some("Audit math.ts"));
+        assert_eq!(t.asked_by(&ask(Some("child-8"))), Some("Subagent"), "one that nobody told of");
+    }
+
+    #[test]
     fn a_subagent_gathers_its_own_steps() {
         let mut t = thread();
         t.sub_state("call1", started("Audit math.ts"), 10);

@@ -1568,7 +1568,7 @@ fn ask_of(params: &Value, rpc: &Value, asks: Asks) -> Ask {
         _ => AskKind::Command,
     };
     let id = call["toolCallId"].as_str().filter(|id| !id.is_empty()).map_or_else(|| format!("permission-{rpc}"), str::to_owned);
-    Ask { id, kind, tool: tool_name(call), detail: whole(&asked_for(call), ASKED), questions: vec![], offers: offers_of(params, asks) }
+    Ask { id, kind, tool: tool_name(call), detail: whole(&asked_for(call), ASKED), offers: offers_of(params, asks), ..Default::default() }
 }
 
 /// What leave is asked for: a command; else what the agent calls it and, where that does not say
@@ -1637,7 +1637,7 @@ fn question_of(params: &Value) -> Option<Ask> {
         // The answer goes back as one of the request's options.
         choices_only: true,
     };
-    Some(Ask { id, kind: AskKind::Questions, tool: "question".into(), detail: String::new(), questions: vec![question], offers: vec![] })
+    Some(Ask { id, kind: AskKind::Questions, tool: "question".into(), questions: vec![question], ..Default::default() })
 }
 
 /// The fields of a form that are questions, in the order they were asked. OpenCode names them
@@ -1688,7 +1688,7 @@ fn form_of(params: &Value, rpc: &Value) -> Option<Ask> {
         return None;
     }
     let id = words(&params["toolCallId"]).unwrap_or_else(|| format!("form#{rpc}"));
-    Some(Ask { id, kind: AskKind::Questions, tool: "question".into(), detail: String::new(), questions, offers: vec![] })
+    Some(Ask { id, kind: AskKind::Questions, tool: "question".into(), questions, ..Default::default() })
 }
 
 /// A form that nobody answers, or that the user turned down.

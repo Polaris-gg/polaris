@@ -15,6 +15,7 @@ pub mod opencode;
 pub mod pi;
 
 use crate::model::ProviderKind;
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -54,6 +55,8 @@ pub enum AgentEvent {
     /// The agent proposed a plan and waits for the user's word on it. `id`: the tool call that
     /// proposed it.
     Plan { id: String, markdown: String },
+    /// What there is so far of a plan it is still writing. [`AgentEvent::Plan`] brings the whole.
+    PlanSoFar { id: String, markdown: String },
     /// The agent wrote to its list of steps (`todo.rs`).
     Todo(crate::todo::Op),
     /// The agent sums the talk up to make room in its context window (`compaction.rs`).
@@ -73,7 +76,7 @@ impl AgentEvent {
     /// process that would not start), and a session's id alone does not say that it has: some
     /// agents hand it out before they are given the prompt.
     pub fn heard(&self) -> bool {
-        matches!(self, Self::Text(_) | Self::Thinking(_) | Self::ToolUse { .. } | Self::Sub { .. } | Self::SubState { .. } | Self::Ask(_) | Self::Plan { .. } | Self::Todo(_))
+        matches!(self, Self::Text(_) | Self::Thinking(_) | Self::ToolUse { .. } | Self::Sub { .. } | Self::SubState { .. } | Self::Ask(_) | Self::Plan { .. } | Self::PlanSoFar { .. } | Self::Todo(_))
     }
 }
 
@@ -95,11 +98,14 @@ pub struct SubState {
 
 /// Something a running agent may only do with the user's leave (the Electron app's pending
 /// approval, `ComposerPendingApprovalPanel`).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Ask {
     /// The provider's name for the request: the answer carries it back.
     pub id: String,
     pub kind: AskKind,
+    /// The helper that asks, by the provider's name for it ([`SubState::task`]). `None`: the
+    /// agent itself.
+    pub helper: Option<String>,
     /// The tool the agent wants to use.
     pub tool: String,
     /// What it wants to do: the command, the file, what the provider says of it. Whole
@@ -110,6 +116,9 @@ pub struct Ask {
     /// The answers this request can take, where they are not the usual four under their usual
     /// names: an agent that speaks ACP names its own (see [`Ask::offered`]).
     pub offers: Vec<Offer>,
+    /// The agent goes on without the answer to its questions. It gets that as a message, be its
+    /// turn over or not, or never (the Electron app's `responseMode: "message"`).
+    pub later: bool,
 }
 
 /// One answer a request for leave can take, as its button or its row in the menu says it (the
@@ -141,8 +150,9 @@ impl Ask {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AskKind {
+    #[default]
     Command,
     FileRead,
     FileChange,
@@ -154,7 +164,8 @@ pub enum AskKind {
 
 /// A question an agent puts to the user (the Electron app's pending user input,
 /// `ComposerPendingUserInputPanel`). Its text is also its name: the answer is given under it.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Question {
     /// A word or two over the question.
     pub header: String,
@@ -167,7 +178,8 @@ pub struct Question {
     pub choices_only: bool,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Choice {
     pub label: String,
     /// What picking it means; may be empty.

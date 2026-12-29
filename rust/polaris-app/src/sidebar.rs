@@ -71,7 +71,7 @@ pub fn status_of(th: &Thread, running: bool, waits: Option<Status>) -> Option<St
     if running {
         return Some(Status::Working);
     }
-    match th.messages.iter().rev().find(|m| !matches!(m, Message::Worked { .. } | Message::Changes { .. })) {
+    match th.ended_on() {
         Some(Message::Error { text }) if is_limit_error(text) => Some(Status::Limited),
         Some(Message::Error { .. }) => Some(Status::Failed),
         _ => th.unread.then_some(Status::Done),
@@ -408,7 +408,10 @@ impl App {
             ui::tip(t, crate::anim::hover(face, t.row_hover, 8.0), hint, None, Position::Top)
         };
         let corner: El<'a> = if hovered && !busy {
-            row![act("", "clock", 12.0, "Snooze thread", Msg::SnoozeMenu(th.id.clone())), act("Settle", "check", 14.0, "Settle thread", Msg::Settle(th.id.clone(), true))].align_y(Alignment::Center).into()
+            // What waits for the user is not put off (`canSnooze`).
+            let waits = matches!(status, Some(Status::Input | Status::Approval));
+            let snooze = (!waits).then(|| act("", "clock", 12.0, "Snooze thread", Msg::SnoozeMenu(th.id.clone())));
+            row![].push(snooze).push(act("Settle", "check", 14.0, "Settle thread", Msg::Settle(th.id.clone(), true))).align_y(Alignment::Center).into()
         } else if let Some(status) = status {
             self.status_label(t, status, &crew)
         } else {
@@ -545,8 +548,10 @@ impl App {
         if place == Place::Snoozed {
             rows.push(it("alarm-clock-off", "Wake now", Msg::Wake(id.clone())).el(t));
         } else {
-            rows.push(it("alarm-clock", "Snooze", Msg::ThreadSnoozeList).trail(icon(if menu.snoozing { "chevron-up" } else { "chevron-down" }, t.s(12.0), t.muted_foreground)).el(t));
-            if menu.snoozing {
+            let waits = self.store.state.crew(&id).iter().any(|a| self.waits_for(&a.id).is_some());
+            let snooze = ui::item("Snooze").icon("alarm-clock").on((!waits).then_some(Msg::ThreadSnoozeList));
+            rows.push(snooze.trail(icon(if menu.snoozing { "chevron-up" } else { "chevron-down" }, t.s(12.0), t.muted_foreground)).el(t));
+            if menu.snoozing && !waits {
                 for p in settle::presets(now, self.utc_offset) {
                     rows.push(ui::item(p.label).icon("clock").hint(t, settle::when_label(p.until, now, self.utc_offset)).on(Msg::Snooze(id.clone(), p.until)).el(t));
                 }

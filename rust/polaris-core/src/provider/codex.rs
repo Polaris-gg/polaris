@@ -6,14 +6,14 @@
 //! they are answered (the Electron app's `CodexAdapterV2`).
 
 use super::codex_agents::Agents;
-use super::codex_asks::{Pending, ask_of, at_once, ours, reply};
+use super::codex_asks::{Pending, ask_of, at_once, later, ours, reply};
 use super::codex_items::{COMPACTION, tool_item, tool_result};
 use super::{AgentEvent, Answer, Decision, TurnRequest, next_answer, short};
 use crate::catalog::Access;
 use crate::compaction::Compaction;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -65,6 +65,8 @@ pub(super) struct Turn {
     pub(super) files: HashMap<String, Vec<String>>,
     /// The message whose words went out last, while nothing else has since (see [`piece`]).
     writing: Option<String>,
+    /// The messages that came as they were written.
+    streamed: HashSet<String>,
     /// The plan it writes, as far as it is.
     plan: String,
     /// The error that was told last. A turn that fails of it names it again.
@@ -104,13 +106,25 @@ impl Turn {
                 out.push(AgentEvent::Context { used: usage["last"]["totalTokens"].as_u64().filter(|n| *n > 0), window: usage["modelContextWindow"].as_u64() });
             }
             "item/agentMessage/delta" => {
-                out.push(AgentEvent::Text(piece(&mut self.writing, p["itemId"].as_str().unwrap_or_default(), p["delta"].as_str().unwrap_or_default())));
+                let id = p["itemId"].as_str().unwrap_or_default();
+                if !self.streamed.contains(id) {
+                    self.streamed.insert(id.to_owned());
+                }
+                out.push(AgentEvent::Text(piece(&mut self.writing, id, p["delta"].as_str().unwrap_or_default())));
             }
             "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
                 self.writing = None;
                 out.push(AgentEvent::Thinking(p["delta"].as_str().unwrap_or_default().into()));
             }
-            "item/plan/delta" => self.plan.push_str(p["delta"].as_str().unwrap_or_default()),
+            // Line by line: with each one the plan is drawn anew.
+            "item/plan/delta" => {
+                let delta = p["delta"].as_str().unwrap_or_default();
+                self.plan.push_str(delta);
+                let lines = self.plan.rfind('\n').filter(|_| delta.contains('\n')).map_or("", |end| self.plan[..end].trim_end());
+                if let Some(id) = p["itemId"].as_str().filter(|_| !lines.trim().is_empty()) {
+                    out.push(AgentEvent::PlanSoFar { id: id.to_owned(), markdown: lines.to_owned() });
+                }
+            }
             // The agent's list of steps (its `update_plan` tool), whole each time. It is no plan
             // that waits for the user's word.
             "turn/plan/updated" => out.push(AgentEvent::Todo(crate::todo::written(&p["plan"], "step"))),
@@ -128,7 +142,23 @@ impl Turn {
             }
             "item/completed" => {
                 if item["type"] == "agentMessage" {
+                    let (id, ask) = (item["id"].as_str().unwrap_or_default(), later(item));
+                    // A short one may come whole. If a question is all there is to it, it shows
+                    // as that alone.
+                    let whole = !self.streamed.remove(id);
+                    let text = item["text"].as_str().filter(|text| whole && !text.trim().is_empty());
+                    if let Some(text) = text.filter(|text| !ask.as_ref().is_some_and(|ask| ask.questions[0].question == text.trim())) {
+                        out.push(AgentEvent::Text(piece(&mut self.writing, id, text)));
+                    }
                     out.push(AgentEvent::Said);
+                    // It asks and goes on: the question is a step that is over, and waits for
+                    // an answer as long as it takes.
+                    if let Some(ask) = ask {
+                        self.writing = None;
+                        out.push(AgentEvent::ToolUse { id: ask.id.clone(), name: ask.tool.clone(), summary: ask.questions[0].question.clone() });
+                        out.push(AgentEvent::ToolResult { id: ask.id.clone(), output: String::new(), is_error: false });
+                        out.push(AgentEvent::Ask(ask));
+                    }
                 } else if item["type"] == COMPACTION {
                     // Codex does not say how much room it made.
                     out.push(AgentEvent::Compaction(Compaction::Done { before: None, after: None }));
@@ -161,6 +191,12 @@ impl Turn {
             _ => {}
         }
         out
+    }
+
+    /// The helper that a request comes from, by the thread it has of its own.
+    fn helper(&self, p: &Value) -> Option<String> {
+        let thread = p["threadId"].as_str().or(p["conversationId"].as_str())?;
+        (!self.own.is_empty() && thread != self.own).then(|| thread.to_owned())
     }
 
     /// How long to wait for more once the turn is over. `None`: until something comes, as it is
@@ -267,10 +303,11 @@ pub async fn run(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>) -> Result<
                 send(&mut stdin, json!({"id": rpc, "result": answer})).await?;
                 continue;
             }
-            let Some((ask, kind, rules)) = ask_of(method, rpc, &msg["params"], &turn.files) else {
+            let Some((mut ask, kind, rules)) = ask_of(method, rpc, &msg["params"], &turn.files) else {
                 send(&mut stdin, json!({"id": rpc, "error": {"code": -32601, "message": "not supported"}})).await?;
                 continue;
             };
+            ask.helper = turn.helper(&msg["params"]);
             match ours(req, ask.kind, &rules) {
                 Some(decision) => {
                     let answer = Answer { id: ask.id, decision, answers: vec![] };
@@ -535,6 +572,62 @@ mod tests {
         hear("item/plan/delta", json!({"threadId": "t", "turnId": "u", "itemId": "u-plan", "delta": "2. Then."}));
         assert_eq!(hear("item/completed", json!({"threadId": "t", "turnId": "u", "item": {"type": "plan", "id": "u-plan", "text": ""}})), plan("2. Then."));
         assert!(hear("item/completed", json!({"threadId": "t", "turnId": "u", "item": {"type": "plan", "id": "u-plan", "text": ""}})).is_empty(), "nothing was written");
+    }
+
+    #[test]
+    fn a_plan_shows_while_it_is_written_line_by_line() {
+        let mut turn = Turn::default();
+        turn.own = "t".into();
+        let mut write = |delta: &str| turn.told("item/plan/delta", &json!({"threadId": "t", "turnId": "u", "itemId": "u-plan", "delta": delta}));
+        let so_far = |markdown: &str| [AgentEvent::PlanSoFar { id: "u-plan".into(), markdown: markdown.into() }];
+        assert!(write("\n").is_empty() && write("# Mo").is_empty());
+        assert_eq!(write("or\n\n1. Me"), so_far("\n# Moor"));
+        assert!(write("asure the").is_empty(), "no line of it ended");
+        assert_eq!(write(" pier.\n2. Tie up"), so_far("\n# Moor\n\n1. Measure the pier."));
+    }
+
+    #[test]
+    fn a_question_it_does_not_wait_on_is_a_step_and_stays_open() {
+        let mut turn = Turn::default();
+        turn.own = "t".into();
+        let item = json!({"type": "agentMessage", "id": "m_1", "text": "Which branch?", "delivery": "async", "questions": [{"title": "Which branch?", "options": ["main", "dev"]}]});
+        let told = turn.told("item/completed", &json!({"threadId": "t", "turnId": "u", "item": item}));
+        let step = |name: &str, summary: &str| AgentEvent::ToolUse { id: "m_1".into(), name: name.into(), summary: summary.into() };
+        assert_eq!(told[..3], [AgentEvent::Said, step(crate::questions::TOOL, "Which branch?"), AgentEvent::ToolResult { id: "m_1".into(), output: String::new(), is_error: false }]);
+        assert!(matches!(&told[3..], [AgentEvent::Ask(ask)] if ask.later && ask.id == "m_1"));
+        // With words of its own around the question, these are a reply.
+        let more = json!({"type": "agentMessage", "id": "m_4", "text": "Two ways lead there.", "delivery": "async", "questions": [{"title": "Which one?", "options": []}]});
+        assert_eq!(turn.told("item/completed", &json!({"threadId": "t", "item": more}))[..2], [AgentEvent::Text("Two ways lead there.".into()), AgentEvent::Said]);
+        // What it writes next is a reply of its own, and the turn's end is what it always was.
+        assert_eq!(turn.told("item/agentMessage/delta", &json!({"threadId": "t", "itemId": "m_2", "delta": "Meanwhile"})), [AgentEvent::Text("Meanwhile".into())]);
+        turn.told("turn/completed", &json!({"threadId": "t", "turn": {"id": "u", "status": "completed"}}));
+        assert_eq!(turn.left(), Some(Duration::ZERO));
+    }
+
+    /// As in `thread_fork_native` among the Electron app's recordings of Codex.
+    #[test]
+    fn a_message_that_comes_whole_is_not_lost() {
+        let mut turn = Turn::default();
+        turn.own = "t".into();
+        let mut hear = |method: &str, p: Value| turn.told(method, &p);
+        let over = |id: &str, text: &str| json!({"threadId": "t", "turnId": "u", "item": {"type": "agentMessage", "id": id, "text": text, "phase": "final_answer", "delivery": null, "questions": null}});
+        assert_eq!(hear("item/completed", over("m1", "fork native ok")), [AgentEvent::Text("fork native ok".into()), AgentEvent::Said]);
+        // One that was streamed is there already, and the next is told apart from it.
+        hear("item/agentMessage/delta", json!({"threadId": "t", "itemId": "m2", "delta": "Done."}));
+        assert_eq!(hear("item/completed", over("m2", "Done.")), [AgentEvent::Said]);
+        assert_eq!(hear("item/completed", over("m3", "And tested.")), [AgentEvent::Text("\n\nAnd tested.".into()), AgentEvent::Said]);
+        assert_eq!(hear("item/completed", over("m4", "")), [AgentEvent::Said]);
+    }
+
+    #[test]
+    fn a_request_of_a_helpers_is_told_apart_from_the_agents_own() {
+        let mut turn = Turn::default();
+        assert_eq!(turn.helper(&json!({"threadId": "x"})), None, "nobody knows its own name yet");
+        turn.own = "t".into();
+        assert_eq!(turn.helper(&json!({"threadId": "t"})), None);
+        assert_eq!(turn.helper(&json!({})), None);
+        assert_eq!(turn.helper(&json!({"threadId": "x"})).as_deref(), Some("x"));
+        assert_eq!(turn.helper(&json!({"conversationId": "x"})).as_deref(), Some("x"), "as older versions name it");
     }
 
     #[test]
