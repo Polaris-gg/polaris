@@ -1805,7 +1805,7 @@ impl App {
         }
         self.quota_low.step(self.usage_left(), Instant::now());
         // Whatever moved the composer's caret may have opened, changed or closed its list.
-        let task = Task::batch([task, self.refresh_mention(), self.link_tell(), self.files_sync(), self.diff_sync()]);
+        let task = Task::batch([task, self.refresh_mention(), self.link_tell(), self.files_sync(), self.diff_sync(), self.strip_sync()]);
         // The stash's list is a quick pick, not a panel: typing on, or anything else opening, ends it.
         if self.stash_menu.is_some() && (moved_on || self.mention.is_some() || self.popup_held() || self.modal_open()) {
             self.stash_menu = None;

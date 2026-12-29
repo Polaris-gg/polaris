@@ -20,8 +20,9 @@ use crate::reorder::{Line, reorder};
 use crate::ui::{self, IconBtn, Position, fade};
 use crate::uifont::{self, Wrapping, text};
 use crate::view::*;
-use iced::widget::{Column, Row, column, container, mouse_area, row, scrollable, space, stack};
-use iced::{Alignment, Background, Border, Color, Length, Padding, Task};
+use iced::advanced::widget::operation::{self, Operation, Outcome};
+use iced::widget::{Column, Id, Row, column, container, mouse_area, row, scrollable, space, stack};
+use iced::{Alignment, Background, Border, Color, Length, Padding, Rectangle, Task, Vector};
 use polaris_core::files::Entry;
 use polaris_core::git::Commit;
 use polaris_core::model::{FileChange, Message, Project, Thread};
@@ -55,6 +56,10 @@ pub const STEP_KEY: usize = 2_000_000;
 const TREE_ROW: f32 = 24.0;
 const TREE_SIDE: f32 = 18.0;
 const TREE_STEP: f32 = 19.0;
+
+/// The strip of tabs, and the open one in it.
+const STRIP: &str = "panel-tabs";
+const OPEN_TAB: &str = "panel-tab";
 
 /// Between surfaces under each other, and the height a long one keeps at least.
 const STACK_GAP: f32 = 10.0;
@@ -284,6 +289,8 @@ pub struct Panel {
     pub tab_hover: Option<Surface>,
     /// The pointer is over the file tree: its guides show.
     pub tree_hover: bool,
+    /// The tab that the strip was last scrolled to.
+    pub sought: Option<Surface>,
     /// What was looked for in the tree, with another number for each time.
     pub seek: Option<(u64, PathBuf)>,
     pub open_dirs: HashSet<PathBuf>,
@@ -683,6 +690,14 @@ impl App {
         self.running.keys().filter(|id| self.thread(id).is_some_and(|t| t.project_id == project_id)).count()
     }
 
+    /// Runs after every message: another tab that opened comes into sight in the strip.
+    pub(crate) fn strip_sync(&mut self) -> Task<Msg> {
+        let there = self.page == Page::Chat && self.active_thread.is_some() && self.settings().show_right_panel;
+        let open = self.panel.active.filter(|_| there);
+        let other = open != std::mem::replace(&mut self.panel.sought, open);
+        if other && open.is_some() { iced::advanced::widget::operate(ToOpenTab::default()) } else { Task::none() }
+    }
+
     // ------------------------------------------------------------- the frame
 
     /// The panel: a line along its left, the tabs in the title bar's place (with `controls` and
@@ -724,7 +739,8 @@ impl App {
                 Surface::Subagent => self.sub_shown().is_some_and(|(_, sub)| sub.status == polaris_core::model::SubStatus::Running),
                 _ => false,
             };
-            tabs = tabs.push(self.tab(t, *s, live));
+            let tab = container(self.tab(t, *s, live));
+            tabs = tabs.push(if self.panel.active == Some(*s) { tab.id(OPEN_TAB) } else { tab });
         }
         let open = self.popup.as_ref().is_some_and(|p| p.kind == PopupKind::Surfaces);
         let plus = IconBtn::new("plus").small().active(open).on(Msg::OpenPopup(PopupKind::Surfaces)).el(t, "Add panel surface", None, Position::Bottom);
@@ -739,7 +755,7 @@ impl App {
         let line = Line { down: false, grip: f32::INFINITY, side: f32::INFINITY, inset: Padding::ZERO, radius: 8.0, ink: t.primary };
         let tabs = reorder(tabs, self.panel.tabs.clone(), line, |s, other, after| Msg::Panel(PanelMsg::Move(s, other, after)));
         let hidden = scrollable::Scrollbar::new().width(0).scroller_width(0);
-        let strip = scrollable(container(tabs).center_y(t.s(BAR))).direction(scrollable::Direction::Horizontal(hidden)).width(Length::Fill);
+        let strip = scrollable(container(tabs).center_y(t.s(BAR))).id(STRIP).direction(scrollable::Direction::Horizontal(hidden)).width(Length::Fill);
         let mut line = Row::new().align_y(Alignment::Center);
         line = if self.panel.maximized && self.sidebar_hidden() {
             // Alone in the window, the panel's bar also holds the sidebar's switch.
@@ -1447,9 +1463,59 @@ pub(crate) fn sub<'a>(t: Tokens, s: &'static str) -> El<'a> {
     container(text(s).size(t.s(12.0)).font(uifont::medium()).color(t.muted_foreground)).padding(Padding { top: 6.0, right: 8.0, bottom: 4.0, left: 8.0 }).into()
 }
 
+/// Scrolls the strip as little as it takes until the open tab is in sight (`scrollIntoView` with
+/// "nearest").
+#[derive(Default)]
+struct ToOpenTab {
+    /// Where the strip is, and how far it is scrolled.
+    strip: Option<(Rectangle, Vector)>,
+    tab: Option<Rectangle>,
+}
+
+/// How far a strip that is `room` wide and scrolled by `now` has to be scrolled to show what goes
+/// `from` here `to` there in it, unless it does.
+fn nearest(now: f32, room: f32, (from, to): (f32, f32)) -> Option<f32> {
+    let by = now.max(to - room).min(from);
+    (by != now).then_some(by)
+}
+
+impl<T: 'static> Operation<T> for ToOpenTab {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<T>)) {
+        operate(self);
+    }
+
+    fn scrollable(&mut self, id: Option<&Id>, bounds: Rectangle, _: Rectangle, by: Vector, _: &mut dyn operation::Scrollable) {
+        if id == Some(&Id::new(STRIP)) {
+            self.strip = Some((bounds, by));
+        }
+    }
+
+    fn container(&mut self, id: Option<&Id>, bounds: Rectangle) {
+        if id == Some(&Id::new(OPEN_TAB)) {
+            self.tab = Some(bounds);
+        }
+    }
+
+    fn finish(&self) -> Outcome<T> {
+        let to = self.strip.zip(self.tab).and_then(|((strip, by), tab)| nearest(by.x, strip.width, (tab.x - strip.x, tab.x + tab.width - strip.x)));
+        match to {
+            Some(x) => Outcome::Chain(Box::new(operation::scrollable::scroll_to(Id::new(STRIP), operation::scrollable::AbsoluteOffset { x: Some(x), y: None }))),
+            None => Outcome::None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_strip_moves_as_little_as_it_takes_to_show_a_tab() {
+        assert_eq!(nearest(0.0, 200.0, (50.0, 150.0)), None, "it is in sight");
+        assert_eq!(nearest(0.0, 200.0, (180.0, 280.0)), Some(80.0), "until its end shows");
+        assert_eq!(nearest(80.0, 200.0, (0.0, 60.0)), Some(0.0), "back until its start shows");
+        assert_eq!(nearest(0.0, 100.0, (300.0, 460.0)), Some(300.0), "of one that is wider than the strip the start");
+    }
 
     #[test]
     fn token_counts_read_short() {
