@@ -37,6 +37,8 @@ pub enum Status {
     /// A plan waits for the user's word (the Electron app's "Plan Ready"). The dashboard tells
     /// it; the sidebar's rows do not, as the Electron app's do not.
     PlanReady,
+    /// The turn is over, and the agent goes on by itself when something that it started ends.
+    Waiting,
     /// The usage limit cut the last turn short.
     Limited,
     Failed,
@@ -49,32 +51,32 @@ pub enum Status {
 }
 
 /// A state's icon and word in a row of the sidebar (`topStatus` in the Electron app's
-/// `Sidebar.tsx`). The dashboard has longer words of its own.
-pub fn status_face(status: Status) -> (&'static str, &'static str) {
+/// `Sidebar.tsx`). The dashboard has longer words of its own. Waiting is no progress to watch: it
+/// has its word only.
+pub fn status_face(status: Status) -> (Option<&'static str>, &'static str) {
     match status {
-        Status::Approval => ("shield-question-mark", "Approval"),
-        Status::Input => ("message-circle-question-mark", "Input"),
-        Status::Working => ("circle-dashed", "Working"),
-        Status::Failed => ("circle-alert", "Failed"),
-        Status::Limited => ("circle-alert", "Limited"),
-        Status::Done => ("circle-check", "Done"),
-        Status::PlanReady => ("pencil-ruler", "Plan Ready"),
+        Status::Approval => (Some("shield-question-mark"), "Approval"),
+        Status::Input => (Some("message-circle-question-mark"), "Input"),
+        Status::Working => (Some("circle-dashed"), "Working"),
+        Status::Waiting => (None, "Waiting"),
+        Status::Failed => (Some("circle-alert"), "Failed"),
+        Status::Limited => (Some("circle-alert"), "Limited"),
+        Status::Done => (Some("circle-check"), "Done"),
+        Status::PlanReady => (Some("pencil-ruler"), "Plan Ready"),
     }
 }
 
-/// The state of one agent's thread. `waits`: what its agent waits for from the user, leave or
-/// answers. `None`: nothing to tell, the row shows its age.
-pub fn status_of(th: &Thread, running: bool, waits: Option<Status>) -> Option<Status> {
-    if waits.is_some() {
-        return waits;
-    }
-    if running {
-        return Some(Status::Working);
+/// The state of one agent's thread. `now`: what goes on in it, if anything does, or what its agent
+/// waits for from the user ([`App::status_now`]). `None`: nothing to tell, the row shows its age.
+pub fn status_of(th: &Thread, now: Option<Status>) -> Option<Status> {
+    if now.is_some_and(|now| now != Status::Waiting) {
+        return now;
     }
     match th.ended_on() {
         Some(Message::Error { text }) if is_limit_error(text) => Some(Status::Limited),
         Some(Message::Error { .. }) => Some(Status::Failed),
-        _ => th.unread.then_some(Status::Done),
+        // It is not done yet.
+        _ => now.or_else(|| th.unread.then_some(Status::Done)),
     }
 }
 
@@ -90,10 +92,11 @@ fn trouble_words(status: Status) -> Option<(Status, &'static str)> {
 }
 
 /// The same for the dashboard (`resolveThreadStatusPill`), which also tells that a plan waits
-/// for the user's word: after everything else that goes on, and before "Done".
-pub fn status_with_plan(th: &Thread, running: bool, waits: Option<Status>, plan_waits: bool) -> Option<Status> {
-    match status_of(th, running, waits) {
-        None | Some(Status::Done) if plan_waits => Some(Status::PlanReady),
+/// for the user's word: before "Done", and before what the agent waits for, which the user need
+/// not (`isThreadWorking`).
+pub fn status_with_plan(th: &Thread, now: Option<Status>, plan_waits: bool) -> Option<Status> {
+    match status_of(th, now) {
+        None | Some(Status::Done | Status::Waiting) if plan_waits => Some(Status::PlanReady),
         other => other,
     }
 }
@@ -333,9 +336,23 @@ impl App {
         self.active_thread.as_deref().map(|id| self.store.state.lead_of(id))
     }
 
-    /// One of a thread's agents is in a turn.
+    /// What goes on in one agent's thread, or what its agent waits for from the user.
+    fn status_now(&self, thread_id: &str) -> Option<Status> {
+        let works = self.running.contains_key(thread_id).then_some(Status::Working);
+        self.waits_for(thread_id).or(works).or_else(|| self.awaits(thread_id).then_some(Status::Waiting))
+    }
+
+    /// The state of one agent's thread, as the dashboard and other devices tell it.
+    pub(crate) fn status_told(&self, th: &Thread) -> Option<Status> {
+        status_with_plan(th, self.status_now(&th.id), self.plan_waiting(th).is_some())
+    }
+
+    /// The thread is busy with something that does not need the user (`isThreadWorking`): a turn
+    /// runs, or its agent waits for what it started. What asks for the user stays in the inbox.
     fn busy(&self, th: &Thread) -> bool {
-        self.store.state.crew(&th.id).iter().any(|a| self.running.contains_key(&a.id))
+        let crew = self.store.state.crew(&th.id);
+        let told = crew.iter().filter_map(|a| self.status_told(a));
+        !crew.iter().any(|a| self.plan_waiting(a).is_some()) && matches!(told.max(), Some(Status::Working | Status::Waiting))
     }
 
     /// The agents of a thread as small marks, one per kind, with a count past one agent.
@@ -372,6 +389,7 @@ impl App {
             Status::Approval => t.warning_text,
             Status::Input => t.attention,
             Status::Working => t.info,
+            Status::Waiting => t.muted_foreground,
             Status::Failed => t.error,
             Status::Limited => t.warning,
             Status::Done => t.success,
@@ -383,7 +401,8 @@ impl App {
             None => word.to_owned(),
         };
         let turning = status == Status::Working && !self.settings().calm;
-        row![crate::icons::spinner(name, t.s(16.0), ink, turning), text(label).size(t.s(12.0)).font(uifont::medium()).color(ink).wrapping(uifont::Wrapping::None)]
+        let mark = name.map(|name| crate::icons::spinner(name, t.s(16.0), ink, turning));
+        row![].push(mark).push(text(label).size(t.s(12.0)).font(uifont::medium()).color(ink).wrapping(uifont::Wrapping::None))
             .spacing(4)
             .align_y(Alignment::Center)
             .into()
@@ -395,7 +414,7 @@ impl App {
         let pname = self.project(&th.project_id).map(|p| p.name.as_str()).unwrap_or("?");
         let active = self.page == Page::Chat && self.active_lead() == Some(th.id.as_str());
         let crew = self.store.state.crew(&th.id);
-        let status = crew.iter().filter_map(|a| status_of(a, self.running.contains_key(&a.id), self.waits_for(&a.id))).max();
+        let status = crew.iter().filter_map(|a| status_of(a, self.status_now(&a.id))).max();
         let busy = status == Some(Status::Working);
         let hovered = self.hover_thread.as_deref() == Some(th.id.as_str());
         // A word button of the hover actions: gray, and the text's own color under the pointer.
@@ -424,7 +443,7 @@ impl App {
             None => space::horizontal().into(),
         };
         // What is open, new or needs a look stands out; what was read steps back.
-        let recedes = !active && status.is_none_or(|s| s == Status::Working);
+        let recedes = !active && status.is_none_or(|s| matches!(s, Status::Working | Status::Waiting));
         let weight = if recedes { uifont::current() } else { uifont::medium() };
         let title = fit(&th.title, t.s(14.0)).line(t.s(20.0)).font(weight).color(if recedes { t.meta } else { ui::fade(t.sidebar_foreground, 0.9) });
         let body = column![
@@ -502,7 +521,7 @@ impl App {
             facts = facts.push(line(provider_glyph(t, a.provider), self.settings().model_label(a.provider, a.model.as_deref()), quiet));
         }
         // The row has a word for one thing only; the card still tells what went wrong.
-        let trouble = crew.iter().filter_map(|a| status_of(a, self.running.contains_key(&a.id), None)).filter_map(trouble_words).max();
+        let trouble = crew.iter().filter_map(|a| status_of(a, self.status_now(&a.id))).filter_map(trouble_words).max();
         if let Some((_, words)) = trouble {
             let ink = if words == LIMIT_WORDS { t.warning_text } else { t.error_text };
             facts = facts.push(line(icon("circle-alert", t.s(12.0), ink).into(), words.to_owned(), ink));
@@ -657,54 +676,68 @@ mod tests {
     #[test]
     fn a_running_thread_is_working_whatever_came_before() {
         let t = thread(vec![Message::Error { text: "boom".into() }]);
-        assert_eq!(status_of(&t, true, None), Some(Status::Working));
-        assert_eq!(status_of(&t, false, None), Some(Status::Failed));
+        assert_eq!(status_of(&t, Some(Status::Working)), Some(Status::Working));
+        assert_eq!(status_of(&t, None), Some(Status::Failed));
         // Waiting for the user says more than working, and counts for more among a thread's
         // agents: for leave most of all, then for answers.
-        assert_eq!(status_of(&t, true, Some(Status::Approval)), Some(Status::Approval));
-        assert_eq!(status_of(&t, true, Some(Status::Input)), Some(Status::Input));
+        assert_eq!(status_of(&t, Some(Status::Approval)), Some(Status::Approval));
+        assert_eq!(status_of(&t, Some(Status::Input)), Some(Status::Input));
         assert!(Status::Approval > Status::Input && Status::Input > Status::Working);
     }
 
     #[test]
+    fn a_thread_that_waits_for_its_own_work_is_not_done_yet() {
+        let mut t = thread(vec![Message::Assistant { text: "The build runs.".into(), at: None }, Message::Worked { secs: 40, stopped: false }]);
+        t.unread = true;
+        assert_eq!(status_of(&t, Some(Status::Waiting)), Some(Status::Waiting));
+        // It is no progress to watch, so it stands under everything that goes on or went wrong.
+        assert!(Status::Waiting > Status::Done && Status::Waiting < Status::Limited);
+        t.messages.push(Message::Error { text: "boom".into() });
+        assert_eq!(status_of(&t, Some(Status::Waiting)), Some(Status::Failed));
+    }
+
+    #[test]
     fn a_row_says_its_state_in_the_electron_apps_short_words() {
-        assert_eq!(status_face(Status::Approval), ("shield-question-mark", "Approval"));
-        assert_eq!(status_face(Status::Input), ("message-circle-question-mark", "Input"));
+        assert_eq!(status_face(Status::Approval), (Some("shield-question-mark"), "Approval"));
+        assert_eq!(status_face(Status::Input), (Some("message-circle-question-mark"), "Input"));
         assert_eq!(status_face(Status::Working).1, "Working");
-        // Each has an icon of its own that the list knows: a misspelt name would show as a dot.
+        assert_eq!(status_face(Status::Waiting), (None, "Waiting"));
+        // Each other has an icon of its own that the list knows: a misspelt name would show as a dot.
         for status in [Status::Done, Status::PlanReady, Status::Limited, Status::Failed, Status::Working, Status::Input, Status::Approval] {
             let (icon, word) = status_face(status);
-            assert!(crate::icons::known(icon), "{word}: no icon named {icon}");
+            assert!(icon.is_some_and(crate::icons::known), "{word}: no icon named {icon:?}");
         }
     }
 
     #[test]
     fn a_limit_is_not_a_failure() {
         let t = thread(vec![Message::Error { text: "You've hit your limit, it resets at 5pm".into() }, Message::Worked { secs: 3, stopped: false }]);
-        assert_eq!(status_of(&t, false, None), Some(Status::Limited));
+        assert_eq!(status_of(&t, None), Some(Status::Limited));
     }
 
     #[test]
     fn done_shows_only_until_the_thread_is_opened() {
         let mut t = thread(vec![Message::Assistant { text: "Finished.".into(), at: None }, Message::Worked { secs: 40, stopped: false }]);
-        assert_eq!(status_of(&t, false, None), None);
+        assert_eq!(status_of(&t, None), None);
         t.unread = true;
-        assert_eq!(status_of(&t, false, None), Some(Status::Done));
+        assert_eq!(status_of(&t, None), Some(Status::Done));
     }
 
     #[test]
     fn a_plan_that_waits_is_told_before_done_and_after_the_rest() {
         let mut t = thread(vec![Message::Assistant { text: "Here is the plan.".into(), at: None }, Message::Worked { secs: 40, stopped: false }]);
-        assert_eq!(status_with_plan(&t, false, None, true), Some(Status::PlanReady));
-        assert_eq!(status_with_plan(&t, false, None, false), None);
+        assert_eq!(status_with_plan(&t, None, true), Some(Status::PlanReady));
+        assert_eq!(status_with_plan(&t, None, false), None);
         t.unread = true;
-        assert_eq!(status_with_plan(&t, false, None, true), Some(Status::PlanReady), "it says more than Done");
-        assert_eq!(status_with_plan(&t, false, None, false), Some(Status::Done));
+        assert_eq!(status_with_plan(&t, None, true), Some(Status::PlanReady), "it says more than Done");
+        assert_eq!(status_with_plan(&t, None, false), Some(Status::Done));
+        assert_eq!(status_with_plan(&t, Some(Status::Waiting), true), Some(Status::PlanReady), "the user is needed for it");
+        assert_eq!(status_with_plan(&t, Some(Status::Waiting), false), Some(Status::Waiting));
         // What goes on, and what went wrong, is told first.
-        assert_eq!(status_with_plan(&t, true, None, true), Some(Status::Working));
-        assert_eq!(status_with_plan(&t, false, Some(Status::Input), true), Some(Status::Input));
+        assert_eq!(status_with_plan(&t, Some(Status::Working), true), Some(Status::Working));
+        assert_eq!(status_with_plan(&t, Some(Status::Input), true), Some(Status::Input));
         t.messages.push(Message::Error { text: "boom".into() });
-        assert_eq!(status_with_plan(&t, false, None, true), Some(Status::Failed));
+        assert_eq!(status_with_plan(&t, None, true), Some(Status::Failed));
         // Among a thread's agents it counts for a little more than Done (`THREAD_STATUS_PRIORITY`).
         assert!(Status::PlanReady > Status::Done && Status::PlanReady < Status::Limited);
     }

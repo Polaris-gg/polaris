@@ -305,7 +305,15 @@ impl App {
             t.last_run_at = Some(now_secs());
             t.run_count += 1;
         }
-        self.start_turn(thread_id, task.prompt.clone(), vec![])
+        let before = self.notes.latest();
+        let turn = self.start_turn(thread_id.clone(), task.prompt.clone(), vec![]);
+        if !self.running.contains_key(&thread_id) {
+            // It could not begin, and nobody may be there to read why.
+            let why = self.notes.take_after(before).unwrap_or_else(|| "The agent could not be started.".into());
+            self.task_stopped(&thread_id, &why);
+            self.persist();
+        }
+        turn
     }
 
     pub fn task_stopped(&mut self, thread_id: &str, why: &str) {
@@ -442,5 +450,55 @@ impl App {
             .spacing(10)
             .align_y(Alignment::Center);
         column![fields, actions].spacing(14).into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_run_that_cannot_begin_has_failed() {
+        crate::alone::run("tasks::tests::alone");
+    }
+
+    #[ignore = "a_run_that_cannot_begin_has_failed runs it, as a process of its own"]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn alone() {
+        let Some(dir) = crate::alone::folder() else { return };
+        let work = dir.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let (mut app, _) = App::new();
+        let project = app.store.add_project(&work).unwrap();
+        let thread = app.store.add_thread(&project, ProviderKind::Claude).unwrap();
+        app.store.state.tasks.push(Task {
+            id: "t1".into(),
+            title: "Summary".into(),
+            prompt: "Sum it up".into(),
+            enabled: true,
+            schedule: Schedule::Interval { every_secs: 3600 },
+            project_id: project,
+            provider: ProviderKind::Claude,
+            model: None,
+            access: Access::Auto,
+            same_thread: true,
+            thread_id: Some(thread.clone()),
+            next_run_at: None,
+            last_run_at: None,
+            last_status: RunStatus::Never,
+            last_error: None,
+            run_count: 0,
+        });
+        // The folder that its thread works in is gone. Nobody is there to see the notice.
+        app.store.thread_mut(&thread).unwrap().worktree = Some(WorktreeRef { path: dir.join("gone"), branch: "summary".into(), base: None });
+        drop(app.run_task("t1"));
+        let how = |app: &App| (app.store.state.tasks[0].last_status, app.store.state.tasks[0].last_error.clone());
+        assert_eq!(how(&app), (RunStatus::Failed, Some("Thread worktree unavailable: Its folder is gone, or is no Git worktree any more.".into())));
+        // Where it can, it runs until its turn is over.
+        app.store.thread_mut(&thread).unwrap().worktree = None;
+        drop(app.run_task("t1"));
+        assert_eq!(how(&app), (RunStatus::Running, None));
+        drop(app.update(Msg::Agent(thread, 1, polaris_core::provider::AgentEvent::Done)));
+        assert_eq!(how(&app), (RunStatus::Succeeded, None));
     }
 }

@@ -298,7 +298,7 @@ impl App {
 
     /// An agent works in this folder.
     fn folder_busy(&self, dir: &Path) -> bool {
-        self.running.keys().any(|id| self.thread_dir(id).is_some_and(|d| d == dir))
+        self.at_work().any(|id| self.thread_dir(id).is_some_and(|d| d == dir))
     }
 
     /// The pull request of the branch in that folder, as far as it is known.

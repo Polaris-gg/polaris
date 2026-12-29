@@ -645,6 +645,7 @@ impl App {
                 Line::Plan { at } => below(self.plan_card(t, thread, *at, width), 16.0),
                 Line::Stopped { early, .. } => below(stopped_divider(t, *early), 8.0),
                 Line::Compaction { at, active } => below(self.compaction_line(t, &thread.messages[*at], *active), 16.0),
+                Line::Woke { at } => below(woke_line(t, &thread.messages[*at]), 8.0),
                 Line::Group { range, open } => {
                     let head = self.work_summary(t, &thread.messages[range.clone()], toggle(range.start));
                     if *open { below(column![head, crate::anim::grow(steps(range))].into(), listed) } else { below(head, gap) }
@@ -1434,8 +1435,8 @@ impl App {
 
         let mut strips: Vec<El<'a>> = vec![];
         // What sits on the composer's top edge: the messages queued behind the running turn,
-        // then what the agent waits for, or else its list of steps; then the usage limit, or
-        // that the thread is put away.
+        // then what the agent waits for, or else its list of steps; then what it left running;
+        // then the usage limit, or that the thread is put away.
         if let Some(setup) = self.setup_banner(t, thread) {
             strips.push(setup);
         }
@@ -1450,6 +1451,9 @@ impl App {
             strips.push(plan);
         } else if let Some(tasks) = self.tasks_banner(t, thread, running, width) {
             strips.push(tasks);
+        }
+        if let Some(work) = self.work_banner(t, thread) {
+            strips.push(work);
         }
         if !running && self.out_of_usage() {
             strips.push(self.limit_bar(t, thread));
@@ -1867,7 +1871,7 @@ fn task_time(took_ms: Option<u64>, status: polaris_core::todo::Status) -> String
 }
 
 /// The strip a notice stands in on the composer's top edge (`ComposerBanner.Surface`).
-fn banner_strip<'a>(t: Tokens, words: El<'a>) -> El<'a> {
+pub(crate) fn banner_strip<'a>(t: Tokens, words: El<'a>) -> El<'a> {
     let bg = Color { a: t.card.a * 0.8, ..t.card };
     let edge = if t.dark { Color { a: 0.07, ..Color::WHITE } } else { t.border };
     let strip = container(words).center_y(t.s(32.0)).padding([0, 4]).width(Length::Fill).style(move |_| container::Style {
@@ -2028,6 +2032,22 @@ fn attachment_chip<'a>(t: Tokens, a: &'a polaris_core::attachment::Attachment, r
     look.around(all)
 }
 
+/// What the agent heard of its work in the background, where it went on by itself
+/// (`Notification.ts` in the Electron app). It reads as a step does, and has nothing to open.
+fn woke_line<'a>(t: Tokens, m: &'a Message) -> El<'a> {
+    use polaris_core::background::{self, Kind};
+    let Message::Tool { summary, is_error, .. } = m else { return space().into() };
+    let name = match background::kind(m) {
+        _ if *is_error => "circle-alert",
+        Kind::Subagent => "bot",
+        Kind::Command => "terminal",
+        Kind::Monitor => "eye",
+        Kind::Other => "zap",
+    };
+    let line = log_line(t, icon(name, t.s(16.0), t.muted_foreground), log_words(t, summary.clone(), t.muted_foreground));
+    container(line).padding([2, 2]).width(Length::Fill).into()
+}
+
 /// The icon for a tool call (terminal for commands, pencil for edits, ...).
 pub fn tool_icon(name: &str) -> &'static str {
     crate::timeline::Action::of(name).icon()
@@ -2054,7 +2074,7 @@ fn turn_thoughts(msgs: &[Message], idx: usize) -> Vec<usize> {
 /// Whether the user message at `idx` failed: its turn ended in an error before any answer.
 fn send_failed(msgs: &[Message], idx: usize) -> bool {
     let mut error = false;
-    for m in msgs[idx + 1..].iter().take_while(|m| !matches!(m, Message::User { .. })) {
+    for m in msgs[idx + 1..].iter().take_while(|m| !matches!(m, Message::User { .. }) && !m.starts_turn()) {
         match m {
             Message::Assistant { .. } => return false,
             Message::Error { .. } => error = true,

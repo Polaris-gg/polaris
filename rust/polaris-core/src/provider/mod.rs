@@ -255,6 +255,17 @@ pub struct Prompt {
     /// See [`TurnRequest::command`].
     pub command: Option<String>,
     pub attachments: Vec<crate::attachment::Attachment>,
+    /// It is not given to the agent before this is open.
+    pub hold: Option<Gate>,
+}
+
+impl Prompt {
+    /// Returns once it may be given to the agent.
+    async fn ready(&self) {
+        if let Some(gate) = &self.hold {
+            gate.passed().await;
+        }
+    }
 }
 
 /// Whether an agent hears what is said while it works, as far as its driver can hand that on
@@ -304,6 +315,11 @@ impl<T> Inbox<T> {
         }
         self.left()
     }
+
+    /// Whether something can still come.
+    pub(crate) fn is_open(&self) -> bool {
+        self.0.try_lock().is_ok_and(|rx| !rx.is_closed())
+    }
 }
 
 impl<T> Clone for Inbox<T> {
@@ -339,6 +355,13 @@ impl Gate {
     /// Returns once the gate is open.
     pub async fn passed(&self) {
         let _ = self.0.clone().wait_for(|open| *open).await;
+    }
+}
+
+impl PartialEq for Gate {
+    /// The same key opens both.
+    fn eq(&self, other: &Gate) -> bool {
+        self.0.same_channel(&other.0)
     }
 }
 

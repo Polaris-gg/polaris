@@ -44,6 +44,8 @@ pub(super) struct Talk<'a> {
     words: Words,
     costs: Costs,
     owed: Owed,
+    /// The next prompt, for as long as it is not to be given yet ([`Prompt::hold`]).
+    waits: Option<Prompt>,
     tasks: Tasks,
     /// The work that the user knows of.
     told: Vec<Work>,
@@ -71,6 +73,7 @@ impl<'a> Talk<'a> {
             words: Words::default(),
             costs: Costs::default(),
             owed: Owed::default(),
+            waits: None,
             tasks: Tasks::default(),
             told: vec![],
             asked: HashMap::new(),
@@ -106,11 +109,15 @@ impl<'a> Talk<'a> {
                     None => steers = false,
                 },
                 said = next_prompt(req), if prompts && open => match said {
-                    Some(said) => {
-                        self.prompt(&said);
-                    }
+                    Some(said) => self.comes(said),
                     None => prompts = false,
                 },
+                () = ready(self.waits.as_ref()), if self.waits.is_some() && open => {
+                    // One that cannot be said is not waited for any more.
+                    if let Some(said) = self.waits.take() && !self.prompt(&said) && self.settled {
+                        self.turn_over();
+                    }
+                }
                 () = tokio::time::sleep_until(lull.unwrap_or_else(Instant::now)), if lull.is_some() => self.nothing_came(),
             }
         }
@@ -217,12 +224,13 @@ impl<'a> Talk<'a> {
             return;
         }
         self.last_words(Inbox::left);
-        if !self.owed.is_empty() {
+        if !self.owed.is_empty() || self.waits.is_some() {
             return;
         }
-        self.settled = false;
         self.withdraw(|request| request["agent_id"].as_str().is_none_or(str::is_empty));
-        if self.req.next.is_some() && (self.tasks.go_on() || self.tasks.news()) {
+        // Once it was to leave, nobody can say anything to it any more: it does not stay then.
+        if self.req.next.as_ref().is_some_and(Inbox::is_open) && (self.tasks.go_on() || self.tasks.news()) {
+            self.settled = false;
             self.rests = true;
             self.tell(AgentEvent::Rests);
         } else {
@@ -234,7 +242,7 @@ impl<'a> Talk<'a> {
     /// listens; with what was said just before that, it leaves after the answer.
     fn leave(&mut self) {
         self.last_words(Inbox::close);
-        if self.owed.is_empty() {
+        if self.owed.is_empty() && self.waits.is_none() {
             self.close();
         }
     }
@@ -245,13 +253,21 @@ impl<'a> Talk<'a> {
             self.steer(&said);
         }
         for said in req.next.as_ref().map(taken).into_iter().flatten() {
-            self.prompt(&said);
+            self.comes(said);
+        }
+    }
+
+    /// The next prompt has come. It is given as soon as it may be; until then the program can go
+    /// on by itself, and does not leave.
+    fn comes(&mut self, said: Prompt) {
+        if let Some(before) = self.waits.replace(said) {
+            self.prompt(&before);
         }
     }
 
     /// Something is expected of it that it may never begin.
     fn expects(&self) -> bool {
-        self.input.is_some() && if self.rests { !self.tasks.go_on() } else { self.settled && !self.owed.is_empty() }
+        self.input.is_some() && self.waits.is_none() && if self.rests { !self.tasks.go_on() } else { self.settled && !self.owed.is_empty() }
     }
 
     fn nothing_came(&mut self) {
@@ -359,13 +375,19 @@ impl<'a> Talk<'a> {
     }
 }
 
+async fn ready(said: Option<&Prompt>) {
+    if let Some(said) = said {
+        said.ready().await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::background::{Kind, Outcome, Report};
     use crate::catalog::Access;
     use crate::model::ProviderKind;
-    use crate::provider::{Answers, Prompts, test_request};
+    use crate::provider::{Answers, Gate, Prompts, test_request};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
     use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -584,6 +606,35 @@ mod tests {
             assert_eq!(it.hears().await, None);
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn a_prompt_waits_until_it_may_be_given() {
+        let rest = talk(|_| {}, async |it: &mut Scene| {
+            let (_, first, _) = it.prompt().await;
+            it.says(json!({"type": "command_lifecycle", "command_uuid": first, "state": "queued"})).await;
+            it.begins("Started.").await;
+            it.lists(&[("b1", "local_bash", "Dev server")]).await;
+            it.ends(Some(&first)).await;
+            it.told(AgentEvent::Rests).await;
+            let (key, gate) = Gate::closed();
+            it.next.send(Prompt { hold: Some(gate), ..said("and now?") }).unwrap();
+            // All it had going ends meanwhile. It goes on with that, and neither leaves nor rests.
+            it.lists(&[]).await;
+            it.over("b1", "Dev server").await;
+            it.begins("It has ended.").await;
+            it.ends(None).await;
+            it.told(text("It has ended.")).await;
+            assert!(tokio::time::timeout(Duration::from_millis(500), it.hears()).await.is_err(), "it was given, or told to leave");
+            key.open();
+            let (words, second, _) = it.prompt().await;
+            assert_eq!(words, "and now?");
+            it.begins("It ran.").await;
+            it.ends(Some(&second)).await;
+            assert_eq!(it.hears().await, None);
+        })
+        .await;
+        assert!(rest.contains(&text("It ran.")) && !rest.contains(&AgentEvent::Rests), "{rest:?}");
     }
 
     #[tokio::test]

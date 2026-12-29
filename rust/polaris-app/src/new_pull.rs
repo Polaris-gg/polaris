@@ -494,7 +494,7 @@ impl App {
                 }
             }
             NewPullMsg::Create => {
-                let busy_project = self.new_pull.as_ref().is_some_and(|np| self.running.keys().any(|tid| self.thread(tid).is_some_and(|t| t.project_id == np.project_id)));
+                let busy_project = self.new_pull.as_ref().is_some_and(|np| self.project_busy(&np.project_id));
                 let dir = self.new_pull_dir();
                 let Some(np) = &mut self.new_pull else { return Task::none() };
                 let (Some(Ok(outline)), Some(dir)) = (np.outline.clone(), dir) else { return Task::none() };

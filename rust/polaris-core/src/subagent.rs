@@ -6,6 +6,7 @@
 //! itself did (its steps, what it said, how it ended) is kept beside the messages, in
 //! `Thread::subagents`, and the timeline draws the call as a subagent row when there is one.
 
+use crate::background::Work;
 use crate::model::{Message, SubStatus, Subagent, Thread};
 use crate::provider::{AgentEvent, SubState};
 
@@ -89,9 +90,11 @@ impl Thread {
         }
     }
 
-    /// The turn is over: an agent still at work went with it.
-    pub fn subs_stop(&mut self, now: u64) {
-        for sub in self.subagents.iter_mut().filter(|s| s.status == SubStatus::Running) {
+    /// The turn is over: an agent still at work went with it, unless it is part of the `work` that
+    /// goes on.
+    pub fn subs_stop(&mut self, now: u64, work: &[Work]) {
+        let goes_on = |s: &Subagent| work.iter().any(|w| w.call.as_ref() == Some(&s.id));
+        for sub in self.subagents.iter_mut().filter(|s| s.status == SubStatus::Running && !goes_on(s)) {
             sub.status = SubStatus::Stopped;
             sub.ended_at = Some(now);
         }
@@ -108,7 +111,7 @@ pub fn step<'a>(messages: &'a mut [Message], id: &str) -> Option<&'a mut Message
 pub fn stop_all(threads: &mut [Thread]) -> bool {
     let mut changed = false;
     for t in threads.iter_mut().filter(|t| t.subagents.iter().any(|s| s.status == SubStatus::Running)) {
-        t.subs_stop(t.updated_at);
+        t.subs_stop(t.updated_at, &[]);
         changed = true;
     }
     changed
@@ -163,6 +166,7 @@ pub fn detail(sub: &Subagent) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::background::Kind;
     use crate::model::ProviderKind;
 
     fn thread() -> Thread {
@@ -259,8 +263,11 @@ mod tests {
         t.sub_result("bad", true, 13);
         t.sub_result("bad", false, 14);
         assert_eq!(t.subagent("bad").map(|s| (s.status, s.ended_at)), Some((SubStatus::Failed, Some(13))));
-        // What still runs when the turn ends went with it.
-        t.subs_stop(40);
+        // What still runs when the turn ends went with it, unless it goes on in the background.
+        let goes_on = Work { id: "a7".into(), kind: Kind::Subagent, about: "Watch the logs".into(), call: Some("back".into()) };
+        t.subs_stop(30, &[goes_on]);
+        assert_eq!(t.subagent("back").map(|s| s.status), Some(SubStatus::Running));
+        t.subs_stop(40, &[]);
         assert_eq!(t.subagent("back").map(|s| (s.status, s.ended_at)), Some((SubStatus::Stopped, Some(40))));
         assert_eq!(t.subagent("front").map(|s| s.status), Some(SubStatus::Completed));
     }
@@ -280,7 +287,7 @@ mod tests {
         assert_eq!(all(&t), ("3 subagents".into(), "1 failed".into(), Tone::Failed));
         assert_eq!(summary(&[t.subagent("a").unwrap()]), ("1 subagent".into(), "✓ completed".into(), Tone::Completed));
         t.sub_state("d", started("d"), 4);
-        t.subs_stop(5);
+        t.subs_stop(5, &[]);
         assert_eq!(summary(&[t.subagent("d").unwrap()]), ("1 subagent".into(), "1 stopped".into(), Tone::Inactive));
     }
 

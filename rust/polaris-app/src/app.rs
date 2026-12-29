@@ -7,8 +7,10 @@ use iced::{Color, Point, Subscription, Task, event, mouse};
 use crate::add_project::{AddProject, AddSource};
 use crate::notes::Tone;
 use crate::browser_tab::WebMsg;
+use crate::resting::Place;
 use crate::terminals::TermMsg;
 use polaris_core::platform::Pick;
+use polaris_core::background::{self, Work};
 use polaris_core::catalog::{self, Access};
 use polaris_core::compaction;
 use polaris_core::context::Quote;
@@ -22,6 +24,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use polaris_core::git::GitInfo;
+use tokio::sync::mpsc::UnboundedSender;
 
 /// The backdrop of an open dialog.
 #[derive(Default)]
@@ -60,12 +63,17 @@ pub struct Live {
     /// When the current tool (or thought) began, unix seconds.
     pub since: u64,
     /// Which of the thread's messages is the thought that it has not finished.
-    thought: Option<usize>,
+    pub(crate) thought: Option<usize>,
     pub model: Option<String>,
     /// The agent of the turn. The thread can be given to another one while it works.
     pub who: Who,
     /// What it runs with.
     pub setup: Setup,
+    pub place: Place,
+    /// Takes the next prompt, where the program can stay after the turn (`resting.rs`).
+    pub(crate) next: Option<UnboundedSender<provider::Prompt>>,
+    /// The prompt tells of work that was lost, and the agent has not taken it in yet.
+    pub(crate) lost: bool,
 }
 
 /// The settings of a thread that a turn runs with. They can be changed meanwhile, and count from
@@ -479,6 +487,8 @@ pub enum Msg {
     Editor(text_editor::Action),
     Send,
     Stop,
+    /// "Stop" for what a thread's agent has going after its turn (`resting.rs`).
+    EndWork(String),
     /// An event of the thread's turn with this number (`turns.rs`).
     Agent(String, u64, AgentEvent),
     CursorMoved(Point),
@@ -1069,11 +1079,15 @@ pub struct App {
     pub started: HashMap<String, Instant>,
     /// Running turns, so they can be stopped.
     pub running: HashMap<String, iced::task::Handle>,
+    /// Agents whose program stays after its turn. A thread runs or rests, never both.
+    pub(crate) resting: HashMap<String, crate::resting::Resting>,
+    /// What agents have going beside their turns.
+    pub(crate) work: HashMap<String, Vec<Work>>,
     /// The window was closed: what was to be kept is saved and nothing more may be
     /// (`instance::release`), while the agents that are told of the end leave.
     closing: bool,
     /// Which turn of each thread is the live one: what an earlier one still says is dropped.
-    turns: crate::turns::Turns,
+    pub(crate) turns: crate::turns::Turns,
     /// Markdown cache for assistant messages, parallel to each thread's messages. Of a reply
     /// that is being written it holds what shows (`streams`).
     pub md: HashMap<String, Vec<Option<crate::chat::Reply>>>,
@@ -1324,6 +1338,8 @@ impl App {
             bwrap: polaris_core::sandbox::bwrap_available(),
             started: HashMap::new(),
             running: HashMap::new(),
+            resting: HashMap::new(),
+            work: HashMap::new(),
             closing: false,
             turns: Default::default(),
             md: HashMap::new(),
@@ -2382,7 +2398,8 @@ impl App {
                 // Turns that run end here. An agent that is told when a turn is stopped (OpenCode
                 // goes on, the next time its service starts, with a turn that just died) is told
                 // now, and the window waits out of sight until it has left.
-                for (_, turn) in self.running.drain() {
+                let resting = self.resting.drain().map(|(_, rest)| rest.handle);
+                for turn in self.running.drain().map(|(_, turn)| turn).chain(resting) {
                     turn.abort();
                 }
                 // So does what sets a worktree up.
@@ -2415,8 +2432,8 @@ impl App {
             }
             Msg::Diff(msg) => return self.diff_update(msg),
             Msg::Files(msg) => return self.files_update(msg),
-            Msg::TurnPicture(id, turn, picture) => {
-                if self.turns.current(&id, turn) {
+            Msg::TurnPicture(id, began, picture) => {
+                if self.running.contains_key(&id) && self.thread(&id).and_then(|t| crate::turn_files::last_sent(&t.messages)) == Some(began) {
                     self.snapshots.insert(id, picture);
                 }
             }
@@ -2943,6 +2960,7 @@ impl App {
                     if let Some(h) = self.running.remove(t) {
                         h.abort();
                     }
+                    self.end_rest(t);
                     self.md.remove(t);
                     self.streams.forget(t);
                     self.plan_md.remove(t);
@@ -3078,7 +3096,7 @@ impl App {
                 let menu = self.thread_menu.take();
                 if restore && !menu.is_some_and(|m| m.restoring && m.thread_id == *id) { return Task::none() }
                 let Some(dir) = self.thread_dir(id) else { return Task::none() };
-                if self.running.keys().any(|k| self.thread_dir(k).as_ref() == Some(&dir)) {
+                if self.at_work().any(|k| self.thread_dir(k).as_ref() == Some(&dir)) {
                     self.say(Tone::Warn, "An agent is at work in this checkout", "Wait for it to finish.");
                     return Task::none();
                 }
@@ -3103,9 +3121,11 @@ impl App {
             Msg::CloseThreadMenu => self.thread_menu = None,
             Msg::Settle(id, settled) => {
                 if settled {
-                    // Questions that nobody waits for an answer to are done with, too.
+                    // Questions that nobody waits for an answer to are done with, too, and so is
+                    // what an agent has going after its turn.
                     for one in self.store.state.crew(&id).iter().map(|t| t.id.clone()).collect::<Vec<_>>() {
                         self.close_questions(&one, None);
+                        self.end_rest(&one);
                     }
                 }
                 self.file_thread(&id, |t| {
@@ -3360,6 +3380,10 @@ impl App {
                 }
                 // Paired devices are wiped too: none may be let in, or noted, after that.
                 self.link.stop();
+                // What agents still have going goes with their threads.
+                for thread in self.resting.keys().cloned().collect::<Vec<_>>() {
+                    self.end_rest(&thread);
+                }
                 // So are the sign-ins of web pages, which are in files that the browser holds on to.
                 self.web.end(true);
                 if let Err(e) = self.store.wipe(self.wipe_keep) {
@@ -3386,10 +3410,15 @@ impl App {
                 for id in ids {
                     let Some(p) = self.project(&id) else { continue };
                     let (name, path) = (p.name.clone(), p.path.clone());
-                    // An agent at work in it (or in a project inside it) keeps its folder.
-                    let busy = self.running.keys().filter_map(|tid| self.thread(tid)).filter_map(|t| self.project(&t.project_id)).any(|q| q.path.starts_with(&path));
-                    if busy {
+                    // An agent at work in it (or in a project inside it) keeps its folder, and so
+                    // does what one has going there after its turn.
+                    let inside = |tid: &String| self.thread(tid).and_then(|t| self.project(&t.project_id)).is_some_and(|q| q.path.starts_with(&path));
+                    if self.running.keys().any(inside) {
                         failed.push(format!("{name}: an agent is working in it"));
+                        continue;
+                    }
+                    if self.resting.keys().any(inside) {
+                        failed.push(format!("{name}: something that an agent started still runs in it"));
                         continue;
                     }
                     match self.store.move_project_into(&id, &root) {
@@ -3419,6 +3448,7 @@ impl App {
                     if let Some(h) = self.running.remove(g) {
                         h.abort();
                     }
+                    self.end_rest(g);
                     self.md.remove(g);
                     self.diffs.forget(g);
                     self.remarks.retain(|f| !f.is_of(g));
@@ -3446,6 +3476,7 @@ impl App {
                     return self.stop_turn(&id).unwrap_or_else(Task::none);
                 }
             }
+            Msg::EndWork(id) => drop(self.end_rest(&id)),
             Msg::Send => return self.send(polaris_core::queue::mode(self.settings().follow_up, false)),
             Msg::SendOther => return self.send(polaris_core::queue::mode(self.settings().follow_up, true)),
             Msg::SendAs(mode) => return self.send(mode),
@@ -3685,8 +3716,13 @@ impl App {
                 if !self.turns.current(&thread_id, turn) {
                     return Task::none();
                 }
+                // Between its turns an agent says other things, too.
+                let ev = match self.at_rest(&thread_id, ev) {
+                    Ok(task) => return task,
+                    Err(ev) => ev,
+                };
                 self.companion.event(&thread_id, &ev);
-                let done = ev == AgentEvent::Done;
+                let over = matches!(ev, AgentEvent::Done | AgentEvent::Rests);
                 // A step that is over may have changed files.
                 if matches!(ev, AgentEvent::ToolResult { .. })
                     && let Some(project) = self.thread(&thread_id).map(|t| t.project_id.clone())
@@ -3698,11 +3734,11 @@ impl App {
                 // A request for leave or a question that is new is told (`notes.rs`).
                 let waits = self.waits_news(&thread_id);
                 // Save while the answer streams (at most twice a second), so a restart keeps it.
-                if !done && self.last_save.elapsed().as_millis() >= 500 {
+                if !over && self.last_save.elapsed().as_millis() >= 500 {
                     self.last_save = Instant::now();
                     self.persist();
                 }
-                if done {
+                if over {
                     // What is queued goes on after a turn that ended well, and waits after one that failed.
                     let mut news = None;
                     if let Some(t) = self.store.thread_mut(&thread_id) {
@@ -3711,6 +3747,7 @@ impl App {
                         let limit = t.messages.iter().rev().find_map(|m| if let Message::Error { text } = m { Some(is_limit_error(text)) } else { None }).unwrap_or(false);
                         news = polaris_core::notify::ended_news(how, !t.queued.is_empty() && !t.queue_held, limit);
                     }
+                    let news = news.filter(|news| !self.tells_later(&thread_id, *news));
                     let told = news.map_or(Task::none(), |news| self.tell(&thread_id, news));
                     // The queue goes on once the turn's changed files are noted (`Msg::TurnChanges`).
                     let next = match self.turn_files(&thread_id) {
@@ -4013,7 +4050,7 @@ impl App {
 
     /// The turn of this thread is over or gone: so is what it waited on. What its agent wants to
     /// know without waiting for it stays.
-    fn forget_asks(&mut self, thread_id: &str) {
+    pub(crate) fn forget_asks(&mut self, thread_id: &str) {
         self.asks_kept(thread_id, |ask| ask.later);
         self.answered.retain(|(thread, _)| thread != thread_id);
         self.answer_tx.remove(thread_id);
@@ -4468,6 +4505,10 @@ impl App {
             }
         };
 
+        // Its program may still be there, for what it started in an earlier turn (`resting.rs`).
+        let (setup, place) = (self.setup_of(&thread), Place::of(&project));
+        let Ok(there) = self.stayed(&thread, &setup, &place) else { return Task::none() };
+
         // Another agent had the thread until now: this one is told what its session does not know.
         // (Steered in its first turn, it was told already, and `seed` still has it.)
         if !steer && takeover::given(&thread) && let Some(t) = self.store.thread_mut(&thread_id) {
@@ -4480,10 +4521,7 @@ impl App {
         let compacts = compaction::offered(thread.provider) && compaction::asked(&prompt, attachments.len());
         // Other agents in this folder: a briefing goes ahead of the prompt so they keep out of each other's way.
         let briefing = if self.settings().team_briefing && !compacts { polaris_core::team::briefing(&self.teammates(&thread)) } else { None };
-        for other in self.running_in(&project.id) {
-            self.shared_turns.insert(other);
-            self.shared_turns.insert(thread_id.clone());
-        }
+        self.share_folder(&thread_id);
         // What the agent's session does not know of the talk before it goes ahead of the prompt,
         // and again with the next one until the agent answered (`apply_event`): a turn that fails
         // before that never took it in. After "Edit from here" and in a fork, it goes on from an
@@ -4495,6 +4533,8 @@ impl App {
         // Steered before the agent said anything, it may not have taken in what was asked: that
         // goes along again (`turns::steered`).
         let (said, files) = if steer { crate::turns::steered(&thread.messages, &prompt, &attachments) } else { (prompt.clone(), attachments.clone()) };
+        // Work that went with its last program would be waited for in vain.
+        let lost = if there.is_none() { background::lost(&thread.background) } else { None };
         let ahead = |new: bool, talk: Option<&String>| {
             let mut ahead = String::new();
             if new && project.roblox {
@@ -4503,12 +4543,12 @@ impl App {
             if let Some(b) = &briefing {
                 ahead += &format!("{b}---\n");
             }
-            if let Some(s) = talk {
-                ahead += &format!("{s}\n---\n");
+            for piece in lost.iter().chain(talk) {
+                ahead += &format!("{piece}\n---\n");
             }
             ahead
         };
-        let form = if compacts { polaris_core::commands::Form::First(said.clone()) } else { self.form_of(&said, &thread, &project, next.untold.is_some()) };
+        let form = if compacts { polaris_core::commands::Form::First(said.clone()) } else { self.form_of(&said, &thread, &project, next.untold.is_some() || lost.is_some()) };
         // The session can turn out to be gone, and then a new one is told what was said.
         let anew = next.anew.as_ref().map(|talk| crate::own_commands::put_together(said.clone(), form.clone(), &ahead(true, Some(talk))));
         let anew = anew.filter(|sent| !sent.alone).map(|sent| sent.prompt);
@@ -4519,6 +4559,24 @@ impl App {
         } else {
             self.untold_turns.remove(&thread_id);
         }
+        let sent = now_secs();
+        // The folder as it is before the agent touches it, for "Edit from here" (`rewind.rs`):
+        // recorded off this thread while the agent's program starts, with the prompt held back
+        // until that is done. A prompt that steers a turn is part of that turn, and a folder on
+        // another machine is not here to be recorded.
+        let (key, hold) = (!steer && remote.is_none()).then(provider::Gate::closed).unzip();
+        if let Some(there) = there {
+            let said = provider::Prompt { text: sent_as.prompt, command: sent_as.command, attachments: files, hold };
+            if there.send(said).is_err() {
+                // It left at this very moment.
+                self.end_rest(&thread_id);
+                return self.start_turn_with(thread_id, prompt, attachments, steer);
+            }
+            self.keep_files_place(&thread_id);
+            self.keep_prompt(&thread_id, prompt, attachments, sent, steer);
+            let Some(rest) = self.resting.remove(&thread_id) else { return Task::none() };
+            return self.goes_on(&thread_id, rest, sent, key);
+        }
         // Claude Code takes the server from us; a sandbox would keep it from Studio anyway.
         let studio = project.roblox && thread.provider == ProviderKind::Claude && !project.isolated && remote.is_none();
         let mcp = match studio.then(polaris_core::roblox::server).flatten().map(|s| s.waiting().config()) {
@@ -4528,13 +4586,6 @@ impl App {
             }
             other => other.and_then(Result::ok),
         };
-        let sent = now_secs();
-        // The folder as it is before the agent touches it, for "Edit from here" (`rewind.rs`):
-        // recorded off this thread while the agent's program starts, with the prompt held back
-        // until that is done. A prompt that steers a turn is part of that turn, and a folder on
-        // another machine is not here to be recorded.
-        let checkpoint = (!steer && remote.is_none()).then(|| (project.path.clone(), polaris_core::rewind::checkpoint_of(&thread_id, sent)));
-        let (key, hold) = checkpoint.as_ref().map(|_| provider::Gate::closed()).unzip();
         self.keep_files_place(&thread_id);
         self.keep_prompt(&thread_id, prompt, attachments, sent, steer);
 
@@ -4544,15 +4595,12 @@ impl App {
         let (answer_tx, answers) = provider::Answers::channel();
         // Making room in its context is all it does in such a turn.
         let (steer_tx, steers) = (provider::hears(thread.provider) && !compacts).then(provider::Prompts::channel).unzip();
-        // The list of steps over the composer is the running turn's own: the last turn's
-        // goes out of sight, folded.
-        if let Some(list) = self.todos.get_mut(&thread_id) {
-            list.begin();
-        }
-        self.fold_tasks(&thread_id);
+        // Where the program can stay for what it started, the next prompt goes to it.
+        let (next_tx, prompts) = provider::stays(thread.provider).then(provider::Prompts::channel).unzip();
+        self.work.remove(&thread_id);
+        self.new_steps(&thread_id);
         self.answer_tx.insert(thread_id.clone(), answer_tx);
         self.steer_tx.extend(steer_tx.map(|tx| (thread_id.clone(), tx)));
-        let setup = self.setup_of(&thread);
         // An isolated agent and one on another machine cannot reach a screen here.
         let (seat, follow) = if project.isolated || remote.is_some() { (None, Task::none()) } else { self.test_seat(&thread_id) };
         let req = TurnRequest {
@@ -4576,7 +4624,7 @@ impl App {
             acp: thread.model.as_deref().and_then(|m| m.strip_prefix("acp:")).and_then(|id| self.store.state.acp_agents.iter().find(|a| a.id == id)).cloned(),
             answers: Some(answers),
             steers,
-            next: None,
+            next: prompts,
             allowed: self.allowed.get(&thread_id).cloned().unwrap_or_default(),
             plan: setup.plan,
             planning: thread.planning.clone(),
@@ -4584,39 +4632,41 @@ impl App {
             seat,
             mcp,
         };
-        self.live.insert(thread_id.clone(), Live { thinking: true, tool: None, since: now_secs(), thought: None, model: thread.model.clone(), who: Who::of(&thread), setup });
+        let lost = lost.is_some() && !sent_as.alone;
+        self.live.insert(thread_id.clone(), Live { thinking: true, tool: None, since: now_secs(), thought: None, model: thread.model.clone(), who: Who::of(&thread), setup, place, next: next_tx, lost });
         // A steered turn keeps its clock and its picture of the files from before it began.
         if !(steer && self.started.contains_key(&thread_id)) {
             self.started.insert(thread_id.clone(), Instant::now());
         }
-        if !steer {
+        let recorded = if steer {
+            Task::none()
+        } else {
             self.snapshots.remove(&thread_id);
-        }
+            self.record(&thread_id, sent, key)
+        };
         let (id, turn) = (thread_id.clone(), self.turns.begin(&thread_id));
         let stream = iced::stream::channel(64, async move |mut out: iced::futures::channel::mpsc::Sender<Msg>| {
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-            let mut note = out.clone();
             let forward = async {
                 while let Some(ev) = rx.recv().await {
                     let _ = out.send(Msg::Agent(id.clone(), turn, ev)).await;
                 }
             };
-            let recorded = async {
-                if let Some((dir, name)) = checkpoint
-                    && let Some(picture) = crate::turn_files::begin(dir, name).await
-                {
-                    let _ = note.send(Msg::TurnPicture(id.clone(), turn, picture)).await;
-                }
-                if let Some(key) = key {
-                    key.open();
-                }
-            };
-            future::join3(recorded, provider::run_turn(req, tx), forward).await;
+            future::join(provider::run_turn(req, tx), forward).await;
         });
         let (task, handle) = Task::run(stream, |m| m).abortable();
         self.companion.start(&thread_id);
         self.running.insert(thread_id, handle);
-        Task::batch([task, follow])
+        Task::batch([task, follow, recorded])
+    }
+
+    /// The list of steps over the composer is the running turn's own: the last turn's goes out of
+    /// sight, folded.
+    pub(crate) fn new_steps(&mut self, thread_id: &str) {
+        if let Some(list) = self.todos.get_mut(thread_id) {
+            list.begin();
+        }
+        self.fold_tasks(thread_id);
     }
 
     /// Keeps a thread with several agents in step with them: an agent's activity moves the
@@ -4663,11 +4713,6 @@ impl App {
         let Some(t) = self.thread(thread_id).filter(|t| self.running.contains_key(&t.id)) else { return false };
         self.steer_tx.get(thread_id).is_some_and(|tx| !tx.is_closed())
             && self.live.get(thread_id).is_some_and(|l| l.who.same(&Who::of(t)) && l.setup == self.setup_of(t))
-    }
-
-    /// Running threads in a project.
-    pub fn running_in(&self, project_id: &str) -> Vec<String> {
-        self.running.keys().filter(|id| self.thread(id).is_some_and(|t| t.project_id == project_id)).cloned().collect()
     }
 
     /// The other agents in a thread's project: running now, or active in the last two hours.
@@ -4754,8 +4799,9 @@ impl App {
         self.report(r);
     }
 
-    /// The turn is over. `stopped`: by the user.
-    fn finish_turn(&mut self, thread_id: &str, stopped: bool) {
+    /// The turn is over. `stopped`: by the user. An agent that is at rest from here on keeps what
+    /// belongs to its program.
+    pub(crate) fn finish_turn(&mut self, thread_id: &str, stopped: bool) {
         // Its agent can have pushed, or made a pull request.
         if let Some(dir) = self.thread_dir(thread_id) {
             self.ship.stale(&dir);
@@ -4769,14 +4815,19 @@ impl App {
             t.unread = true;
         }
         self.running.remove(thread_id);
-        self.turns.end(thread_id);
         let turn = self.live.remove(thread_id);
-        self.forget_asks(thread_id);
-        // A subagent still at work went with the turn, and so did a compaction.
+        if !self.resting.contains_key(thread_id) {
+            self.turns.end(thread_id);
+            self.forget_asks(thread_id);
+            self.work.remove(thread_id);
+        }
+        let work = self.works(thread_id).to_vec();
+        // A subagent still at work went with the turn, unless it goes on in the background, and so
+        // did a compaction.
         let mut failed = false;
         let told = !self.untold_turns.contains(thread_id);
         if let Some(t) = self.store.thread_mut(thread_id) {
-            t.subs_stop(now_secs());
+            t.subs_stop(now_secs(), &work);
             failed = matches!(t.messages.last(), Some(Message::Error { .. }));
             polaris_core::compaction::settle(t, !stopped && !failed, now_secs());
             // It may have come to its end without a word: room was made in the copy it was given.
@@ -4941,13 +4992,21 @@ impl App {
 
     /// Folds one agent event into the thread's messages and markdown cache.
     fn apply_event(&mut self, thread_id: &str, ev: AgentEvent) {
-        // The agent took its prompt in, and with it what that carried of the talk before.
+        // The agent took its prompt in, and with it what that carried of the talk before. What it
+        // says at rest, or in a turn that it began itself, answers no prompt.
         let told = !self.untold_turns.contains(thread_id);
-        if ev.heard() && let Some(t) = self.store.thread_mut(thread_id) {
+        let rests = self.resting.contains_key(thread_id);
+        if ev.heard()
+            && !rests
+            && let Some(t) = self.store.state.threads.iter_mut().find(|t| t.id == thread_id && !background::woke(&t.messages))
+        {
             marks::copied(t, told);
             if told {
                 t.seed = None;
                 polaris_core::lineage::heard(t);
+            }
+            if self.live.get_mut(thread_id).is_some_and(|l| std::mem::take(&mut l.lost)) {
+                t.background.clear();
             }
         }
         match &ev {
@@ -4985,6 +5044,7 @@ impl App {
                 self.fold_tasks(thread_id);
                 return;
             }
+            AgentEvent::Work(work) => return self.note_work(thread_id, work.clone()),
             // Neither is the agent's list of steps: the composer shows it while the turn runs.
             AgentEvent::Todo(op) => {
                 self.stream_end(thread_id);
@@ -5051,13 +5111,16 @@ impl App {
             }
             _ => {}
         }
-        self.touch_lead(thread_id, false);
+        // What a subagent does while its agent rests is no news of the thread.
+        if !rests {
+            self.touch_lead(thread_id, false);
+        }
         self.track_live(thread_id, &ev);
         self.markdown_for(thread_id);
         // The agent thinks, does something, hands in a plan, fails or is done: whatever it was
         // writing is all there. (So is it when it asks or notes a step, above.) What a subagent
         // does, or a call's result, can come while it writes.
-        let ends = matches!(ev, AgentEvent::Said | AgentEvent::ToolUse { .. } | AgentEvent::Plan { .. } | AgentEvent::PlanSoFar { .. } | AgentEvent::Compaction(_) | AgentEvent::Error(_) | AgentEvent::Done);
+        let ends = matches!(ev, AgentEvent::Said | AgentEvent::ToolUse { .. } | AgentEvent::Plan { .. } | AgentEvent::PlanSoFar { .. } | AgentEvent::Compaction(_) | AgentEvent::Error(_) | AgentEvent::Done | AgentEvent::Rests);
         if ends || matches!(ev, AgentEvent::Thinking(_)) {
             self.stream_end(thread_id);
         }
@@ -5072,7 +5135,9 @@ impl App {
         while cache.len() < t.messages.len() {
             cache.push(None);
         }
-        t.updated_at = now_secs();
+        if !rests {
+            t.updated_at = now_secs();
+        }
         match ev {
             AgentEvent::Session(id) => takeover::session(t, &turn.unwrap_or_else(|| Who::of(t)), id),
             AgentEvent::Text(s) => {
@@ -5181,8 +5246,8 @@ impl App {
             }
             AgentEvent::Planning(planning) => t.planning = planning,
             AgentEvent::Done => self.finish_turn(thread_id, false),
-            AgentEvent::Work(_) | AgentEvent::Rests | AgentEvent::Wakes(_) => {}
-            AgentEvent::Model(_) | AgentEvent::Cost { .. } | AgentEvent::Context { .. } | AgentEvent::OpenCodeContext { .. } | AgentEvent::Ask(_) | AgentEvent::AskGone(_) | AgentEvent::Allowed(_) | AgentEvent::Todo(_) | AgentEvent::Commands(_) | AgentEvent::Mark(_) => {}
+            AgentEvent::Rests => self.rest(thread_id),
+            AgentEvent::Work(_) | AgentEvent::Wakes(_) | AgentEvent::Model(_) | AgentEvent::Cost { .. } | AgentEvent::Context { .. } | AgentEvent::OpenCodeContext { .. } | AgentEvent::Ask(_) | AgentEvent::AskGone(_) | AgentEvent::Allowed(_) | AgentEvent::Todo(_) | AgentEvent::Commands(_) | AgentEvent::Mark(_) => {}
         }
     }
 

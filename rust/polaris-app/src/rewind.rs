@@ -66,7 +66,7 @@ impl App {
     pub fn rewind_update(&mut self, msg: RewindMsg) -> Task<Msg> {
         match msg {
             RewindMsg::Ask(thread_id, at) => {
-                let begins = self.thread(&thread_id).and_then(|t| t.messages.get(at)).is_some_and(Message::starts_turn);
+                let begins = self.thread(&thread_id).and_then(|t| t.messages.get(at)).is_some_and(Message::is_prompt);
                 if !begins || self.active_thread.as_deref() != Some(thread_id.as_str()) {
                     return Task::none();
                 }
@@ -99,6 +99,7 @@ impl App {
                 match self.files_can_go_back(&thread_id, at) {
                     Err(why) => return self.rewind_failed(why),
                     Ok((dir, sent)) => {
+                        self.end_rest(&thread_id);
                         if let Some(r) = &mut self.rewind {
                             (r.busy, r.error) = (true, None);
                         }
@@ -134,7 +135,8 @@ impl App {
             return Err(rewind::SHARED.into());
         }
         let Some(dir) = self.thread_dir(thread_id) else { return Err(rewind::NO_CHECKPOINT.into()) };
-        if self.running.keys().any(|k| self.thread_dir(k).as_ref() == Some(&dir)) {
+        // What this thread's own agent has going after its turn ends with going back.
+        if self.at_work().any(|k| k != thread_id && self.thread_dir(k).as_ref() == Some(&dir)) {
             return Err("Wait for agents in this checkout to finish.".into());
         }
         match self.thread(thread_id).and_then(|t| t.messages.get(at)) {
@@ -152,6 +154,8 @@ impl App {
             Err(e) => return self.rewind_failed(format!("{e:#}")),
         };
         self.rewind = None;
+        // Its agent goes on from there in another program.
+        self.end_rest(thread_id);
         // What was drawn and kept for the messages that are gone.
         self.md.remove(thread_id);
         self.streams.forget(thread_id);

@@ -6,6 +6,7 @@ use crate::app::*;
 use iced::Task;
 use polaris_core::git;
 use polaris_core::model::*;
+use polaris_core::provider::GateKey;
 use polaris_core::rewind;
 use std::collections::HashMap;
 use std::ops::Range;
@@ -42,15 +43,12 @@ pub async fn begin(dir: PathBuf, checkpoint: String) -> Option<Picture> {
 
 /// When the last turn of a thread began.
 pub fn last_sent(messages: &[Message]) -> Option<u64> {
-    messages.iter().rev().find_map(|m| match m {
-        Message::User { at, steer: false, .. } => Some(*at),
-        _ => None,
-    })?
+    messages.iter().rfind(|m| m.starts_turn())?.began()
 }
 
-/// The turn that the prompt of `sent` began, with that prompt.
+/// The turn that began at `sent`, with its prompt, or with what stands in its place.
 pub fn turn_of(messages: &[Message], sent: u64) -> Option<Range<usize>> {
-    let start = messages.iter().rposition(|m| matches!(m, Message::User { at: Some(at), steer: false, .. } if *at == sent))?;
+    let start = messages.iter().rposition(|m| m.began() == Some(sent))?;
     let end = messages[start + 1..].iter().position(Message::starts_turn).map_or(messages.len(), |n| start + 1 + n);
     Some(start..end)
 }
@@ -68,6 +66,33 @@ fn put(messages: &mut Vec<Message>, sent: u64, files: Vec<FileChange>) -> Option
 }
 
 impl App {
+    /// Records a thread's folder as it is when a turn begins there, off the window's thread: for
+    /// "Edit from here" (`rewind.rs`), and to know what the turn changed. `began`: when that is.
+    /// `key`: the turn's prompt waits for it.
+    pub(crate) fn record(&self, thread_id: &str, began: u64, key: Option<GateKey>) -> Task<Msg> {
+        let Some(dir) = self.thread_dir(thread_id) else { return Task::none() };
+        let (id, name) = (thread_id.to_owned(), rewind::checkpoint_of(thread_id, began));
+        let look = async move {
+            let picture = begin(dir, name).await;
+            if let Some(key) = key {
+                key.open();
+            }
+            picture
+        };
+        Task::perform(look, |picture| picture).and_then(move |picture| Task::done(Msg::TurnPicture(id.clone(), began, picture)))
+    }
+
+    /// A turn begins where other agents are at work, too: whose changes are whose goes by what
+    /// each of them did.
+    pub(crate) fn share_folder(&mut self, thread_id: &str) {
+        let project = |id: &str| self.thread(id).map(|t| t.project_id.as_str());
+        let others: Vec<String> = self.at_work().filter(|id| *id != thread_id && project(id) == project(thread_id)).cloned().collect();
+        if !others.is_empty() {
+            self.shared_turns.insert(thread_id.to_owned());
+        }
+        self.shared_turns.extend(others.into_iter().filter(|id| self.running.contains_key(id)));
+    }
+
     /// The thread's turn is over: its folder is recorded once more, and compared
     /// ([`Msg::TurnChanges`]). `None`: the folder is not on this computer.
     pub(crate) fn turn_files(&mut self, thread_id: &str) -> Option<Task<Msg>> {
@@ -159,5 +184,9 @@ mod tests {
         assert_eq!((put(&mut talk, 1, files("d")), put(&mut talk, 9, files("d"))), (None, None));
         assert_eq!(read(&talk), "1 . 2 3 . b 4 . c 5");
         assert_eq!((last_sent(&[]), last_sent(&[say()])), (None, None));
+        // A turn that the agent began itself has its own, too.
+        talk.push(polaris_core::background::notice(&talk, &[], 6));
+        assert_eq!(put(&mut talk, 6, files("e")), Some(true));
+        assert_eq!((last_sent(&talk), read(&talk)), (Some(6), "1 . 2 3 . b 4 . c 5 . e".into()));
     }
 }
