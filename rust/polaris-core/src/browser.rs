@@ -361,10 +361,16 @@ impl Talk {
 
     /// The page is laid out for its size, and drawn as large as its picture is on the screen.
     fn fit_now(&mut self, tab: Tab) {
-        let Some(View { page, pixels, scale }) = self.pages.get(&tab).map(|p| p.view) else { return };
+        let Some(page) = self.pages.get(&tab) else { return };
+        let (View { page, pixels, scale }, seen) = (page.view, page.shown && page.is_there());
         let size = json!({"width": page.0, "height": page.1, "deviceScaleFactor": scale, "scale": scale, "mobile": false, "dontSetVisibleSize": true});
         self.tell(tab, "Emulation.setDeviceMetricsOverride", size);
         self.tell(tab, "Emulation.setVisibleSize", json!({"width": pixels.0, "height": pixels.1}));
+        // Chrome often leaves out the picture of the new size unless the pictures begin anew.
+        if seen {
+            self.pictures(tab, false);
+            self.pictures(tab, true);
+        }
     }
 
     fn look(&mut self, tab: Tab, look: &'static str) {
@@ -390,6 +396,12 @@ impl Talk {
         if on {
             // A page that opened this one, or the other way around, shares its window.
             self.tell(tab, "Page.bringToFront", json!({}));
+        }
+        self.pictures(tab, on);
+    }
+
+    fn pictures(&mut self, tab: Tab, on: bool) {
+        if on {
             self.tell(tab, "Page.startScreencast", json!({"format": "png", "maxWidth": 16384, "maxHeight": 16384, "everyNthFrame": 1}));
         } else {
             self.tell(tab, "Page.stopScreencast", json!({}));
@@ -1397,11 +1409,17 @@ mod tests {
         other.talk.show(1, true);
         other.talk.show(1, true);
         assert_eq!(methods(&other.lines()), ["Page.bringToFront", "Page.startScreencast"]);
-        // The same size again is nothing to say.
+        // The same size again is nothing to say, and with another one the pictures begin anew.
         other.talk.fit(1, VIEW);
         assert!(other.lines().is_empty());
+        other.talk.fit(1, View::filling((800, 600), 1.5));
+        let fitted = ["Emulation.setDeviceMetricsOverride", "Emulation.setVisibleSize", "Page.stopScreencast", "Page.startScreencast"];
+        assert_eq!(methods(&other.lines()), fitted);
         other.talk.show(1, false);
         assert_eq!(methods(&other.lines()), ["Page.stopScreencast"]);
+        // None of a page that nobody looks at.
+        other.talk.fit(1, VIEW);
+        assert_eq!(methods(&other.lines()), fitted[..2]);
     }
 
     #[test]
@@ -1822,8 +1840,11 @@ mod tests {
         browser.shoot(1);
         wait("a picture that was asked for", &mut |n| matches!(n, News::Shot(_)));
         // Another size, and what is known of a place that does not answer.
-        browser.fit(1, View::filling((901, 700), 2.0));
-        assert_eq!(wait("a picture of another size", &mut |n| matches!(n, News::Picture(p) if p[16..24] == [0, 0, 3, 133, 0, 0, 2, 188])), (901, 700));
+        for (at, pixels) in [(901, 700), (640, 700), (640, 380), (1200, 380), (1200, 900), (901, 700)].into_iter().enumerate() {
+            browser.fit(1, View::filling(pixels, if at % 2 == 0 { 2.0 } else { 1.5 }));
+            let bytes = [pixels.0.to_be_bytes(), pixels.1.to_be_bytes()].concat();
+            assert_eq!(wait("a picture of another size", &mut |n| matches!(n, News::Picture(p) if p[16..24] == bytes)), pixels);
+        }
         browser.go(1, "http://127.0.0.1:9/");
         wait("the reason", &mut |n| matches!(n, News::Place(p) if p.failed.is_some() && p.back));
         browser.back(1);
