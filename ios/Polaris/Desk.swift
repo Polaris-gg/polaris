@@ -50,6 +50,14 @@ final class Desk: Identifiable {
     private(set) var gone = false
     /// What could not be done, until the user has read it.
     var problem: String?
+    /// Why the computer sends no notifications, though this device wants them.
+    private(set) var silent: String?
+    /// Where they go. The computer hears it with each connection, as it may be another place.
+    @ObservationIgnored var inbox: Inbox? {
+        didSet {
+            if inbox != oldValue { tellInbox() }
+        }
+    }
 
     @ObservationIgnored private var start: (() throws -> Computer)?
     @ObservationIgnored private var line: Computer?
@@ -90,6 +98,25 @@ final class Desk: Identifiable {
         (start, line) = (nil, nil)
     }
 
+    /// This device forgets the computer, and wants nothing from it any more.
+    func leave() {
+        let last = line
+        close()
+        Task { try? await last?.ask(command: .notify(token: nil, sandbox: false)) }
+    }
+
+    private func tellInbox() {
+        guard let line, let inbox, level != nil else { return }
+        Task {
+            do {
+                _ = try await line.ask(command: .notify(token: inbox.token, sandbox: inbox.sandbox))
+                silent = nil
+            } catch {
+                silent = inbox.token == nil ? nil : words(error)
+            }
+        }
+    }
+
     func wake() {
         connect()
         line?.wake()
@@ -106,7 +133,10 @@ final class Desk: Identifiable {
 
     func take(_ news: News) {
         switch news {
-        case let .standing(now): standing = now
+        case let .standing(now):
+            let before = level
+            standing = now
+            if before == nil { tellInbox() }
         case let .place(place):
             // What cannot be kept is told again with the next connection.
             try? Vault.keep(place: place, of: id)

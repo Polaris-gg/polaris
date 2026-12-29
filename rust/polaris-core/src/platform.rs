@@ -649,6 +649,53 @@ pub fn play_sound(name: &str, wav: &'static [u8]) {
     }
 }
 
+/// How long ago somebody last touched this computer's keyboard or mouse. `None`: the system does
+/// not say. (On Linux each desktop has a way of its own.)
+#[cfg(windows)]
+pub fn idle() -> Option<std::time::Duration> {
+    #[repr(C)]
+    struct LastInput {
+        size: u32,
+        at: u32,
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetLastInputInfo(info: *mut LastInput) -> i32;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetTickCount() -> u32;
+    }
+    let mut last = LastInput { size: size_of::<LastInput>() as u32, at: 0 };
+    // SAFETY: the struct is laid out as the function wants it, and says its own size.
+    let now = unsafe { (GetLastInputInfo(&mut last) != 0).then(|| GetTickCount())? };
+    // Both count milliseconds, and start again from 0 every 49 days.
+    Some(std::time::Duration::from_millis(now.wrapping_sub(last.at).into()))
+}
+
+/// How long ago somebody last touched this computer's keyboard or mouse. `None`: the system does
+/// not say.
+#[cfg(target_os = "macos")]
+pub fn idle() -> Option<std::time::Duration> {
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGEventSourceSecondsSinceLastEventType(state: i32, kind: u32) -> f64;
+    }
+    /// The login session's events, of whatever kind.
+    const SESSION: i32 = 0;
+    const ANY: u32 = u32::MAX;
+    // SAFETY: it takes two numbers and gives one back.
+    let secs = unsafe { CGEventSourceSecondsSinceLastEventType(SESSION, ANY) };
+    std::time::Duration::try_from_secs_f64(secs).ok()
+}
+
+/// How long ago somebody last touched this computer's keyboard or mouse. `None`: the system does
+/// not say. (On Linux each desktop has a way of its own.)
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn idle() -> Option<std::time::Duration> {
+    None
+}
+
 /// Local time minus UTC, in seconds.
 #[cfg(windows)]
 pub fn local_offset() -> i64 {

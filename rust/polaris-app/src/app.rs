@@ -1834,7 +1834,10 @@ impl App {
         if matches!(msg, Msg::Term(TermMsg::News(_, polaris_core::terminal::News::Fresh)) | Msg::Web(WebMsg::News(_, None))) {
             return Task::none();
         }
-        if matches!(msg, Msg::CursorMoved(_) | Msg::Editor(_) | Msg::DocEditor(_) | Msg::Send | Msg::SendOther) { self.companion.control(crate::companion::Control::Activity); }
+        if matches!(msg, Msg::CursorMoved(_) | Msg::Editor(_) | Msg::DocEditor(_) | Msg::Send | Msg::SendOther) {
+            self.companion.control(crate::companion::Control::Activity);
+            self.link.notices.touch();
+        }
         let was = self.modal_open();
         let stepping = matches!(msg, Msg::NavBack | Msg::NavForward);
         let (page_before, thread_before, text_before) = (self.page, self.active_thread.clone(), self.editor.text());
@@ -3654,7 +3657,7 @@ impl App {
                 let signing_in = if self.setup.tick() { self.setup_update(crate::providers_view::SetupMsg::Check) } else { Task::none() };
                 // Scheduled tasks are checked every 15 s.
                 let tasks = if self.ticks % 3 == 0 { self.run_due_tasks() } else { Task::none() };
-                let tasks = Task::batch([tasks, self.pull_beat()]);
+                let tasks = Task::batch([tasks, self.link_missed(), self.pull_beat()]);
                 // The composer glow and usage button need fresh limits without opening the popup.
                 if self.ticks % 60 == 0 {
                     return Task::batch([tasks, signing_in, self.fetch_usage(), self.fetch_quota(false), self.load_history()]);

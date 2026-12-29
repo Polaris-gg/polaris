@@ -3,8 +3,13 @@
 //
 //   DEVELOPMENT_TEAM = ABCDE12345
 //   POLARIS_BUNDLE_ID = com.example.polaris
+//
+// Apple allows notifications only with a paid account. With a free one, add an empty
+//
+//   POLARIS_ENTITLEMENTS =
 
 POLARIS_BUNDLE_ID = gg.polaris.link
+POLARIS_ENTITLEMENTS = Polaris.entitlements
 DEVELOPMENT_TEAM =
 
 #include? "Local.xcconfig"

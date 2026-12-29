@@ -6,6 +6,7 @@ struct RootView: View {
     let demo: Desk?
 
     @Environment(Home.self) private var home
+    @Environment(Notices.self) private var notices
     @State private var own: Page? = nil
     @State private var spot: Spot? = nil
     @State private var column = NavigationSplitViewColumn.sidebar
@@ -63,6 +64,9 @@ struct RootView: View {
         .sheet(item: page) { content(of: $0).tint(Look.green) }
         .onChange(of: desk?.visit) {
             column = .sidebar
+        }
+        .onChange(of: notices.inbox, initial: true) { _, inbox in
+            home.inbox = inbox
         }
         .onChange(of: demo?.shown) { _, thread in
             if let demo, let change = thread.flatMap({ Demo.change($0) }) {

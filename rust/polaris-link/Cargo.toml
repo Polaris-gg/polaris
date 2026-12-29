@@ -10,7 +10,7 @@ publish.workspace = true
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["net"] }
 # Encrypted connections between two keys (QUIC, TLS 1.3). Its default features are off: no
 # metrics, and no asking the router to open a port.
 iroh = { version = "1.7", default-features = false, features = ["tls-ring"] }

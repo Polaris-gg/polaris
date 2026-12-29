@@ -1,0 +1,61 @@
+# The service that has Apple show notifications on phones (relay/push). It is a workspace of its
+# own, on top of rust/polaris-link. Its tests have a stand-in for Apple.
+name: Push service
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - relay/push/**
+      - rust/polaris-link/**
+      - .github/workflows/push-service.yml
+  pull_request:
+    paths:
+      - relay/push/**
+      - rust/polaris-link/**
+      - .github/workflows/push-service.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: push-service-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: Test and build the push service
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Rust toolchain
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+
+      - name: Cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            relay/push/target
+          key: push-service-${{ hashFiles('relay/push/Cargo.lock') }}
+
+      - name: Test
+        working-directory: relay/push
+        run: cargo test --locked
+
+      - name: Release build
+        working-directory: relay/push
+        run: cargo build --release --locked
+
+      - name: The program, for a server with the same system
+        uses: actions/upload-artifact@v4
+        with:
+          name: polaris-push-ubuntu-24.04-x86_64
+          path: relay/push/target/release/polaris-push
+          if-no-files-found: error

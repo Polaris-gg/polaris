@@ -5,7 +5,8 @@
 //! out their commands itself ([`HostEvent::Command`]). A command only gets there if the device
 //! is allowed it at that moment.
 
-use crate::book::{Book, Device, Key};
+use crate::book::{Book, Device, Key, Phone};
+use crate::push::{self, Notice, Service, What};
 use crate::relay::{Relay, Relayed};
 use crate::ticket::{Place, Ticket};
 use crate::wire::{self, Command, Hello, LONGEST, Level, Message, Nonce, Overview, ToDevice, View};
@@ -51,7 +52,8 @@ pub enum HostEvent {
     /// A device turned to another thread: tell of each in [`Host::watched`] what there is
     /// ([`Host::show_thread`]).
     Look,
-    /// Never [`Command::Watch`] or [`Command::Earlier`], which the host sees to.
+    /// Never [`Command::Watch`], [`Command::Earlier`] or [`Command::Notify`], which the host sees
+    /// to.
     Command { device: Device, command: Command, reply: Reply },
     /// A device goes back in a thread.
     Earlier { thread: String, before: usize, reply: Earlier },
@@ -320,6 +322,38 @@ impl Host {
         *self.relayed.borrow()
     }
 
+    /// The service that has notifications shown on phones.
+    pub fn push(&self) -> Option<Service> {
+        lock(&self.inner.book).push().cloned()
+    }
+
+    pub fn set_push(&self, service: Option<Service>) -> Result<()> {
+        lock(&self.inner.book).set_push(service)
+    }
+
+    /// Has a notification shown on the devices that want them and are not connected now, once
+    /// (`all`: on all that want them). What came of it for each, by its name; none without a push
+    /// service. An error: the service was not reached, or does not take it.
+    pub fn notify(&self, what: What, all: bool) -> impl Future<Output = Result<Vec<(String, push::Reply)>>> + Send + use<> {
+        let online = if all { HashSet::new() } else { self.online() };
+        let to: Vec<_> = self.devices().into_iter().filter(|d| !online.contains(&d.id)).filter_map(|d| Some((d.id, d.name, d.phone?))).collect();
+        let (service, endpoint, inner) = (self.push(), self.endpoint.clone(), self.inner.clone());
+        async move {
+            let Some(service) = service else { return Ok(vec![]) };
+            let mut told = vec![];
+            for (id, name, phone) in to {
+                let notice = Notice { token: phone.token.clone(), sandbox: phone.sandbox, what };
+                let reply = push::send(&endpoint, &service, &notice).await?;
+                if reply == push::Reply::Gone {
+                    // Not if the device came with a new one meanwhile.
+                    inner.set_phone(&id, |now| if now.as_ref() == Some(&phone) { *now = None });
+                }
+                told.push((name, reply));
+            }
+            Ok(told)
+        }
+    }
+
     /// Makes a pairing link. It works once, for [`PAIRING`], and takes the place of the last one.
     pub fn pair(&self) -> Ticket {
         let code: String = crate::nonce()[..16].iter().map(|b| format!("{b:02x}")).collect();
@@ -510,7 +544,7 @@ impl Inner {
         };
         let Some(level) = level else { bail!("The computer declined this device.") };
         let at = now();
-        let added = lock(&self.book).add(Device { id: id.to_owned(), name, level, paired_at: at, last_seen: at });
+        let added = lock(&self.book).add(Device { id: id.to_owned(), name, level, paired_at: at, last_seen: at, phone: None });
         ensure!(self.trouble(added), "The computer could not save this device. It says why.");
         Ok(())
     }
@@ -521,6 +555,33 @@ impl Inner {
             let _ = self.events.send(HostEvent::Trouble(format!("{e:#}")));
         }
         r.is_ok()
+    }
+
+    /// Changes where notifications reach a device. `false`: that could not be kept.
+    fn set_phone(&self, id: &str, change: impl FnOnce(&mut Option<Phone>)) -> bool {
+        let mut changed = false;
+        let kept = lock(&self.book).edit(id, |d| {
+            let before = d.phone.clone();
+            change(&mut d.phone);
+            changed = d.phone != before;
+        });
+        if changed {
+            let _ = self.events.send(HostEvent::Devices);
+        }
+        self.trouble(kept)
+    }
+
+    /// A device wants notifications, or no more of them.
+    fn reach(&self, id: &str, token: Option<String>, sandbox: bool) -> Result<Option<String>, String> {
+        let token = token.map(push::Token::try_from).transpose().map_err(|e| e.to_string())?;
+        let wanted = token.is_some();
+        if !self.set_phone(id, |phone| *phone = token.map(|token| Phone { token, sandbox })) {
+            return Err("The computer could not save that. It says why.".into());
+        }
+        if wanted && lock(&self.book).push().is_none() {
+            return Err("This computer has no push service yet. It is set up there, under Settings \u{2192} Connections.".into());
+        }
+        Ok(None)
     }
 
     fn watched(&self) -> HashSet<String> {
@@ -562,6 +623,7 @@ impl Inner {
                             }
                             Err(why) => Err(why),
                         },
+                        Ok(Command::Notify { token, sandbox }) => self.reach(id, token, sandbox),
                         Ok(command) => self.run(id, command).await,
                     };
                     let (error, thread) = match outcome {
@@ -699,7 +761,7 @@ mod tests {
         let (host, mut events) = Host::start(&dir, "Mac mini").await.unwrap();
         let (key, place) = (Key::generate(), host.place());
         let id = key.0.public().to_string();
-        lock(&host.inner.book).add(Device { id: id.clone(), name: "Phone".into(), level: Level::Full, paired_at: 1, last_seen: 1 }).unwrap();
+        lock(&host.inner.book).add(Device { id: id.clone(), name: "Phone".into(), level: Level::Full, paired_at: 1, last_seen: 1, phone: None }).unwrap();
         let device = tokio::spawn(async move { crate::client::Client::connect(&key, "Phone", &place).await });
         // Its greeting has to wait for this, and by then its level was looked up.
         let until = Instant::now() + Duration::from_secs(20);

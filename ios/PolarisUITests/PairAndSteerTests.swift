@@ -75,10 +75,20 @@ final class PairAndSteerTests: XCTestCase {
         button.tap()
     }
 
-    private func write(_ text: String, into field: XCUIElement) {
-        XCTAssert(field.waitForExistence(timeout: 30))
+    /// Into an empty field. A slow machine loses letters on the way, so the field is looked at, and
+    /// typed into once more when it does not have them all.
+    private func write(_ text: String, into field: XCUIElement, line: UInt = #line) {
+        XCTAssert(field.waitForExistence(timeout: 30), line: line)
         field.tap()
-        field.typeText(text)
+        _ = app.keyboards.firstMatch.waitForExistence(timeout: 10)
+        var there = ""
+        for _ in 0..<3 {
+            field.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: there.count) + text)
+            let whole = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value ==[c] %@", text), object: field)
+            if XCTWaiter.wait(for: [whole], timeout: 15) == .completed { return }
+            there = field.value as? String ?? ""
+        }
+        XCTFail("The field has only \"\(there)\"", line: line)
     }
 
     private func say(_ text: String) {
