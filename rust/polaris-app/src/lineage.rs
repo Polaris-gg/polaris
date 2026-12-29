@@ -250,7 +250,7 @@ impl App {
         let face = mark(t, crate::icons::provider_logo(crate::pages::logo_id(thread.provider), t.s(16.0), t), how);
         let secs = s.ended_at.unwrap_or_else(now_secs).saturating_sub(s.started_at);
         let row = line(t, face, &s.title, &[spent(secs), how.word().to_owned()], false, Some(Msg::OpenSubagent(thread.id.clone(), s.id.clone())));
-        let hint = polaris_core::subagent::detail(s).unwrap_or_else(|| "Open subagent in this chat".to_owned());
+        let hint = crate::chat::sub_line(s).unwrap_or_else(|| "Open subagent in this chat".to_owned());
         ui::tip(t, row, hint, None, Position::Left)
     }
 

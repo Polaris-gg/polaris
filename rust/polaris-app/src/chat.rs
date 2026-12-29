@@ -838,7 +838,7 @@ impl App {
         }
         let mut list = Column::new();
         for s in &group {
-            let detail = subagent::detail(s);
+            let detail = sub_line(s);
             let state = subagent::status_label(s.status);
             let failed = s.status == SubStatus::Failed;
             let quiet_ink = if failed { t.error_text } else { t.muted_foreground };
@@ -1948,6 +1948,14 @@ fn mode_switch<'a>(t: Tokens, thread_id: &str, plan: bool, worded: bool) -> El<'
     ui::tip(t, face, if plan { "Plan mode — click to return to normal build mode" } else { "Default mode — click to enter plan mode" }, None, Position::Top)
 }
 
+/// What a subagent does now, or its last words. Those are often Markdown: here they stand without
+/// its marks, where the Electron app shows them as they were written.
+pub(crate) fn sub_line(s: &Subagent) -> Option<String> {
+    let line = polaris_core::subagent::detail(s)?;
+    let line = if s.status == SubStatus::Running { line } else { crate::mdtable::plain(markdown::Content::parse(&line).items()) };
+    (!line.is_empty()).then_some(line)
+}
+
 /// A subagent's mark (`SubagentAvatar`): the provider's logo in a round tile, with a ring of the
 /// page's colour so that marks can overlap, and a dot for how the agent is doing.
 pub(crate) fn sub_mark<'a>(t: Tokens, provider: ProviderKind, status: Option<SubStatus>) -> El<'a> {
@@ -2649,6 +2657,21 @@ mod tests {
 
     fn tool(name: &str) -> Message {
         Message::Tool { id: String::new(), name: name.into(), summary: String::new(), output: None, is_error: false }
+    }
+
+    #[test]
+    fn a_subagents_last_words_stand_without_marks() {
+        let sub = |status: SubStatus, said: &str| -> Subagent {
+            let steps = [Message::Assistant { text: said.into(), at: None }];
+            serde_json::from_value(serde_json::json!({"id": "s", "title": "Read the tide log", "status": status, "doing": "Running ls *.log | grep '**'", "steps": steps})).unwrap()
+        };
+        let line = |status, said| sub_line(&sub(status, said));
+        assert_eq!(line(SubStatus::Completed, "The water was highest at **12:00**, see `tide.log`.\n\nMore below.").as_deref(), Some("The water was highest at 12:00, see tide.log."));
+        assert_eq!(line(SubStatus::Failed, "## What I _found_").as_deref(), Some("What I found"));
+        assert_eq!(line(SubStatus::Completed, "- [One](https://example.com) of two").as_deref(), Some("One of two"));
+        // Nothing to read in it: the row says how it ended instead.
+        assert_eq!(line(SubStatus::Completed, "---"), None);
+        assert_eq!(line(SubStatus::Running, "**So far**").as_deref(), Some("Running ls *.log | grep '**'"), "a command stays as it is");
     }
 
     /// The words a reply's paragraphs would draw.
