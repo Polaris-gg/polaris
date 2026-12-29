@@ -763,7 +763,7 @@ mod tests {
         let (host, mut events) = Host::start(&dir, "Mac mini").await.unwrap();
         let (key, place) = (Key::generate(), host.place());
         let id = key.0.public().to_string();
-        lock(&host.inner.book).add(Device { id: id.clone(), name: "Phone".into(), level: Level::Full, paired_at: 1, last_seen: 1 }).unwrap();
+        lock(&host.inner.book).add(Device { id: id.clone(), name: "Phone".into(), level: Level::Full, paired_at: 1, last_seen: 1, phone: None }).unwrap();
         let device = tokio::spawn(async move { crate::client::Client::connect(&key, "Phone", &place).await });
         // Its greeting has to wait for this, and by then its level was looked up.
         let until = Instant::now() + Duration::from_secs(20);
