@@ -7,7 +7,7 @@
 //! where no thread is open. The setup action runs out of sight with its last lines shown.
 
 use crate::app::*;
-use crate::details::{label, more, press};
+use crate::details::{LINE, label, line, more, press};
 use crate::fit::fit;
 use crate::icons::icon;
 use crate::keys::COMMAND;
@@ -23,8 +23,6 @@ use polaris_core::scripts::{self as rules, Icon, Place, Script};
 use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
 
-/// A row of the open list is this high.
-const LINE: f32 = 28.0;
 /// So many lines of a setup action's output show (`OUTPUT_TAIL_LINES`).
 const TAIL: usize = 4;
 /// How long the page of an action is waited for.
@@ -428,10 +426,7 @@ impl App {
         }
         let small = |name: &str| -> El<'a> { container(icon(name, t.s(14.0), t.muted_foreground)).center_x(t.s(16.0)).into() };
         let words = |s: String| fit(s, t.s(12.0)).color(fade(t.foreground, 0.8)).width(Length::Fill);
-        let line = |parts: Row<'a, Msg>, msg: Msg| -> El<'a> {
-            let face = container(parts.spacing(10).align_y(Alignment::Center)).center_y(t.s(LINE)).padding([0, 10]).width(Length::Fill);
-            crate::anim::hover(button(face).padding(0).width(Length::Fill).on_press(msg).style(|_, _| button::Style::default()), t.accent, 8.0).into()
-        };
+        let line = |parts: Row<'a, Msg>, msg: Msg| line(t, parts, Some(msg));
         let mut list = Column::new();
         for s in &p.scripts {
             let mut parts = row![small(s.icon.glyph()), words(s.title())];
@@ -584,17 +579,7 @@ impl App {
             .max_height(t.s(140.0))
             .size(t.s(13.0))
             .padding([8, 10])
-            .style(move |_, status| {
-                let bg = if t.dark { Color { a: 0.035, ..Color::WHITE } } else { t.card };
-                let lit = matches!(status, text_editor::Status::Focused { .. });
-                text_editor::Style {
-                    background: Background::Color(bg),
-                    border: Border { color: crate::theme::edge(bg, if lit { fade(t.primary_text, 0.75) } else { t.input }), width: 1.0, radius: ui::RADIUS.into() },
-                    placeholder: fade(t.muted_foreground, 0.8),
-                    value: t.foreground,
-                    selection: t.primary_subtle,
-                }
-            });
+            .style(move |_, status| ui::editor_style(t, status));
         let command = column![title("Command"), crate::fields::editor(command, "script-command", &e.command, act)].spacing(6);
         let url = column![title("Preview URL (optional)"), field("http://localhost:5173", &e.url, ScriptMsg::Url, None), note("Opens in your browser once it answers, when this action runs.")].spacing(6);
 

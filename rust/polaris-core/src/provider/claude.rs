@@ -19,6 +19,7 @@ use crate::model::SubStatus;
 use anyhow::{Context, Result};
 use serde_json::Value;
 use std::ffi::OsString;
+use std::path::Path;
 use std::process::Stdio;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc::UnboundedSender;
@@ -63,10 +64,15 @@ pub fn args(req: &TurnRequest) -> Vec<OsString> {
     if req.two_way() {
         a.extend(["--permission-prompt-tool".into(), "stdio".into()]);
     }
-    if req.two_way() || req.attachments.iter().any(|x| x.inline_image()) {
+    if in_messages(req) {
         a.extend(["--input-format".into(), "stream-json".into()]);
     }
     a
+}
+
+/// The prompt goes in as a message with parts, not as plain text.
+fn in_messages(req: &TurnRequest) -> bool {
+    req.two_way() || req.command.is_some() || req.attachments.iter().any(|x| x.inline_image())
 }
 
 /// The access modes in which the user is asked before Claude Code acts. Under Auto that is
@@ -264,16 +270,20 @@ pub fn error_response(id: &str, why: &str) -> String {
     line
 }
 
-/// The first user message in `--input-format stream-json`: images, then the text.
-pub fn user_message(text: &str, attachments: &[crate::attachment::Attachment]) -> Result<String> {
+/// The first user message in `--input-format stream-json`: images, then the text. A command is
+/// the last of its texts, as Claude Code runs it nowhere else; what is said before it comes first.
+pub fn user_message(text: &str, command: Option<&str>, attachments: &[crate::attachment::Attachment]) -> Result<String> {
     let mut content: Vec<Value> = vec![];
+    if command.is_some() && !text.trim().is_empty() {
+        content.push(serde_json::json!({"type": "text", "text": text}));
+    }
     for a in attachments.iter().filter(|a| a.inline_image()) {
         content.push(serde_json::json!({
             "type": "image",
             "source": {"type": "base64", "media_type": a.mime, "data": a.base64()?},
         }));
     }
-    content.push(serde_json::json!({"type": "text", "text": text}));
+    content.push(serde_json::json!({"type": "text", "text": command.unwrap_or(text)}));
     let mut line = serde_json::json!({
         "type": "user",
         "message": {"role": "user", "content": content},
@@ -322,18 +332,19 @@ async fn turn(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>) -> Result<()>
     let keyword = req.effort.as_deref().filter(|_| !req.compacts()).and_then(|l| crate::catalog::effort_args(req.provider, l).1);
     let mut stdin = child.stdin.take().unwrap();
     // Every attachment is named by path (the agent can open it); images also go inline.
-    let prompt = crate::attachment::prompt_with_paths(&req.prompt, &req.attachments);
+    let last = crate::attachment::prompt_with_paths(req.command.as_deref().unwrap_or(&req.prompt), &req.attachments);
+    let (prompt, command) = if req.command.is_some() { (req.prompt.clone(), Some(last)) } else { (last, None) };
     let two_way = req.two_way();
     // The program starts while the prompt may still have to wait.
     req.ready().await;
     // A program that ended at once takes no prompt: why it ended is told below.
     let mut unsent = None;
-    if two_way || req.attachments.iter().any(|a| a.inline_image()) {
+    if in_messages(req) {
         let text = match keyword {
             Some(k) => format!("{k}\n\n{prompt}"),
             None => prompt,
         };
-        unsent = stdin.write_all(user_message(&text, &req.attachments)?.as_bytes()).await.err();
+        unsent = stdin.write_all(user_message(&text, command.as_deref(), &req.attachments)?.as_bytes()).await.err();
     } else {
         if let Some(k) = keyword {
             stdin.write_all(format!("{k}\n\n").as_bytes()).await?;
@@ -352,6 +363,7 @@ async fn turn(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>) -> Result<()>
     });
 
     let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut words = Words::default();
     let mut saw_result_error = false;
     let mut heard = false;
     // What the CLI asked and still waits for, by the request's id.
@@ -412,6 +424,9 @@ async fn turn(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>) -> Result<()>
                                 let _ = tx.send(AgentEvent::AskGone(id));
                             }
                         }
+                        if let Some(whole) = words.untold(&v) {
+                            let _ = tx.send(AgentEvent::Text(whole));
+                        }
                         for ev in parse_value(&v) {
                             if matches!(ev, AgentEvent::Error(_)) {
                                 saw_result_error = true;
@@ -454,6 +469,98 @@ async fn turn(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>) -> Result<()>
     Ok(())
 }
 
+/// Which words of the reply are told already. They come piece by piece as the model writes them.
+/// What Claude Code answers itself (`/usage`, `/context`) comes whole, or only with the turn's
+/// result; so does a reply when it could not be streamed.
+#[derive(Default)]
+struct Words {
+    /// Since the last whole message, and since the last result.
+    streamed: bool,
+    any: bool,
+}
+
+impl Words {
+    /// The words that this line has and none before it had.
+    fn untold(&mut self, v: &Value) -> Option<String> {
+        if v["parent_tool_use_id"].is_string() {
+            return None;
+        }
+        match v["type"].as_str()? {
+            "stream_event" => {
+                self.streamed |= v["event"]["delta"]["type"] == "text_delta";
+                self.any |= self.streamed;
+                None
+            }
+            // An error is told with the result.
+            "assistant" if v["error"].is_null() => {
+                let blocks = v["message"]["content"].as_array()?.iter().filter(|b| b["type"] == "text");
+                let whole = blocks.map(|b| str_of(&b["text"])).collect::<Vec<_>>().join("\n\n");
+                if whole.trim().is_empty() {
+                    return None;
+                }
+                self.any = true;
+                (!std::mem::take(&mut self.streamed)).then_some(whole)
+            }
+            "result" => {
+                let told = std::mem::take(self).any;
+                let whole = v["result"].as_str().filter(|_| !told && v["is_error"] != true)?;
+                let whole = whole.replace("<local-command-stdout>", "").replace("</local-command-stdout>", "");
+                Some(whole.trim().to_owned()).filter(|whole| !whole.is_empty())
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Asks for the commands it has in `folder`, or without one for those it has everywhere. They
+/// come with the answer to `initialize`, the request that opens a talk (the Electron app's
+/// `probeClaudeCapabilities`). No prompt follows it, so the model is not asked for anything; and
+/// nothing is started that belongs to a talk: hooks, MCP servers, an editor.
+pub async fn fetch_commands(program: &Path, folder: Option<&Path>) -> Result<Vec<crate::commands::Command>> {
+    let mut child = crate::platform::acmd(program)
+        .args(ask_args(folder.is_some()))
+        .env("PATH", crate::sandbox::path_for(program))
+        .env("ENABLE_CLAUDEAI_MCP_SERVERS", "false")
+        .env("CLAUDE_CODE_AUTO_CONNECT_IDE", "0")
+        .env("CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL", "1")
+        .env_remove("FORCE_CODE_TERMINAL")
+        .current_dir(folder.map_or_else(std::env::temp_dir, Path::to_owned))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .context("could not start claude")?;
+    let mut stdin = child.stdin.take().context("no stdin")?;
+    const ID: &str = "polaris-commands";
+    let line = serde_json::json!({"type": "control_request", "request_id": ID, "request": {"subtype": "initialize"}});
+    stdin.write_all(format!("{line}\n").as_bytes()).await?;
+    stdin.flush().await?;
+    let mut lines = BufReader::new(child.stdout.take().context("no stdout")?).lines();
+    let mut found = None;
+    while let Some(line) = lines.next_line().await? {
+        let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+        let answer = &v["response"];
+        if v["type"] == "control_response" && answer["request_id"] == ID {
+            anyhow::ensure!(answer["subtype"] == "success", "{}", short(answer["error"].as_str().unwrap_or("claude refused"), 400));
+            found = Some(crate::commands::listed(&answer["response"]["commands"]));
+            break;
+        }
+    }
+    // Without more to read it ends by itself.
+    drop(stdin);
+    if tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await.is_err() {
+        let _ = child.kill().await;
+    }
+    found.context("claude ended without an answer")
+}
+
+fn ask_args(in_folder: bool) -> Vec<&'static str> {
+    let mut a = vec!["-p", "--output-format", "stream-json", "--verbose", "--input-format", "stream-json", "--no-session-persistence", "--strict-mcp-config", "--settings", r#"{"disableAllHooks":true}"#];
+    a.push(if in_folder { "--setting-sources=user,project,local" } else { "--setting-sources=user" });
+    a
+}
+
 /// Turns one stream-json line into events. Text and thinking come from the
 /// partial-message deltas; complete `assistant` messages only add tool calls.
 pub fn parse_line(line: &str) -> Vec<AgentEvent> {
@@ -467,6 +574,10 @@ pub fn parse_value(v: &Value) -> Vec<AgentEvent> {
         Some("system") if v["subtype"] == "init" => {
             if let Some(id) = v["session_id"].as_str() {
                 out.push(AgentEvent::Session(id.to_owned()));
+            }
+            let commands = crate::commands::listed(&v["slash_commands"]);
+            if !commands.is_empty() {
+                out.push(AgentEvent::Commands(commands));
             }
             if let Some(m) = v["model"].as_str() {
                 out.push(AgentEvent::Model(m.to_owned()));
@@ -937,6 +1048,60 @@ mod tests {
         // Any other tool keeps its most telling argument.
         let other = r#"{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"tool_use","id":"toolu_B","name":"Bash","input":{"command":"ls"}}]}}"#;
         assert_eq!(parse_line(other), vec![AgentEvent::ToolUse { id: "toolu_B".into(), name: "Bash".into(), summary: "ls".into() }]);
+    }
+
+    #[test]
+    fn a_command_is_the_last_text_of_its_message() {
+        let content = |line: String| serde_json::from_str::<Value>(&line).unwrap()["message"]["content"].clone();
+        let text = |words: &str| serde_json::json!({"type": "text", "text": words});
+        assert_eq!(content(user_message("fix it", None, &[]).unwrap()), serde_json::json!([text("fix it")]));
+        assert_eq!(content(user_message("", Some("/review the last commit"), &[]).unwrap()), serde_json::json!([text("/review the last commit")]));
+        assert_eq!(content(user_message("before", Some("/review"), &[]).unwrap()), serde_json::json!([text("before"), text("/review")]));
+        // An image stands between the two.
+        let file = std::env::temp_dir().join(format!("polaris-command-{}.png", std::process::id()));
+        std::fs::write(&file, b"png").unwrap();
+        let image = crate::attachment::Attachment { name: "a.png".into(), mime: "image/png".into(), path: file.clone(), bytes: 3 };
+        let parts = content(user_message("before", Some("/review"), &[image]).unwrap());
+        let _ = std::fs::remove_file(file);
+        assert_eq!((&parts[0], &parts[1]["type"], &parts[2]), (&text("before"), &serde_json::json!("image"), &text("/review")));
+        // It takes a message with parts, whoever is there to answer.
+        let mut req = request(Access::Supervised, false);
+        assert!(!has(&args(&req), "--input-format", "stream-json"));
+        req.command = Some("/review".into());
+        assert!(has(&args(&req), "--input-format", "stream-json"));
+    }
+
+    #[test]
+    fn it_is_asked_for_its_commands_without_a_talk() {
+        let (there, anywhere) = (ask_args(true), ask_args(false));
+        assert!(there.contains(&"--no-session-persistence") && there.contains(&"--strict-mcp-config") && there.contains(&r#"{"disableAllHooks":true}"#));
+        assert!(there.contains(&"--setting-sources=user,project,local") && anywhere.contains(&"--setting-sources=user"));
+        let init = r#"{"type":"system","subtype":"init","session_id":"abc","slash_commands":["compact","review"]}"#;
+        let named = |name: &str| crate::commands::Command { name: name.into(), ..Default::default() };
+        assert_eq!(parse_line(init), [AgentEvent::Session("abc".into()), AgentEvent::Commands(vec![named("compact"), named("review")])]);
+    }
+
+    #[test]
+    fn words_that_were_not_streamed_are_told_whole() {
+        let mut words = Words::default();
+        let mut told = |line: &str| words.untold(&serde_json::from_str(line).unwrap());
+        let delta = r#"{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Hi"}}}"#;
+        let whole = r#"{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"text","text":"Hi"}]}}"#;
+        let result = r#"{"type":"result","is_error":false,"result":"Hi"}"#;
+        // As the model writes them: the message and the result only say them again.
+        assert_eq!((told(delta), told(whole), told(result)), (None, None, None));
+        // The next message could not be streamed.
+        assert_eq!((told(whole), told(result)), (Some("Hi".into()), None));
+        // What Claude Code answered itself, in either way.
+        let own = r#"{"type":"assistant","parent_tool_use_id":null,"message":{"model":"<synthetic>","content":[{"type":"text","text":"Context: 12%"}]}}"#;
+        assert_eq!((told(own), told(r#"{"type":"result","is_error":false,"num_turns":0,"result":"Context: 12%"}"#)), (Some("Context: 12%".into()), None));
+        assert_eq!(told(r#"{"type":"result","is_error":false,"num_turns":0,"result":"<local-command-stdout>Context: 12%</local-command-stdout>"}"#), Some("Context: 12%".into()));
+        assert_eq!(told(r#"{"type":"result","is_error":false,"num_turns":0,"result":""}"#), None);
+        // Thoughts and calls are no words, a subagent's are its own, and an error is told as one.
+        assert_eq!(told(r#"{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"hm"},{"type":"tool_use","id":"t","name":"Bash","input":{}}]}}"#), None);
+        assert_eq!(told(r#"{"type":"assistant","parent_tool_use_id":"t","message":{"content":[{"type":"text","text":"from below"}]}}"#), None);
+        assert_eq!(told(r#"{"type":"assistant","error":"authentication_failed","message":{"model":"<synthetic>","content":[{"type":"text","text":"Failed"}]}}"#), None);
+        assert_eq!(told(r#"{"type":"result","is_error":true,"result":"Failed"}"#), None);
     }
 
     #[test]

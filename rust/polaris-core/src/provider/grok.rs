@@ -63,6 +63,12 @@ pub async fn fetch_models(program: &Path) -> Result<Vec<Listed>> {
     Ok(parse_models(&acp::ask(program, &spec(Access::Supervised, has_key()), None).await?))
 }
 
+/// The commands it has everywhere, which it says on starting as well.
+pub async fn fetch_commands(program: &Path) -> Result<Vec<crate::commands::Command>> {
+    let init = acp::ask(program, &spec(Access::Supervised, has_key()), None).await?;
+    Ok(crate::commands::listed(&init["_meta"]["availableCommands"]))
+}
+
 fn parse_models(init: &Value) -> Vec<Listed> {
     let models = init["_meta"]["modelState"]["availableModels"].as_array().into_iter().flatten();
     models

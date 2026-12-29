@@ -676,6 +676,13 @@ pub struct Settings {
     /// Links in the chat and the terminals open beside the chat, not in the system's browser.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub links_inside: bool,
+    /// The composer's list after `/` has the skills too. After `$` they always are.
+    #[serde(default = "yes")]
+    pub slash_skills: bool,
+    /// The model that writes commit messages and descriptions of pull requests. Nothing: one of the
+    /// open thread's agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_model: Option<String>,
 }
 
 /// How the Diff tab shows changes. All off at first, as in the Electron app.

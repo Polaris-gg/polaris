@@ -203,7 +203,7 @@ impl Store {
         let mut failed = vec![];
         for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            let ours = matches!(name.as_str(), "attachments" | "fonts" | "model-prices.json" | "source" | "worktrees" | "snapshots" | "star.preferences" | "link" | "browser")
+            let ours = matches!(name.as_str(), "attachments" | "fonts" | "model-prices.json" | "commands.json" | "source" | "worktrees" | "snapshots" | "star.preferences" | "link" | "browser")
                 || name.starts_with("banner-")
                 || name.starts_with("background.")
                 || name.ends_with(".json.tmp");
@@ -785,7 +785,7 @@ mod tests {
         for d in ["attachments", "fonts", "worktrees", "source", "snapshots", "link", "browser"] {
             std::fs::create_dir_all(dir.join(d)).unwrap();
         }
-        for f in ["model-prices.json", "banner-1.png", "background.jpg", "star.preferences", "notes.txt"] {
+        for f in ["model-prices.json", "commands.json", "banner-1.png", "background.jpg", "star.preferences", "notes.txt"] {
             std::fs::write(dir.join(f), "x").unwrap();
         }
         let mut s = Store::open(dir.join("rust-state.json")).unwrap();
@@ -800,7 +800,7 @@ mod tests {
         assert_eq!((after.state.projects.len(), after.state.threads.len(), after.state.settings.calm), (1, 1, false));
         assert!(after.state.projects[0].pages.is_empty());
         assert!(dir.join("attachments").exists() && dir.join("worktrees").exists());
-        for gone in ["fonts", "source", "snapshots", "link", "browser", "model-prices.json", "banner-1.png", "background.jpg", "star.preferences"] {
+        for gone in ["fonts", "source", "snapshots", "link", "browser", "model-prices.json", "commands.json", "banner-1.png", "background.jpg", "star.preferences"] {
             assert!(!dir.join(gone).exists(), "{gone} stays");
         }
 

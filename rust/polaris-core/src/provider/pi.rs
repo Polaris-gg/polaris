@@ -290,21 +290,32 @@ async fn converse(rpc: &mut Rpc, req: &TurnRequest, tx: &UnboundedSender<AgentEv
 
 /// The models of every provider Pi has a sign-in or key for. Reads its own files; no model is called.
 pub async fn fetch_models(program: &Path) -> Result<Vec<Listed>> {
+    Ok(parse_models(&ask(program, None, "get_available_models").await?))
+}
+
+/// The commands it has in `folder`, or without one those it has everywhere: what extensions and
+/// prompt templates add. Its skills are among them, as `skill:name`.
+pub async fn fetch_commands(program: &Path, folder: Option<&Path>) -> Result<Vec<crate::commands::Command>> {
+    Ok(crate::commands::listed(&ask(program, folder, "get_commands").await?["commands"]))
+}
+
+/// Starts it for the answer to one command.
+async fn ask(program: &Path, folder: Option<&Path>, command: &str) -> Result<Value> {
     let mut child = crate::platform::acmd(program)
         // Only the list: no session file is made for it.
         .args(["--mode", "rpc", "--no-session"])
         .env("PATH", crate::sandbox::path_for(program))
-        .current_dir(std::env::temp_dir())
+        .current_dir(folder.map_or_else(std::env::temp_dir, Path::to_owned))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .spawn()?;
     let mut rpc = Rpc::new(&mut child)?;
-    let answer = rpc.call(json!({"type": "get_available_models"}), |_| ()).await?;
+    let answer = rpc.call(json!({"type": command}), |_| ()).await?;
     drop(rpc);
     let _ = child.kill().await;
-    Ok(parse_models(&answer))
+    Ok(answer)
 }
 
 fn parse_models(answer: &Value) -> Vec<Listed> {

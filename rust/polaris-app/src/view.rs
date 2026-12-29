@@ -416,6 +416,9 @@ impl App {
         if let Some(np) = self.new_pull.as_ref().filter(|_| !capturing) {
             layers = layers.push(self.new_pull_overlay(t, np));
         }
+        if let Some(d) = self.ship.dialog.as_ref().filter(|_| !capturing) {
+            layers = layers.push(self.ship_overlay(t, d));
+        }
         if let Some(save) = self.plan_save.as_ref().filter(|_| !capturing) {
             layers = layers.push(self.plan_save_overlay(t, save));
         }

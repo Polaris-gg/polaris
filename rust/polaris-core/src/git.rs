@@ -24,8 +24,9 @@ pub(crate) fn command(dir: &Path) -> Result<Command> {
 /// The same for a command that writes in the folders `also` too.
 pub(crate) fn command_with(dir: &Path, also: &[&Path]) -> Result<Command> {
     let mut c = crate::sandbox::tool(dir, "git", also)?;
-    // Never wait on a password prompt nobody can see.
-    c.arg("-C").arg(dir).env("GIT_TERMINAL_PROMPT", "0");
+    // Never wait on a password prompt nobody can see. And looking at a project must not hold the lock
+    // of its index: a commit that the agent makes at that moment would fail.
+    c.arg("-C").arg(dir).env("GIT_TERMINAL_PROMPT", "0").env("GIT_OPTIONAL_LOCKS", "0");
     if crate::sandbox::is_isolated(dir) {
         // Git tidies up in the background, which ends with the sandbox.
         c.args(NO_TIDYING);
@@ -259,17 +260,6 @@ pub fn info(dir: &Path) -> Option<GitInfo> {
     Some(g)
 }
 
-/// Commits the branch is ahead of and behind its upstream, from the last fetch (nothing is
-/// fetched here). `None` without an upstream.
-pub fn ahead_behind(dir: &Path) -> Option<(usize, usize)> {
-    parse_ahead_behind(&git(dir, &["rev-list", "--left-right", "--count", "HEAD...@{upstream}"])?)
-}
-
-fn parse_ahead_behind(out: &str) -> Option<(usize, usize)> {
-    let mut it = out.split_whitespace().map(|n| n.parse::<usize>().ok());
-    Some((it.next()??, it.next()??))
-}
-
 /// Per-file uncommitted changes, sorted by path (see `snapshot`).
 pub fn changes(dir: &Path) -> Vec<FileChange> {
     let mut v: Vec<FileChange> = snapshot(dir).into_iter().map(|(path, (added, removed))| FileChange { path, added, removed }).collect();
@@ -328,7 +318,7 @@ fn numstat_line(line: &str) -> Option<(String, (usize, usize))> {
 
 /// In a repository whose branch has no commit yet: the tree with nothing in it, which every file
 /// there is new against.
-fn unborn(dir: &Path) -> Option<String> {
+pub(crate) fn unborn(dir: &Path) -> Option<String> {
     git(dir, &["symbolic-ref", "--quiet", "HEAD"])?;
     if git(dir, &["rev-parse", "--verify", "--quiet", "HEAD"]).is_some() {
         return None;
@@ -477,13 +467,6 @@ mod tests {
         let c = parse_commits(&out);
         assert_eq!(c.len(), 1);
         assert_eq!((c[0].hash.as_str(), c[0].subject.as_str(), c[0].when.as_str()), ("abc123", "Fix it", "2 hours ago"));
-    }
-
-    #[test]
-    fn ahead_behind_parses() {
-        assert_eq!(parse_ahead_behind("2\t5\n"), Some((2, 5)));
-        assert_eq!(parse_ahead_behind(""), None);
-        assert_eq!(parse_ahead_behind("x 1"), None);
     }
 
     /// A new folder, as the system names it.

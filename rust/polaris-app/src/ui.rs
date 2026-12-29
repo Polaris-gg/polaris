@@ -10,7 +10,7 @@ use crate::icons::icon;
 use crate::theme::{Tokens, edge, mix_pub};
 use crate::uifont::{self, Wrapping, text};
 use crate::view::El;
-use iced::widget::{Column, button, column, container, mouse_area, opaque, pick_list, row, space, stack, text_input, tooltip};
+use iced::widget::{Column, button, column, container, mouse_area, opaque, pick_list, row, space, stack, text_editor, text_input, tooltip};
 use iced::{Alignment, Background, Border, Color, Length, Padding, Shadow, Vector};
 use std::borrow::Cow;
 
@@ -637,6 +637,32 @@ where
             selected_background: Background::Color(t.accent),
             shadow: float_shadow(t),
         })
+}
+
+/// A text field of several lines.
+pub fn editor_style(t: Tokens, status: text_editor::Status) -> text_editor::Style {
+    let lit = matches!(status, text_editor::Status::Focused { .. });
+    let bg = if t.dark { Color { a: 0.035, ..Color::WHITE } } else { t.card };
+    text_editor::Style {
+        background: Background::Color(bg),
+        border: Border { color: edge(bg, if lit { fade(t.primary_text, 0.75) } else { t.input }), width: 1.0, radius: RADIUS.into() },
+        placeholder: fade(t.muted_foreground, 0.8),
+        value: t.foreground,
+        selection: t.primary_subtle,
+    }
+}
+
+/// The box of a choice (`ui/checkbox.tsx`): picked, not picked, or some of several (`None`).
+pub fn tick<'a>(t: Tokens, picked: Option<bool>) -> El<'a> {
+    let glyph = match picked {
+        Some(true) => Some(("check", t.primary_foreground)),
+        Some(false) => None,
+        None => Some(("minus", t.foreground)),
+    };
+    let face: El<'a> = glyph.map_or_else(|| space().into(), |(name, ink)| icon(name, t.s(12.0), ink).into());
+    let bg = if picked == Some(true) { t.primary } else if t.dark { Color { a: 0.32 * t.input.a, ..t.input } } else { t.background };
+    let line = if picked == Some(true) { t.primary } else { edge(bg, t.input) };
+    container(face).center(t.s(16.0)).style(move |_| crate::view::surface(bg, line, 4.0)).into()
 }
 
 /// A one-line text field.
