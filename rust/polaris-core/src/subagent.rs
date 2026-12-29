@@ -93,8 +93,8 @@ impl Thread {
     /// The turn is over: an agent still at work went with it, unless it is part of the `work` that
     /// goes on.
     pub fn subs_stop(&mut self, now: u64, work: &[Work]) {
-        let goes_on = |s: &Subagent| work.iter().any(|w| w.call.as_ref() == Some(&s.id));
-        for sub in self.subagents.iter_mut().filter(|s| s.status == SubStatus::Running && !goes_on(s)) {
+        let goes_on: Vec<String> = work.iter().filter_map(|w| self.sub_named(w.call.as_ref()?)).map(|s| s.id.clone()).collect();
+        for sub in self.subagents.iter_mut().filter(|s| s.status == SubStatus::Running && !goes_on.contains(&s.id)) {
             sub.status = SubStatus::Stopped;
             sub.ended_at = Some(now);
         }

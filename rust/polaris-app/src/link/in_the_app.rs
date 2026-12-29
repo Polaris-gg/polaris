@@ -333,14 +333,20 @@ async fn alone() {
     let heard: Vec<String> = std::iter::from_fn(|| heard_four.try_recv().ok()).map(|said| said.text).collect();
     assert_eq!(heard, ["quickly", "only that", "Which color?\nBlue"]);
     assert!(desk.app.thread(&four).unwrap().queued.is_empty());
-    // A turn does not change what it runs with: with another model picked it is stopped, and
-    // the next goes on for it, as with the agents that hear nothing while they work.
-    desk.app.store.thread_mut(&four).unwrap().fast = true;
+    // What was changed since goes along with what is said.
+    desk.app.store.thread_mut(&four).unwrap().effort = Some("low".into());
     assert!(desk.during(phone.ask(aside("and test it"))).await.is_ok());
-    assert!(heard_four.try_recv().is_err() && desk.app.running.contains_key(&four));
+    let said = heard_four.try_recv().unwrap();
+    assert_eq!((said.text.as_str(), said.setting.and_then(|to| to.effort).as_deref()), ("and test it", Some("low")));
+    // A turn that hears nothing any more is stopped, and the next goes on for it, as with the
+    // agents that hear nothing while they work.
+    drop(heard_four);
+    assert!(desk.during(tablet.ask(aside("twice"))).await.is_ok());
+    assert!(desk.app.running.contains_key(&four));
     desk.agent(&four, 5, words("Too late."));
     desk.agent(&four, 6, words("Tested."));
-    assert_eq!(talk(&desk)[8..], ["did: AskUserQuestion", "aside: Which color?\nBlue", "aside: and test it", "said: Tested."]);
+    let since = ["did: AskUserQuestion", "aside: Which color?\nBlue", "aside: and test it", "aside: twice", "said: Tested."];
+    assert_eq!(talk(&desk)[8..], since);
     // One that is over hears nothing either.
     desk.agent(&four, 6, AgentEvent::Done);
     assert!(desk.during(phone.ask(aside("thanks"))).await.is_ok());

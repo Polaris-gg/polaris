@@ -452,7 +452,7 @@ async fn drive(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>, held: Held, 
     let mut talk = Talk::new(req, tx, held, input);
     // The prompt goes over stdin so it can never be mistaken for a flag. The end of the input is
     // the end of the prompt, unless answers or more prompts can follow.
-    let first = Prompt { text: req.prompt.clone(), command: req.command.clone(), attachments: req.attachments.clone(), hold: None };
+    let first = Prompt { text: req.prompt.clone(), command: req.command.clone(), attachments: req.attachments.clone(), ..Default::default() };
     if req.two_way() {
         if !talk.prompt(&first) {
             talk.close();

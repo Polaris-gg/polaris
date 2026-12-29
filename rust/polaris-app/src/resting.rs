@@ -17,7 +17,7 @@ use polaris_core::background::{self, Kind, Report, Work};
 use polaris_core::lineage::Who;
 use polaris_core::model::*;
 use polaris_core::notify::News;
-use polaris_core::provider::{AgentEvent, GateKey, Prompt};
+use polaris_core::provider::{self, AgentEvent, GateKey, Prompt, Setting};
 use std::path::PathBuf;
 use std::time::Instant;
 use tokio::sync::mpsc::UnboundedSender;
@@ -204,11 +204,11 @@ impl App {
     /// The program that stayed takes the thread's next prompt, if it would run that as a new one
     /// does: the way to it. Any other is ended, but not for a setting while something goes on
     /// (`CommandPolicy.ts` in the Electron app).
-    pub(crate) fn stayed(&mut self, thread: &Thread, setup: &Setup, place: &Place) -> Result<Option<UnboundedSender<Prompt>>, Refused> {
+    pub(crate) fn stayed(&mut self, thread: &Thread, setup: &Setting, place: &Place) -> Result<Option<UnboundedSender<Prompt>>, Refused> {
         let Some(rest) = self.resting.get(&thread.id) else { return Ok(None) };
         // After "Edit from here" its session is to go on from an earlier point.
         let same = rest.live.who.same(&Who::of(thread)) && thread.back.is_none();
-        let set = rest.live.setup == *setup && rest.live.place == *place;
+        let set = (rest.live.setup == *setup || provider::resets(thread.provider)) && rest.live.place == *place;
         if let Some(next) = rest.live.next.as_ref().filter(|next| same && set && !next.is_closed()) {
             return Ok(Some(next.clone()));
         }
@@ -234,7 +234,7 @@ impl App {
         let dot = crate::anim::pulse(t.s(6.0), t.foreground, background::awaited(work) && !self.settings().calm);
         let title = fit(title, size).font(uifont::medium()).color(t.foreground);
         let mut words = row![container(dot).center_x(t.s(28.0))].spacing(4).align_y(Alignment::Center);
-        let pages: Vec<Option<String>> = items.iter().map(|(_, call)| call.clone().filter(|id| thread.subagent(id).is_some())).collect();
+        let pages: Vec<Option<String>> = items.iter().map(|(_, name)| Some(thread.sub_named(name.as_ref()?)?.id.clone())).collect();
         if let [None] = pages[..] {
             // It is in the title already.
             words = words.push(title.width(Length::Fill));
@@ -489,5 +489,24 @@ mod tests {
         assert!(desk.rests());
         desk.tell(Msg::DeleteThread(desk.id.clone()));
         assert!(!desk.rests() && desk.app.thread(&desk.id).is_none());
+
+        // Codex takes another setting along: with what steers its turn, and with the next prompt.
+        desk.id = desk.app.store.add_thread(&project, ProviderKind::Codex).unwrap();
+        let (prompts, steers) = desk.start("start the server");
+        let runs_with = |desk: &mut Desk, model: &str| desk.app.store.thread_mut(&desk.id).unwrap().model = Some(model.into());
+        let other = |said: &Prompt| said.setting.as_ref().and_then(|s| s.model.clone());
+        runs_with(&mut desk, "gpt-small");
+        for (text, model) in [("in red", Some("gpt-small")), ("quickly", None)] {
+            assert_eq!(desk.send(text, Mode::Steer), Sent::Went);
+            let heard = steers.next().await.unwrap();
+            assert_eq!((heard.text.as_str(), other(&heard).as_deref()), (text, model));
+        }
+        for event in [said("It runs."), server(), AgentEvent::Rests] {
+            desk.agent(event);
+        }
+        runs_with(&mut desk, "gpt-large");
+        assert_eq!(desk.send("is it up?", Mode::Queue), Sent::Went);
+        assert!(desk.runs() && other(&prompts.next().await.unwrap()).as_deref() == Some("gpt-large"));
+        assert_eq!(desk.app.live[&desk.id].model.as_deref(), Some("gpt-large"));
     }
 }

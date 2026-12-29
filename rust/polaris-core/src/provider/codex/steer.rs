@@ -1,10 +1,10 @@
-//! What the user says to Codex while a turn of it runs (`steerTurn` in the Electron app's
-//! `CodexAdapterV2`). The turn takes it in with its next call of the model and goes on
-//! (`turn/steer`). What came too late for that gets a turn of its own right after: nothing that
-//! was said is lost.
+//! What Codex is told, be it a turn's prompt or what the user says while one runs (`steerTurn` in
+//! the Electron app's `CodexAdapterV2`). The turn that runs takes it in with its next call of the
+//! model and goes on (`turn/steer`). Without one, or where it came too late for that, it gets a
+//! turn of its own: nothing that was said is lost.
 
-use super::{Prompt, Prompts};
 use crate::attachment::Attachment;
+use crate::provider::Prompt;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -18,6 +18,7 @@ pub(super) enum Stage<'a> {
     Ahead,
     /// It runs, under this name.
     On(&'a str),
+    /// None does.
     Over,
 }
 
@@ -30,7 +31,7 @@ pub(super) struct Aside {
     sent: BTreeMap<u64, Prompt>,
     /// The turn that runs takes nothing in. `Some`: it was asked to stop for what waits.
     deaf: Option<Option<u64>>,
-    /// The request for the last turn that began here.
+    /// The request for the last turn.
     start: Option<u64>,
     made: u64,
 }
@@ -41,18 +42,52 @@ impl Aside {
         self.waiting.insert(name, said);
     }
 
+    /// Codex knows all that was said.
+    pub(super) fn is_empty(&self) -> bool {
+        self.waiting.is_empty() && !self.unsure()
+    }
+
     /// Codex has not said yet whether the turn takes in what was said.
     pub(super) fn unsure(&self) -> bool {
         !self.sent.is_empty()
     }
 
-    fn name(&mut self) -> u64 {
+    /// Nor will it: that is said again.
+    pub(super) fn unheard(&mut self) {
+        self.waiting.append(&mut self.sent);
+    }
+
+    /// What Codex does not know of is not said to it any more.
+    pub(super) fn forget(&mut self) {
+        self.waiting.clear();
+        self.sent.clear();
+    }
+
+    /// What is said from here on is not for the turn that runs, which is stopped for it.
+    pub(super) fn apart(&mut self) {
+        self.deaf = self.deaf.or(Some(None));
+    }
+
+    /// A name for a request whose answer says nothing.
+    pub(super) fn name(&mut self) -> u64 {
         self.made += 1;
         BEFORE + self.made
     }
 
-    /// What to ask of Codex now, as far as `stage` lets it hear anything. `start`: what the first
-    /// turn was asked for with.
+    /// The name of the request for the next turn.
+    pub(super) fn begins(&mut self) -> u64 {
+        let name = self.name();
+        (self.deaf, self.start) = (None, Some(name));
+        name
+    }
+
+    /// `name` is that of the request for the last turn.
+    pub(super) fn began(&self, name: u64) -> bool {
+        self.start == Some(name)
+    }
+
+    /// What to ask of Codex now, as far as `stage` lets it hear anything. `start`: what a turn is
+    /// asked for with, but for its words.
     pub(super) fn requests(&mut self, thread: &str, stage: Stage<'_>, start: &Value) -> Vec<Value> {
         if self.waiting.is_empty() {
             return vec![];
@@ -75,8 +110,7 @@ impl Aside {
             // The turn may have taken in what is on its way: that is told first.
             (Stage::Over, _) if self.unsure() => vec![],
             (Stage::Over, _) => {
-                let name = self.name();
-                (self.deaf, self.start) = (None, Some(name));
+                let name = self.begins();
                 let mut next = start.clone();
                 next["input"] = std::mem::take(&mut self.waiting).into_values().flat_map(|said| input(&said.text, &said.attachments)).collect();
                 vec![json!({"id": name, "method": "turn/start", "params": next})]
@@ -86,7 +120,7 @@ impl Aside {
 
     /// Codex answered the request `name`. False: it is not one that may be `refused` here.
     pub(super) fn answered(&mut self, name: u64, refused: bool) -> bool {
-        if name <= BEFORE || self.start == Some(name) {
+        if name <= BEFORE || self.began(name) {
             return false;
         }
         if let Some(said) = self.sent.remove(&name).filter(|_| refused) {
@@ -94,19 +128,6 @@ impl Aside {
             self.deaf = self.deaf.or(Some(None));
         }
         true
-    }
-
-    /// Before nobody listens to the user any more: true if there is something that Codex does not
-    /// know of, said in the last moment or never answered.
-    pub(super) fn last_words(&mut self, steers: Option<&Prompts>) -> bool {
-        self.waiting.append(&mut self.sent);
-        if let Some(steers) = steers {
-            steers.left().into_iter().for_each(|said| self.say(said));
-            if self.waiting.is_empty() {
-                steers.close().into_iter().for_each(|said| self.say(said));
-            }
-        }
-        !self.waiting.is_empty()
     }
 }
 
@@ -145,8 +166,8 @@ mod tests {
         assert_eq!((asked.len(), words(&asked[1]), asked[1]["id"].as_u64()), (2, vec!["quickly"], Some(11)));
         assert!(aside.unsure() && aside.requests("t", Stage::On("u"), &start).is_empty(), "each goes once");
         assert!(aside.answered(10, false) && aside.unsure() && aside.answered(11, false) && !aside.unsure());
-        assert!(!aside.last_words(None));
-        // The requests that began the turn are not made here: a refusal of theirs ends it.
+        assert!(aside.is_empty());
+        // The requests from before the first turn are not made here: a refusal of theirs ends it all.
         assert!(!aside.answered(3, true));
     }
 
@@ -164,14 +185,18 @@ mod tests {
         assert_eq!((asked.len(), asked[0]["method"].as_str(), asked[0]["params"]["effort"].as_str()), (1, Some("turn/start"), Some("high")));
         assert_eq!(words(&asked[0]), ["in main.rs", "quickly"], "in the order in which it was said");
         let name = asked[0]["id"].as_u64().unwrap();
-        assert!(!aside.answered(name, true), "a turn that does not begin is a failure");
-        assert!(!aside.last_words(None), "it is with Codex now");
+        assert!(!aside.answered(name, true) && aside.began(name), "a turn that does not begin is a failure");
+        assert!(aside.is_empty(), "it is with Codex now");
         // That turn hears like any other.
         aside.say(said("and test it"));
         assert_eq!(aside.requests("t", Stage::On("v"), &start)[0]["method"], "turn/steer");
         // Without an answer nobody knows: it is said again.
-        assert!(aside.last_words(None));
+        aside.unheard();
         assert_eq!(words(&aside.requests("t", Stage::Over, &start)[0]), ["and test it"]);
+        // Nothing of it is, after a turn that failed.
+        aside.say(said("once more"));
+        aside.forget();
+        assert!(aside.is_empty() && aside.requests("t", Stage::Over, &start).is_empty());
     }
 
     #[test]
@@ -191,17 +216,15 @@ mod tests {
     }
 
     #[test]
-    fn what_is_said_in_the_last_moment_is_heard() {
-        let (tx, steers) = Prompts::channel();
+    fn a_turn_is_stopped_for_what_is_not_meant_for_it() {
         let mut aside = Aside::default();
-        tx.send(said("one more")).unwrap();
-        assert!(aside.last_words(Some(&steers)));
-        assert_eq!(words(&aside.requests("t", Stage::Over, &json!({}))[0]), ["one more"]);
-        tx.send(said("and another")).expect("it is still listened to");
-        assert!(aside.last_words(Some(&steers)));
-        aside.requests("t", Stage::Over, &json!({}));
-        assert!(!aside.last_words(Some(&steers)));
-        assert!(tx.send(said("hello?")).is_err(), "who speaks now knows that nobody listens");
+        aside.apart();
+        aside.say(said("with another model"));
+        assert_eq!(aside.requests("t", Stage::On("u"), &json!({}))[0]["method"], "turn/interrupt");
+        assert_eq!(words(&aside.requests("t", Stage::Over, &json!({}))[0]), ["with another model"]);
+        // The next one hears again.
+        aside.say(said("and test it"));
+        assert_eq!(aside.requests("t", Stage::On("v"), &json!({}))[0]["method"], "turn/steer");
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! The items of a Codex turn that are steps of the agent, and how a step is told to the app.
 
-use super::claude::{content_text, tool_summary};
-use super::{AgentEvent, GIVEN, short, whole};
+use crate::provider::claude::{content_text, tool_summary};
+use crate::provider::{AgentEvent, GIVEN, short, whole};
 use serde_json::Value;
 
 /// The item that stands for summing the talk up.
@@ -96,7 +96,7 @@ fn output(item: &Value) -> String {
 /// What a command line runs, without the shell that Codex hands everything to: `git diff` for
 /// `/bin/zsh -lc 'git diff'` (`commandDisplayText` in the Electron app). A request for leave
 /// keeps the line as it is.
-fn script(command: &str) -> String {
+pub(super) fn script(command: &str) -> String {
     let line = command.trim();
     handed_over(line).unwrap_or_else(|| line.to_owned())
 }
