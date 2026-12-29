@@ -241,7 +241,7 @@ impl Place {
 
     /// What the command finds in its environment: the names the Electron app uses, so that a
     /// repository's scripts work in both.
-    fn env(&self) -> Vec<(&'static str, &Path)> {
+    pub fn env(&self) -> Vec<(&'static str, &Path)> {
         let mut env = vec![("T3CODE_PROJECT_ROOT", self.root.as_path())];
         env.extend(self.worktree.as_deref().map(|w| ("T3CODE_WORKTREE_PATH", w)));
         env
@@ -263,7 +263,7 @@ const TO_THE_END: &str = "$c = $env:POLARIS_ACTION; Remove-Item Env:POLARIS_ACTI
 
 /// PowerShell 7 where it is installed: 5.1 knows no `&&`.
 #[cfg(windows)]
-fn powershell() -> PathBuf {
+pub(crate) fn powershell() -> PathBuf {
     let path = std::env::var("PATH").unwrap_or_default();
     let own = || std::env::var_os("SystemRoot").map(|r| Path::new(&r).join(r"System32\WindowsPowerShell\v1.0\powershell.exe")).filter(|p| p.is_file());
     crate::sandbox::find_in_path("pwsh.exe", &path).or_else(own).unwrap_or_else(|| "powershell.exe".into())
@@ -629,12 +629,14 @@ mod tests {
 
     #[test]
     fn a_page_is_waited_for_until_its_server_answers() {
-        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        let url = format!("http://127.0.0.1:{port}/");
-        assert!(!answers(&url, Duration::from_millis(100)));
+        let page = |port: u16| format!("http://127.0.0.1:{port}/");
+        let free = || std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        // A port that was free a moment ago can still be held by a program another test starts.
+        let port = (0..50).map(|_| free()).find(|port| !answers(&page(*port), Duration::from_millis(100))).expect("a port without a server");
+        let url = page(port);
         let later = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(500));
-            std::net::TcpListener::bind(("127.0.0.1", port)).unwrap()
+            std::net::TcpListener::bind(("127.0.0.1", port))
         });
         assert!(answers(&url, Duration::from_secs(20)));
         drop(later.join());

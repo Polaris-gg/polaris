@@ -121,9 +121,10 @@ pub struct OpenFile {
     waiting: bool,
 }
 
-/// The tabs of a folder's files while they are put away, with their places among the others.
+/// The tabs of a folder's files, or of a thread's terminals, while they are put away, with their
+/// places among the others.
 #[derive(Debug, Default, PartialEq)]
-struct Away {
+pub(crate) struct Away {
     tabs: Vec<(usize, Surface)>,
     stack: Vec<(usize, Surface)>,
     /// The one that was in view.
@@ -275,17 +276,31 @@ fn later(wait: Duration, id: u32) -> Task<Msg> {
 }
 
 impl Away {
-    /// Takes the tabs of files out of the panel.
-    fn take(panel: &mut Panel) -> Away {
-        let places = |list: &[Surface]| list.iter().copied().enumerate().filter(|(_, s)| is_file(s)).collect::<Vec<_>>();
-        let away = Away { tabs: places(&panel.tabs), stack: places(&panel.stack), active: panel.active.filter(is_file) };
+    /// Takes the tabs of this kind out of the panel. `active`: the one that was in view.
+    pub(crate) fn take(panel: &mut Panel, kind: fn(&Surface) -> bool, active: Option<Surface>) -> Away {
+        let places = |list: &[Surface]| list.iter().copied().enumerate().filter(|(_, s)| kind(s)).collect::<Vec<_>>();
+        let away = Away { tabs: places(&panel.tabs), stack: places(&panel.stack), active: active.filter(kind) };
         for (_, s) in &away.tabs {
             panel.close(*s);
         }
         away
     }
 
-    fn put_back(self, panel: &mut Panel) {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.tabs.is_empty()
+    }
+
+    /// This one is gone.
+    pub(crate) fn forget(&mut self, gone: Surface) {
+        for list in [&mut self.tabs, &mut self.stack] {
+            if let Some(i) = list.iter().position(|(_, s)| *s == gone) {
+                list.remove(i);
+            }
+        }
+        self.active = self.active.filter(|s| *s != gone);
+    }
+
+    pub(crate) fn put_back(self, panel: &mut Panel) {
         for (list, back) in [(&mut panel.tabs, self.tabs), (&mut panel.stack, self.stack)] {
             for (at, s) in back {
                 list.insert(at.min(list.len()), s);
@@ -338,22 +353,34 @@ impl Files {
         self.open.iter_mut().for_each(|f| f.stale = true);
     }
 
-    /// The tabs are those of the files in `dir`: the others are put away. Says whether that
-    /// changed anything.
-    fn follow(&mut self, dir: Option<PathBuf>, panel: &mut Panel) -> bool {
+    /// The tabs are to be those of the files in `dir`: the others are put away. Says whether that
+    /// is another folder. `active`: the tab that was in view.
+    fn leave(&mut self, dir: Option<PathBuf>, panel: &mut Panel, active: Option<Surface>) -> bool {
         if self.dir == dir {
             return false;
         }
-        let put_away = Away::take(panel);
-        let back = dir.as_ref().and_then(|dir| self.away.remove(dir));
-        if let Some(before) = std::mem::replace(&mut self.dir, dir).filter(|_| !put_away.tabs.is_empty()) {
+        let put_away = Away::take(panel, is_file, active);
+        if let Some(before) = std::mem::replace(&mut self.dir, dir).filter(|_| !put_away.is_empty()) {
             self.open.iter_mut().filter(|f| f.dir == before).for_each(OpenFile::rest_away);
             self.away.insert(before, put_away);
         }
-        if let Some(back) = back {
+        true
+    }
+
+    /// Puts back what was put away of the folder it is now.
+    fn arrive(&mut self, panel: &mut Panel) {
+        if let Some(back) = self.dir.as_ref().and_then(|dir| self.away.remove(dir)) {
             back.put_back(panel);
         }
-        true
+    }
+
+    /// Both of these.
+    fn follow(&mut self, dir: Option<PathBuf>, panel: &mut Panel) -> bool {
+        let other = self.leave(dir, panel, panel.active);
+        if other {
+            self.arrive(panel);
+        }
+        other
     }
 
     /// The files that are open, for the state file, which has no room for names that are no text.
@@ -388,8 +415,17 @@ impl App {
     /// are read when they have to be.
     pub(crate) fn files_sync(&mut self) -> Task<Msg> {
         let Some(thread) = self.active_thread.as_deref() else { return Task::none() };
-        let dir = self.thread_dir(thread);
-        if self.files.follow(dir, &mut self.panel) {
+        let (dir, lead, active) = (self.thread_dir(thread), self.store.state.lead_of(thread), self.panel.active);
+        // Put back the other way round than they were put away, all tabs have their places again.
+        let files = self.files.leave(dir, &mut self.panel, active);
+        let terminals = self.terms.leave(Some(lead), &mut self.panel, active);
+        if terminals {
+            self.terms.arrive(&mut self.panel);
+        }
+        if files {
+            self.files.arrive(&mut self.panel);
+        }
+        if files || terminals {
             (self.panel.tab_menu, self.panel.tab_hover) = (None, None);
         }
         if self.files.open.is_empty() || self.page != Page::Chat || !self.settings().show_right_panel {
@@ -645,6 +681,33 @@ mod tests {
         panel.active = Some(Git);
         files.follow(q, &mut panel);
         assert_eq!(panel.active, Some(Git));
+    }
+
+    #[test]
+    fn files_and_terminals_keep_their_places_among_each_other() {
+        use Surface::{Diff, File, Terminal};
+        let (mut files, mut terms, mut panel) = (Files::default(), crate::terminals::Terms::default(), Panel::default());
+        // As `files_sync` does it when another thread comes on screen.
+        let mut go = |panel: &mut Panel, dir: &str, thread: &str| {
+            let active = panel.active;
+            let other = (files.leave(Some(dir.into()), panel, active), terms.leave(Some(thread), panel, active));
+            if other.1 {
+                terms.arrive(panel);
+            }
+            if other.0 {
+                files.arrive(panel);
+            }
+        };
+        go(&mut panel, "/p", "a");
+        (panel.tabs, panel.active) = (vec![File(1), Terminal(4), Diff, File(2), Terminal(5)], Some(Terminal(4)));
+        go(&mut panel, "/q", "b");
+        assert_eq!((panel.tabs.clone(), panel.active), (vec![Diff], Some(Diff)));
+        go(&mut panel, "/p", "a");
+        assert_eq!((panel.tabs.clone(), panel.active), (vec![File(1), Terminal(4), Diff, File(2), Terminal(5)], Some(Terminal(4))));
+        // Another thread in the same folder has the same files.
+        panel.active = Some(File(2));
+        go(&mut panel, "/p", "b");
+        assert_eq!((panel.tabs, panel.active), (vec![File(1), Diff, File(2)], Some(File(2))));
     }
 
     #[test]

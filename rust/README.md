@@ -4,7 +4,7 @@ A native rewrite of Polaris in Rust, with no webview and no Node. The earlier Ty
 
 ## Install on Linux
 
-Polaris builds from source into one binary, `polaris`, and needs no Node or webview. Checked on Arch (CachyOS) with Rust 1.99; Rust 1.91 or later works.
+Polaris builds from source into one binary, `polaris`, and needs no Node or webview. Checked on Arch (CachyOS) with Rust 1.99; Rust 1.95 or later works.
 
 **Install a release (no build tools needed)**
 
@@ -317,6 +317,7 @@ When the thread's limit is at 0 % or its last turn ended on a limit error, a bar
 ## Work steps and typing
 
 - **Files that a reply names** (`named.rs`, `chips.rs`, `polaris-core/src/file_links.rs`; the Electron app's `MarkdownFileLink`) are chips with the file's icon, its name and the line, whether the reply links to them or writes their path as inline code (`src/queue.ts:12`). Two files of one name also show their folders. A click opens the file in the panel at that line, Ctrl+click (⌘+click on a Mac) in the editor you used last, and a right-click has a menu that also copies the path. Rest the pointer on one for all of the path; copied with the text around it, a chip is what the reply wrote. A name without a folder is looked for in the whole project. Plans and Markdown files in the panel have the same chips; threads on another machine have none.
+- **Diagrams** (`diagrams.rs`; the Electron app's `MermaidDiagram`): a code block in Mermaid's language (` ```mermaid `) is shown as the picture it describes, once the reply is written. A click opens it large, where the wheel zooms; under it are **Show code** and **Copy code**. [merman](https://github.com/Latias94/merman) draws them, without a web page, in the colors of a dark or a light window and in its font: flowcharts, sequence, class, state, entity relationship and Gantt diagrams, pie, XY and quadrant charts, mind maps, Git graphs, journeys and timelines. One that it cannot draw says why and shows its code. What a diagram asks for from elsewhere (pictures, links) stays out.
 - Click any other `inline code` in a reply to copy just that text (a toast says so); code blocks keep their Copy button.
 - A file has the icon of its kind, in that kind's color, wherever it is named: changed files, the `@` list, attached files, the file tree and the diffs (`file_icons.rs`; the drawings, colors and rules are those of the Electron app, from `@pierre/trees`). A code block shows the icon of its language, or the file it names (` ```ts src/queue.ts `, ` ```ts title="queue.ts" `), and its language in words when there is no icon for it.
 - Long commands and thinking previews wrap onto the next lines instead of running under the step's status.
@@ -343,13 +344,25 @@ When the thread's limit is at 0 % or its last turn ended on a limit error, a bar
 
 ## Not ported yet
 
-Excalidraw boards and rich-text docs, skills studio (editing), voice, video backgrounds, keyword flames shader, liquid-gooey, Calm mode's palette and shorter wording (Calm mode here only stops the decorative motion), T3 Connect (_Polaris Link_ is this app's own way to use other devices), SnapShot accessibility text, forges other than GitHub, Forgejo and Gitea, customizing the dashboard, embedded terminal, the browser preview beside the chat, writing in an open file.
+Excalidraw boards and rich-text docs, skills studio (editing), voice, video backgrounds, keyword flames shader, liquid-gooey, Calm mode's palette and shorter wording (Calm mode here only stops the decorative motion), T3 Connect (_Polaris Link_ is this app's own way to use other devices), SnapShot accessibility text, forges other than GitHub, Forgejo and Gitea, customizing the dashboard, the browser preview beside the chat, writing in an open file.
+
+## Terminals
+
+Your own shell in the thread's folder, inside the window (`polaris-core/src/terminal.rs`; `terminals.rs`, `term_view.rs` and `term_keys.rs` in the app; the Electron app's `ThreadTerminalDrawer`). **Ctrl+J** (⌘J), or the button in the title bar, opens a drawer under the chat and puts it away again; what runs in it goes on meanwhile. Drag its upper edge to make it taller. **+** beside the panel's tabs has _Terminal_ (`T`) for one beside the chat.
+
+- **More than one**: the buttons at its top right, or Ctrl+D and Ctrl+Shift+D while you type in it, put another one beside it or under it, up to four together. **+** or Ctrl+N opens a new one in its place, and from the second on a list shows them all. Each thread has terminals of its own, and they are there again when you come back to it.
+- **The keys are the terminal's** while it has the focus, also those that are shortcuts of Polaris elsewhere: only the ones above and Ctrl+W, which closes it after asking, stay with the app. On a Mac they are with ⌘, so Ctrl is always the program's. Ctrl+C copies while something is selected and interrupts otherwise, Ctrl+Shift+C and Ctrl+Shift+V copy and paste, Ctrl+L clears, Shift+Page Up and Shift+Page Down go through the 5000 lines that are kept.
+- **Select something**, with the pointer (twice for a word, three times for a line), and a small menu offers _Copy_ and **Add to chat**: that puts the lines into the composer as a chip, and the agent gets them with their numbers and your next message (`remark.rs`). A right-click has the same menu, with _Paste_.
+- **Links**: hold Ctrl (⌘) and click. An address opens in the browser, a path (`src/queue.ts:12`) in the panel, at its line.
+- **Programs** get what they expect of a terminal: colors, the mouse, the whole screen (`alacritty_terminal` keeps the screen, the drawing is Polaris's own). They cannot write to the clipboard.
+
+It is the shell you use: `$SHELL` on Linux and macOS, PowerShell on Windows (7 where it is installed). It finds `T3CODE_PROJECT_ROOT` and, in a worktree, `T3CODE_WORKTREE_PATH`. In an isolated project it runs outside the sandbox: it is you who types there. A terminal ends with its shell, when you close it, with its thread and with Polaris, and nothing of it is kept. Projects on another machine have none.
 
 ## Project actions
 
 Commands you keep with a project, as the Electron app's project scripts (`ProjectScriptsControl.tsx`, `projectScriptEditor.tsx`): "Dev server", "Test", whatever you type often. The thread details card and the panel's **Project** section have a row for them: a click runs the one that ran last, the arrow lists all, the gear beside one edits or deletes it, **Add project script** makes a new one. Settings → Project lists those of every project. An action has a name, one of six pictures, the command, and if you like a **shortcut**, which works while a thread of its project is open (keys that are taken are refused and named), and the address of a page it serves, which opens in your browser once something answers there (90 seconds at most).
 
-- **Where it runs**: in the open thread's worktree, else in the project's folder, in a terminal window of its own that stays open afterwards, since this app has no terminal inside: PowerShell on Windows (PowerShell 7 where it is installed), Terminal.app on a Mac, `$TERMINAL` or the first terminal found on Linux. The command finds `T3CODE_PROJECT_ROOT` and, in a worktree, `T3CODE_WORKTREE_PATH`, the names the Electron app uses, so that a repository's scripts work in both.
+- **Where it runs**: in the open thread's worktree, else in the project's folder, in a terminal window of its own that stays open afterwards: PowerShell on Windows (PowerShell 7 where it is installed), Terminal.app on a Mac, `$TERMINAL` or the first terminal found on Linux. The command finds `T3CODE_PROJECT_ROOT` and, in a worktree, `T3CODE_WORKTREE_PATH`, the names the Electron app uses, so that a repository's scripts work in both.
 - **Setting up a worktree**: one action of a project can run by itself when a thread gets a worktree ("Run automatically on worktree creation"). It runs out of sight; a strip on the composer shows how long it has taken and its last four lines, and a failure stays there with **Run again**. With "Wait for it to finish before the agent starts" what you send meanwhile is queued and goes when it is through, also when it failed, as in the Electron app; after **Cancel** the queue waits for you. Closing the window stops it.
 - **From the repository**: a `t3.json` in the project's folder can offer actions (`scripts`, the Electron app's format; comments and trailing commas are fine). They are listed under "From t3.json" with their command in the tooltip. Nothing from that file runs or is kept until you click it, and that click only adds it.
 
@@ -612,7 +625,7 @@ For the independent motion studio run `POLARIS_HOME="$(mktemp -d)" POLARIS_NO_DE
 
 ## Local thread tools
 
-Right-click a local thread to open the system terminal in its checkout. On an empty thread, **Create worktree** starts a new branch from HEAD under the Polaris data directory. Deleting the thread leaves the checkout and branch intact.
+Right-click a local thread to open a terminal window of the system in its checkout. On an empty thread, **Create worktree** starts a new branch from HEAD under the Polaris data directory. Deleting the thread leaves the checkout and branch intact.
 
 **Save checkpoint** replaces the thread’s manual Git snapshot. **Restore checkpoint** asks before replacing tracked files, removing newer untracked files and resetting staging. Ignored files are not saved and not removed. If one is in the place of a saved file, it is replaced and its contents go with the previous ones; a folder with ignored files in that place stops the restore before anything changes. The previous contents are kept under the safety ref shown after restore. These operations affect every thread sharing that checkout.
 

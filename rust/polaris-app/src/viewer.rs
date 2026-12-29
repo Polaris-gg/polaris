@@ -4,6 +4,7 @@
 //! that is larger than its place.
 
 use crate::app::*;
+use crate::file_picture::Picture as Pixels;
 use crate::fit::fit;
 use crate::icons::icon;
 use crate::theme::Tokens;
@@ -55,6 +56,8 @@ pub enum ViewerMsg {
     Open(Vec<Picture>, usize),
     /// A picture of the reply at this place of the thread, with the reply's others.
     OpenIn(Picture, Option<u64>),
+    /// One that is in no file, and what to call it.
+    Made(Pixels, &'static str),
     /// To the next picture, or the one before.
     Step(i32),
     Close,
@@ -65,12 +68,18 @@ pub struct Viewer {
     at: usize,
     /// The size its file says it has; none when the file is gone or no picture.
     size: Option<Size>,
+    /// The one picture, when it is in no file.
+    made: Option<Pixels>,
 }
 
 impl Viewer {
     fn new(pictures: Vec<Picture>, at: usize) -> Option<Self> {
         let size = file_size(&pictures.get(at)?.path);
-        Some(Self { pictures, at, size })
+        Some(Self { pictures, at, size, made: None })
+    }
+
+    fn made(made: Pixels, name: &str) -> Self {
+        Self { pictures: vec![Picture { path: PathBuf::new(), name: name.to_owned() }], at: 0, size: Some(made.size), made: Some(made) }
     }
 
     fn step(&mut self, by: i32) {
@@ -133,6 +142,7 @@ impl App {
                     None => Viewer::new(vec![picture], 0),
                 };
             }
+            ViewerMsg::Made(made, name) => self.viewer = Some(Viewer::made(made, name)),
             ViewerMsg::Step(by) => {
                 if let Some(v) = &mut self.viewer {
                     v.step(by);
@@ -149,7 +159,10 @@ impl App {
         let picture = &v.pictures[v.at];
         let many = v.pictures.len() > 1;
         let shown: El<'a> = match v.size {
-            Some(size) => Zoomable { handle: Handle::from_path(&picture.path), key: key_of(&(v.at, &picture.path)), size, room, many, paper: t.background, ring: fade(t.border, t.border.a * 0.7) }.into(),
+            Some(size) => {
+                let from = v.made.clone().map_or_else(|| Source::File(Handle::from_path(&picture.path)), Source::Made);
+                Zoomable { from, key: key_of(&(v.at, &picture.path)), size, room, many, paper: t.background, ring: fade(t.border, t.border.a * 0.7) }.into()
+            }
             None => {
                 let words = text("Image unavailable. The file may have been moved or deleted.").size(t.s(14.0)).color(Color::WHITE).align_x(Alignment::Center);
                 let card = container(words).center_x(room.width.min(512.0)).center_y(192.0).padding(24).style(move |_| surface(Color::BLACK, fade(t.border, t.border.a * 0.7), 8.0));
@@ -245,10 +258,15 @@ impl Zoom {
     }
 }
 
+enum Source {
+    File(Handle),
+    Made(Pixels),
+}
+
 /// The picture itself. While it is there it takes every key, so nothing is typed into the
 /// composer behind it; the window's shortcuts and Escape are heard elsewhere (`hear_keys`).
 struct Zoomable {
-    handle: Handle,
+    from: Source,
     key: u64,
     /// As its file says; the renderer knows better where the file asks to be turned.
     size: Size,
@@ -298,7 +316,10 @@ impl Widget<Msg, iced::Theme, iced::Renderer> for Zoomable {
         if st.key != self.key || st.room != self.room {
             *st = Hold { key: self.key, room: self.room, ..Hold::default() };
         }
-        let size = renderer.measure_image(&self.handle).map_or(self.size, |s| Size::new(s.width as f32, s.height as f32));
+        let size = match &self.from {
+            Source::File(handle) => renderer.measure_image(handle).map_or(self.size, |s| Size::new(s.width as f32, s.height as f32)),
+            Source::Made(_) => self.size,
+        };
         st.whole = fitted(size, self.room);
         layout::Node::new(st.zoom.frame(st.whole, self.room))
     }
@@ -388,8 +409,12 @@ impl Widget<Msg, iced::Theme, iced::Renderer> for Zoomable {
         // What shows through a picture that is not solid all over.
         renderer.fill_quad(Quad { bounds, border: edge, shadow: Shadow { color: Color::from_rgba(0.0, 0.0, 0.0, 0.4), offset: Vector::new(0.0, 16.0), blur_radius: 40.0 }, snap: false }, self.paper);
         let picture = Rectangle::new(bounds.position() - st.zoom.from, st.zoom.picture(st.whole));
+        let handle = match &self.from {
+            Source::File(handle) => handle.clone(),
+            Source::Made(made) => made.at(picture.width * crate::bot::scale()),
+        };
         renderer.with_layer(bounds, |renderer| {
-            renderer.draw_image(iced::advanced::image::Image { border_radius: 8.0.into(), ..iced::advanced::image::Image::new(self.handle.clone()) }, picture, bounds);
+            renderer.draw_image(iced::advanced::image::Image { border_radius: 8.0.into(), ..iced::advanced::image::Image::new(handle) }, picture, bounds);
         });
         renderer.with_layer(bounds.expand(1.0), |renderer| {
             renderer.fill_quad(Quad { bounds: bounds.expand(1.0), border: Border { color: self.ring, width: 1.0, radius: 9.0.into() }, shadow: Shadow::default(), snap: false }, Color::TRANSPARENT);
@@ -537,5 +562,13 @@ mod tests {
         assert_eq!(v.size, None, "gone since");
         assert_eq!(Viewer::new(vec![v.pictures[0].clone()], 0).unwrap().caption(), "The map");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_diagram_is_seen_large_without_a_file() {
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20"><rect width="40" height="20"/></svg>"#;
+        let v = Viewer::made(Pixels::vector(svg, 4.0, 4096).unwrap(), "Mermaid diagram");
+        // As large as it is in the text, whatever number of pixels it is drawn with.
+        assert_eq!((v.caption().as_str(), v.size, v.pictures.len()), ("Mermaid diagram", Some(Size::new(40.0, 20.0)), 1));
     }
 }

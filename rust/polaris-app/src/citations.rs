@@ -140,23 +140,30 @@ impl Chip {
 
 /// A quote as a chip (`ContextChip` of kind "citation"), which leads to its reply. In the
 /// composer it has a pencil for the comment on it, and a button that drops it. A comment on lines
-/// (kind "review-comment") says which, and leads to them.
+/// (kind "review-comment") says which, and leads to them; an excerpt of a terminal (kind
+/// "terminal") only says where it is from.
 pub(crate) fn chip<'a>(t: Tokens, quote: &Quote, place: Place) -> El<'a> {
     let lines = quote.lines.as_ref();
-    let look = Chip::of(t, 0.16, if lines.is_some() { 292.0 } else { 259.0 });
+    let (glyph, look) = match lines {
+        None => ("quote", Chip::of(t, 0.16, 259.0)),
+        Some(lines) if lines.in_terminal() => ("terminal", Chip::of(t, 0.134, 163.0)),
+        Some(_) => ("message-circle", Chip::of(t, 0.16, 292.0)),
+    };
     let label = lines.map_or_else(|| label(quote), |lines| lines.label());
     let words = container(fit(label, t.s(12.0)).font(uifont::medium()).color(look.ink).line(t.s(15.0))).max_width(t.s(192.0));
-    let face = row![icon(if lines.is_some() { "message-circle" } else { "quote" }, t.s(14.0), look.ink), words].spacing(4).align_y(Alignment::Center);
+    let face = row![icon(glyph, t.s(14.0), look.ink), words].spacing(4).align_y(Alignment::Center);
     let (thread, at, sent) = match place {
         Place::Sent(thread, at) => (thread, at, true),
         Place::Composer(thread, ..) => (thread, usize::MAX, false),
     };
     let open = match (lines, &place) {
         (None, _) => Msg::Quote(QuoteMsg::Open(thread.to_owned(), at, quote.text.clone())),
+        (Some(lines), _) if lines.in_terminal() => Msg::Nothing,
         (Some(_), Place::Composer(_, i, _)) => Msg::Remark(RemarkMsg::Show(*i)),
         (Some(lines), Place::Sent(..)) => Msg::Remark(RemarkMsg::Open(lines.path.clone(), remarks::line_of(quote))),
     };
-    let mut all = row![look.part(face, open, [false, sent])].spacing(4).align_y(Alignment::Center);
+    let face = if matches!(open, Msg::Nothing) { face.into() } else { look.part(face, open, [false, sent]) };
+    let mut all = row![face].spacing(4).align_y(Alignment::Center);
     if let Some(lines) = lines {
         if let Place::Composer(_, i, _) = place {
             all = all.push(look.act(t, "x", 11.0, Msg::DropQuote(i), false));

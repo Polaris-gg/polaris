@@ -161,6 +161,11 @@ pub fn current() -> Font {
     styled(0)
 }
 
+/// The name of its family.
+pub fn family() -> &'static str {
+    CURRENT.read().unwrap().family
+}
+
 /// For what you act on: titles in lists, buttons, labels of settings.
 pub fn medium() -> Font {
     styled(1)
@@ -238,5 +243,30 @@ mod tests {
             assert!(has(w, cosmic_text::Style::Normal), "Inter {w}");
         }
         assert!(has(400, cosmic_text::Style::Italic) && has(700, cosmic_text::Style::Italic));
+    }
+
+    /// `vendor/cosmic-text`: letters of several parts got thinner, and looked faint among the others.
+    #[test]
+    fn font_smoothing_makes_every_letter_heavier() {
+        use cosmic_text::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping, SwashCache};
+        let mut db = cosmic_text::fontdb::Database::new();
+        db.load_font_data(BUNDLED[0].to_vec());
+        let mut fonts = FontSystem::new_with_locale_and_db("en".into(), db);
+        let mut buffer = Buffer::new(&mut fonts, Metrics::new(14.0, 20.0));
+        let words = "aeouxyz äéöüãçñ ĒĔĖĚīĹŹŻżŽžǆ ЩщҒғӖ ¼½⅓‰";
+        buffer.set_text(&mut fonts, words, &Attrs::new().family(Family::Name(BUNDLED_FAMILY)), Shaping::Advanced, None);
+        buffer.shape_until_scroll(&mut fonts, false);
+        let glyphs: Vec<_> = buffer.layout_runs().flat_map(|run| run.glyphs.iter().map(|g| (&words[g.start..g.end], g.physical((0.0, 0.0), 1.0).cache_key))).filter(|(c, _)| *c != " ").collect();
+        assert_eq!(glyphs.len(), words.chars().filter(|c| *c != ' ').count());
+        let mut ink = |smooth: bool| -> Vec<u32> {
+            cosmic_text::set_smoothing(smooth);
+            let mut cache = SwashCache::new();
+            glyphs.iter().map(|(_, key)| cache.get_image_uncached(&mut fonts, *key).unwrap().data.iter().map(|v| u32::from(*v)).sum()).collect()
+        };
+        let (plain, smooth) = (ink(false), ink(true));
+        cosmic_text::set_smoothing(false);
+        for ((c, _), (plain, smooth)) in glyphs.iter().zip(plain.into_iter().zip(smooth)) {
+            assert!(smooth * 4 > plain * 5, "{c}: {plain} without, {smooth} with it");
+        }
     }
 }

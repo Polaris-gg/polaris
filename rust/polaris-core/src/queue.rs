@@ -144,7 +144,11 @@ pub fn preview(message: &Queued) -> String {
     }
     if let Some(quote) = message.quotes.first() {
         let words = quote.label().split_whitespace().collect::<Vec<_>>().join(" ");
-        return format!("{}: {words}", if quote.lines.is_some() { "Comment" } else { "Quote" });
+        return match &quote.lines {
+            Some(lines) if lines.in_terminal() => format!("{}: {words}", lines.label()),
+            Some(_) => format!("Comment: {words}"),
+            None => format!("Quote: {words}"),
+        };
     }
     match message.attachments.as_slice() {
         [] => "Queued message".to_owned(),
@@ -310,6 +314,8 @@ mod tests {
         assert_eq!(preview(&Queued { quotes: vec!["the\nplan".into()], ..Default::default() }), "Quote: the plan");
         let comment = crate::remark::on_file("a.rs", &crate::diff::FileDiff::whole("a.rs".into(), "one\n"), 1, 1, "Why\nthis?");
         assert_eq!(preview(&Queued { quotes: vec![comment], ..Default::default() }), "Comment: Why this?");
+        let excerpt = crate::remark::on_terminal("Terminal 1", "error:\n  no such file", (4, 5));
+        assert_eq!(preview(&Queued { quotes: vec![excerpt], ..Default::default() }), "Terminal 1 lines 4-5: error: no such file");
         assert_eq!(preview(&Queued::default()), "Queued message");
     }
 }

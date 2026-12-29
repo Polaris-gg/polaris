@@ -934,6 +934,9 @@ pub struct Layout {
     pub panel_files: Vec<PanelFile>,
     #[serde(default)]
     pub panel_width: f32,
+    /// The height the terminals under the chat were dragged to (0: their usual height).
+    #[serde(default)]
+    pub drawer_height: f32,
     /// Folders open in the panel's file tree.
     #[serde(default)]
     pub open_dirs: Vec<PathBuf>,

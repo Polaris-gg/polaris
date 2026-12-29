@@ -17,6 +17,7 @@ use crate::mdtable::Align;
 use crate::named::{Apart, Span};
 use crate::orb::Orb;
 use crate::select::Sep;
+use crate::terminals::TermMsg;
 use crate::theme::Tokens;
 use crate::ui::{self, IconBtn, Position, fade};
 use crate::uifont::{self, Wrapping, text};
@@ -153,7 +154,7 @@ fn bar_toggle<'a>(t: Tokens, name: &str, hint: &'a str, keys: Option<&'static st
 }
 
 /// A 24 px icon button of a message: copy, open the diff.
-fn mini<'a>(t: Tokens, name: &str, hint: &'a str, ink: Color, msg: Msg) -> El<'a> {
+pub(crate) fn mini<'a>(t: Tokens, name: &str, hint: &'a str, ink: Color, msg: Msg) -> El<'a> {
     let face = quiet(container(icon(name, t.s(12.0), ink)).center(t.s(24.0)), msg, t.accent, 8.0);
     ui::tip(t, face, hint, None, Position::Top)
 }
@@ -168,7 +169,7 @@ fn edit_mini<'a>(t: Tokens, thread_id: &str, idx: usize, free: bool) -> El<'a> {
 }
 
 /// Copies `words`; a check while they are the last thing copied.
-fn copy_mini<'a>(t: Tokens, words: &str, copied: Option<&str>, hint: &'a str) -> El<'a> {
+pub(crate) fn copy_mini<'a>(t: Tokens, words: &str, copied: Option<&str>, hint: &'a str) -> El<'a> {
     if copied == Some(words) {
         mini(t, "check", "Copied", t.primary_text, Msg::CopyText(words.to_owned()))
     } else {
@@ -277,7 +278,7 @@ fn mark(t: Tokens) -> Color {
 }
 
 /// Text in one style that the pointer can select, in the interface font.
-fn prose<'a>(t: Tokens, content: impl Into<std::borrow::Cow<'a, str>>) -> crate::select::Rich<'a, std::convert::Infallible, Msg> {
+pub(crate) fn prose<'a>(t: Tokens, content: impl Into<std::borrow::Cow<'a, str>>) -> crate::select::Rich<'a, std::convert::Infallible, Msg> {
     crate::select::plain(content, mark(t)).font(uifont::current())
 }
 
@@ -368,21 +369,25 @@ impl App {
                 body = body.push(strip);
             }
             let composer = container(place(self.composer(t, thread, project, running, width, true))).padding(Padding { top: 8.0, bottom: 19.0, ..Padding::ZERO });
-            crate::minimap::minimap(t, body.push(feed).push(composer).into(), thread, key_of(&thread.id), left, self.window, !self.covered())
+            let room = iced::Size { height: self.window.height - self.drawer_room(), ..self.window };
+            crate::minimap::minimap(t, body.push(feed).push(composer).into(), thread, key_of(&thread.id), left, room, !self.covered())
+        };
+        // The terminals are under the chat, over its whole width.
+        let page = |top: El<'a>| {
+            let page = column![top, self.under_details(t, project, main)];
+            if let Some(drawer) = self.drawer(t) { page.push(drawer) } else { page }
         };
         let crumbs = self.crumbs(t, thread, project, running);
         let Some(p) = project.filter(|_| self.settings().show_right_panel) else {
-            let top = self.bar(t, crumbs, self.bar_toggles(t, thread, project, false));
-            return column![top, self.under_details(t, project, main)].into();
+            return page(self.bar(t, crumbs, self.bar_toggles(t, project, false))).into();
         };
         // The right panel is as tall as the window: the end of the title bar is its own, with its
         // tabs, the layout switches and the window's buttons. The chat keeps the details switch.
-        let pane = self.right_panel(t, p, thread, self.bar_toggles(t, thread, project, true));
+        let pane = self.right_panel(t, p, thread, self.bar_toggles(t, project, true));
         if self.panel.maximized {
             return pane;
         }
-        let top = self.bar_line(t, crumbs, self.details_toggle(t), false);
-        let chat = column![top, self.under_details(t, project, main)].width(Length::Fill);
+        let chat = page(self.bar_line(t, crumbs, self.details_toggle(t), false)).width(Length::Fill);
         let width = self.panel_width() + EDGE + 1.0;
         let split = row![chat, container(pane).width(width).height(Length::Fill)];
         // The handle lies over the panel's left line, 4 px to each side of it.
@@ -396,7 +401,7 @@ impl App {
     }
 
     /// The chat's room as the Electron app counts it: the main area without the right panel.
-    fn chat_room(&self) -> f32 {
+    pub(crate) fn chat_room(&self) -> f32 {
         let with_project = self.active_thread.as_deref().and_then(|id| self.thread(id)).is_some_and(|th| self.project(&th.project_id).is_some());
         let panel = if self.panel_beside(with_project) { self.panel_width() } else { 0.0 };
         (self.main_row() - panel).max(0.0)
@@ -482,9 +487,9 @@ impl App {
         crate::anim::probe(bar_toggle(t, "square-menu", "Toggle thread details", None, on, Msg::Toggle(Flag::Details)), |r| Msg::PillAt(PopupKind::Details, r))
     }
 
-    /// The title bar's right side: thread details, a terminal, and the right panel. In the
-    /// panel's own bar the first is the switch that lets the panel fill the main area.
-    fn bar_toggles<'a>(&'a self, t: Tokens, thread: &'a Thread, project: Option<&'a Project>, in_panel: bool) -> El<'a> {
+    /// The title bar's right side: the switches for thread details, the terminals, and the right
+    /// panel. In the panel's own bar the first lets the panel fill the main area.
+    fn bar_toggles<'a>(&'a self, t: Tokens, project: Option<&'a Project>, in_panel: bool) -> El<'a> {
         let st = self.settings();
         let mut line = Row::new().spacing(4).align_y(Alignment::Center);
         if in_panel {
@@ -493,9 +498,8 @@ impl App {
         } else if project.is_some() {
             line = line.push(self.details_toggle(t));
         }
-        // The Electron app opens its terminal drawer here; this app opens a terminal window.
         if project.is_some_and(|p| p.remote.is_none()) {
-            line = line.push(bar_toggle(t, "panel-bottom", "Open a terminal here", keys::hint(Action::Terminal), false, Msg::Terminal(thread.id.clone())));
+            line = line.push(bar_toggle(t, "panel-bottom", "Toggle terminal drawer", keys::hint(Action::Terminal), self.drawer_open(), Msg::Term(TermMsg::Flip)));
         }
         if project.is_some() {
             line = line.push(bar_toggle(t, "panel-right", "Toggle right panel", keys::hint(Action::RightPanel), st.show_right_panel, Msg::Toggle(Flag::RightPanel)));
@@ -1111,7 +1115,7 @@ impl App {
                 let md = self.md.get(thread_id).and_then(|c| c.get(idx)).and_then(|c| c.as_ref());
                 let body: El<'a> = match md {
                     Some(r) => {
-                        let viewer = CopyViewer::new(t, self.copied.as_deref()).reply(&self.blocks, r, width - 8.0, idx).within(self.thread_dir(thread_id));
+                        let viewer = CopyViewer::new(t, self.copied.as_deref()).reply(&self.blocks, r, width - 8.0, idx).within(self.thread_dir(thread_id)).writing(streaming);
                         let settings = md_settings(t);
                         // A block that lands while the reply is written fades in
                         // (`.chat-markdown[data-streaming] > *`), unless motion is not wanted. One
@@ -2100,6 +2104,8 @@ pub struct Blocks {
     pub unwrapped: std::collections::HashSet<u64>,
     /// Tables whose cells are cut to one line.
     pub collapsed: std::collections::HashSet<u64>,
+    /// The diagrams, and which of them show their code.
+    pub diagrams: crate::diagrams::Diagrams,
 }
 
 /// What tells one block of a reply from the others: its text.
@@ -2210,9 +2216,11 @@ fn tick<'a>(t: Tokens, done: bool) -> El<'a> {
 pub(crate) struct CopyViewer<'b> {
     pub t: Tokens,
     pub copied: Option<&'b str>,
-    /// The switches of single blocks. Without them code wraps, cells are whole, and neither has
-    /// a switch.
+    /// The switches of single blocks. Without them code wraps, cells are whole, diagrams are code,
+    /// and none has a switch.
     blocks: Option<&'b Blocks>,
+    /// More of the text is still to come: its diagrams wait until it is whole.
+    writing: bool,
     /// The reply's tables, and how many of them are drawn.
     tables: &'b [crate::mdtable::Table],
     drawn: Cell<usize>,
@@ -2232,7 +2240,7 @@ pub(crate) struct CopyViewer<'b> {
 
 impl<'b> CopyViewer<'b> {
     pub(crate) fn new(t: Tokens, copied: Option<&'b str>) -> Self {
-        Self { t, copied, blocks: None, tables: &[], drawn: Cell::new(0), width: LANE - 8.0, indent: Cell::new(0.0), depth: Cell::new((0, 0)), cell: Cell::new(None), source: None, folder: None, apart: None }
+        Self { t, copied, blocks: None, writing: false, tables: &[], drawn: Cell::new(0), width: LANE - 8.0, indent: Cell::new(0.0), depth: Cell::new((0, 0)), cell: Cell::new(None), source: None, folder: None, apart: None }
     }
 
     /// For a reply in the chat: its blocks can be switched, its tables are laid out to `width`.
@@ -2247,6 +2255,11 @@ impl<'b> CopyViewer<'b> {
         self.tables = &md.tables;
         self.apart = Some(&md.apart);
         self.width = width;
+        self
+    }
+
+    pub(crate) fn writing(mut self, writing: bool) -> Self {
+        self.writing = writing;
         self
     }
 
@@ -2394,7 +2407,8 @@ impl<'a, 'b: 'a> markdown::Viewer<'a, Msg> for CopyViewer<'b> {
     }
 
     /// A code block (`MarkdownCodeBlock`): its file or its language at the top left, line wrap and
-    /// Copy at the top right, the code under them in the syntax theme's colors.
+    /// Copy at the top right, the code under them in the syntax theme's colors. A diagram is shown
+    /// as such, until its code is asked for (`MarkdownMermaidCodeBlock`).
     fn code_block(&self, settings: markdown::Settings, language: Option<&'a str>, code: &'a str, _lines: &'a [markdown::Text]) -> El<'a> {
         let t = self.t;
         let source = code.trim_end_matches('\n');
@@ -2402,6 +2416,12 @@ impl<'a, 'b: 'a> markdown::Viewer<'a, Msg> for CopyViewer<'b> {
         let wraps = self.blocks.is_none_or(|b| !b.unwrapped.contains(&key));
         let (language, file) = crate::code::fence(language.unwrap_or_default());
         let mut tools = Row::new().spacing(2).align_y(Alignment::Center);
+        if let Some(blocks) = self.blocks.filter(|_| !self.writing && language.eq_ignore_ascii_case("mermaid") && !source.trim().is_empty()) {
+            if !blocks.diagrams.as_code(key) {
+                return crate::diagrams::shown(t, &blocks.diagrams, source, self.copied, (self.width - self.indent.get()).max(1.0));
+            }
+            tools = tools.push(mini(t, "workflow", "Show diagram", t.muted_foreground, Msg::Diagram(crate::diagrams::DiagramMsg::Switch(key))));
+        }
         if self.blocks.is_some() {
             tools = tools.push(press_mini(t, "text-wrap", if wraps { "Disable line wrap" } else { "Wrap lines" }, wraps, Msg::ToggleWrap(key)));
         }
