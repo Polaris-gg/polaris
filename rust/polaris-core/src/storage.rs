@@ -114,14 +114,39 @@ fn at_rest(dir: &Path) -> Option<(String, String)> {
     let about = ask(&["rev-parse", "--absolute-git-dir", "HEAD", "--symbolic-full-name", "HEAD"])?;
     let mut about = about.lines();
     let (own, head, branch) = (about.next()?, about.next()?, about.next()?.strip_prefix("refs/heads/")?);
-    // The commits of its submodules would go with it.
-    if Path::new(own).join("modules").exists() {
-        return None;
-    }
-    let changes = ask(&["status", "--porcelain"])?;
-    let ignored = ask(&["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"])?;
-    let nothing_new = changes.is_empty() && ignored.split('\0').filter(|p| !p.is_empty()).all(|p| comes_back(dir, p));
+    let nothing_new = ask(&["status", "--porcelain", "--ignore-submodules=none"])?.is_empty() && nothing_hidden(dir) && modules_saved(Path::new(own));
     nothing_new.then(|| (branch.to_owned(), head.to_owned()))
+}
+
+/// What git ignores in a checkout, and in those of its submodules, all comes back.
+fn nothing_hidden(dir: &Path) -> bool {
+    let Some(ignored) = git_sync(dir, &["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"]) else { return false };
+    if !ignored.split('\0').filter(|p| !p.is_empty()).all(|p| comes_back(dir, p)) {
+        return false;
+    }
+    if !dir.join(".gitmodules").exists() {
+        return true;
+    }
+    let listed = git_sync(dir, &["config", "--file", ".gitmodules", "--get-regexp", r"^submodule\..*\.path$"]).unwrap_or_default();
+    listed.lines().filter_map(|line| Some(dir.join(line.split_once(' ')?.1))).filter(|part| part.join(".git").exists()).all(|part| nothing_hidden(&part))
+}
+
+/// The repositories of a worktree's submodules go with it: a remote has every commit in them.
+/// `own` is the worktree's folder in the repository.
+fn modules_saved(own: &Path) -> bool {
+    let mut folders = vec![own.join("modules")];
+    while let Some(folder) = folders.pop() {
+        // One's name can have slashes, and it has the repositories of its own submodules in it.
+        if folder.join("HEAD").is_file() {
+            if git_sync(&folder, &["rev-list", "-n", "1", "HEAD", "--all", "--not", "--remotes"]).is_none_or(|only_here| !only_here.is_empty()) {
+                return false;
+            }
+            folders.push(folder.join("modules"));
+        } else {
+            folders.extend(std::fs::read_dir(&folder).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir()));
+        }
+    }
+    true
 }
 
 /// What git ignores can be a secret, or data that is nowhere else. Only installed packages and
@@ -259,6 +284,24 @@ mod tests {
 
     fn tenant(path: &Path, days_ago: u64) -> Tenant {
         Tenant { path: path.to_owned(), branch: format!("polaris/{}", path.file_name().unwrap().to_string_lossy()), last: (100 - days_ago) * DAY }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn one_with_submodules_goes_while_a_remote_has_their_commits() {
+        let local = ["-c", "protocol.file.allow=always"];
+        let (harbor, lib) = (Harbor::new(), Harbor::new());
+        run(&harbor.repo, &[&local[..], &["submodule", "--quiet", "add", &lib.repo.to_string_lossy().replace('\\', "/"), "parts/lib"]].concat());
+        run(&harbor.repo, &["commit", "-q", "-m", "lib"]);
+        let [clean, empty, secret, ahead] = ["clean", "empty", "secret", "ahead"].map(|name| harbor.tree(name));
+        for tree in [&clean, &secret, &ahead] {
+            worktree::fill_by(tree, crate::model::Submodules::Recursive, &local).unwrap();
+        }
+        fs::write(secret.join("parts/lib/.env"), "TOKEN=1\n").unwrap();
+        commit(&ahead.join("parts/lib"), "work.txt");
+        run(&ahead, &["commit", "-q", "-a", "-m", "the newer lib"]);
+        assert_eq!(harbor.spare(&Rules { deleted: true, ..Rules::default() }, &Known::default()).await, ["clean", "empty"]);
+        worktree::put_away(&harbor.repo, &clean).unwrap();
+        assert!(!clean.exists() && empty.exists() && worktree::list(&harbor.repo).len() == 4);
     }
 
     #[tokio::test(flavor = "multi_thread")]
