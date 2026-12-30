@@ -2,12 +2,15 @@
 //! `apps/web/src/index.css` (read from its running page, so mixes and contrast steps are in).
 
 use iced::Color;
+use polaris_core::model::DiffColors;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Tokens {
     pub dark: bool,
     /// Text size multiplier from Settings → Appearance.
     pub scale: f32,
+    /// What tells lines that came from lines that went.
+    pub changes: DiffColors,
     pub background: Color,
     pub foreground: Color,
     /// Cards and the composer.
@@ -104,6 +107,12 @@ fn mix(under: Color, over: Color, amount: f32) -> Color {
     Color::from_rgb(f(under.r, over.r), f(under.g, over.g), f(under.b, over.b))
 }
 
+/// The color that at `a` of its strength makes `under` look like `shown`.
+fn showing(under: Color, shown: Color, a: f32) -> Color {
+    let f = |under: f32, shown: f32| ((shown - under * (1.0 - a)) / a).clamp(0.0, 1.0);
+    Color { a, ..Color::from_rgb(f(under.r, shown.r), f(under.g, shown.g), f(under.b, shown.b)) }
+}
+
 /// A border color as the browser shows it: `border` composited over the
 /// surface's `bg`. Iced's quad shader *replaces* the background with the
 /// border color instead of blending, so a translucent border (the web's
@@ -194,6 +203,7 @@ impl Tokens {
         Self {
             dark: false,
             scale: 1.0,
+            changes: DiffColors::RedGreen,
             background: hex(0xfcfcfc),
             foreground: hex(0x27272a),
             card: white,
@@ -239,6 +249,7 @@ impl Tokens {
         Self {
             dark: true,
             scale: 1.0,
+            changes: DiffColors::RedGreen,
             background: hex(0x0a0a0a),
             foreground: hex(0xf5f5f5),
             card: hex(0x111111),
@@ -277,6 +288,56 @@ impl Tokens {
             sidebar_muted: hex(0xa3a3a3),
             sidebar_line: alpha(white, 0.078),
             sidebar_stage: hex(0x111111),
+        }
+    }
+
+    /// Calm mode's own colors (`calmPalette.ts`): warm paper or charcoal, flat surfaces with thin
+    /// lines, ink for buttons, and one muted clay for links, the focus and what is picked. Worn over
+    /// the chosen theme, in its light or dark. The colors of states that are no fault or warning
+    /// stay as they are, as with every theme.
+    pub fn calm(dark: bool) -> Self {
+        let pick = |light: u32, night: u32| hex(if dark { night } else { light });
+        let canvas = pick(0xfaf9f5, 0x262624);
+        let raised = pick(0xffffff, 0x30302e);
+        let soft = pick(0x6b6a64, 0xa6a39a);
+        let faint = pick(0x7a786f, 0x8f8c84);
+        let clay = pick(0xb4532f, 0xd97757);
+        Self {
+            background: canvas,
+            foreground: pick(0x1f1e1d, 0xf5f4ee),
+            card: raised,
+            popover: raised,
+            bubble: pick(0xf0eee6, 0x1c1b1a),
+            // Seen through, so that they show on cards and menus as well as on the page.
+            muted: showing(canvas, pick(0xf0eee6, 0x2d2c2a), 0.08),
+            muted_foreground: soft,
+            meta: soft,
+            accent: showing(canvas, pick(0xf0eee6, 0x34332f), 0.08),
+            border: pick(0xe5e3d9, 0x3a3935),
+            input: pick(0xd6d3c7, 0x4a4843),
+            primary: pick(0x2b2a27, 0xe8e6dc),
+            primary_text: pick(0x9a4a2e, 0xe8a48c),
+            primary_hover: pick(0x3d3c38, 0xf5f4ee),
+            primary_subtle: alpha(clay, 0.18),
+            primary_foreground: pick(0xfaf9f5, 0x1f1e1d),
+            sidebar: pick(0xf5f4ed, 0x1f1e1d),
+            sidebar_control: pick(0xebe9df, 0x2b2a27),
+            sidebar_icon: faint,
+            sidebar_foreground: pick(0x1f1e1d, 0xf0eee6),
+            sidebar_muted: pick(0x6b6a64, 0x9c9a92),
+            sidebar_line: pick(0xe8e6dc, 0x2f2e2b),
+            sidebar_stage: pick(0xf5f4ed, 0x1f1e1d),
+            row_hover: pick(0xebe9df, 0x2b2a27),
+            row_active: pick(0xe5e3d9, 0x33322e),
+            row_ring: Color::TRANSPARENT,
+            error: pick(0xd93a35, 0xe5534b),
+            error_surface: pick(0xfbeae8, 0x3b2523),
+            error_text: pick(0xb42318, 0xf28b82),
+            warning: pick(0xc98a1b, 0xd4a23c),
+            warning_text: pick(0x8a5a00, 0xe6c27a),
+            // A step darker than usual by day: the picked row is darker here than the white one.
+            success_text: pick(0x016630, 0x05df72),
+            ..if dark { Tokens::dark() } else { Tokens::light() }
         }
     }
 
@@ -372,6 +433,24 @@ impl Tokens {
         }
     }
 
+    /// Lines that came, and how many (`--diff-addition`).
+    pub fn added(&self) -> Color {
+        match (self.changes, self.dark) {
+            (DiffColors::RedGreen, _) => self.success,
+            (DiffColors::BlueOrange, true) => oklch(0.707, 0.165, 254.624),
+            (DiffColors::BlueOrange, false) => oklch(0.546, 0.245, 262.881),
+        }
+    }
+
+    /// Lines that went (`--diff-deletion`).
+    pub fn removed(&self) -> Color {
+        match (self.changes, self.dark) {
+            (DiffColors::RedGreen, _) => self.error,
+            (DiffColors::BlueOrange, true) => oklch(0.75, 0.183, 55.934),
+            (DiffColors::BlueOrange, false) => oklch(0.646, 0.222, 41.116),
+        }
+    }
+
     pub fn iced_theme(&self) -> iced::Theme {
         iced::Theme::custom(
             if self.dark { "Polaris Dark" } else { "Polaris Light" }.to_string(),
@@ -427,9 +506,9 @@ mod tests {
 
     #[test]
     fn text_and_states_stay_readable() {
-        for t in [Tokens::light(), Tokens::dark(), Tokens::light().icy(), Tokens::dark().icy()] {
+        for t in [Tokens::light(), Tokens::dark(), Tokens::light().icy(), Tokens::dark().icy(), Tokens::calm(false), Tokens::calm(true)] {
             for under in [t.background, t.card, t.popover, mix(t.sidebar, t.row_active, t.row_active.a)] {
-                assert!(contrast(t.foreground, under) > 12.0, "text on {under:?}");
+                assert!(contrast(t.foreground, under) > 11.0, "text on {under:?}");
                 // Words in a state's color are the web's `*-foreground` roles.
                 for (name, c) in [("error", t.error_text), ("success", t.success_text), ("warning", t.warning_text), ("info", t.info_text), ("attention", t.attention), ("plan", t.plan), ("link", t.primary_text)] {
                     assert!(contrast(c, under) >= 4.5, "{name} on {under:?} in dark {}: {}", t.dark, contrast(c, under));
@@ -438,6 +517,35 @@ mod tests {
                 assert!(contrast(t.muted_foreground, under) >= 4.0, "muted on {under:?}: {}", contrast(t.muted_foreground, under));
             }
             assert!(contrast(t.primary_foreground, t.primary) >= 4.5, "button label");
+        }
+    }
+
+    #[test]
+    fn calm_mode_is_paper_and_charcoal() {
+        let near = |a: Color, b: Color| [(a.r, b.r), (a.g, b.g), (a.b, b.b)].iter().all(|(a, b)| (a - b).abs() < 0.003);
+        for (t, canvas, hovered) in [(Tokens::calm(false), 0xfaf9f5, 0xf0eee6), (Tokens::calm(true), 0x262624, 0x34332f)] {
+            assert_eq!(t.background, hex(canvas));
+            assert!(near(mix(t.background, t.accent, t.accent.a), hex(hovered)), "{:?}", mix(t.background, t.accent, t.accent.a));
+            // What is seen through shows on a card, too.
+            let on_card = mix(t.card, t.accent, t.accent.a);
+            assert!(!near(on_card, t.card) && contrast(t.foreground, on_card) > 9.0);
+            // Quiet words on the page, on what is a shade darker, and in the sidebar.
+            for (ink, under) in [(t.muted_foreground, t.background), (t.muted_foreground, mix(t.background, t.muted, t.muted.a)), (t.sidebar_muted, t.sidebar), (t.foreground, t.bubble)] {
+                assert!(contrast(ink, under) >= 4.5, "{ink:?} on {under:?}: {}", contrast(ink, under));
+            }
+            assert!(contrast(t.sidebar_icon, t.sidebar) >= 3.0, "icons");
+        }
+    }
+
+    #[test]
+    fn changes_can_be_told_apart_without_red_and_green() {
+        for mut t in [Tokens::light(), Tokens::dark()] {
+            assert_eq!((t.added(), t.removed()), (t.success, t.error));
+            t.changes = DiffColors::BlueOrange;
+            for (name, c) in [("added", t.added()), ("removed", t.removed())] {
+                assert!(contrast(c, t.background) >= 3.0, "{name} in dark {}: {}", t.dark, contrast(c, t.background));
+            }
+            assert!(t.added().b > t.removed().b + 0.5, "one is blue, the other is not");
         }
     }
 

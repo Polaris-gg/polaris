@@ -320,6 +320,8 @@ pub struct App {
     pub usage_tab: crate::pages::UsageTab,
     pub usage_days: u32,
     pub usage_by_day: bool,
+    /// Calm mode: everything under the first charts of the page Usage is open.
+    pub usage_details: bool,
     /// What the reader switched on single code blocks and tables of replies.
     pub blocks: crate::chat::Blocks,
     /// The list the word at the composer's caret asks for, and the word (its kind, line and
@@ -428,8 +430,11 @@ impl App {
         let settings = &self.store.state.settings;
         let dark = if settings.follow_system { self.system_dark } else { self.dark };
         let mut t = self.theme_tokens(&settings.theme, dark);
-        t.scale = self.store.state.settings.text_scale;
-        if settings.ice { t.icy() } else { t }
+        if settings.calm {
+            t = Tokens::calm(t.dark);
+        }
+        (t.scale, t.changes) = (settings.text_scale, settings.diff_colors);
+        if settings.ice && !settings.calm { t.icy() } else { t }
     }
 
     pub fn project(&self, id: &str) -> Option<&Project> {
@@ -562,7 +567,7 @@ impl App {
         if retyped {
             self.question_typed();
         }
-        self.quota_low.step(self.usage_left(), Instant::now());
+        self.quota_low.step(self.usage_left(), self.settings().usage_low, Instant::now());
         // Whatever moved the composer's caret may have opened, changed or closed its list.
         let task = Task::batch([task, self.refresh_mention(), self.link_tell(), self.files_sync(), self.terms_sync(), self.web_sync(), self.diff_sync(), self.combined_sync(), self.strip_sync()]);
         // The stash's list is a quick pick, not a panel: typing on, or anything else opening, ends it.
@@ -599,7 +604,7 @@ impl App {
             Msg::GoWorkspace | Msg::GoTools | Msg::OpenTool(..) | Msg::GoSkills | Msg::NewDoc | Msg::OpenDoc(..) | Msg::DocEditor(..) |
             Msg::DocTitle(..) | Msg::DeleteDoc(..) | Msg::SettingsSearch(..) | Msg::SettingsFound | Msg::OpenSettings | Msg::CloseSettings |
             Msg::GoSetting(..) | Msg::ToggleLegacy | Msg::GoSection(..) | Msg::HistoryLoaded(..) | Msg::GoPulls | Msg::UsageTab(..) |
-            Msg::UsageDays(..) | Msg::UsageBreakdown(..) | Msg::ImportTab(..) | Msg::SessionsScanned(..) | Msg::PickFolder(..) | Msg::PickAll(..) |
+            Msg::UsageDays(..) | Msg::UsageBreakdown(..) | Msg::UsageDetails(..) | Msg::ImportTab(..) | Msg::SessionsScanned(..) | Msg::PickFolder(..) | Msg::PickAll(..) |
             Msg::ImportFolders | Msg::SkillOpen(..) | Msg::SkillFilter(..) | Msg::SkillSource(..) | Msg::ImportArm(..) | Msg::ImportActive) => return self.pages_msg(msg),
             msg @ (Msg::AntigravityLoaded(..) | Msg::OpenCodeLoaded(..) | Msg::CodexLimitsLoaded(..) | Msg::ProvidersLoaded(..) | Msg::RefreshUsage |
             Msg::UsageLoaded(..)) => return self.agents_msg(msg),
@@ -618,7 +623,7 @@ impl App {
             Msg::Selected(..) | Msg::CiteReady(..) | Msg::Cite | Msg::RemoveAttachment(..)) => return self.composing_msg(msg),
             msg @ (Msg::NextScheme | Msg::Scale(..) | Msg::Toggle(..) | Msg::SetTheme(..) | Msg::SetScheme(..) | Msg::SystemTheme(..) |
             Msg::SetOrb(..) | Msg::FrogPreview(..) | Msg::SetMascot(..) | Msg::SetNotificationMode(..) | Msg::SetFollowUp(..) | Msg::SetSendKey(..) |
-            Msg::SetChatWidth(..) | Msg::SetHours(..) | Msg::SetResponseStreaming(..) | Msg::SetAutoSettle(..) | Msg::SetTextModel(..) |
+            Msg::SetChatWidth(..) | Msg::SetHours(..) | Msg::Set(..) | Msg::SetResponseStreaming(..) | Msg::SetAutoSettle(..) | Msg::SetTextModel(..) |
             Msg::SetProjectsIn(..) | Msg::WipeKeep(..) | Msg::WipeArm(..) | Msg::Wipe | Msg::PickFont | Msg::FontPicked(..) | Msg::SetFont(..) |
             Msg::SetCodeFont(..) | Msg::ResetFont | Msg::FontLoaded(..) | Msg::FamiliesLoaded(..)) => return self.settings_msg(msg),
             msg @ (Msg::DragWindow | Msg::Minimize | Msg::ToggleMaximize | Msg::CloseWindow | Msg::Closed | Msg::ResizeEdge(..) |
@@ -865,8 +870,8 @@ impl App {
                 self.persist();
             }
             Msg::ToggleWrap(key) => {
-                if !self.blocks.unwrapped.remove(&key) {
-                    self.blocks.unwrapped.insert(key);
+                if !self.blocks.turned.remove(&key) {
+                    self.blocks.turned.insert(key);
                 }
             }
             Msg::Mention(m) => return self.mention_update(m),

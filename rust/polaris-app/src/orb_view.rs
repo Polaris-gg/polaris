@@ -48,13 +48,14 @@ impl App {
 
     /// One tile per look, grouped by state; the picked look of each state is outlined.
     pub fn s_orbs(&self, t: Tokens) -> El<'_> {
-        let mut rows: Vec<El<'_>> = vec![container(
-            text("What the activity orb looks like for each thing an agent does. Pick a look per state; it shows beside “Working” and “Thinking” while a turn runs. Calm mode turns it off.")
+        let mut rows: Vec<El<'_>> = self.paused_note(t).into_iter().collect();
+        let about = container(
+            text("What the activity orb looks like for each thing an agent does. Pick a look per state; it shows beside “Working” and “Thinking” while a turn runs.")
                 .size(t.s(12.0))
                 .color(t.muted_foreground),
         )
-        .padding([14, 16])
-        .into()];
+        .padding([14, 16]);
+        rows.push(about.into());
         for state in State::ALL {
             let current = self.orb_look(state);
             let mut tiles = row![].spacing(8).align_y(Alignment::Center);

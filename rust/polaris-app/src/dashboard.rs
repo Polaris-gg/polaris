@@ -210,10 +210,11 @@ fn model_label(provider: ProviderKind, id: &str) -> String {
 impl App {
     /// "Today": spend and tokens, then each agent's limits (`UsageTile.tsx`).
     fn usage_tile(&self, t: Tokens, today: (f64, u64), height: Length) -> El<'_> {
+        let tokens = || container(text(format!("{} tokens today", polaris_core::discord::fmt_tokens(today.1))).size(t.s(12.0)).color(t.muted_foreground)).padding(Padding { bottom: 5.0, ..Padding::ZERO });
         let head = row![
             text(polaris_core::discord::fmt_cost(today.0)).size(t.s(30.0)).font(uifont::semibold()),
-            container(text(format!("{} tokens today", polaris_core::discord::fmt_tokens(today.1))).size(t.s(12.0)).color(t.muted_foreground)).padding(Padding { bottom: 5.0, ..Padding::ZERO }),
         ]
+        .push((!self.calm()).then(tokens))
         .spacing(12)
         .align_y(Alignment::End);
         let body = column![head, self.limit_grid(t)].spacing(16);
@@ -275,7 +276,8 @@ impl App {
 
     /// The newest open pull requests (`PullRequestsTile.tsx`).
     fn pulls_tile(&self, t: Tokens, height: Length) -> El<'_> {
-        let rows = if self.settings().calm { 3 } else { 6 };
+        let calm = self.calm();
+        let rows = if calm { 3 } else { 6 };
         let body: El<'_> = match &self.prs.open {
             None => tile_note(t, "Reading pull requests…"),
             Some(l) if l.pulls.is_empty() => tile_note(t, l.errors.first().cloned().unwrap_or_else(|| "No open pull requests.".into())),
@@ -283,11 +285,8 @@ impl App {
                 let mut col = Column::new();
                 for p in l.pulls.iter().take(rows) {
                     let glyph = icon(if p.draft { "git-pull-request-draft" } else { "git-pull-request" }, t.s(16.0), if p.draft { t.muted_foreground } else { t.primary_text });
-                    let words = column![
-                        fit(&p.title, t.s(14.0)).color(t.foreground),
-                        fit(format!("{} #{}{}", p.repository, p.number, if p.draft { " · Draft" } else { "" }), t.s(12.0)).color(t.muted_foreground),
-                    ]
-                    .width(Length::Fill);
+                    let place = || fit(format!("{} #{}{}", p.repository, p.number, if p.draft { " · Draft" } else { "" }), t.s(12.0)).color(t.muted_foreground);
+                    let words = column![fit(&p.title, t.s(14.0)).color(t.foreground)].push((!calm).then(place)).width(Length::Fill);
                     let line = row![glyph, words].spacing(12).align_y(Alignment::Center);
                     col = col.push(quiet(container(line).padding(8).width(Length::Fill), Msg::Pr(crate::pulls_view::PrMsg::Open(p.url.clone())), ui::fade(t.accent, 0.6), 14.0));
                 }
@@ -318,10 +317,20 @@ impl App {
     fn first_steps_tile<'a>(&self, t: Tokens, steps: [(&'static str, &'static str, String, bool, Msg); 5]) -> El<'a> {
         let done = steps.iter().filter(|s| s.3).count();
         let next = steps.iter().position(|s| !s.3);
-        let mut grid = iced::widget::Row::new().spacing(16);
+        let calm = self.calm();
+        let mut grid = iced::widget::Row::new().spacing(if calm { 24 } else { 16 });
         for (i, (title, hint, action, ok, msg)) in steps.into_iter().enumerate() {
+            if calm && ok {
+                continue;
+            }
             let current = next == Some(i);
             let mark = icon(if ok { "circle-check" } else if current { "circle" } else { "circle-dashed" }, t.s(16.0), if ok { t.primary_text } else if current { t.foreground } else { ui::fade(t.muted_foreground, 0.6) });
+            if calm {
+                // Only what is left to do, each in a line of its own words and its button.
+                let face = ui::btn(action).small().on(msg);
+                grid = grid.push(row![mark, text(title).size(t.s(14.0)).color(t.foreground), if current { face.primary().el(t) } else { face.el(t) }].spacing(10).align_y(Alignment::Center));
+                continue;
+            }
             let mut words = Column::new().spacing(4).width(Length::Fill);
             if ok {
                 words = words.push(iced::widget::rich_text::<(), Msg, iced::Theme, iced::Renderer>([iced::widget::span(title).strikethrough(true).color(t.muted_foreground).size(t.s(14.0)).font(uifont::current())]));
@@ -340,6 +349,7 @@ impl App {
         ]
         .spacing(12)
         .align_y(Alignment::Center);
+        let grid: El<'a> = if calm { grid.wrap().vertical_spacing(8).into() } else { grid.into() };
         let tile = container(column![head, grid].spacing(10)).padding([12, 16]).width(Length::Fill).style(ui::tile_style(t, TILE_RADIUS));
         crate::winter::frost(tile, TILE_RADIUS).snow(7.0).el()
     }
@@ -362,7 +372,7 @@ impl App {
             body = body.push(Column::with_children(rest.iter().take(3).map(|p| start_row(t, "plus", p.name.clone(), Msg::NewThread(p.id.clone())))));
         }
         body = body.push(start_row(t, "text-align-start", "Start without a project".into(), Msg::NewComputerThread)).push(import);
-        if !self.settings().calm
+        if !self.calm()
             && let Some(keys) = crate::keys::hint_of("chat.newToo").or_else(|| crate::keys::hint(crate::keys::Action::NewThread).map(str::to_owned))
         {
             let cap = container(text(keys).size(t.s(11.0)).color(t.foreground)).padding([1, 4]).style(move |_| surface(ui::fade(t.muted, 0.6), ui::fade(t.border, 0.8), 4.0));
@@ -425,12 +435,17 @@ impl App {
 
         // The Electron app counts the five threads it lists; all of them are counted here.
         let (needs, working) = pulse(told.iter().filter_map(|(_, s)| *s));
+        // Calm mode has the still star instead of Orbie, and a friendlier line when all is quiet.
+        let calm = self.calm();
+        let face: El<'_> = if calm {
+            crate::icons::sparkle(t.s(32.0), Color { a: 1.0, ..t.primary_subtle }).into()
+        } else {
+            crate::view::orbie(t, t.s(44.0), if working > 0 { crate::bot::Mood::Working } else { crate::bot::Mood::Idle }, true)
+        };
+        let line = if calm && needs + working == 0 { crate::calm::QUIET.into() } else { pulse_sentence(needs, working) };
         let mut greeting = row![
-            crate::view::orbie(t, t.s(44.0), if working > 0 { crate::bot::Mood::Working } else { crate::bot::Mood::Idle }, !self.settings().calm),
-            column![
-                text(greeting_for(self.hour)).size(t.s(18.0)).font(uifont::semibold()),
-                text(pulse_sentence(needs, working)).size(t.s(14.0)).color(t.muted_foreground),
-            ],
+            face,
+            column![text(greeting_for(self.hour)).size(t.s(18.0)).font(uifont::semibold()), text(line).size(t.s(14.0)).color(t.muted_foreground)],
         ]
         .spacing(14)
         .align_y(Alignment::Center);
@@ -442,7 +457,6 @@ impl App {
         }
 
         let now = now_secs();
-        let stats = Stats::compute(self.records(), now);
         let activity = crate::activity::days(self.records(), now, crate::activity::DAYS);
         let today = activity.last().copied().unwrap_or_default();
 
@@ -456,16 +470,24 @@ impl App {
             // Threads stands two rows high: as tall as Start and Today together.
             let left = column![self.start_tile(t, Length::Shrink), self.usage_tile(t, today, Length::Shrink)].spacing(GAP).width(span(2.0));
             grid = grid.push(row![left, self.threads_tile(t, &active, &recent, Length::Fill)].spacing(GAP).height(Length::Shrink));
-            let weeks = activity[activity.len().saturating_sub(14)..].to_vec();
-            grid = grid.push(row![container(self.pulls_tile(t, Length::Fixed(ROW_ACTIVITY))).width(span(3.0)), tile(t, "Last two weeks", None, chart(weeks).into(), Length::Fixed(ROW_ACTIVITY))].spacing(GAP));
+            let pulls = self.pulls_tile(t, Length::Fixed(ROW_ACTIVITY));
+            grid = grid.push(if calm {
+                pulls
+            } else {
+                let weeks = activity[activity.len().saturating_sub(14)..].to_vec();
+                row![container(pulls).width(span(3.0)), tile(t, "Last two weeks", None, chart(weeks).into(), Length::Fixed(ROW_ACTIVITY))].spacing(GAP).into()
+            });
         } else {
             grid = grid.push(row![container(self.start_tile(t, Length::Shrink)).width(span(2.0)), self.threads_tile(t, &active, &recent, Length::Fill)].spacing(GAP).height(Length::Shrink));
             let low = self.limit_height(t);
             grid = grid.push(row![container(self.usage_tile(t, today, Length::Fixed(low))).width(span(2.0)), self.pulls_tile(t, Length::Fixed(low))].spacing(GAP));
-            grid = grid.push(tile(t, "Last 30 days", None, chart(activity).into(), Length::Fixed(ROW_ACTIVITY)));
+            grid = grid.push((!calm).then(|| tile(t, "Last 30 days", None, chart(activity).into(), Length::Fixed(ROW_ACTIVITY))));
         }
-        // Only this app has these two.
-        grid = grid.push(row![container(self.models_tile(t, &stats, ROW_LOW)).width(span(3.0)), self.projects_tile(t, &stats)].spacing(GAP));
+        // Only this app has these two. Calm mode leaves out every chart.
+        if !calm {
+            let stats = Stats::compute(self.records(), now);
+            grid = grid.push(row![container(self.models_tile(t, &stats, ROW_LOW)).width(span(3.0)), self.projects_tile(t, &stats)].spacing(GAP));
+        }
 
         let mut page = column![greeting].spacing(24);
         if let Some(steps) = self.first_steps() {

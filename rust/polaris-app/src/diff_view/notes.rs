@@ -266,7 +266,7 @@ impl<'a, M> DiffView<'a, M> {
         // Over the words of the line, so in a layer of its own.
         renderer.with_layer(clip, |renderer| {
             let mut pen = Pen { renderer, clip };
-            pen.round(room, 4.0, color_of(Kind::Changed, self.t.dark));
+            pen.round(room, 4.0, color_of(Kind::Changed, self.t));
             pen.icon("plus", self.t.s(16.0), room, Color { a: 1.0, ..self.t.background });
         });
     }

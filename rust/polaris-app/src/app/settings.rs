@@ -9,6 +9,8 @@ pub fn ui_family(st: &Settings) -> Option<String> {
 
 /// The picker's entry for "no custom font".
 pub const DEFAULT_FONT_LABEL: &str = "Default (Inter)";
+/// Shown in the list of fonts for code when the user has not picked one.
+pub const DEFAULT_CODE_FONT_LABEL: &str = "System monospace";
 
 /// Native file dialog for a font, through whatever the desktop provides.
 pub(super) async fn pick_font() -> Option<PathBuf> {
@@ -50,7 +52,14 @@ impl App {
                     Flag::ConfirmDelete => s.confirm_delete = !s.confirm_delete,
                     Flag::ConfirmDeleteThread => s.confirm_delete_thread = !s.confirm_delete_thread,
                     Flag::WriteTitles => s.write_titles = !s.write_titles,
-                    Flag::OpenLastThread => s.open_last_thread = !s.open_last_thread,
+                    Flag::ConfirmUnpin => s.confirm_unpin = !s.confirm_unpin,
+                    Flag::ConfirmArchive => s.confirm_archive = !s.confirm_archive,
+                    Flag::WorktreeFromRemote => s.worktree_from_remote = !s.worktree_from_remote,
+                    Flag::WordWrap => {
+                        s.set_wraps(!s.wraps());
+                        // Blocks that were switched one by one go by it again.
+                        (self.blocks.straight, self.blocks.turned) = (s.code_straight, Default::default());
+                    }
                     Flag::AutoResume => s.auto_resume = !s.auto_resume,
                     Flag::SnoozeLimited => s.snooze_limited = !s.snooze_limited,
                     Flag::ContinueAfterRestart => s.continue_after_restart = !s.continue_after_restart,
@@ -124,6 +133,25 @@ impl App {
                 if !mode.alerts() {
                     drop(self.outside.clear());
                 }
+                self.persist();
+            }
+            Msg::Set(set) => {
+                let s = &mut self.store.state.settings;
+                match set {
+                    Set::StartPage(page) => {
+                        s.start_page = page;
+                        // The thread behind the dashboard, which has no switch of its own any more.
+                        s.open_last_thread |= page == StartPage::LastThread;
+                    }
+                    Set::UsageLow(left) => s.usage_low = left,
+                    Set::DiffColors(colors) => s.diff_colors = colors,
+                    Set::Submodules(which) => s.worktree_submodules = which,
+                    Set::TerminalFont(family) => s.terminal_font_family = family,
+                    Set::TerminalSize(size) => s.terminal_font_size = size,
+                    Set::PromptFont(family) => s.prompt_font_family = family,
+                    Set::PromptSize(size) => s.prompt_font_size = size,
+                }
+                crate::uifont::set_own(&self.store.state.settings);
                 self.persist();
             }
             Msg::SetFollowUp(how) => {
@@ -223,8 +251,8 @@ impl App {
             }
             Msg::SetCodeFont(family) => {
                 let st = &mut self.store.state.settings;
-                st.code_font_family = (family != DEFAULT_FONT_LABEL).then_some(family);
-                crate::uifont::set_code(st.code_font_family.as_deref());
+                st.code_font_family = (family != DEFAULT_CODE_FONT_LABEL).then_some(family);
+                crate::uifont::set_own(st);
                 self.persist();
             }
             Msg::ResetFont => {

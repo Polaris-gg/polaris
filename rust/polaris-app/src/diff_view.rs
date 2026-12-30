@@ -21,6 +21,7 @@ use iced::advanced::widget::{Operation, Tree, tree};
 use iced::advanced::{Clipboard, Renderer as _, Shell, Widget, clipboard, overlay};
 use iced::{Border, Color, Element, Event, Font, Length, Pixels, Point, Rectangle, Size, Vector, alignment, keyboard, mouse, window};
 use polaris_core::diff::{FileDiff, Hunk, Kind, Line, Part, Side};
+use polaris_core::model::DiffColors;
 use polaris_core::remark;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -329,7 +330,7 @@ impl<M> DiffView<'_, M> {
             if n > 0 || both {
                 let p = shaped.words(&format!("{sign}{n}"), small, s.head, true);
                 right -= p.min_bounds().width;
-                counts.push((p, Point::new(right, y), color_of(kind, t.dark)));
+                counts.push((p, Point::new(right, y), color_of(kind, t)));
                 right -= t.s(7.0);
             }
         }
@@ -509,8 +510,10 @@ fn marking(dark: bool) -> (Color, Color, Color) {
 
 /// The colors of the change itself: in the bars, the numbers and the heads (`gitDecoration` of the
 /// Pierre theme, as in `code.rs`).
-pub fn color_of(kind: Kind, dark: bool) -> Color {
-    let v: u32 = match (kind, dark) {
+pub fn color_of(kind: Kind, t: Tokens) -> Color {
+    let v: u32 = match (kind, t.dark) {
+        (Kind::New, _) if t.changes == DiffColors::BlueOrange => return t.added(),
+        (Kind::Deleted, _) if t.changes == DiffColors::BlueOrange => return t.removed(),
         (Kind::New, true) => 0x07c480,
         (Kind::New, false) => 0x18a46c,
         (Kind::Deleted, true) => 0xff2e3f,
@@ -570,7 +573,7 @@ impl<M> DiffView<'_, M> {
         if over(&[Hit::Head(file), Hit::Name(file), Hit::Copy(file)]) {
             pen.fill(Rectangle { x: 0.0, y, width: 3.0, height: state.sizes.head } + moved, fade(t.foreground, 0.24));
         }
-        let color = color_of(f.kind, t.dark);
+        let color = color_of(f.kind, t);
         let open = !state.placed[file].rows.is_empty();
         pen.icon(if open { "chevron-down" } else { "chevron-right" }, t.s(16.0), head.chevron + moved, color);
         let mark = match f.kind {
@@ -666,8 +669,8 @@ impl<M> DiffView<'_, M> {
         let (color, bar) = match tone {
             Tone::Page => return,
             Tone::Empty => return pen.fill(band, fade(t.foreground, if t.dark { 0.03 } else { 0.035 })),
-            Tone::Added => (t.success, color_of(Kind::New, t.dark)),
-            Tone::Deleted => (t.error, color_of(Kind::Deleted, t.dark)),
+            Tone::Added => (t.added(), color_of(Kind::New, t)),
+            Tone::Deleted => (t.removed(), color_of(Kind::Deleted, t)),
         };
         let color = fade(color, if t.dark { 0.075 } else { 0.057 });
         pen.fill(Rectangle { width: numbers, ..band }, color);
@@ -707,8 +710,8 @@ impl<M> DiffView<'_, M> {
         let ink = match line.side {
             Side::Both if self.marked(state).is_some_and(|(marked, _)| marked == row) || self.lit(state).is_some_and(|lit| (lit.file, lit.column) == (file, c) && (lit.rows.0..=lit.rows.1).contains(&row)) => marking(t.dark).2,
             Side::Both => fade(t.foreground, if t.dark { 0.62 } else { 0.78 }),
-            Side::Old => color_of(Kind::Deleted, t.dark),
-            Side::New => color_of(Kind::New, t.dark),
+            Side::Old => color_of(Kind::Deleted, t),
+            Side::New => color_of(Kind::New, t),
         };
         pen.words(&number, Point::new(at.x + column.numbers - s.cell - number.min_bounds().width, at.y), ink);
         let breaks = self.breaks(state, shaped, file, row, c, line);

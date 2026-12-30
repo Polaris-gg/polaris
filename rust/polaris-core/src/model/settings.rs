@@ -96,6 +96,78 @@ impl std::fmt::Display for ChatWidth {
     }
 }
 
+/// What the window opens on (the Electron app's `launchPage`, which knows no last thread).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum StartPage {
+    #[default]
+    Dashboard,
+    LastThread,
+    /// In the project used last.
+    NewThread,
+}
+
+impl StartPage {
+    pub const ALL: [StartPage; 3] = [StartPage::Dashboard, StartPage::LastThread, StartPage::NewThread];
+}
+
+impl std::fmt::Display for StartPage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            StartPage::Dashboard => "Dashboard",
+            StartPage::LastThread => "Last thread",
+            StartPage::NewThread => "New thread",
+        })
+    }
+}
+
+/// What tells lines that came from lines that went (`diffColorScheme`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DiffColors {
+    #[default]
+    RedGreen,
+    /// For who cannot tell red from green.
+    BlueOrange,
+}
+
+impl DiffColors {
+    pub const ALL: [DiffColors; 2] = [DiffColors::RedGreen, DiffColors::BlueOrange];
+}
+
+impl std::fmt::Display for DiffColors {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            DiffColors::RedGreen => "Red & green",
+            DiffColors::BlueOrange => "Blue & orange",
+        })
+    }
+}
+
+/// What a new worktree gets of the repository's submodules (`worktreeSubmodules`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Submodules {
+    #[default]
+    Recursive,
+    TopLevel,
+    None,
+}
+
+impl Submodules {
+    pub const ALL: [Submodules; 3] = [Submodules::Recursive, Submodules::TopLevel, Submodules::None];
+}
+
+impl std::fmt::Display for Submodules {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Submodules::Recursive => "Recursive",
+            Submodules::TopLevel => "Top level only",
+            Submodules::None => "Skip",
+        })
+    }
+}
+
 /// Where the windows go that agents open while they test an app ([`crate::screen`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -162,8 +234,16 @@ pub struct Settings {
     pub confirm_delete: bool,
     #[serde(default = "yes")]
     pub confirm_delete_thread: bool,
+    /// The last thread is the one behind the dashboard at the start.
     #[serde(default = "yes")]
     pub open_last_thread: bool,
+    #[serde(default)]
+    pub start_page: StartPage,
+    /// Ask before the pin is taken off a thread, and before one is archived.
+    #[serde(default)]
+    pub confirm_unpin: bool,
+    #[serde(default)]
+    pub confirm_archive: bool,
     /// The panel docked at the chat's right: closed until it is asked for, as in the Electron app.
     #[serde(default)]
     pub show_right_panel: bool,
@@ -237,10 +317,23 @@ pub struct Settings {
     /// An installed monospace family picked for code, tool output and diffs (`None` keeps the system monospace).
     #[serde(default)]
     pub code_font_family: Option<String>,
+    /// An installed family for terminals (`None`: that of code), and how large their letters are.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_font_family: Option<String>,
+    #[serde(default = "twelve")]
+    pub terminal_font_size: u32,
+    /// The same for the text that is typed in the composer (`None`: the interface font).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_font_family: Option<String>,
+    #[serde(default = "fourteen")]
+    pub prompt_font_size: u32,
     /// Text drawn slightly heavier, as macOS font smoothing (and the Electron app) draws it.
     #[serde(default = "yes")]
     pub font_smoothing: bool,
-    /// Always show the composer's usage button, not just the percent left under 20 %.
+    /// At or under this many percent left usage is low, of which the composer warns. 0: never.
+    #[serde(default = "twenty")]
+    pub usage_low: u32,
+    /// Always show the percent left beside the composer's usage button, not just when it is low.
     #[serde(default)]
     pub usage_always_show: bool,
     /// The agent's usage limits as a gauge beside the send button.
@@ -277,6 +370,11 @@ pub struct Settings {
     pub send_key: SendKey,
     #[serde(default)]
     pub chat_width: ChatWidth,
+    #[serde(default)]
+    pub diff_colors: DiffColors,
+    /// Long lines of code in the chat go on out of sight instead of breaking.
+    #[serde(default)]
+    pub code_straight: bool,
     /// How the time of day is said.
     #[serde(default)]
     pub hours: crate::clock::Hours,
@@ -365,6 +463,11 @@ pub struct Settings {
     /// Nothing: one of the thread's agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text_model: Option<String>,
+    /// A new worktree begins at what the remote has of the branch, not at what is here of it.
+    #[serde(default = "yes")]
+    pub worktree_from_remote: bool,
+    #[serde(default)]
+    pub worktree_submodules: Submodules,
     /// What Polaris puts away by itself.
     #[serde(default, skip_serializing_if = "crate::storage::Rules::is_default")]
     pub cleanup: crate::storage::Rules,
@@ -449,6 +552,18 @@ pub(super) fn sixty() -> u32 {
     60
 }
 
+pub(super) fn twenty() -> u32 {
+    20
+}
+
+pub(super) fn twelve() -> u32 {
+    12
+}
+
+pub(super) fn fourteen() -> u32 {
+    14
+}
+
 pub(super) fn three() -> u32 {
     3
 }
@@ -471,6 +586,17 @@ impl Default for Settings {
 pub const NICKNAME_MAX: usize = 32;
 
 impl Settings {
+    /// Whether long lines break wherever that can be chosen: in the code of replies, in files and
+    /// in diffs.
+    pub fn wraps(&self) -> bool {
+        !(self.code_straight || self.file.straight || self.diff.straight)
+    }
+
+    /// Has them break, or go on out of sight, in all of these.
+    pub fn set_wraps(&mut self, on: bool) {
+        (self.code_straight, self.file.straight, self.diff.straight) = (!on, !on, !on);
+    }
+
     /// The nickname of the model listed under `id`, when it has one.
     pub fn nickname(&self, id: &str) -> Option<&str> {
         self.model_nicknames.get(id).map(String::as_str).filter(|n| !n.is_empty())

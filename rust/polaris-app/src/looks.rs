@@ -347,13 +347,13 @@ impl App {
         if st.banner.is_some() {
             buttons = buttons.push(small("Remove", LookMsg::RemoveBanner, true));
         }
-        let rows = vec![crate::settings_view::setting_row(
+        let banner = crate::settings_view::setting_row(
             t,
             "Banner",
-            "Your own picture at the top of the sidebar, fading into it. Without one the theme's artwork shows. It stays on this computer; Sidebar artwork below turns it off, and so does Calm mode.",
+            "Your own picture at the top of the sidebar, fading into it. Without one the theme's artwork shows. It stays on this computer; Sidebar artwork below turns it off.",
             buttons.into(),
-        )];
-        crate::settings_view::card(t, Some("Sidebar"), rows)
+        );
+        crate::settings_view::card(t, Some("Sidebar"), self.paused_note(t).into_iter().chain([banner]).collect())
     }
 
     /// The sidebar banner: your picture if you chose one.
@@ -423,7 +423,8 @@ impl App {
         if st.background.is_some() {
             buttons = buttons.push(small("Remove", LookMsg::RemoveImage, true));
         }
-        let mut rows: Vec<El<'_>> = vec![crate::settings_view::setting_row(t, "Picture", "Your own image behind the whole window. It stays on this computer. Calm mode hides it.", buttons.into())];
+        let mut rows: Vec<El<'_>> = self.paused_note(t).into_iter().collect();
+        rows.push(crate::settings_view::setting_row(t, "Picture", "Your own image behind the whole window. It stays on this computer.", buttons.into()));
         if st.background.is_some() {
             rows.push(crate::settings_view::setting_row(t, "Show it", "", crate::settings_view::sw(t, st.background_enabled, |on| Msg::Look(LookMsg::Show(on)))));
             let dim = slider(DIM, st.background_dim, |v| Msg::Look(LookMsg::Dim(v))).width(220);

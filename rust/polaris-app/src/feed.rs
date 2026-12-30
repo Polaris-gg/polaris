@@ -25,6 +25,8 @@ const ENOUGH: f32 = 24.0;
 const PAUSE: Duration = Duration::from_millis(120);
 /// So near to its end the list is at its end (`TIMELINE_FOLLOW_REARM_THRESHOLD_PX`).
 const NEAR: f32 = 40.0;
+/// So much of a page stays in sight when a key goes to the next one.
+const STAYS: f32 = 36.0;
 /// The button comes once the list was away from the end for so long (`showScrollDebouncer`).
 const AWAY: Duration = Duration::from_millis(150);
 /// How long the composer takes to fold and to unfold.
@@ -45,6 +47,8 @@ pub enum Scrolled {
     Back,
     /// The folded composer was pressed.
     Unfold,
+    /// A page down, or up, by a key in the composer.
+    Page(bool),
 }
 
 /// How far the list went in one turning of the wheel.
@@ -245,14 +249,15 @@ impl<M, T, R: iced::advanced::Renderer> Widget<M, T, R> for Feed<'_, M, T, R> {
 }
 
 /// How wide a line of the composer is.
-fn wide(words: &str, size: f32) -> f32 {
+fn wide(words: &str, scale: f32) -> f32 {
     use iced::advanced::text::{self, Paragraph as _};
+    let (font, size) = uifont::prompt();
     let words = text::Text {
         content: words,
         bounds: Size::INFINITE,
-        size: size.into(),
+        size: (size * scale).into(),
         line_height: Default::default(),
-        font: uifont::current(),
+        font,
         align_x: Default::default(),
         align_y: iced::alignment::Vertical::Top,
         shaping: text::Shaping::Advanced,
@@ -292,7 +297,7 @@ impl App {
             let words = self.editor.text();
             let words = words.trim_end();
             // The buttons at its right end have their room.
-            !words.contains('\n') && words.len() < 400 && wide(words, self.tokens().s(14.0)) < self.lane(self.project(&thread.project_id).is_some()).1 - 220.0
+            !words.contains('\n') && words.len() < 400 && wide(words, self.tokens().scale) < self.lane(self.project(&thread.project_id).is_some()).1 - 220.0
         };
         self.settings().fold_composer
             && !thread.messages.is_empty()
@@ -335,6 +340,18 @@ impl App {
             Scrolled::Unfold => {
                 self.composer_folded = None;
                 return iced::widget::operation::focus(COMPOSER_ID);
+            }
+            Scrolled::Page(down) => {
+                let key = key_of(&id);
+                let at = anim::track(key);
+                let page = (at.view - STAYS).max(0.0);
+                let to = (at.to + if down { page } else { -page }).clamp(0.0, at.max);
+                anim::go(key, to);
+                if down && to >= at.max - NEAR {
+                    self.composer_folded = None;
+                } else if !down && to < at.max && self.can_fold(&id) {
+                    self.composer_folded = Some(id);
+                }
             }
         }
         Task::none()
@@ -524,6 +541,19 @@ mod tests {
         hand.look(&mut app);
         let track = anim::track(key_of(&id));
         assert!(near(track.to, track.max), "{track:?}");
+
+        // Its keys go through the messages, a page at a time, and back.
+        let of = |app: &mut App, hand: &mut crate::alone::Hand, down: bool| {
+            drop(app.update(Msg::Feed(id.clone(), Scrolled::Page(down))));
+            hand.look(app);
+            anim::track(key_of(&id))
+        };
+        let up = of(&mut app, &mut hand, false);
+        assert!(near(track.max - up.to, track.view - STAYS) && app.composer_folded.is_some(), "{track:?} {up:?}");
+        let down = of(&mut app, &mut hand, true);
+        assert!(down.to > up.to, "{down:?}");
+        let end = of(&mut app, &mut hand, true);
+        assert!(near(end.to, end.max) && app.composer_folded.is_none(), "{end:?}");
 
         // More than a line in it stays in sight, and so does what waits for an answer.
         turn(&mut hand, &mut app, 1.0);

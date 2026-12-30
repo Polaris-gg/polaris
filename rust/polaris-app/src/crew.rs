@@ -114,7 +114,9 @@ impl App {
         }
         let crew = self.store.state.crew(&thread.id);
         match crew.iter().position(|a| a.id == thread.id) {
+            Some(i) if crew.len() > 1 && self.calm() => format!("Message {}…", agent_label(self.settings(), &crew, i)),
             Some(i) if crew.len() > 1 => format!("Message {}, the others keep their own chats", agent_label(self.settings(), &crew, i)),
+            _ if self.calm() => crate::calm::hint(thread).into(),
             _ => "Ask anything, @tag files/folders, $use skills, or / for commands".into(),
         }
     }

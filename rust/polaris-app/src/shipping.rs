@@ -832,7 +832,7 @@ fn pull_tip<'a>(t: Tokens, own: &'a OwnPull) -> El<'a> {
     }
     let files = own.files.map(|n| format!("{n} file{} ", plural(n as usize))).unwrap_or_default();
     let stat = |sign: char, n: u64, ink: Color| text(format!("{sign}{n}")).size(t.s(11.0)).font(uifont::code_font()).color(ink);
-    all.push(entry(icon("file-diff", t.s(12.0), t.muted_foreground).into(), row![words(files, ink), stat('+', pull.additions, t.success), stat('-', pull.deletions, t.error)].spacing(4).align_y(Alignment::Center).into())).into()
+    all.push(entry(icon("file-diff", t.s(12.0), t.muted_foreground).into(), row![words(files, ink), stat('+', pull.additions, t.added()), stat('-', pull.deletions, t.removed())].spacing(4).align_y(Alignment::Center).into())).into()
 }
 
 /// The checks by name, those that need somebody first.
@@ -1007,7 +1007,7 @@ fn commit_sheet<'a>(t: Tokens, c: &'a Committing, files: &'a [FileChange], s: Op
     } else {
         let stats = |added: usize, removed: usize| {
             let one = |words: String, ink: Color| text(words).size(t.s(13.0)).font(uifont::code_font()).color(ink).wrapping(Wrapping::None);
-            row![one(format!("+{added}"), t.success), one(" / ".into(), muted), one(format!("-{removed}"), t.error)]
+            row![one(format!("+{added}"), t.added()), one(" / ".into(), muted), one(format!("-{removed}"), t.removed())]
         };
         let mut list = Column::new().spacing(2).padding(4);
         for f in files.iter().take(FILES) {

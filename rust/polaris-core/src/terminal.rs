@@ -29,6 +29,9 @@ use std::time::Duration;
 const HISTORY: usize = 5000;
 /// A shell that has not written anything after this is taken for a silent one.
 const SILENT: Duration = Duration::from_secs(4);
+/// What a shell has to end in once its terminal is closed.
+#[cfg(not(windows))]
+const LEAVES: Duration = Duration::from_secs(3);
 
 /// What the window has to hear of.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -196,6 +199,21 @@ impl std::fmt::Debug for Terminal {
     }
 }
 
+/// Ends a shell that is still there in a while. Some take no notice when their terminal closes: old
+/// versions of bash forget it when that comes just between two commands. What comes back is to be
+/// kept until the shell has gone.
+#[cfg(not(windows))]
+fn end_if_it_stays(shell: u32) -> std::sync::mpsc::Sender<()> {
+    use std::process::Stdio;
+    let (gone, waits) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        if waits.recv_timeout(LEAVES) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+            let _ = crate::platform::cmd("kill").args(["-KILL", &shell.to_string()]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+        }
+    });
+    gone
+}
+
 impl Drop for Terminal {
     fn drop(&mut self) {
         if let Some(to) = self.ear.0.to.get() {
@@ -253,7 +271,11 @@ impl Terminal {
         std::thread::Builder::new()
             .name("terminal".into())
             .spawn(move || {
-                drop(reads.join());
+                let over = reads.join();
+                // Now the shell is asked to end, and waited for.
+                #[cfg(not(windows))]
+                let _gone = end_if_it_stays(shell);
+                drop(over);
                 (left.0.tell)(News::Ended);
             })
             .map_err(|e| e.to_string())?;
@@ -645,6 +667,19 @@ mod tests {
     fn a_closed_terminal_ends_its_shell() {
         let (terminal, news) = shell(&std::env::temp_dir());
         terminal.enter("echo up");
+        shows(&terminal, "up");
+        drop(terminal);
+        let until = Instant::now() + Duration::from_secs(60);
+        while news.recv_timeout(until.saturating_duration_since(Instant::now())).expect("it did not end") != News::Ended {}
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_shell_that_does_not_heed_the_end_ends_too() {
+        let (tell, news) = channel();
+        let tell = Mutex::new(tell);
+        let deaf = (PathBuf::from("/bin/sh"), vec!["-c", "trap '' HUP; echo up; while :; do sleep 1; done"]);
+        let terminal = Terminal::of(vec![deaf], &std::env::temp_dir(), &[], SIZE, palette(), move |n| drop(tell.lock().unwrap().send(n))).unwrap();
         shows(&terminal, "up");
         drop(terminal);
         let until = Instant::now() + Duration::from_secs(60);

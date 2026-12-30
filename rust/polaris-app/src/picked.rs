@@ -117,7 +117,7 @@ impl App {
         ids.sort_by_key(|id| self.in_sight(id));
         self.store.hold();
         let all: Vec<Task<Msg>> = ids.into_iter().map(|id| match what {
-            All::Unpin => self.menu_update(MenuMsg::Pin(id, false)),
+            All::Unpin => self.unpin(&id),
             All::Settle => self.update_inner(Msg::Settle(id, true)),
             All::Snooze(until) => self.update_inner(Msg::Snooze(id, until)),
             All::Titles => self.name_update(NameMsg::Ask(id)),

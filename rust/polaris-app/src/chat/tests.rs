@@ -15,6 +15,17 @@ fn a_step_of_the_agents_list_has_its_mark_and_its_time() {
     assert_eq!(task_time(None, Completed), "");
 }
 
+#[test]
+fn a_block_of_code_can_wrap_otherwise_than_the_others() {
+    let mut blocks = Blocks::default();
+    assert!(blocks.wraps(1));
+    blocks.turned.insert(1);
+    assert_eq!((blocks.wraps(1), blocks.wraps(2)), (false, true));
+    // Where code does not wrap by itself, the same switch makes one block wrap.
+    blocks.straight = true;
+    assert_eq!((blocks.wraps(1), blocks.wraps(2)), (true, false));
+}
+
 fn tool(name: &str) -> Message {
     Message::Tool { id: String::new(), name: name.into(), summary: String::new(), output: None, is_error: false }
 }

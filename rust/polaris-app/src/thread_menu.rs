@@ -61,6 +61,9 @@ pub enum MenuPage {
     Restore,
     /// "Delete it?"
     Delete,
+    /// "Unpin it?" and "Archive it?", for those who want to be asked.
+    Unpin,
+    Archive,
 }
 
 #[derive(Clone, Debug)]
@@ -141,12 +144,14 @@ impl App {
                     self.persist();
                 }
             }
+            MenuMsg::Archive(id, true) if self.settings().confirm_archive && self.asks_first(&id, MenuPage::Archive) => {}
+            MenuMsg::Pin(id, false) if self.settings().confirm_unpin && self.asks_first(&id, MenuPage::Unpin) => {}
             MenuMsg::Archive(id, on) => return self.archive(&id, on),
             MenuMsg::Pin(id, true) => {
                 let first = self.store.state.pins.first().cloned();
                 return self.pin(&id, first.as_deref());
             }
-            MenuMsg::Pin(id, false) => return self.file(&id, Some(Deed::Unpinned), |_| {}),
+            MenuMsg::Pin(id, false) => return self.unpin(&id),
             MenuMsg::Discard(id) => return self.discard_draft(&id),
             MenuMsg::NewLike(id) => {
                 self.thread_menu = None;
@@ -166,6 +171,21 @@ impl App {
         let page = menu.page;
         self.thread_menu = Some(menu);
         to_field(page)
+    }
+
+    pub(crate) fn unpin(&mut self, id: &str) -> Task<Msg> {
+        self.file(id, Some(Deed::Unpinned), |_| {})
+    }
+
+    /// Turns the thread's menu to the page that asks whether to do it. Not when the answer comes
+    /// from that page.
+    fn asks_first(&mut self, id: &str, page: MenuPage) -> bool {
+        if self.thread_menu.as_ref().is_some_and(|menu| menu.thread_id == id && menu.page == page) {
+            return false;
+        }
+        let at = self.thread_menu.as_ref().map_or(self.cursor, |menu| menu.at);
+        drop(self.open_thread_menu(ThreadMenu::new(id.to_owned(), at, page)));
+        true
     }
 
     /// Puts a thread into the archive, or takes it out.
@@ -275,19 +295,15 @@ impl App {
                     1 => ("Delete 1 thread?".to_owned(), "Its conversation is", "Delete thread", on(MenuMsg::All(All::Delete))),
                     many => (format!("Delete {many} threads?"), "Their conversations are", "Delete threads", on(MenuMsg::All(All::Delete))),
                 };
-                let ask = column![
-                    text(what).size(t.s(14.0)).font(uifont::medium()),
-                    text(format!("{whose} gone for good. Files on disk are not touched.")).size(t.s(12.0)).color(t.muted_foreground),
-                ];
-                vec![
-                    container(ask.spacing(2)).padding([6, 8]).into(),
-                    item("trash", label, does).danger().el(t),
-                    item("x", "Cancel", on(MenuMsg::Close)).el(t),
-                ]
+                doubt(t, what, format!("{whose} gone for good. Files on disk are not touched."), item("trash", label, does).danger())
+            }
+            MenuPage::Unpin => doubt(t, format!("Unpin “{}”?", th.title), "It goes back among the other threads.".into(), item("pin-off", "Unpin thread", on(MenuMsg::Pin(th.id.clone(), false)))),
+            MenuPage::Archive => {
+                doubt(t, format!("Archive “{}”?", th.title), "Settings → Archive keeps it.".into(), item("archive", "Archive thread", on(MenuMsg::Archive(th.id.clone(), true))))
             }
         };
         let title = match menu.page {
-            MenuPage::Main | MenuPage::Delete => None,
+            MenuPage::Main | MenuPage::Delete | MenuPage::Unpin | MenuPage::Archive => None,
             MenuPage::Snooze if many > 1 => Some("Snooze threads"),
             MenuPage::Snooze => Some("Snooze thread"),
             MenuPage::Copy => Some("Copy"),
@@ -298,7 +314,7 @@ impl App {
         }
         // A rule is lower than a row, and the field for a time is higher: near enough to keep the
         // menu in the window.
-        let more = if matches!(menu.page, MenuPage::Snooze | MenuPage::Delete) { 44.0 } else { 0.0 };
+        let more = if matches!(menu.page, MenuPage::Snooze | MenuPage::Delete | MenuPage::Unpin | MenuPage::Archive) { 44.0 } else { 0.0 };
         let height = rows.len() as f32 * 28.0 + more;
         ui::floating(t, self.window, ui::menu(t, WIDTH, rows), menu.at, Size::new(t.s(WIDTH), t.s(height)), on(MenuMsg::Close))
     }
@@ -440,6 +456,74 @@ fn item<'a>(name: &'static str, label: &'static str, msg: Msg) -> Item<'a> {
     ui::item(label).icon(name).on(msg)
 }
 
+/// A question before something is done, with the way out of it.
+fn doubt<'a>(t: Tokens, what: String, note: String, does: Item<'a>) -> Vec<El<'a>> {
+    let ask = column![text(what).size(t.s(14.0)).font(uifont::medium()), text(note).size(t.s(12.0)).color(t.muted_foreground)];
+    vec![container(ask.spacing(2)).padding([6, 8]).into(), does.el(t), item("x", "Cancel", on(MenuMsg::Close)).el(t)]
+}
+
 fn to_field(page: MenuPage) -> Task<Msg> {
     if page == MenuPage::Snooze { operation::focus(UNTIL) } else { Task::none() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use polaris_core::model::{Message, ProviderKind};
+
+    #[test]
+    fn unpinning_and_archiving_can_ask_first() {
+        crate::alone::run("thread_menu::tests::in_the_app");
+    }
+
+    #[ignore = "`unpinning_and_archiving_can_ask_first` runs it, as a process of its own"]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn in_the_app() {
+        let Some(dir) = crate::alone::folder() else { return };
+        let work = dir.join("harbor");
+        std::fs::create_dir_all(&work).unwrap();
+        let (mut app, _) = App::new();
+        app.window = Size::new(1200.0, 800.0);
+        let project = app.store.add_project(&work).unwrap();
+        let id = app.store.add_thread(&project, ProviderKind::Claude).unwrap();
+        let t = app.store.thread_mut(&id).unwrap();
+        t.title = "Count the piers".into();
+        t.messages.push(Message::User { text: "how many?".into(), attachments: vec![], at: None, steer: false });
+        let tell = |app: &mut App, msg: MenuMsg| {
+            drop(app.update(Msg::ThreadMenu(msg)));
+            drop(app.view());
+        };
+        let asks = |app: &App| app.thread_menu.as_ref().map(|menu| menu.page);
+        let pinned = |app: &App| app.store.state.is_pinned(&id);
+        let pin = |on| MenuMsg::Pin(id.clone(), on);
+        let archive = || MenuMsg::Archive(id.clone(), true);
+
+        // Unless it was asked for, there is no question.
+        tell(&mut app, pin(true));
+        assert!(pinned(&app));
+        tell(&mut app, pin(false));
+        assert_eq!((pinned(&app), asks(&app)), (false, None));
+
+        // With it the menu opens and asks. The same again from there is the answer.
+        for flag in [Flag::ConfirmUnpin, Flag::ConfirmArchive] {
+            drop(app.update(Msg::Toggle(flag)));
+        }
+        tell(&mut app, pin(true));
+        assert_eq!((pinned(&app), asks(&app)), (true, None), "a pin is set without a question");
+        tell(&mut app, pin(false));
+        assert_eq!((pinned(&app), asks(&app)), (true, Some(MenuPage::Unpin)));
+        tell(&mut app, MenuMsg::Close);
+        assert_eq!((pinned(&app), asks(&app)), (true, None));
+        tell(&mut app, pin(false));
+        tell(&mut app, pin(false));
+        assert_eq!((pinned(&app), asks(&app)), (false, None));
+
+        // An open question about one thing does not answer that about another.
+        tell(&mut app, pin(true));
+        tell(&mut app, pin(false));
+        tell(&mut app, archive());
+        assert_eq!((app.thread(&id).unwrap().archived.is_some(), asks(&app)), (false, Some(MenuPage::Archive)));
+        tell(&mut app, archive());
+        assert_eq!((app.thread(&id).unwrap().archived.is_some(), asks(&app)), (true, None));
+    }
 }

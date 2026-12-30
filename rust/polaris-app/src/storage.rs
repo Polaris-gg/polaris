@@ -152,15 +152,21 @@ impl App {
         here && thread.worktree.as_ref().is_some_and(|w| self.storage.going.contains(&w.path) || !w.path.exists())
     }
 
-    /// Makes it again.
-    pub(crate) fn worktree_again(&self, repo: PathBuf, w: WorktreeRef) -> impl Future<Output = Result<(), String>> + Send + 'static {
-        let kept = self.storage.kept.clone();
+    /// Makes it again, and says what is wrong with its submodules.
+    pub(crate) fn worktree_again(&self, repo: PathBuf, w: WorktreeRef) -> impl Future<Output = Result<Option<String>, String>> + Send + 'static {
+        let (kept, modules) = (self.storage.kept.clone(), self.settings().worktree_submodules);
         async move {
             let work = move || {
-                let mut kept = kept.lock().unwrap_or_else(PoisonError::into_inner);
-                kept.push(w.path.clone());
-                // The clean-up may not have come to it yet.
-                if w.path.join(".git").is_file() { Ok(()) } else { worktree::bring_back(&repo, &w.path, &w.branch).map_err(|e| format!("{e:#}")) }
+                {
+                    let mut kept = kept.lock().unwrap_or_else(PoisonError::into_inner);
+                    kept.push(w.path.clone());
+                    // The clean-up may not have come to it yet.
+                    if w.path.join(".git").is_file() {
+                        return Ok(None);
+                    }
+                    worktree::bring_back(&repo, &w.path, &w.branch).map_err(|e| format!("{e:#}"))?;
+                }
+                Ok(worktree::fill(&repo, &w.path, modules).err().map(|e| format!("{e:#}")))
             };
             tokio::task::spawn_blocking(work).await.unwrap_or_else(|e| Err(e.to_string()))
         }

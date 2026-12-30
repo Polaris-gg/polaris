@@ -438,6 +438,16 @@ pub async fn fetch(dir: &Path) -> Result<bool> {
     Ok(known().await? != before)
 }
 
+/// Where a new worktree of a folder begins at best: at what the remote has of its branch, for which
+/// it is asked now. `None`: at what is here, because nothing newer is there, the remote does not
+/// answer in time, or there are commits here that it lacks.
+pub async fn newest(dir: &Path) -> Option<String> {
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(20), fetch(dir)).await;
+    let at = dir.to_owned();
+    let now = tokio::task::spawn_blocking(move || standing(&at)).await.ok()?;
+    now.copy.filter(|_| now.ahead == 0 && now.behind > 0)
+}
+
 /// The checked-out commit: its short name, and the first line of its message.
 pub fn last(dir: &Path) -> Option<(String, String)> {
     let line = git_sync(dir, &["log", "-1", "--format=%h %s"])?;
@@ -557,6 +567,28 @@ mod tests {
     }
 
     #[test]
+    fn a_worktree_begins_at_what_the_remote_has() {
+        let harbor = Harbor::new();
+        let app = harbor.clone("app");
+        save(&app, "a.txt", "first");
+        assert_eq!(wait(newest(&app)), None, "the branch is not there");
+        run(&app, &["push", "-q", "-u", "origin", "main"]);
+        assert_eq!(wait(newest(&app)), None, "the same is there");
+        let mate = harbor.clone("mate");
+        save(&mate, "b.txt", "theirs");
+        run(&mate, &["push", "-q", "origin", "main"]);
+        assert_eq!(wait(newest(&app)).as_deref(), Some("origin/main"));
+        let tree = crate::worktree::create(&app, &harbor.0.join("trees"), "polaris", "Piers", Some("origin/main")).unwrap();
+        assert!(tree.path.join("b.txt").exists() && !app.join("b.txt").exists());
+        assert_eq!(standing(&tree.path).copy, None, "what is committed there does not go to main");
+        // One that does not answer has what it had.
+        std::fs::rename(harbor.0.join("server.git"), harbor.0.join("away.git")).unwrap();
+        assert_eq!(wait(newest(&app)).as_deref(), Some("origin/main"));
+        save(&app, "c.txt", "ours");
+        assert_eq!(wait(newest(&app)), None);
+    }
+
+    #[test]
     fn a_branch_knows_how_it_stands_with_its_remote() {
         let harbor = Harbor::new();
         let alone = harbor.repo("alone");
@@ -630,6 +662,7 @@ mod tests {
         assert!(wait(fetch(&app)).unwrap() && !wait(fetch(&app)).unwrap());
         let theirs = run(&mate, &["rev-parse", "HEAD"]);
         assert_eq!(run(&app, &["rev-parse", "origin/main", "fork/main", "HEAD"]).lines().collect::<Vec<_>>(), [&theirs, &theirs, &here]);
+        assert_eq!(wait(newest(&app)), None, "a worktree must not lack the commit that is only here");
 
         // Somebody's pull request, as `gh pr checkout` leaves it: an address, and their branch's name.
         run(&harbor.0, &["init", "-q", "--bare", "-b", "main", "theirs.git"]);

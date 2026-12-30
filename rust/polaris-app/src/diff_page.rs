@@ -133,7 +133,7 @@ impl App {
         let mut right = row![].spacing(2).align_y(Alignment::Center);
         if let Some((added, removed)) = totals {
             let stat = |sign: char, n: usize, ink: Color| text(format!("{sign}{}", count(n))).size(t.s(11.0)).font(uifont::code_font()).color(ink).wrapping(Wrapping::None);
-            right = right.push(row![stat('+', added, t.success), stat('-', removed, t.error)].spacing(4)).push(space().width(4));
+            right = right.push(row![stat('+', added, t.added()), stat('-', removed, t.removed())].spacing(4)).push(space().width(4));
         }
         right = match refresh {
             None => right,
@@ -282,7 +282,7 @@ fn file_rows<'a>(t: Tokens, of: &Of, tab: &'a DiffTab, shown: &'a Shown, inset: 
             (icon(if r.open { "chevron-down" } else { "chevron-right" }, t.s(14.0), t.muted_foreground), t.foreground)
         } else {
             let kind = shown.place(&r.node.path).map_or(Kind::Changed, |i| shown.files()[i].kind);
-            (file_icon(t, &r.node.name, t.s(16.0)), color_of(kind, t.dark))
+            (file_icon(t, &r.node.name, t.s(16.0)), color_of(kind, t))
         };
         let mark = container(mark).center(t.s(16.0));
         let line = row![space().width(inset + r.depth as f32 * 14.0), mark, space().width(5), fit(r.node.name.clone(), t.s(12.0)).color(ink).width(Length::Fill)].align_y(Alignment::Center);

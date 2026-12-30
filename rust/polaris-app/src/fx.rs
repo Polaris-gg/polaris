@@ -198,8 +198,6 @@ pub fn glow_look(glow: Glow, dark: bool, warn: Color, since: Instant) -> Option<
     }
 }
 
-/// At or under this many percent left, usage is low.
-pub const QUOTA_LOW: f32 = 20.0;
 /// It has to climb this far over the line before falling under it flashes again.
 const QUOTA_REARM: f32 = 5.0;
 /// How long the warning flashes.
@@ -215,16 +213,18 @@ pub struct QuotaLow {
 }
 
 impl QuotaLow {
-    /// Takes the percent left for the thread on screen (`None` while unknown or without limits).
-    pub fn step(&mut self, left: Option<f32>, now: Instant) {
-        match left {
-            Some(l) if l <= QUOTA_LOW => {
+    /// Takes the percent left for the thread on screen (`None` while unknown or without limits), and
+    /// at how many it is low. 0: it never is, not even when nothing is left.
+    pub fn step(&mut self, left: Option<f32>, line: u32, now: Instant) {
+        let line = line as f32;
+        match left.filter(|_| line > 0.0) {
+            Some(l) if l <= line => {
                 if !self.spent {
                     self.spent = true;
                     self.flash_at = Some(now);
                 }
             }
-            Some(l) if l < QUOTA_LOW + QUOTA_REARM => {}
+            Some(l) if l < line + QUOTA_REARM => {}
             _ => self.spent = false,
         }
     }
@@ -376,25 +376,34 @@ mod tests {
         let t0 = Instant::now();
         let at = |secs: u64| t0 + Duration::from_secs(secs);
         let mut q = QuotaLow::default();
-        q.step(None, t0);
-        q.step(Some(60.0), t0);
+        q.step(None, 20, t0);
+        q.step(Some(60.0), 20, t0);
         assert_eq!(q.flashing(t0), None);
-        q.step(Some(20.0), at(1));
+        q.step(Some(20.0), 20, at(1));
         assert_eq!(q.flashing(at(1)), Some(at(1)), "at the line counts as low");
         assert_eq!(q.flashing(at(4)), Some(at(1)));
         assert_eq!(q.flashing(at(5)), None, "four seconds and it is over");
         // Still low, or back up but not clear of the line: no second flash.
-        q.step(Some(12.0), at(10));
-        q.step(Some(23.0), at(11));
-        q.step(Some(19.0), at(12));
+        q.step(Some(12.0), 20, at(10));
+        q.step(Some(23.0), 20, at(11));
+        q.step(Some(19.0), 20, at(12));
         assert_eq!(q.flashing(at(12)), None);
         // Clear of the line by five points and down again: it flashes again.
-        q.step(Some(25.0), at(20));
-        q.step(Some(18.0), at(21));
+        q.step(Some(25.0), 20, at(20));
+        q.step(Some(18.0), 20, at(21));
         assert_eq!(q.flashing(at(21)), Some(at(21)));
         // A thread without limits arms it again too.
-        q.step(None, at(30));
-        q.step(Some(5.0), at(31));
+        q.step(None, 20, at(30));
+        q.step(Some(5.0), 20, at(31));
         assert_eq!(q.flashing(at(31)), Some(at(31)));
+        // The line is where the user puts it, and there may be none.
+        q.step(Some(90.0), 10, at(40));
+        q.step(Some(12.0), 10, at(41));
+        assert_eq!(q.flashing(at(41)), None);
+        q.step(Some(10.0), 10, at(42));
+        assert_eq!(q.flashing(at(42)), Some(at(42)));
+        let mut never = QuotaLow::default();
+        never.step(Some(0.0), 0, t0);
+        assert_eq!(never.flashing(t0), None);
     }
 }

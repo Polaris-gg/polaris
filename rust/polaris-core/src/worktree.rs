@@ -4,6 +4,7 @@
 //! They live under `<home>/worktrees/<project folder>-<hash>/<name>`, never inside the project.
 //! Removing one leaves its branch alone: it may hold the only copy of the work.
 
+use crate::model::Submodules;
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 
@@ -75,7 +76,8 @@ pub fn create(repo: &Path, root: &Path, prefix: &str, name: &str, base: Option<&
         path = parent.join(format!("{slug}-{n}"));
     }
     std::fs::create_dir_all(&parent).context("could not make the worktrees folder")?;
-    let mut args = vec!["worktree", "add", "-b", &branch];
+    // A branch of a remote is where this one begins. It is not where its commits are to go.
+    let mut args = vec!["worktree", "add", "--no-track", "-b", &branch];
     let path_str = path.to_string_lossy().into_owned();
     args.push(&path_str);
     if let Some(base) = base.filter(|b| !b.trim().is_empty()) {
@@ -100,9 +102,24 @@ pub fn remove(repo: &Path, path: &Path, force: bool) -> Result<()> {
     Ok(())
 }
 
+/// Gets what the submodules of a new worktree hold, whose folders git leaves empty. Not in an
+/// isolated project, where git does not reach the network.
+pub fn fill(repo: &Path, path: &Path, mode: Submodules) -> Result<()> {
+    if crate::sandbox::is_isolated(repo) { Ok(()) } else { fill_by(path, mode, &[]) }
+}
+
+pub(crate) fn fill_by(path: &Path, mode: Submodules, settings: &[&str]) -> Result<()> {
+    if mode == Submodules::None || !path.join(".gitmodules").is_file() {
+        return Ok(());
+    }
+    let deep: &[&str] = if mode == Submodules::Recursive { &["--recursive"] } else { &[] };
+    git(path, &[settings, &["submodule", "--quiet", "update", "--init"], deep].concat()).map(drop)
+}
+
 /// Takes a worktree back that nobody has used yet, with its branch.
 pub fn undo(repo: &Path, made: &Worktree) -> Result<()> {
-    remove(repo, &made.path, false)?;
+    // Git has to be forced to when there are submodules in it.
+    remove(repo, &made.path, !dirty(&made.path))?;
     git(repo, &["branch", "-d", &made.branch]).map(drop)
 }
 
@@ -159,7 +176,7 @@ pub fn real(path: &Path) -> PathBuf {
 
 /// Whether a worktree has uncommitted changes (including new files).
 pub fn dirty(path: &Path) -> bool {
-    git(path, &["status", "--porcelain"]).map(|s| !s.is_empty()).unwrap_or(false)
+    git(path, &["status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none"]).map(|s| !s.is_empty()).unwrap_or(false)
 }
 
 /// Commits made on the worktree's branch since it left `base`.
@@ -250,6 +267,31 @@ mod tests {
         assert_eq!(list(&repo).len(), 3);
         fs::remove_dir_all(&repo).unwrap();
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_worktree_has_its_submodules() {
+        // Git takes none from a folder unless it is told to.
+        let local = ["-c", "protocol.file.allow=always"];
+        let [inner, middle, outer] = [repo(), repo(), repo()];
+        for (to, name, from) in [(&middle, "inner", &inner), (&outer, "middle", &middle)] {
+            git(to, &[&local[..], &["submodule", "--quiet", "add", &from.to_string_lossy().replace('\\', "/"), name]].concat()).unwrap();
+            git(to, &["commit", "-q", "-m", name]).unwrap();
+        }
+        let root = std::env::temp_dir().join(format!("polaris-wt-root-{}", crate::model::new_id("s")));
+        for (mode, has) in [(Submodules::None, [false, false]), (Submodules::TopLevel, [true, false]), (Submodules::Recursive, [true, true])] {
+            let tree = create(&outer, &root, "polaris", "Piers", None).unwrap();
+            fill_by(&tree.path, mode, &local).unwrap();
+            assert_eq!(["middle/a.txt", "middle/inner/a.txt"].map(|file| tree.path.join(file).exists()), has, "{mode:?}");
+            fs::write(tree.path.join("b.txt"), "").unwrap();
+            assert!(undo(&outer, &tree).is_err(), "somebody worked in it");
+            fs::remove_file(tree.path.join("b.txt")).unwrap();
+            undo(&outer, &tree).unwrap();
+            assert!(!tree.path.exists() && !branch_exists(&outer, &tree.branch));
+        }
+        for dir in [&inner, &middle, &outer, &root] {
+            let _ = crate::store::remove_dir(dir);
+        }
     }
 
     #[test]

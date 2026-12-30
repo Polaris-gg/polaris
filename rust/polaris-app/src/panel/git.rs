@@ -95,8 +95,8 @@ impl App {
         let stat = |sign: char, n: usize, ink: Color| text(format!("{sign}{n}")).size(t.s(11.0)).font(uifont::code_font()).color(ink).wrapping(Wrapping::None);
         let total = row![
             text(if g.files == 0 { "No uncommitted changes".to_owned() } else { format!("{} changed file{}", g.files, if g.files == 1 { "" } else { "s" }) }).size(t.s(12.0)).font(uifont::medium()).color(t.muted_foreground).width(Length::Fill),
-            stat('+', g.added, t.success),
-            stat('-', g.removed, t.error),
+            stat('+', g.added, t.added()),
+            stat('-', g.removed, t.removed()),
         ]
         .spacing(6)
         .align_y(Alignment::Center);
@@ -108,7 +108,7 @@ impl App {
             if !dir.is_empty() {
                 names = names.push(fit(dir.to_owned(), t.s(11.0)).color(fade(t.muted_foreground, 0.7)).width(Length::Fill));
             }
-            let item = row![file_icon(t, name, t.s(16.0)), names, stat('+', f.added, t.success), stat('-', f.removed, t.error)].spacing(6).align_y(Alignment::Center);
+            let item = row![file_icon(t, name, t.s(16.0)), names, stat('+', f.added, t.added()), stat('-', f.removed, t.removed())].spacing(6).align_y(Alignment::Center);
             col = col.push(quiet(container(item).center_y(t.s(TREE_ROW)).padding([0, 8]).width(Length::Fill), Msg::Diff(DiffMsg::Show(Scope::Uncommitted, Some(f.path.clone()))), fade(t.foreground, 0.07), 5.0));
         }
         if files.len() > CHANGED_SHOWN {

@@ -316,17 +316,21 @@ impl App {
             }
         }
         agents.sort_by(|a, b| if cost { b.1.total_cmp(&a.1) } else { b.2.cmp(&a.2) });
-        let mut summary = column![
-            column![
-                text(show(total_cost, total_tokens)).size(t.s(36.0)).font(uifont::semibold()),
-                text(format!("{}{}", replies(log.len()), if cost { " · API estimate" } else { "" })).size(t.s(12.0)).color(muted),
-            ]
-            .spacing(4)
-        ]
-        .spacing(20);
+        // Calm mode: the total, the agents and their trend. The rest waits behind a button.
+        let calm = self.calm();
+        let about = match (calm, cost) {
+            (true, true) => Some("API estimate".to_owned()),
+            (true, false) => None,
+            (false, _) => Some(format!("{}{}", replies(log.len()), if cost { " · API estimate" } else { "" })),
+        };
+        let total = column![text(show(total_cost, total_tokens)).size(t.s(36.0)).font(uifont::semibold())].push(about.map(|words| text(words).size(t.s(12.0)).color(muted)));
+        let mut summary = column![total.spacing(4)].spacing(20);
         for (p, spent, tokens, count) in agents {
             let color = provider_color(t, p);
-            let name = row![text(p.label()).size(t.s(14.0)).wrapping(Wrapping::None), text(replies(count)).size(t.s(11.0)).color(muted).wrapping(Wrapping::None)].spacing(6).align_y(Alignment::End);
+            let name = row![text(p.label()).size(t.s(14.0)).wrapping(Wrapping::None)]
+                .push((!calm).then(|| text(replies(count)).size(t.s(11.0)).color(muted).wrapping(Wrapping::None)))
+                .spacing(6)
+                .align_y(Alignment::End);
             let head = row![
                 container(space()).width(8).height(8).style(move |_| surface(color, Color::TRANSPARENT, 4.0)),
                 provider_logo(logo_id(p), t.s(16.0), t),
@@ -337,7 +341,7 @@ impl App {
             .align_y(Alignment::Center);
             let share = share_of(spent, tokens) * 100.0;
             let part = if cost { format!("{share:.1}% of cost · {} tokens", fmt_tokens(tokens)) } else { format!("{share:.1}% of tokens · {}", fmt_cost(spent)) };
-            summary = summary.push(column![head, text(part).size(t.s(12.0)).color(muted)].spacing(4));
+            summary = summary.push(column![head].push((!calm).then(|| text(part).size(t.s(12.0)).color(muted))).spacing(4));
         }
 
         // Each agent's line over the range.
@@ -348,6 +352,11 @@ impl App {
         let trend = iced::widget::canvas(charts::Trend { series: lines, marks, cost, t }).width(Length::Fill).height(charts::Trend::HEIGHT);
         let trend = column![h2(t, format!("{} {}", if days <= 1 { "Hourly" } else { "Daily" }, if cost { "cost" } else { "processed tokens" })), trend].spacing(12);
         let top: El<'_> = if width >= t.s(640.0) { row![summary.width(t.s(288.0)), trend.width(Length::Fill)].spacing(24).into() } else { column![summary, trend].spacing(24).into() };
+
+        let details = calm.then(|| ui::btn(if self.usage_details { "Hide details" } else { "Show details" }).on(Msg::UsageDetails(!self.usage_details)).el(t));
+        if calm && !self.usage_details {
+            return column![top].push(details).spacing(32).into();
+        }
 
         // The year of days, whatever the range.
         let year_days = crate::activity::days(all, now, 365);
@@ -472,7 +481,7 @@ impl App {
                 s
             }
         };
-        column![top, activity, totals, breakdown, text(source).size(t.s(12.0)).color(muted)].spacing(32).into()
+        column![top].push(details).push(activity).push(totals).push(breakdown).push(text(source).size(t.s(12.0)).color(muted)).spacing(32).into()
     }
 
     pub fn import_page(&self, t: Tokens) -> El<'_> {

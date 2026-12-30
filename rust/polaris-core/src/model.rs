@@ -521,6 +521,18 @@ mod layout_tests {
     }
 
     #[test]
+    fn wrapping_is_one_switch_for_all_that_can_wrap() {
+        let mut s = Settings::default();
+        assert!(s.wraps());
+        s.diff.straight = true;
+        assert!(!s.wraps(), "one that does not is enough");
+        s.set_wraps(true);
+        assert!(s.wraps() && !s.diff.straight);
+        s.set_wraps(false);
+        assert!(s.code_straight && s.file.straight && s.diff.straight);
+    }
+
+    #[test]
     fn changed_shortcuts_are_an_optional_part_of_the_settings() {
         use crate::keywords::Combo;
         let mut st: Settings = serde_json::from_str("{}").unwrap();

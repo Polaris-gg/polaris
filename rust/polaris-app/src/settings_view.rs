@@ -59,6 +59,29 @@ impl std::fmt::Display for Days {
     }
 }
 
+/// The percent left of a limit from which on its usage counts as low.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Low(u32);
+
+impl std::fmt::Display for Low {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            0 => f.write_str("Off"),
+            n => write!(f, "{n} % left"),
+        }
+    }
+}
+
+/// The size of a font.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Px(u32);
+
+impl std::fmt::Display for Px {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} px", self.0)
+    }
+}
+
 impl App {
     /// The settings sidebar (`SettingsSidebarNav.tsx`): a search over every setting, the sections,
     /// and Back at its foot.
@@ -148,6 +171,8 @@ impl App {
                         row![provider_glyph(t, st.default_provider), ghost_pick(t, providers, Some(st.default_provider), Msg::SetDefaultProvider)].spacing(4).align_y(Alignment::Center).into(),
                     ),
                     toggle("Isolate new projects", "Run agents in a sandbox that can only write to the project folder.", st.isolate_new_projects, Flag::IsolateNew),
+                    toggle("Start from origin", "New worktrees begin at the latest commit of your branch on origin, not at the one you have here. A branch with commits that are only here is taken as it is.", st.worktree_from_remote, Flag::WorktreeFromRemote),
+                    setting_row(t, "Submodules", "How new worktrees populate git submodules.", ghost_pick(t, Submodules::ALL.to_vec(), Some(st.worktree_submodules), |to| Msg::Set(Set::Submodules(to))).into()),
                 ]
             ),
             card(
@@ -209,13 +234,20 @@ impl App {
                     toggle("Auto-resume limited threads", "Threads that stop at a usage limit go on once it is reset. Each one can be kept from it over its composer.", st.auto_resume, Flag::AutoResume),
                     toggle("Snooze limited threads", "Threads that stop at a usage limit are snoozed until it is reset. With auto-resume they go on when they wake.", st.snooze_limited, Flag::SnoozeLimited),
                     toggle("Continue threads after restarts", "Threads that were cut off by an update, a crash or a restart of the computer go on when Polaris starts.", st.continue_after_restart, Flag::ContinueAfterRestart),
-                    toggle("Open last thread on launch", "Otherwise the app opens on the dashboard.", st.open_last_thread, Flag::OpenLastThread),
+                    setting_row(
+                        t,
+                        "Open Polaris on",
+                        "What you see when Polaris opens: the dashboard with your threads and activity, the thread you used last, or a new thread in the project you used last.",
+                        ghost_pick(t, StartPage::ALL.to_vec(), Some(st.start_page), |to| Msg::Set(Set::StartPage(to))).into(),
+                    ),
                 ]
             ),
             card(
                 t,
                 Some("Confirmations"),
                 vec![
+                    toggle("Confirm before unpinning a thread", "Ask before the pin is taken off a thread.", st.confirm_unpin, Flag::ConfirmUnpin),
+                    toggle("Confirm before archiving a thread", "Ask before a thread goes into the archive.", st.confirm_archive, Flag::ConfirmArchive),
                     toggle("Confirm before deleting a thread", "Ask before a thread and its conversation are deleted for good.", st.confirm_delete_thread, Flag::ConfirmDeleteThread),
                     toggle("Confirm before deleting a project", "Ask before removing a project and its threads.", st.confirm_delete, Flag::ConfirmDelete),
                 ]
@@ -311,12 +343,13 @@ impl App {
     /// The three color schemes, each drawn as a miniature of the app.
     fn schemes(&self, t: Tokens) -> El<'_> {
         let (st, current) = (self.settings(), self.scheme());
+        let look = |dark: bool| if st.calm { Tokens::calm(dark) } else { self.theme_tokens(&st.theme, dark) };
         let mut cards = iced::widget::Row::new().spacing(14);
         for (scheme, label) in [(Scheme::System, "System"), (Scheme::Light, "Light"), (Scheme::Dark, "Dark")] {
             let preview: El<'_> = match scheme {
-                Scheme::Light => miniature(Tokens::themed(&st.theme, false)),
-                Scheme::Dark => miniature(Tokens::themed(&st.theme, true)),
-                Scheme::System => row![miniature(Tokens::themed(&st.theme, false)), miniature(Tokens::themed(&st.theme, true))].into(),
+                Scheme::Light => miniature(look(false)),
+                Scheme::Dark => miniature(look(true)),
+                Scheme::System => row![miniature(look(false)), miniature(look(true))].into(),
             };
             let on = scheme == current;
             cards = cards.push(
@@ -384,7 +417,8 @@ impl App {
             }
             grid = grid.push(r);
         }
-        titled(t, "Themes", grid.into())
+        let paused = self.calm().then(|| container(text(crate::calm::PAUSED).size(t.s(14.0)).color(t.muted_foreground)).padding([0, 16]));
+        titled(t, "Themes", Column::new().push(paused).push(grid).spacing(12).into())
     }
 
     fn s_appearance(&self, t: Tokens) -> Column<'_, Msg> {
@@ -394,16 +428,12 @@ impl App {
         let stepper = row![seg("−", false, Msg::Scale(-0.05)), container(text(pct).size(t.s(12.0))).center_x(48), seg("+", false, Msg::Scale(0.05))]
             .spacing(6)
             .align_y(Alignment::Center);
+        let mut winter: Vec<El<'_>> = self.paused_note(t).into_iter().collect();
+        winter.push(setting_row(t, "Snow", "Snow falls behind the pages and piles up on the composer, messages and cards. Keeps the window redrawing, so it uses some graphics power.", sw(t, st.snow, |_| Msg::Toggle(Flag::Snow))));
+        winter.push(setting_row(t, "Ice", "Frost creeps in from the edges of cards, messages, menus and buttons.", sw(t, st.ice, |_| Msg::Toggle(Flag::Ice))));
         column![
-            card(t, Some("Calm"), vec![setting_row(t, "Calm mode", "Less movement: no beams, orbs, art or hopping bots. Your theme and effects come back when you turn it off.", sw(t, st.calm, |_| Msg::Toggle(Flag::Calm)))]),
-            card(
-                t,
-                Some("Winter"),
-                vec![
-                    setting_row(t, "Snow", "Snow falls behind the pages and piles up on the composer, messages and cards. Keeps the window redrawing, so it uses some graphics power. Calm mode stops it.", sw(t, st.snow, |_| Msg::Toggle(Flag::Snow))),
-                    setting_row(t, "Ice", "Frost creeps in from the edges of cards, messages, menus and buttons.", sw(t, st.ice, |_| Msg::Toggle(Flag::Ice))),
-                ]
-            ),
+            card(t, Some("Calm"), vec![setting_row(t, "Calm mode", "Softer colors, less text and nothing moving. Your theme and effects come back when you turn it off.", sw(t, st.calm, |_| Msg::Toggle(Flag::Calm)))]),
+            card(t, Some("Winter"), winter),
             self.s_mascot(t),
             self.schemes(t),
             self.themes(t),
@@ -417,11 +447,19 @@ impl App {
                 Some("Interface"),
                 vec![
                     setting_row(t, "Chat width", "Set how wide messages and the composer can grow on large screens.", ghost_pick(t, ChatWidth::ALL.to_vec(), Some(st.chat_width), Msg::SetChatWidth).into()),
-                    setting_row(t, "Sidebar artwork", "The blueprint artwork behind “Polaris” at the top of the sidebar.", sw(t, st.sidebar_artwork, |_| Msg::Toggle(Flag::SidebarArtwork))),
-                    setting_row(t, "Composer beam", "A moving border around the composer while the agent works.", sw(t, st.composer_beam, |_| Msg::Toggle(Flag::ComposerBeam))),
-                    setting_row(t, "Idle beam", "A faint beam even when nothing is running.", sw(t, st.idle_beam, |_| Msg::Toggle(Flag::IdleBeam))),
+                    setting_row(t, "Word wrap", "Wrap long lines in code blocks, diffs, and file previews by default.", sw(t, st.wraps(), |_| Msg::Toggle(Flag::WordWrap))),
+                    setting_row(t, "Diff colors", "Choose colors for additions and deletions, including change counts.", ghost_pick(t, DiffColors::ALL.to_vec(), Some(st.diff_colors), |to| Msg::Set(Set::DiffColors(to))).into()),
+                    setting_row(t, "Sidebar artwork", self.unless_paused("The blueprint artwork behind “Polaris” at the top of the sidebar."), sw(t, st.sidebar_artwork, |_| Msg::Toggle(Flag::SidebarArtwork))),
+                    setting_row(t, "Composer beam", self.unless_paused("A moving border around the composer while the agent works."), sw(t, st.composer_beam, |_| Msg::Toggle(Flag::ComposerBeam))),
+                    setting_row(t, "Idle beam", self.unless_paused("A faint beam even when nothing is running."), sw(t, st.idle_beam, |_| Msg::Toggle(Flag::IdleBeam))),
                     setting_row(t, "Usage meter in the composer", "Show the limits of the thread's agent as small rings beside the send button, with details on hover.", sw(t, st.usage_meter, |_| Msg::Toggle(Flag::UsageMeter))),
-                    setting_row(t, "Always show usage left", "The percent of usage left stands beside the meter once it is down to 20 %. On shows it all the time.", sw(t, st.usage_always_show, |_| Msg::Toggle(Flag::UsageAlways))),
+                    setting_row(
+                        t,
+                        "Low quota warning",
+                        "Flash the composer outline once when the 5-hour or weekly limit of the thread's agent drops this low. From there on the percent left stands beside the usage meter.",
+                        ghost_pick(t, [0, 10, 15, 20, 25, 30].map(Low).to_vec(), Some(Low(st.usage_low)), |to: Low| Msg::Set(Set::UsageLow(to.0))).into(),
+                    ),
+                    setting_row(t, "Always show usage left", "The percent of usage left stands beside the meter once it is low. On shows it all the time.", sw(t, st.usage_always_show, |_| Msg::Toggle(Flag::UsageAlways))),
                 ]
             ),
             card(
@@ -469,11 +507,11 @@ impl App {
         let st = self.settings();
         let desc = match &st.code_font_family {
             Some(f) => format!("{f}. Changes show right away."),
-            None => "System monospace, unless you pick an installed family.".into(),
+            None => "Code, tool output and changes. Any installed font will do.".into(),
         };
-        let mut options = vec![DEFAULT_FONT_LABEL.to_owned()];
+        let mut options = vec![DEFAULT_CODE_FONT_LABEL.to_owned()];
         options.extend(self.font_families.iter().cloned());
-        let selected = st.code_font_family.clone().unwrap_or_else(|| DEFAULT_FONT_LABEL.to_owned());
+        let selected = st.code_font_family.clone().unwrap_or_else(|| DEFAULT_CODE_FONT_LABEL.to_owned());
         let picker = ghost_pick(t, options, Some(selected), Msg::SetCodeFont).width(190);
         let preview = text("The quick brown fox jumps over the lazy dog. 0123456789")
             .size(t.s(13.0))
@@ -482,8 +520,19 @@ impl App {
         column![
             setting_row(t, "Code font", &desc, picker.into()),
             container(preview).padding(Padding { top: 0.0, right: 16.0, bottom: 12.0, left: 16.0 }),
+            self.own_font_row(t, "Terminal font", "Terminal output, independent from code blocks and diffs.", "Code font", (&st.terminal_font_family, Set::TerminalFont), (st.terminal_font_size, 8..=20, Set::TerminalSize)),
+            self.own_font_row(t, "Prompt font", "Only the box you write prompts in. Mono works well here.", "Interface font", (&st.prompt_font_family, Set::PromptFont), (st.prompt_font_size, 12..=20, Set::PromptSize)),
         ]
         .into()
+    }
+
+    /// The font that a part of the window has for itself, and its size.
+    fn own_font_row<'a>(&'a self, t: Tokens, title: &'static str, note: &str, none: &'static str, (family, wear): (&Option<String>, fn(Option<String>) -> Set), (size, sizes, grow): (u32, std::ops::RangeInclusive<u32>, fn(u32) -> Set)) -> El<'a> {
+        let options = std::iter::once(none.to_owned()).chain(self.font_families.iter().cloned()).collect::<Vec<_>>();
+        let family = family.clone().unwrap_or_else(|| none.to_owned());
+        let family = ghost_pick(t, options, Some(family), move |name: String| Msg::Set(wear((name != none).then_some(name)))).width(190);
+        let size = ghost_pick(t, sizes.map(Px).collect::<Vec<_>>(), Some(Px(size)), move |size: Px| Msg::Set(grow(size.0)));
+        setting_row(t, title, note, row![family, size].spacing(6).align_y(Alignment::Center).into())
     }
 
     /// What new tabs of the browser begin with.
@@ -673,6 +722,8 @@ pub const SEARCH_ID: &str = "settings-search";
 pub const SEARCHABLE: &[(&str, Section)] = &[
     ("Agent for new threads", Section::General),
     ("Isolate new projects", Section::General),
+    ("Start from origin", Section::General),
+    ("Submodules", Section::General),
     ("Collapse composer on scroll", Section::General),
     ("Send shortcut", Section::General),
     ("Follow-up behavior", Section::General),
@@ -695,7 +746,9 @@ pub const SEARCHABLE: &[(&str, Section)] = &[
     ("Auto-resume limited threads", Section::General),
     ("Snooze limited threads", Section::General),
     ("Continue threads after restarts", Section::General),
-    ("Open last thread on launch", Section::General),
+    ("Open Polaris on", Section::General),
+    ("Confirm before unpinning a thread", Section::General),
+    ("Confirm before archiving a thread", Section::General),
     ("Confirm before deleting a thread", Section::General),
     ("Confirm before deleting a project", Section::General),
     ("Version", Section::General),
@@ -715,14 +768,19 @@ pub const SEARCHABLE: &[(&str, Section)] = &[
     ("Sidebar banner", Section::Appearance),
     ("Orbs", Section::Appearance),
     ("Chat width", Section::Appearance),
+    ("Word wrap", Section::Appearance),
+    ("Diff colors", Section::Appearance),
     ("Sidebar artwork", Section::Appearance),
     ("Composer beam", Section::Appearance),
     ("Idle beam", Section::Appearance),
     ("Usage meter in the composer", Section::Appearance),
+    ("Low quota warning", Section::Appearance),
     ("Always show usage left", Section::Appearance),
     ("Text size", Section::Appearance),
     ("Interface font", Section::Appearance),
     ("Code font", Section::Appearance),
+    ("Terminal font", Section::Appearance),
+    ("Prompt font", Section::Appearance),
     ("Font smoothing", Section::Appearance),
     ("Projects", Section::Project),
     ("Isolated projects", Section::Project),
@@ -887,7 +945,7 @@ mod tests {
     #[test]
     fn the_search_finds_settings_by_their_words() {
         assert!(search_settings("  ").is_empty(), "nothing typed, nothing listed");
-        assert_eq!(search_settings("font"), vec![("Interface font", Section::Appearance), ("Code font", Section::Appearance), ("Font smoothing", Section::Appearance)]);
+        assert_eq!(search_settings("font").iter().map(|x| x.0).collect::<Vec<_>>(), ["Interface font", "Code font", "Terminal font", "Prompt font", "Font smoothing"]);
         // Every word must be there, in the name or in the section's.
         assert_eq!(search_settings("discord thread"), vec![("Show the thread on Discord", Section::Integrations)]);
         assert_eq!(search_settings("storage import"), vec![("Import projects and threads", Section::Storage)]);
@@ -938,8 +996,8 @@ mod tests {
         };
         drop(app.update(Msg::GoHome));
         let before = app.settings().clone();
-        press(&mut app, "Open last thread on launch").await;
-        assert_ne!(app.settings().open_last_thread, before.open_last_thread);
+        press(&mut app, "Confirm before unpinning a thread").await;
+        assert_ne!(app.settings().confirm_unpin, before.confirm_unpin);
         press(&mut app, "In-app notifications").await;
         assert_ne!(app.settings().in_app_notifications, before.in_app_notifications);
         // Opened by its name in the sidebar, the page starts at its top.

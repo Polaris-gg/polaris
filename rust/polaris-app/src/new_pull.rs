@@ -21,6 +21,8 @@ use polaris_core::pulls::{Outline, Plan, RepoCheck};
 use polaris_core::writing::{self, What};
 use std::path::PathBuf;
 
+const TITLE: &str = "new-pull-title";
+
 pub struct NewPull {
     pub project_id: String,
     /// The repositories in the project folder (`pulls::repos_in`); `None` while they are looked for.
@@ -373,6 +375,8 @@ impl App {
                     }
                 }
                 let first = np.repo.is_none() && np.repo_edit.is_none();
+                // The form is there now.
+                let opens = np.outline.is_none() && r.is_ok();
                 np.outline = Some(r);
                 // Git cannot sign a commit: suggest the GitHub account's name and private email, once.
                 let ident = match &np.outline {
@@ -383,6 +387,7 @@ impl App {
                     _ => None,
                 }
                 .unwrap_or_else(Task::none);
+                let ident = if opens { Task::batch([ident, iced::widget::operation::focus(TITLE)]) } else { ident };
                 let Some(np) = self.new_pull.as_mut() else { return ident };
                 // The repository the folder was cloned from is the default target.
                 if first && let Some(Ok(o)) = &np.outline {
@@ -829,7 +834,7 @@ impl App {
             );
         }
 
-        let title = crate::fields::input("Title", &np.title, |s| wrap(NewPullMsg::Title(s)), |i| i.font(crate::uifont::current()).size(t.s(14.0)).padding(10).style(move |_, s| input_style(t, s)));
+        let title = crate::fields::input("Title", &np.title, |s| wrap(NewPullMsg::Title(s)), |i| i.id(TITLE).font(crate::uifont::current()).size(t.s(14.0)).padding(10).style(move |_, s| input_style(t, s)));
         let body = text_editor(&np.body)
             .font(crate::uifont::current())
             .placeholder("Description (Markdown): what changes and why")
@@ -894,9 +899,10 @@ impl App {
         let go_label = if np.busy { "Pushing and creating…" } else { "Create pull request" };
         let can = !np.busy && o.gh && np.writing.is_none() && matches!(np.repo_state, RepoState::Ok(_)) && np.repo_edit.is_none();
         // The note gets a line of its own, so a long branch name never squeezes the buttons.
+        let branch = if needs_branch { np.branch.trim() } else { o.branch.as_str() };
         col = col.push(label(&format!(
             "Pushes {} to {} first.",
-            if needs_branch { np.branch.as_str() } else { o.branch.as_str() },
+            if branch.is_empty() { "the new branch" } else { branch },
             if plan_of(np, o).via_fork { "your fork" } else { o.remote.as_str() }
         )));
         col = col.push(
@@ -1034,8 +1040,8 @@ pub(crate) fn plural(n: usize) -> &'static str {
 fn file_line<'a>(t: Tokens, f: &polaris_core::model::FileChange) -> El<'a> {
     row![
         text(f.path.clone()).size(t.s(12.0)).width(Length::Fill).wrapping(crate::uifont::Wrapping::WordOrGlyph),
-        text(format!("+{}", f.added)).size(t.s(11.0)).color(t.success),
-        text(format!("−{}", f.removed)).size(t.s(11.0)).color(t.error),
+        text(format!("+{}", f.added)).size(t.s(11.0)).color(t.added()),
+        text(format!("−{}", f.removed)).size(t.s(11.0)).color(t.removed()),
     ]
     .spacing(6)
     .align_y(Alignment::Center)

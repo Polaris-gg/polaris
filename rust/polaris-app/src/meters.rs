@@ -4,7 +4,6 @@
 
 use crate::app::*;
 use crate::fit::fit;
-use crate::fx::QUOTA_LOW;
 use crate::icons::{self, icon};
 use crate::theme::Tokens;
 use crate::ui::{self, Position, fade};
@@ -66,9 +65,10 @@ fn quota_low(t: Tokens) -> Color {
     if t.dark { Color::from_rgb8(0xff, 0x7a, 0x6b) } else { Color::from_rgb8(0xb8, 0x35, 0x2b) }
 }
 
-/// Whether so much left is little, which is where the composer's edge flashes too.
-fn low(left: u32) -> bool {
-    left as f32 <= QUOTA_LOW
+/// Whether so much left is little, which is where the composer's edge flashes too. At a line of 0
+/// it never is.
+fn low(left: u32, line: u32) -> bool {
+    line > 0 && left <= line
 }
 
 /// The limit with the least left.
@@ -307,8 +307,8 @@ fn low_glyph<'a>(t: Tokens, ink: Color) -> El<'a> {
 }
 
 /// The percent left beside the rings, once it is little or where it is always to be seen.
-fn left_badge<'a>(t: Tokens, left: u32) -> El<'a> {
-    let ink = if low(left) { quota_low(t) } else { t.muted_foreground };
+fn left_badge<'a>(t: Tokens, left: u32, low: bool) -> El<'a> {
+    let ink = if low { quota_low(t) } else { t.muted_foreground };
     let words = row![low_glyph(t, ink), text(format!("{left}%")).size(t.s(11.0)).font(uifont::medium()).color(ink).wrapping(Wrapping::None)].spacing(4).align_y(Alignment::Center);
     container(words)
         .center_y(t.s(20.0))
@@ -401,8 +401,9 @@ impl App {
             Limits::Statistics => (icon("gauge", t.s(16.0), t.muted_foreground).into(), None),
         };
         let button = self.meter(t, PopupKind::Usage, face);
-        Some(match left.filter(|l| low(*l) || self.settings().usage_always_show) {
-            Some(left) => row![left_badge(t, left), button].spacing(4).align_y(Alignment::Center).into(),
+        let st = self.settings();
+        Some(match left.map(|l| (l, low(l, st.usage_low))).filter(|(_, low)| *low || st.usage_always_show) {
+            Some((left, low)) => row![left_badge(t, left, low), button].spacing(4).align_y(Alignment::Center).into(),
             None => button,
         })
     }
@@ -464,8 +465,9 @@ impl App {
         match limits {
             Some(Limits::Known(first, all)) => {
                 card = card.push(limit_rows(t, all, crate::pages::provider_color(t, thread.provider), now, self.utc_offset));
-                if let Some(w) = tightest(&first).filter(|w| low(w.left())) {
-                    card = card.push(print(t, format!("{} is at {}% left, at or below your {QUOTA_LOW:.0}% warning.", w.label, w.left())).font(uifont::medium()).color(quota_low(t)));
+                let line = self.settings().usage_low;
+                if let Some(w) = tightest(&first).filter(|w| low(w.left(), line)) {
+                    card = card.push(print(t, format!("{} is at {}% left, at or below your {line}% warning.", w.label, w.left())).font(uifont::medium()).color(quota_low(t)));
                 }
                 // Read before, and not again since.
                 if let Some(why) = self.usage_error.as_ref().filter(|_| thread.provider == ProviderKind::Claude) {
@@ -659,7 +661,8 @@ mod tests {
     fn the_least_that_is_left_counts() {
         let (a, b, c) = (window("Session", 12.0), window("Weekly", 81.0), window("Weekly · Fable", 40.0));
         assert_eq!(tightest(&[&a, &b, &c]).map(|w| w.label.as_str()), Some("Weekly"));
-        assert!(low(b.left()) && !low(c.left()) && low(20) && !low(21));
+        assert!(low(b.left(), 20) && !low(c.left(), 20) && low(20, 20) && !low(21, 20));
+        assert!(!low(0, 0) && !low(20, 10), "the line is the user's, and there may be none");
         assert!(tightest(&[]).is_none());
     }
 
