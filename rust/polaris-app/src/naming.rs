@@ -181,12 +181,13 @@ impl App {
 
     /// Asks `model` for a title. It has no project to look at: all there is to know is in `ask`.
     fn find_title(&self, id: &str, model: ModelInfo, ask: String, asked: bool) -> Task<Msg> {
-        let Some(was) = self.thread(id).map(|th| th.title.clone()) else { return Task::none() };
+        let Some(th) = self.thread(id) else { return Task::none() };
+        let (was, isolated) = (th.title.clone(), self.project(&th.project_id).is_some_and(|p| p.isolated));
         // Always the same folder: agents list the folders they were in.
         let dir = polaris_core::store::home_dir().join("aside");
         // A name of so few words needs no long thoughts. What others call their levels is not known.
         let effort = matches!(model.provider, ProviderKind::Claude | ProviderKind::Codex).then(|| "low".to_owned());
-        let turn = TurnRequest { prompt: ask, effort, once: Once::Words, ..writing_turn(model, dir.clone(), false) };
+        let turn = TurnRequest { prompt: ask, effort, once: Once::Words, ..writing_turn(model, dir.clone(), isolated) };
         let answer = async move {
             std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
             let said = once::answer(turn, WRITING).await.ok_or("The agent took too long.")??;

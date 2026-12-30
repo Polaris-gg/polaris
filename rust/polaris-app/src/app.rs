@@ -5621,6 +5621,9 @@ mod frost_tests {
         assert_eq!(topmost(|l| matches!(l, Layer::Stash | Layer::KeywordField)), Some(Layer::Stash));
         assert_eq!(topmost(|l| matches!(l, Layer::Comment | Layer::KeywordField)), Some(Layer::Comment));
         assert_eq!(topmost(|l| matches!(l, Layer::FileMenu | Layer::KeywordField)), Some(Layer::FileMenu));
+        // So is the field in the place of a thread's title.
+        assert_eq!(topmost(|l| matches!(l, Layer::Naming | Layer::ThreadMenu)), Some(Layer::ThreadMenu));
+        assert_eq!(topmost(|l| l == Layer::Naming), Some(Layer::Naming));
         // What a web page asks is part of it: any menu goes first.
         assert_eq!(topmost(|l| matches!(l, Layer::PageAsk | Layer::ThreadMenu)), Some(Layer::ThreadMenu));
         assert_eq!(topmost(|l| matches!(l, Layer::PageAsk | Layer::PageList)), Some(Layer::PageList));
