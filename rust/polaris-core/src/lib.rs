@@ -11,6 +11,7 @@ pub mod addresses;
 pub mod agy_usage;
 pub mod attachment;
 pub mod background;
+pub mod board;
 pub mod browser;
 pub mod calendar;
 pub mod catalog;

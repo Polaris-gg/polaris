@@ -401,6 +401,8 @@ pub enum Msg {
     ThreadMenu(MenuMsg),
     Name(crate::naming::NameMsg),
     Undo(crate::undo::UndoMsg),
+    /// The dashboard is arranged, or something is written on it.
+    Board(crate::dashboard::BoardMsg),
     Terminal(String),
     CreateWorktree(String),
     Checkpoint(crate::checkpoints::CheckpointMsg),

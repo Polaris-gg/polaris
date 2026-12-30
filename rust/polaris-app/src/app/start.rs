@@ -219,6 +219,7 @@ impl App {
             recall: None,
             keywords: Default::default(),
             keys: Default::default(),
+            bench: Default::default(),
             row_sought: Default::default(),
             leads: Default::default(),
             notes: Default::default(),
@@ -568,6 +569,7 @@ impl App {
     pub(super) fn restore_layout(&mut self, l: &Layout) {
         use crate::pages::{ImportTab, UsageTab};
         use crate::panel::Surface;
+        self.bench = crate::dashboard::Bench::new(l.board.as_ref());
         let files = self.files.restore(&l.panel_files);
         let tab = |key: &String| match key.strip_prefix("file:") {
             Some(at) => at.parse::<usize>().ok().and_then(|at| *files.get(at)?).map(Surface::File),

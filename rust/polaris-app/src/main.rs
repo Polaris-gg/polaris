@@ -15,6 +15,7 @@ mod alone;
 mod anim;
 mod app;
 mod beam;
+mod bento;
 mod calm;
 mod changes;
 mod chat;
