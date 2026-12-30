@@ -1503,7 +1503,7 @@ impl App {
                     old.settled = Some(true);
                 }
                 app.show_settled = true;
-                app.thread_menu = app.store.state.threads.iter().max_by_key(|t| t.updated_at).map(|t| ThreadMenu { thread_id: t.id.clone(), at: Point::new(140.0, 120.0), over_chat: false, page: MenuPage::Snooze, until: String::new() });
+                app.thread_menu = app.store.state.threads.iter().max_by_key(|t| t.updated_at).map(|t| ThreadMenu::new(t.id.clone(), Point::new(140.0, 120.0), MenuPage::Snooze));
                 app.page = Page::Chat;
             }
             Ok(page @ ("cost" | "tokens")) => {
@@ -1939,6 +1939,7 @@ impl App {
             crate::minimap::shown(&lists);
         }
         self.gone_sync();
+        self.names_sync();
         // "Edit from here?" asks about a prompt of the thread on screen: it goes when that does.
         if self.rewind.as_ref().is_some_and(|r| !r.busy && (self.page != Page::Chat || self.active_thread.as_deref() != Some(r.thread_id.as_str()))) {
             self.rewind = None;
@@ -3164,7 +3165,7 @@ impl App {
             }
             Msg::ThreadMenu(msg) => return self.menu_update(msg),
             Msg::Name(msg) => return self.name_update(msg),
-            Msg::Undo(msg) => self.undo_update(msg),
+            Msg::Undo(msg) => return self.undo_update(msg),
             Msg::Terminal(id) => {
                 self.thread_menu = None;
                 if let Some(dir) = self.thread_dir(&id) {
@@ -3294,8 +3295,7 @@ impl App {
                 }
                 // What was just done to a thread goes back, also before what was typed earlier.
                 if free && !self.covered() && crate::undo::comes_first() && crate::undo::is_key(&combo) {
-                    self.undo_update(crate::undo::UndoMsg::Back);
-                    return Task::none();
+                    return self.undo_update(crate::undo::UndoMsg::Back);
                 }
                 // A keyword's own shortcut, unless a field took the key for itself or a
                 // dialog or a menu is over the chat.

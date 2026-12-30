@@ -10,13 +10,13 @@ use crate::uifont;
 use crate::view::*;
 use iced::widget::text::LineHeight;
 use iced::widget::{operation, text_input};
-use iced::{Border, Task};
+use iced::{Border, Point, Task};
 use polaris_core::catalog::{self, ModelInfo};
 use polaris_core::model::{Message, NEW_THREAD, ProviderKind, Thread};
 use polaris_core::provider::{Once, TurnRequest, once};
 use polaris_core::{context, titles};
 use std::collections::HashSet;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const FIELD: &str = "thread-title";
 /// How long a model may take for a title.
@@ -24,6 +24,9 @@ const WRITING: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug)]
 pub enum NameMsg {
+    /// A click on a thread's row opens the thread, and a second one right after it the field for
+    /// its title.
+    Row(String),
     /// Opens the field for a thread's title, over its chat or in the sidebar.
     Begin { thread: String, over_chat: bool },
     Typed(String),
@@ -41,6 +44,8 @@ pub struct Names {
     field: Option<Field>,
     /// The threads for which the user asked for another title.
     wanted: HashSet<String>,
+    /// The row that was clicked last, when, and where.
+    clicked: Option<(String, Instant, Point)>,
 }
 
 struct Field {
@@ -60,6 +65,11 @@ impl Names {
     }
 }
 
+/// A click now, at `here`, is the second one of a double click.
+pub(crate) fn twice(last: Instant, from: Point, here: Point) -> bool {
+    last.elapsed() < Duration::from_millis(450) && from.distance(here) < 6.0
+}
+
 /// The title that typed words are: on one line, and without blanks around them.
 fn tidy(words: &str) -> String {
     words.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -68,6 +78,13 @@ fn tidy(words: &str) -> String {
 impl App {
     pub(crate) fn name_update(&mut self, msg: NameMsg) -> Task<Msg> {
         match msg {
+            NameMsg::Row(id) => {
+                let click = (id.clone(), Instant::now(), self.cursor);
+                if self.names.clicked.replace(click).is_some_and(|(last, at, from)| last == id && twice(at, from, self.cursor)) {
+                    return self.name_update(NameMsg::Begin { thread: id, over_chat: false });
+                }
+                return self.update_inner(Msg::SelectThread(id));
+            }
             NameMsg::Begin { thread, over_chat } => {
                 (self.thread_menu, self.hover_thread) = (None, None);
                 let lead = self.store.state.lead_of(&thread).to_owned();
@@ -118,6 +135,16 @@ impl App {
             }
         }
         Task::none()
+    }
+
+    /// The field goes with the place it stands in, and what was typed until then stays. Runs
+    /// after every message.
+    pub(crate) fn names_sync(&mut self) {
+        let Some(field) = &self.names.field else { return };
+        let there = if field.over_chat { self.in_sight(&field.thread) } else { !self.sidebar_hidden() && !matches!(self.page, Page::Settings(_)) };
+        if !there {
+            drop(self.name_update(NameMsg::Keep));
+        }
     }
 
     fn name(&mut self, id: &str, title: String) {
@@ -221,6 +248,7 @@ mod tests {
         let called = |app: &App| app.thread(&id).unwrap().title.clone();
         drop(app.start_turn(id.clone(), "Count the piers of the harbor\nand tell me their lengths".into(), vec![]));
         assert_eq!(called(&app), "Count the piers of the harbor");
+        drop(app.update(Msg::SelectThread(id.clone())));
 
         // By hand: what is typed stays when the field is left, and Escape gives it up.
         let type_in = |app: &mut App, words: &str| {
@@ -237,6 +265,24 @@ mod tests {
         type_in(&mut app, "  ");
         drop(app.update(Msg::Name(NameMsg::Keep)));
         assert_eq!(called(&app), "Piers and lengths", "a thread is called something");
+
+        // A second click on its row right after the first one is for the title, too.
+        app.cursor = Point::new(100.0, 200.0);
+        for (at, opens) in [(100.0, false), (140.0, false), (141.0, true)] {
+            app.cursor.x = at;
+            drop(app.update(Msg::Name(NameMsg::Row(id.clone()))));
+            assert_eq!(app.names.changing(), opens, "{at}");
+        }
+        assert!(app.active_thread.as_deref() == Some(id.as_str()) && app.name_field(app.tokens(), &id, false).is_some());
+        drop(app.update(Msg::Name(NameMsg::Drop)));
+
+        // The field goes with its place, and keeps what was typed.
+        type_in(&mut app, "Piers of the harbor");
+        drop(app.update(Msg::GoHome));
+        assert!(called(&app) == "Piers of the harbor" && !app.names.changing());
+        drop(app.update(Msg::SelectThread(id.clone())));
+        type_in(&mut app, "Piers and lengths");
+        drop(app.update(Msg::Name(NameMsg::Keep)));
 
         // What a model found counts only while the thread is called what it was then.
         let found = |was: &str, title: &str| Msg::Name(NameMsg::Found { thread: id.clone(), was: was.into(), asked: false, title: Ok(title.into()) });

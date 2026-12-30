@@ -6,7 +6,7 @@ use crate::app::*;
 use crate::checkpoints::CheckpointMsg;
 use crate::fields;
 use crate::icons::icon;
-use crate::naming::NameMsg;
+use crate::naming::{NameMsg, twice};
 use crate::split::SplitMsg;
 use crate::theme::Tokens;
 use crate::ui::{self, Item};
@@ -17,6 +17,7 @@ use iced::widget::{column, container, operation, row, space};
 use iced::{Alignment, Length, Point, Size, Task};
 use polaris_core::model::{Thread, now_secs};
 use polaris_core::settle::{self, Place};
+use std::time::Instant;
 
 const WIDTH: f32 = 248.0;
 /// The field for a time that is typed.
@@ -26,11 +27,17 @@ const UNTIL: &str = "snooze-until";
 pub struct ThreadMenu {
     pub thread_id: String,
     pub at: Point,
-    /// It was opened from the title over the chat, not in the sidebar.
-    pub over_chat: bool,
     pub page: MenuPage,
     /// What is typed for the end of a snooze.
-    pub until: String,
+    until: String,
+    /// A click on the title over the chat opened it, then and there.
+    title: Option<(Instant, Point)>,
+}
+
+impl ThreadMenu {
+    pub fn new(thread_id: String, at: Point, page: MenuPage) -> Self {
+        Self { thread_id, at, page, until: String::new(), title: None }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -71,10 +78,18 @@ pub enum MenuMsg {
 impl App {
     pub(crate) fn menu_update(&mut self, msg: MenuMsg) -> Task<Msg> {
         match msg {
-            MenuMsg::Open(id, page) => return self.open_thread_menu(id, self.cursor, false, page),
-            // Under the title, so that a second click there does not land in it.
-            MenuMsg::OverChat(id) => return self.open_thread_menu(id, Point::new(self.cursor.x - 24.0, self.tokens().s(BAR - 4.0)), true, MenuPage::Main),
-            MenuMsg::Close => self.thread_menu = None,
+            MenuMsg::Open(id, page) => return self.open_thread_menu(ThreadMenu::new(id, self.cursor, page)),
+            // Under the title, so that a second click there falls beside it.
+            MenuMsg::OverChat(id) => {
+                let under = Point::new(self.cursor.x - 24.0, self.tokens().s(BAR - 4.0));
+                return self.open_thread_menu(ThreadMenu { title: Some((Instant::now(), self.cursor)), ..ThreadMenu::new(id, under, MenuPage::Main) });
+            }
+            MenuMsg::Close => {
+                let menu = self.thread_menu.take();
+                if let Some(menu) = menu.filter(|menu| menu.title.is_some_and(|(at, from)| twice(at, from, self.cursor))) {
+                    return self.name_update(NameMsg::Begin { thread: menu.thread_id, over_chat: true });
+                }
+            }
             MenuMsg::Page(page) => {
                 if let Some(menu) = &mut self.thread_menu {
                     menu.page = page;
@@ -124,10 +139,11 @@ impl App {
         Task::none()
     }
 
-    fn open_thread_menu(&mut self, thread_id: String, at: Point, over_chat: bool, page: MenuPage) -> Task<Msg> {
+    fn open_thread_menu(&mut self, menu: ThreadMenu) -> Task<Msg> {
         self.menu = None;
         self.utc_offset = settle::local_offset();
-        self.thread_menu = Some(ThreadMenu { thread_id, at, over_chat, page, until: String::new() });
+        let page = menu.page;
+        self.thread_menu = Some(menu);
         to_field(page)
     }
 
@@ -136,7 +152,11 @@ impl App {
         let lead = self.store.state.lead_of(id).to_owned();
         let crew: Vec<String> = self.store.state.crew(&lead).iter().map(|th| th.id.clone()).collect();
         if !on {
-            return self.file(&lead, None, |th| (th.archived, th.updated_at) = (None, now_secs()));
+            // Who takes it out goes on with it, however old it is.
+            return self.file(&lead, None, |th| {
+                th.revive();
+                th.settled = Some(false);
+            });
         }
         if crew.iter().any(|one| self.running.contains_key(one)) {
             return Task::none();
@@ -145,15 +165,13 @@ impl App {
             self.close_questions(one, None);
             self.end_rest(one);
         }
-        let Some(project) = self.thread(&lead).map(|th| th.project_id.clone()) else { return Task::none() };
-        let filed = self.file(&lead, Some(Deed::Archived), |th| th.archived = Some(now_secs()));
-        Task::batch([filed, self.leave(&lead, &project)])
+        self.file(&lead, Some(Deed::Archived), |th| th.archived = Some(now_secs()))
     }
 
     /// Deletes a thread for good, with the agents added to it; an added agent goes alone.
     pub(crate) fn delete_thread(&mut self, id: &str) -> Task<Msg> {
         self.thread_menu = None;
-        let Some((alone, project)) = self.thread(id).map(|th| (th.lead.is_some(), th.project_id.clone())) else { return Task::none() };
+        let Some(alone) = self.thread(id).map(|th| th.lead.is_some()) else { return Task::none() };
         let lead = self.store.state.lead_of(id).to_owned();
         let gone: Vec<String> = if alone { vec![id.to_owned()] } else { self.store.state.crew(id).iter().map(|th| th.id.clone()).collect() };
         self.forget_checkpoints(&gone);
@@ -182,7 +200,7 @@ impl App {
         if alone && self.active_thread.as_deref() == Some(id) {
             self.active_thread = Some(lead.clone());
         }
-        let left = if alone { Task::none() } else { self.leave(&lead, &project) };
+        let left = if alone { Task::none() } else { self.leave(&lead, self.next_card(&lead), Msg::GoHome) };
         let r = self.store.delete_thread(id);
         self.report(r);
         self.storage_soon();
@@ -190,26 +208,16 @@ impl App {
     }
 
     /// A thread that is filed away or deleted leaves the screen. The one beside it has the chat
-    /// then, else the last one of its project, else the dashboard comes.
-    fn leave(&mut self, lead: &str, project: &str) -> Task<Msg> {
-        if self.beside_lead() == Some(lead) {
-            self.beside = None;
-        }
-        if self.active_lead() != Some(lead) {
+    /// then, else the `next` one in the sidebar, and where there is none, `else_go`.
+    pub(crate) fn leave(&mut self, lead: &str, next: Option<String>, else_go: Msg) -> Task<Msg> {
+        if self.beside.take_if(|b| b.lead == lead).is_some() || self.active_lead() != Some(lead) {
             return Task::none();
         }
         if self.beside.is_some() {
             return self.split_update(SplitMsg::Close);
         }
-        let now = now_secs();
-        let others = self.threads_in_sight().into_iter().filter(|th| th.id != lead && th.project_id == project);
-        // One that is settled or snoozed only when there is no other.
-        self.active_thread = others.max_by_key(|th| (self.place(th, now) == Place::Active, th.updated_at)).map(|th| th.id.clone());
-        match self.active_thread.clone() {
-            _ if self.page != Page::Chat => Task::none(),
-            Some(next) => self.update_inner(Msg::SelectThread(next)),
-            None => self.update_inner(Msg::GoHome),
-        }
+        self.active_thread = next.clone();
+        if self.page != Page::Chat { Task::none() } else { self.update_inner(next.map_or(else_go, Msg::SelectThread)) }
     }
 
     /// A thread that is in a list: it is no agent added to another one, it is not archived, and its
@@ -293,7 +301,7 @@ impl App {
         });
         rows.push(ui::menu_rule(t));
 
-        rows.push(item("pencil", "Rename thread", Msg::Name(NameMsg::Begin { thread: id(), over_chat: menu.over_chat })).el(t));
+        rows.push(item("pencil", "Rename thread", Msg::Name(NameMsg::Begin { thread: id(), over_chat: menu.title.is_some() })).el(t));
         let writing = self.names.wanted(lead);
         rows.push(ui::item(if writing { "Regenerating…" } else { "Regenerate title" }).icon("refresh-cw").on((!writing && !th.messages.is_empty()).then(|| Msg::Name(NameMsg::Ask(id())))).el(t));
         // One on screen is read, whatever is said of it.

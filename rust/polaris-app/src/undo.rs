@@ -82,6 +82,8 @@ struct Step {
     deed: Deed,
     before: Filed,
     after: Filed,
+    /// It was on screen, and made room for this one.
+    went: Option<String>,
 }
 
 #[derive(Default)]
@@ -92,20 +94,26 @@ pub struct Undos {
 }
 
 impl App {
-    /// Files a thread in another place. `deed`: that can be taken back for a while.
+    /// Files a thread in another place. `deed`: that can be taken back for a while, and a thread
+    /// that is on screen makes room for the next one.
     pub(crate) fn file(&mut self, id: &str, deed: Option<Deed>, change: impl FnOnce(&mut Thread)) -> Task<Msg> {
         (self.thread_menu, self.hover_thread) = (None, None);
+        let (shown, next) = (self.in_sight(id), self.next_card(id));
         let Some(th) = self.store.thread_mut(id) else { return Task::none() };
+        let project = th.project_id.clone();
         let before = Filed::of(th);
         change(th);
         let after = Filed::of(th);
         self.persist();
         let Some(deed) = deed.filter(|_| after != before) else { return Task::none() };
-        self.undos.steps.push(Step { thread: id.to_owned(), deed, before, after });
+        // What is archived is in no list any more, wherever it was.
+        let left = if shown || deed == Deed::Archived { self.leave(id, next, Msg::NewThread(project)) } else { Task::none() };
+        let went = self.active_lead().filter(|_| shown).map(str::to_owned);
+        self.undos.steps.push(Step { thread: id.to_owned(), deed, before, after, went });
         self.undos.round += 1;
         FIRST.store(true, Ordering::Relaxed);
         let round = self.undos.round;
-        Task::perform(async { tokio::time::sleep(STAYS).await }, move |()| Msg::Undo(UndoMsg::Over(round)))
+        Task::batch([left, Task::perform(async { tokio::time::sleep(STAYS).await }, move |()| Msg::Undo(UndoMsg::Over(round)))])
     }
 
     /// What can be taken back at once: the last thing that was done, with those of its kind right
@@ -117,10 +125,13 @@ impl App {
         Some((deed, last.take_while(|step| step.deed == deed).collect()))
     }
 
-    pub(crate) fn undo_update(&mut self, msg: UndoMsg) {
+    pub(crate) fn undo_update(&mut self, msg: UndoMsg) -> Task<Msg> {
         match msg {
             UndoMsg::Back => {
-                let Some((deed, steps)) = self.undone() else { return };
+                let Some((deed, steps)) = self.undone() else { return Task::none() };
+                // Back on screen, unless the user went on to another one since.
+                let here = self.active_lead().filter(|_| self.page == Page::Chat);
+                let again = steps.iter().find(|step| step.went.is_some() && step.went.as_deref() == here).map(|step| step.thread.clone());
                 let back: Vec<(String, Filed)> = steps.into_iter().map(|step| (step.thread.clone(), step.before.clone())).collect();
                 self.undos.steps.retain(|step| step.deed != deed || back.iter().all(|(id, _)| *id != step.thread));
                 for (id, before) in back {
@@ -130,6 +141,7 @@ impl App {
                 }
                 FIRST.store(self.undone().is_some(), Ordering::Relaxed);
                 self.persist();
+                return again.map_or(Task::none(), |id| self.update_inner(Msg::SelectThread(id)));
             }
             UndoMsg::Over(round) if round == self.undos.round => {
                 self.undos.steps.clear();
@@ -137,6 +149,7 @@ impl App {
             }
             UndoMsg::Over(_) => {}
         }
+        Task::none()
     }
 
     /// The line at the foot of the sidebar.
@@ -156,6 +169,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::thread_menu::MenuMsg;
     use polaris_core::model::{Message, ProviderKind, now_secs};
 
     #[test]
@@ -205,5 +219,28 @@ mod tests {
         assert!(told(&app).is_none() && !comes_first());
         drop(app.update(Msg::Undo(UndoMsg::Back)));
         assert_eq!(filed(&app)[2], (Some(true), false, false), "it is too late");
+
+        // One that is on screen makes room for the next one in the sidebar, and comes back with it.
+        for (i, id) in ids.iter().enumerate() {
+            let th = app.store.thread_mut(id).unwrap();
+            (th.settled, th.updated_at) = (None, now_secs() - i as u64);
+        }
+        let here = |app: &App| app.active_thread.as_ref().and_then(|on| ids.iter().position(|id| id == on));
+        drop(app.update(Msg::SelectThread(ids[1].clone())));
+        drop(app.update(Msg::Snooze(ids[1].clone(), until)));
+        assert_eq!(here(&app), Some(2));
+        drop(app.update(Msg::Undo(UndoMsg::Back)));
+        assert_eq!((here(&app), filed(&app)[1]), (Some(1), nothing));
+        drop(app.update(Msg::Settle(ids[2].clone(), true)));
+        assert_eq!(here(&app), Some(1), "that one was not on screen");
+        drop(app.update(Msg::ThreadMenu(MenuMsg::Archive(ids[1].clone(), true))));
+        assert_eq!((here(&app), filed(&app)[1]), (Some(0), (None, false, true)));
+        // The last one leaves a new thread of its project behind.
+        drop(app.update(Msg::Settle(ids[0].clone(), true)));
+        assert!(here(&app).is_none() && app.thread(app.active_thread.as_deref().unwrap()).is_some_and(|th| th.messages.is_empty() && th.project_id == project));
+        // Somebody who went on to another thread stays there.
+        drop(app.update(Msg::SelectThread(ids[2].clone())));
+        drop(app.update(Msg::Undo(UndoMsg::Back)));
+        assert_eq!((here(&app), filed(&app)[0]), (Some(2), nothing));
     }
 }

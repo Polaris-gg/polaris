@@ -683,10 +683,14 @@ mod tests {
         pick(&mut app, View::Root, "snooze tomorrow");
         let snoozed = app.thread(&id).unwrap().snoozed_until.expect("it is out of the way");
         assert!(snoozed > polaris_core::model::now_secs());
+        // It made room for the next one.
+        assert_ne!(app.active_thread.as_deref(), Some(id.as_str()));
+        drop(app.update(Msg::SelectThread(id.clone())));
         assert_eq!(rows(&mut app, View::Root, ""), ["Fork thread", "Wake thread", "Switch model…"]);
         pick(&mut app, View::Root, "wake thread");
         assert_eq!(app.thread(&id).unwrap().snoozed_until, None);
         pick(&mut app, View::Root, "settle");
+        drop(app.update(Msg::SelectThread(id.clone())));
         assert_eq!((app.thread(&id).unwrap().settled, rows(&mut app, View::Root, "settle")), (Some(true), vec!["Un-settle thread".to_owned()]));
 
         // The fork has all that was said, and is on screen.
