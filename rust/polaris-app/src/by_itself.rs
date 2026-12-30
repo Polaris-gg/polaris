@@ -149,7 +149,7 @@ impl App {
         let note = match (thread.resume_at.filter(|at| *at > now), reset) {
             (Some(at), _) => {
                 actions = actions.push(action("Cancel auto-resume").on(set(None)).el(t));
-                format!("Goes on by itself in {}", crate::popups::ago_long(at - now))
+                format!("Resumes in {}", crate::popups::ago_long(at - now))
             }
             (None, Some(at)) => {
                 // Only a turn that was cut short has something to go on with.

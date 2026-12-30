@@ -1218,7 +1218,7 @@ impl App {
             }
             // The web's error alert: tinted surface, the reason in the error's own ink.
             Message::Error { text: s } => container(
-                row![container(icon("circle-alert", t.s(16.0), t.error)).center_y(t.s(BODY * BODY_LINE)), prose(t, s.as_str()).size(t.s(BODY)).line_height(BODY_LINE).color(fade(t.error_text, 0.9)).width(Length::Fill)].spacing(8).align_y(Alignment::Start),
+                row![container(icon("circle-alert", t.s(16.0), t.error)).center_y(t.s(BODY * BODY_LINE)), prose(t, polaris_core::go_on::readable(s)).size(t.s(BODY)).line_height(BODY_LINE).color(fade(t.error_text, 0.9)).width(Length::Fill)].spacing(8).align_y(Alignment::Start),
             )
             .padding([12, 14])
             .width(Length::Fill)

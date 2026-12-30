@@ -19,7 +19,17 @@ pub fn reset(limits: &[&Window], now: u64) -> Option<u64> {
 
 /// The time that an agent's words about its limit end with: "… usage limit reached|1798621200".
 pub fn said(words: &str, now: u64) -> Option<u64> {
-    words.rsplit_once('|')?.1.trim().parse().ok().filter(|at| (now + 1..now + 60 * 24 * 60 * 60).contains(at))
+    parted(words).1.filter(|at| (now + 1..now + 60 * 24 * 60 * 60).contains(at))
+}
+
+/// An agent's words about an error as they are to be read: without such a time at their end.
+pub fn readable(words: &str) -> &str {
+    parted(words).0
+}
+
+fn parted(words: &str) -> (&str, Option<u64>) {
+    let time = words.rsplit_once('|').filter(|(_, at)| at.trim().len() == 10).and_then(|(words, at)| Some((words, at.trim().parse().ok()?)));
+    time.map_or((words, None), |(words, at)| (words, Some(at)))
 }
 
 /// Closes the turns that the last run of Polaris left open. Those threads are named that can go
@@ -76,6 +86,8 @@ mod tests {
         for other in ["Claude AI usage limit reached", "limit|soon", "limit|17", "limit reached|1798500000", "a|b|99999999999"] {
             assert_eq!(said(other, now), None, "{other}");
         }
+        assert_eq!(readable("Claude AI usage limit reached|1798621200"), "Claude AI usage limit reached");
+        assert_eq!(["a|b", "exit code 1|17", "boom"].map(readable), ["a|b", "exit code 1|17", "boom"]);
     }
 
     #[test]

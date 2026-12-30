@@ -115,6 +115,8 @@ async fn it_is_tried_again_without_being_asked_to() {
     phone.until(Phone::connected).await;
 }
 
+// Holding the lock over the wait is the point: that is what the stuck app does.
+#[allow(clippy::await_holding_lock)]
 #[tokio::test(flavor = "multi_thread")]
 async fn who_asked_hears_that_the_line_was_lost() {
     let mut mac = Computer::new("midway").await;
