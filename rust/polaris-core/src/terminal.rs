@@ -737,12 +737,12 @@ mod tests {
         };
         // A command can be lost: the shell hears of the Ctrl+C for a program too, on a busy
         // computer only when it is at the next command, which it then gives up. There it can also
-        // answer an earlier one only now.
+        // be minutes behind: only the answer to the latest one says that none is left to come.
         let answers = |word: &str| {
-            let said = (0..4).any(|n| {
+            let said = (0..12).any(|n| {
                 terminal.enter(&format!("echo {word}{n}"));
                 let until = Instant::now() + Duration::from_secs(15);
-                let said = || text(&terminal).contains(&format!("\n{word}"));
+                let said = || text(&terminal).contains(&format!("\n{word}{n}"));
                 while !said() && Instant::now() < until {
                     std::thread::sleep(Duration::from_millis(20));
                 }
