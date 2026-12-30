@@ -8,6 +8,7 @@ use polaris_core::pulls::{Forge, parse_repo_input};
 
 /// The dialog's field.
 pub const REPO: &str = "publish-repository";
+pub(super) const FAILED: &str = "Publish failed";
 
 pub struct Publishing {
     project_id: String,
@@ -22,11 +23,12 @@ pub struct Publishing {
     error: Option<String>,
 }
 
-/// What was asked for last in a folder. After a failure it is offered again.
+/// What was asked for last in a folder. After a failure it is offered again, with the reason.
 pub struct Wish {
     forge: Forge,
     repo: String,
     private: bool,
+    pub(super) why: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -64,12 +66,12 @@ impl App {
         let Some(Dialog::Publish(p)) = &mut self.ship.dialog else { return Task::none() };
         match msg {
             PublishMsg::Looked(dir, look) if p.dir == dir => {
-                let wish = self.ship.wishes.get(&dir).and_then(|w| Some((look.places.iter().position(|place| place.forge == w.forge)?, w.repo.clone())));
+                let wish = self.ship.wishes.get(&dir).and_then(|w| Some((look.places.iter().position(|place| place.forge == w.forge)?, w.repo.clone(), w.why.clone())));
                 let named = || {
                     let name = self.store.state.projects.iter().find(|one| one.id == p.project_id).map(|one| publish::name_for(&one.name)).unwrap_or_default();
-                    look.places.first().map(|place| (0, format!("{}/{name}", place.owner)))
+                    look.places.first().map(|place| (0, format!("{}/{name}", place.owner), None))
                 };
-                (p.at, p.repo) = wish.or_else(named).unwrap_or_default();
+                (p.at, p.repo, p.error) = wish.or_else(named).unwrap_or_default();
                 p.look = Some(look);
                 return focus();
             }
@@ -96,7 +98,7 @@ impl App {
                 };
                 let (id, dir, private) = (p.project_id.clone(), p.dir.clone(), p.private);
                 self.ship.dialog = None;
-                self.ship.wishes.insert(dir.clone(), Wish { forge: place.forge.clone(), repo: repo.clone(), private });
+                self.ship.wishes.insert(dir.clone(), Wish { forge: place.forge.clone(), repo: repo.clone(), private, why: None });
                 return self.set_off(id, dir, Job::Publish { place, repo, private });
             }
         }
@@ -108,7 +110,7 @@ impl App {
 pub(super) async fn carry_out(dir: &Path, place: &Place, repo: String, private: bool, row: &mut Teller) -> Result<(String, String), Trouble> {
     let failed = |title: &'static str| move |e: anyhow::Error| Trouble { title, why: format!("{e:#}"), message: None };
     row.say("Creating repository...").await;
-    publish::create(dir, place, &repo, private).await.map_err(failed("Publish failed"))?;
+    publish::create(dir, place, &repo, private).await.map_err(failed(FAILED))?;
     row.say("Pushing...").await;
     // It is there now, so what is offered next is a push.
     publish::push(dir, &place.forge).await.map_err(failed("The repository was created, but the push failed"))?;
@@ -204,12 +206,14 @@ mod tests {
         say(&mut app, PublishMsg::Go);
         assert!(app.ship.dialog.is_none() && app.shipping(&folder));
 
-        // It failed: the next try begins with what was typed.
-        let end = Err(Trouble { title: "Publish failed", why: "Name already exists on this account".into(), message: None });
+        // It failed: the next try begins with what was typed, and says why.
+        let end = Err(Trouble { title: FAILED, why: "Name already exists on this account".into(), message: None });
         drop(app.update(on(ShipMsg::Ended(project.clone(), folder.clone(), end))));
         drop(app.begin_publish(project.clone(), folder.clone()));
         say(&mut app, PublishMsg::Looked(folder.clone(), look));
-        assert_eq!(now(&app), ("harbor/tides".into(), 1, false, false));
+        assert_eq!(now(&app), ("harbor/tides".into(), 1, false, true));
+        say(&mut app, PublishMsg::Repo("harbor/tide".into()));
+        assert!(!now(&app).3);
         // Signed in nowhere.
         drop(app.begin_publish(project, folder.clone()));
         say(&mut app, PublishMsg::Looked(folder, Look::default()));

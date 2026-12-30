@@ -607,6 +607,9 @@ impl App {
                     (Some(message), Some(draft)) => (draft.message, draft.why) = (message, Some(trouble.why.clone())),
                     _ => drop(self.ship.drafts.remove(&dir)),
                 }
+                if let Some(wish) = self.ship.wishes.get_mut(&dir).filter(|_| trouble.title == publish::FAILED) {
+                    wish.why = Some(trouble.why.clone());
+                }
                 self.failed(trouble.title, trouble.why);
             }
         }

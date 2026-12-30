@@ -6,6 +6,10 @@ use crate::{forgejo, ship};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// So long a server may take to say who you are: the dialog waits for all of them.
+const ASKED: Duration = Duration::from_secs(15);
 
 /// A server that you are signed in to, and who you are there.
 #[derive(Clone, Debug, PartialEq)]
@@ -36,8 +40,9 @@ pub async fn look(dir: PathBuf) -> Look {
         })
     }));
     let mut places = vec![];
+    let limit = tokio::time::Instant::now() + ASKED;
     for one in asked {
-        places.extend(one.await.ok().flatten());
+        places.extend(tokio::time::timeout_at(limit, one).await.ok().and_then(|end| end.ok().flatten()));
     }
     Look { places, branches: tokio::task::spawn_blocking(move || branches(&dir)).await.unwrap_or_default() }
 }

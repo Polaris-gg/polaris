@@ -613,7 +613,10 @@ mod tests {
     fn a_branch_knows_how_it_stands_with_its_remote() {
         let harbor = Harbor::new();
         let alone = harbor.repo("alone");
-        assert_eq!(standing(&alone), Standing { branch: Some("main".into()), target: "main".into(), default: true, ..Default::default() }, "before the first commit, and without a remote");
+        let bare = Standing { branch: Some("main".into()), target: "main".into(), default: true, ..Default::default() };
+        assert_eq!(standing(&alone), Standing { empty: true, ..bare.clone() }, "before the first commit, and without a remote");
+        save(&alone, "a.txt", "first");
+        assert_eq!(standing(&alone), bare);
 
         let app = harbor.clone("app");
         save(&app, "a.txt", "first");
