@@ -11,6 +11,7 @@ use polaris_core::{background, compaction};
 use polaris_core::lineage::Handoff;
 use polaris_core::model::{Message, Thread};
 use std::ops::Range;
+use std::path::Path;
 
 /// Offset of a turn's fold in the set of open rows; a group of steps is there under its first
 /// message's index.
@@ -465,9 +466,11 @@ pub fn summary(items: &[Message]) -> (&'static str, String) {
 /// One step in its own words (`workEntryDisplayLabel`): a command is its own text and an edit
 /// its file; the rest say what was done, "Read src/queue.ts" or "Searched drain". A tool this
 /// app has no words for keeps its name in front. On one line, and no more than its beginning:
-/// the opened step shows it whole.
-pub fn label(name: &str, summary: &str) -> String {
-    let s = polaris_core::unseen::line(summary, 160);
+/// the opened step shows it whole. Files in `folder`, where the agent works, are named from there.
+pub fn label(name: &str, summary: &str, folder: Option<&Path>) -> String {
+    let files = matches!(Action::of(name), Action::Read | Action::Edit);
+    let short = folder.filter(|_| files).and_then(|folder| polaris_core::file_links::from_folder(summary, folder));
+    let s = polaris_core::unseen::line(short.as_deref().unwrap_or(summary), 160);
     match (Action::of(name), s.is_empty()) {
         (Action::Command | Action::Edit, false) => s,
         (Action::Command, true) => "Ran a command".to_owned(),
@@ -501,10 +504,10 @@ pub fn given(summary: &str) -> String {
 
 /// A tool call that stands alone (`singleToolCallLabel`): as in a list, but an edit says
 /// "Changed 1 file", as its summary would.
-pub fn lone_label(m: &Message) -> String {
+pub fn lone_label(m: &Message, folder: Option<&Path>) -> String {
     match m {
         Message::Tool { name, .. } if Action::of(name) == Action::Edit => summary(std::slice::from_ref(m)).1,
-        Message::Tool { name, summary, .. } => label(name, summary),
+        Message::Tool { name, summary, .. } => label(name, summary, folder),
         _ => String::new(),
     }
 }
@@ -512,11 +515,11 @@ pub fn lone_label(m: &Message) -> String {
 /// What the running turn's line says about the step it shows (`liveWorkEntryLabel`): a command
 /// by its program, "Running cargo", a thought in its own words, anything else as its row would.
 /// It stays in the present tense between two steps, so the line does not flicker.
-pub fn live_label(m: &Message) -> String {
+pub fn live_label(m: &Message, folder: Option<&Path>) -> String {
     match m {
         Message::Thinking { text } => thought_label(text, "Thinking"),
         Message::Tool { name, summary, .. } if Action::of(name) == Action::Command => format!("Running {}", program(summary).unwrap_or_else(|| "command".to_owned())),
-        Message::Tool { name, summary, .. } => label(name, summary),
+        Message::Tool { name, summary, .. } => label(name, summary, folder),
         _ => String::new(),
     }
 }

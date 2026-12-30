@@ -1054,6 +1054,16 @@ impl App {
         Some(th.worktree.as_ref().map_or_else(|| project.path.clone(), |w| w.path.clone()))
     }
 
+    /// The folder that a thread's agent works in, as the agent knows it: on another machine it is
+    /// one there.
+    pub(crate) fn workplace<'a>(&'a self, th: &'a Thread) -> Option<&'a Path> {
+        if let Some(tree) = &th.worktree {
+            return Some(&tree.path);
+        }
+        let project = self.project(&th.project_id)?;
+        Some(project.remote.as_ref().map_or(project.path.as_path(), |there| Path::new(&there.dir)))
+    }
+
     /// Light, dark, or as the system has it.
     pub(crate) fn scheme(&self) -> Scheme {
         let st = self.settings();

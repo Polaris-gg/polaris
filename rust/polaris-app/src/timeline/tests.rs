@@ -1,5 +1,11 @@
 use super::*;
 
+fn label(name: &str, summary: &str) -> String {
+    super::label(name, summary, None)
+}
+fn live_label(m: &Message) -> String {
+    super::live_label(m, None)
+}
 fn user() -> Message {
     Message::User { text: "go".into(), attachments: vec![], at: None, steer: false }
 }
@@ -373,6 +379,17 @@ fn a_group_reads_as_a_sentence() {
 }
 
 #[test]
+fn steps_name_files_from_where_the_agent_works() {
+    let here = Some(Path::new("/home/ann/harbor"));
+    let read = call("Read", "/home/ann/harbor/src/queue.ts");
+    assert_eq!((lone_label(&read, here), super::live_label(&read, here)), ("Read src/queue.ts".to_owned(), "Read src/queue.ts".to_owned()));
+    assert_eq!(super::label("Edit", "/home/ann/harbor/src/queue.ts", here), "src/queue.ts");
+    assert_eq!(super::label("Read", "/etc/hosts", here), "Read /etc/hosts");
+    // What was run stands there as it was run.
+    assert_eq!(super::label("Bash", "ls /home/ann/harbor/src", here), "ls /home/ann/harbor/src");
+}
+
+#[test]
 fn steps_read_as_what_was_done() {
     assert_eq!(label("Bash", "cargo test --lib"), "cargo test --lib");
     assert_eq!(label("Read", "src/queue.ts"), "Read src/queue.ts");
@@ -392,8 +409,8 @@ fn steps_read_as_what_was_done() {
     assert_eq!(label("Bash", &"x".repeat(300)), format!("{}…", "x".repeat(160)));
     assert_eq!([label("Bash", ""), label("Read", ""), label("Edit", "")], ["Ran a command", "Read file", "Changed a file"]);
     // Alone, an edit reads as its summary would.
-    assert_eq!(lone_label(&call("Edit", "src/math.ts")), "Changed 1 file");
-    assert_eq!(lone_label(&call("Bash", "ls")), "ls");
+    assert_eq!(lone_label(&call("Edit", "src/math.ts"), None), "Changed 1 file");
+    assert_eq!(lone_label(&call("Bash", "ls"), None), "ls");
 }
 
 #[test]

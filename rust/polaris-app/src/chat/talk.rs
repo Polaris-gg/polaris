@@ -628,7 +628,7 @@ impl App {
         };
         let words = match m {
             Message::Tool { id, .. } if thread.plans.iter().any(|p| p.unfinished && p.id == *id) => "Writing a plan".to_owned(),
-            _ => clip_chars(&crate::timeline::live_label(m), 600),
+            _ => clip_chars(&crate::timeline::live_label(m, self.workplace(thread)), 600),
         };
         let label = crate::anim::sweep(log_text(t, words), Band::Shine, t.muted_foreground, t.foreground).still(self.settings().calm);
         let line = log_line(t, icon(name, t.s(16.0), t.muted_foreground), container(label).padding(LOG_PAD));
@@ -678,7 +678,8 @@ impl App {
         }
         // A failed call keeps its place and its words; its icon says so, faintly.
         let ink = if *is_error { fade(t.error, 0.4) } else { t.muted_foreground };
-        let said = if alone { crate::timeline::lone_label(m) } else { crate::timeline::label(name, summary) };
+        let folder = self.workplace(thread);
+        let said = if alone { crate::timeline::lone_label(m, folder) } else { crate::timeline::label(name, summary, folder) };
         let words = clip_chars(&said, 600);
         // Still out, in the turn that runs: the light crosses its words.
         let out = output.is_none() && self.running.contains_key(&thread.id) && !thread.messages[idx..].iter().any(Message::starts_turn);
@@ -862,7 +863,7 @@ impl App {
             Message::Thinking { .. } => log_line(t, icon("brain", t.s(16.0), t.muted_foreground), log_words(t, "Thought", t.muted_foreground)).into(),
             Message::Tool { name, summary, is_error, .. } => {
                 let ink = if *is_error { fade(t.error, 0.4) } else { t.muted_foreground };
-                log_line(t, icon(tool_icon(name), t.s(16.0), ink), log_words(t, crate::timeline::label(name, summary), t.muted_foreground)).into()
+                log_line(t, icon(tool_icon(name), t.s(16.0), ink), log_words(t, crate::timeline::label(name, summary, self.workplace(thread)), t.muted_foreground)).into()
             }
             // The web's error alert: tinted surface, the reason in the error's own ink.
             Message::Error { text: s } => container(

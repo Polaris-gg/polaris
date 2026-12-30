@@ -45,6 +45,7 @@ impl App {
         if sub.steps.is_empty() {
             col = col.push(note(t, if sub.status == polaris_core::model::SubStatus::Running { "Nothing has come from it yet." } else { "It left no steps behind." }));
         }
+        let folder = self.workplace(thread);
         for (k, m) in sub.steps.iter().enumerate() {
             let step: El<'a> = match m {
                 Message::Tool { name, summary, output, is_error, .. } => {
@@ -54,7 +55,7 @@ impl App {
                         (None, _) => ("loader", t.primary_text),
                     };
                     // A step that still runs is worded as the chat words it ("Running ls").
-                    let said = if output.is_none() { crate::timeline::live_label(m) } else { crate::timeline::label(name, summary) };
+                    let said = if output.is_none() { crate::timeline::live_label(m, folder) } else { crate::timeline::label(name, summary, folder) };
                     let line = row![container(icon(mark, t.s(14.0), ink)).center(t.s(20.0)), text(said).size(t.s(12.0)).color(if *is_error { t.error_text } else { t.muted_foreground }).wrapping(Wrapping::WordOrGlyph).width(Length::Fill)]
                         .spacing(6);
                     container(line).padding([0, 4]).into()
