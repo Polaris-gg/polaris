@@ -190,6 +190,9 @@ impl App {
         if matches!(self.ship.dialog, Some(crate::shipping::Dialog::Commit(_))) {
             return iced::widget::operation::focus(crate::shipping::MESSAGE);
         }
+        if matches!(self.ship.dialog, Some(crate::shipping::Dialog::Publish(_))) {
+            return crate::shipping::focus_repository();
+        }
         Task::none()
     }
 }

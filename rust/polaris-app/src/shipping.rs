@@ -30,6 +30,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+mod publish;
+pub use publish::{PublishMsg, focus as focus_repository};
+
 /// So long the row tells how a step ended.
 const TOLD: Duration = Duration::from_secs(10);
 /// How often a branch's pull request is asked for: at most, while something about it is not settled,
@@ -61,6 +64,8 @@ pub struct Shipping {
     told: HashMap<PathBuf, Told>,
     /// By folder: a commit that is not made yet. After a failure it is offered again as it was.
     drafts: HashMap<PathBuf, Draft>,
+    /// By folder: the repository that was to be made for it.
+    wishes: HashMap<PathBuf, publish::Wish>,
     /// By folder: the pull request of the branch there.
     pulls: HashMap<PathBuf, Found>,
     count: u64,
@@ -100,6 +105,8 @@ pub enum Dialog {
     Commit(Committing),
     /// "Push to default branch?", or where a push of an isolated project goes.
     Push(Pushing),
+    /// "Publish repository"
+    Publish(publish::Publishing),
     /// "Merge pull request?"
     Merge { project_id: String, own: Box<OwnPull>, method: Method },
 }
@@ -151,6 +158,7 @@ enum Job {
     /// `off`: from a new branch.
     Push { to: Option<String>, off: bool },
     Pull { branch: String },
+    Publish { place: polaris_core::publish::Place, repo: String, private: bool },
 }
 
 #[derive(Clone, Debug)]
@@ -181,6 +189,7 @@ pub enum ShipMsg {
     /// On a new branch, or on the one that is checked out.
     Commit(bool),
     Push(bool),
+    Publish(PublishMsg),
 
     /// The branch's pull request was looked up.
     Found(PathBuf, String, Result<Option<OwnPull>, String>),
@@ -257,6 +266,7 @@ async fn carry_out(dir: &Path, job: Job, row: &mut Teller) -> Result<(String, St
             let at = ship::push(dir, to.as_deref()).await.map_err(failed("Push failed"))?;
             Ok((format!("Pushed {hash} to {at}"), words))
         }
+        Job::Publish { place, repo, private } => publish::carry_out(dir, &place, repo, private, row).await,
         Job::Pull { branch } => {
             row.say("Pulling latest changes...").await;
             let (from, new) = ship::pull(dir).await.map_err(failed("Pull failed"))?;
@@ -416,6 +426,7 @@ impl App {
                 return self.set_off(p.project_id, p.dir, Job::Push { to: p.to, off });
             }
             ShipMsg::Commit(off) => return self.commit(off),
+            ShipMsg::Publish(msg) => return self.publish_update(msg),
 
             ShipMsg::Found(dir, branch, r) => {
                 if let Some(f) = self.ship.pulls.get_mut(&dir).filter(|f| f.branch == branch) {
@@ -457,7 +468,7 @@ impl App {
         let Some(p) = self.project(&id).filter(|p| p.remote.is_none()) else { return Task::none() };
         let (dir, isolated) = (self.checkout_path(p).clone(), p.isolated);
         let Some(standing) = self.standing(p).cloned().filter(|_| !self.ship.works.contains_key(&dir)) else { return Task::none() };
-        if self.folder_busy(&dir) && !matches!(step, Step::Push | Step::Propose) {
+        if self.folder_busy(&dir) && !matches!(step, Step::Push | Step::Propose | Step::Publish) {
             self.say(Tone::Info, "An agent is working here", "Wait for it to finish before committing or pulling.");
             return Task::none();
         }
@@ -471,6 +482,7 @@ impl App {
                 Task::none()
             }
             Step::Push => self.set_off(id, dir, Job::Push { to: None, off: false }),
+            Step::Publish => self.begin_publish(id, dir),
             Step::Commit | Step::Send => {
                 let draft = self.ship.drafts.get(&dir);
                 self.ship.dialog = Some(Dialog::Commit(Committing {
@@ -665,7 +677,7 @@ fn step_icon(o: &Offer) -> &'static str {
         // It only tells that nothing here can bring the two together.
         Step::Pull if o.label != "Pull" => "info",
         Step::Commit => "git-commit-horizontal",
-        Step::Send | Step::Push => "cloud-upload",
+        Step::Send | Step::Push | Step::Publish => "cloud-upload",
         Step::Pull => "cloud-download",
         Step::Propose => "git-pull-request",
     }
@@ -697,7 +709,13 @@ impl App {
         };
         let own = self.found_pull(p).and_then(|f| f.own.as_ref());
         let (changes, busy) = (g.files > 0, self.folder_busy(dir));
-        let hold = |o: Offer| if busy && o.no.is_none() && !matches!(o.step, Step::Push | Step::Propose) { Offer { no: Some(AT_WORK), ..o } } else { o };
+        let hold = |o: Offer| match o.step {
+            _ if o.no.is_some() => o,
+            Step::Publish if p.isolated => Offer { no: Some("This project is isolated. Publish it in a terminal."), ..o },
+            Step::Push | Step::Propose | Step::Publish => o,
+            _ if busy => Offer { no: Some(AT_WORK), ..o },
+            _ => o,
+        };
         let take = |step| on(ShipMsg::Take(p.id.clone(), step));
 
         let offer = hold(ship::next(s, changes, settled(own, s, changes)));
@@ -853,6 +871,7 @@ impl App {
         match d {
             Dialog::Commit(c) => self.commit_dialog(t, c),
             Dialog::Push(p) => push_dialog(t, p),
+            Dialog::Publish(p) => publish::dialog(t, p),
             Dialog::Merge { own, method, .. } => {
                 let title = text("Merge pull request?").size(t.s(20.0)).line_height(1.0).font(uifont::semibold()).color(t.foreground);
                 let note = text(format!("This merges #{} into {} with {}.", own.pull.number, own.pull.base, way(*method))).size(t.s(14.0)).line_height(20.0 / 14.0).color(t.muted_foreground);
