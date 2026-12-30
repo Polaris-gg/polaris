@@ -417,7 +417,7 @@ impl App {
             }
             grid = grid.push(r);
         }
-        let paused = self.calm().then(|| text(crate::calm::PAUSED).size(t.s(14.0)).color(t.muted_foreground));
+        let paused = self.calm().then(|| container(text(crate::calm::PAUSED).size(t.s(14.0)).color(t.muted_foreground)).padding([0, 16]));
         titled(t, "Themes", Column::new().push(paused).push(grid).spacing(12).into())
     }
 
@@ -428,21 +428,12 @@ impl App {
         let stepper = row![seg("−", false, Msg::Scale(-0.05)), container(text(pct).size(t.s(12.0))).center_x(48), seg("+", false, Msg::Scale(0.05))]
             .spacing(6)
             .align_y(Alignment::Center);
+        let mut winter: Vec<El<'_>> = self.paused_note(t).into_iter().collect();
+        winter.push(setting_row(t, "Snow", "Snow falls behind the pages and piles up on the composer, messages and cards. Keeps the window redrawing, so it uses some graphics power.", sw(t, st.snow, |_| Msg::Toggle(Flag::Snow))));
+        winter.push(setting_row(t, "Ice", "Frost creeps in from the edges of cards, messages, menus and buttons.", sw(t, st.ice, |_| Msg::Toggle(Flag::Ice))));
         column![
             card(t, Some("Calm"), vec![setting_row(t, "Calm mode", "Softer colors, less text and nothing moving. Your theme and effects come back when you turn it off.", sw(t, st.calm, |_| Msg::Toggle(Flag::Calm)))]),
-            card(
-                t,
-                Some("Winter"),
-                vec![
-                    setting_row(
-                        t,
-                        "Snow",
-                        self.unless_paused("Snow falls behind the pages and piles up on the composer, messages and cards. Keeps the window redrawing, so it uses some graphics power."),
-                        sw(t, st.snow, |_| Msg::Toggle(Flag::Snow)),
-                    ),
-                    setting_row(t, "Ice", self.unless_paused("Frost creeps in from the edges of cards, messages, menus and buttons."), sw(t, st.ice, |_| Msg::Toggle(Flag::Ice))),
-                ]
-            ),
+            card(t, Some("Winter"), winter),
             self.s_mascot(t),
             self.schemes(t),
             self.themes(t),
