@@ -19,6 +19,8 @@ tokio.workspace = true
 alacritty_terminal = { version = "0.26", default-features = false }
 # Searching the text of a project (`find_text.rs`). Unicode only as far as letters and their case go.
 regex = { version = "1.11", default-features = false, features = ["std", "perf", "unicode-case", "unicode-perl"] }
+# What the caret of a document steps over: letters as people see them, and words (`docs/edit.rs`).
+unicode-segmentation = "1.12"
 
 # xdg-desktop-portal file dialogs; async-io is already in the tree via iced/mundy,
 # this only turns on zbus's blocking api on top of it.

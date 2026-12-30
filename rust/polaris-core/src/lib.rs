@@ -23,6 +23,7 @@ pub mod compaction;
 pub mod context;
 pub mod diff;
 pub mod discord;
+pub mod docs;
 pub mod editors;
 pub mod file_links;
 pub mod files;
