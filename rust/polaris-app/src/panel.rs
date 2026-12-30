@@ -431,6 +431,11 @@ impl App {
         if self.beside.is_some() && self.main_row() - MIN_WIDTH >= two { two } else { CHAT_MIN }
     }
 
+    /// It can open without taking that from the chat.
+    pub(crate) fn panel_has_room(&self) -> bool {
+        self.main_row() - self.panel_width() >= self.chat_least()
+    }
+
     /// How wide a surface is: the panel without its own line and the strip along the window's edge.
     /// A card of several has room around it.
     pub(crate) fn surface_room(&self) -> f32 {

@@ -545,7 +545,9 @@ mod tests {
                 assert!(a < b && b <= c, "{a} {b} {c}");
                 assert_eq!(word(&all).0, if t.dark { Color::WHITE } else { Color::BLACK });
             }
-            assert!(less.border.a < t.border.a && t.border.a < more.border.a && more.border.a < all.border.a && all.border.a <= 1.0);
+            // A line is a veil in the dark and solid in the light: what counts is how it looks on the page.
+            let [a, b, c, d] = [&less, &t, &more, &all].map(|t| far(mix(t.background, t.border, t.border.a), t.background));
+            assert!(a < b && b < c && c < d && all.border.a <= 1.0, "{a} {b} {c} {d}");
             assert_eq!((t.contrast(100).foreground, t.contrast(100).border), (t.foreground, t.border));
             assert_eq!((all.background, all.primary, all.error), (t.background, t.primary, t.error), "surfaces and states stay");
         }

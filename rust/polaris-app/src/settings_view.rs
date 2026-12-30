@@ -193,6 +193,7 @@ impl App {
                 .into_iter()
                 // Says what the chosen way does, as in the Electron app.
                 .chain([setting_row(t, "Response streaming", st.response_streaming.description(), ghost_pick(t, polaris_core::streaming::Mode::ALL.to_vec(), Some(st.response_streaming), Msg::SetResponseStreaming).into())])
+                .chain([toggle("Proactive panels", "Open the changes beside the chat when a turn edits at least 3 files or 50 lines, unless you open something else there meanwhile.", st.proactive_panels, Flag::ProactivePanels)])
                 .chain(cfg!(target_os = "linux").then(|| {
                     let pick = ghost_pick(t, TestWindows::ALL.to_vec(), Some(st.test_windows), |to| Msg::Tests(crate::testwin::TestMsg::Set(to)));
                     setting_row(t, "Test windows", "Where the windows go that agents open while they test an app. Inside Polaris they show in the panel's Tests tab. Needs Xwayland; counts from the next message.", pick.into())
@@ -733,6 +734,7 @@ pub const SEARCHABLE: &[(&str, Section)] = &[
     ("Send shortcut", Section::General),
     ("Follow-up behavior", Section::General),
     ("Response streaming", Section::General),
+    ("Proactive panels", Section::General),
     #[cfg(target_os = "linux")]
     ("Test windows", Section::General),
     ("Keywords", Section::General),

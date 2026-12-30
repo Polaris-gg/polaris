@@ -120,6 +120,7 @@ pub enum Flag {
     WriteTitles,
     SettleMerged,
     WorktreeFromRemote,
+    ProactivePanels,
     WordWrap,
     AutoResume,
     SnoozeLimited,

@@ -55,6 +55,7 @@ impl App {
                     Flag::SettleMerged => s.settle_merged = !s.settle_merged,
                     Flag::ConfirmUnpin => s.confirm_unpin = !s.confirm_unpin,
                     Flag::ConfirmArchive => s.confirm_archive = !s.confirm_archive,
+                    Flag::ProactivePanels => s.proactive_panels = !s.proactive_panels,
                     Flag::WorktreeFromRemote => s.worktree_from_remote = !s.worktree_from_remote,
                     Flag::WordWrap => {
                         s.set_wraps(!s.wraps());

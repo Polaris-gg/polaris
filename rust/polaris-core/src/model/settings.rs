@@ -469,6 +469,9 @@ pub struct Settings {
     /// Nothing: one of the thread's agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text_model: Option<String>,
+    /// The changes of a turn that did much open beside the chat.
+    #[serde(default)]
+    pub proactive_panels: bool,
     /// A new worktree begins at what the remote has of the branch, not at what is here of it.
     #[serde(default = "yes")]
     pub worktree_from_remote: bool,

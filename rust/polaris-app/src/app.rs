@@ -370,6 +370,8 @@ pub struct App {
     pub quota_low: crate::fx::QuotaLow,
     /// Running turns that shared their project folder with another running agent.
     pub shared_turns: HashSet<String>,
+    /// By running thread: whether the right panel was open when its turn began, and on what.
+    pub panel_before: HashMap<String, (bool, Option<crate::panel::Surface>)>,
     pub presence: polaris_core::discord::Presence,
     pub started_at: u64,
     ticks: u64,

@@ -301,6 +301,7 @@ impl App {
             reported_model: HashMap::new(),
             quota_low: Default::default(),
             shared_turns: HashSet::new(),
+            panel_before: HashMap::new(),
             presence: polaris_core::discord::Presence::start(&client_id),
             started_at: now_secs(),
             ticks: 0,
