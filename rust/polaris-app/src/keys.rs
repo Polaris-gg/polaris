@@ -402,10 +402,11 @@ pub fn clash(keys: &Combo, asks: Asks, keywords: &[Keyword]) -> Option<Clash> {
         return no(fault);
     }
     let words = keys.label(COMMAND);
-    if let Some(what) = kept(keys) {
+    let own = if let Asks::Row(row) = asks { Some(row) } else { None };
+    // What a row had from the start is not in its way.
+    if let Some(what) = kept(keys).filter(|_| own.is_none_or(|row| SHORTCUTS[row].keys() != *keys)) {
         return no(format!("{words} is taken: “{what}”."));
     }
-    let own = if let Asks::Row(row) = asks { Some(row) } else { None };
     if let Some(row) = row_of(keys).filter(|row| Some(*row) != own) {
         return Some(Clash { why: format!("{words} is taken: “{}”.", SHORTCUTS[row].what), row: Some(row) });
     }
@@ -444,8 +445,10 @@ mod tests {
                 assert!(a.id != b.id, "{} twice", a.id);
                 assert!(a.keys() != b.keys(), "{} is bound twice", a.keys().label(COMMAND));
             }
-            // Nor do they take what belongs to a text field.
-            assert!(a.bare || a.keys().fault(COMMAND).is_none() && kept(&a.keys()).is_none(), "{}", a.id);
+            // Nor do they take what belongs to a text field. The one-line field of the model
+            // picker makes nothing of up and down.
+            let picker = matches!(a.action, Action::RailUp | Action::RailDown);
+            assert!(a.bare || a.keys().fault(COMMAND).is_none() && (picker || kept(&a.keys()).is_none()), "{}", a.id);
         }
     }
 

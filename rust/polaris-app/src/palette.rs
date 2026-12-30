@@ -702,11 +702,11 @@ mod tests {
         assert_eq!(rows(&mut app, View::Snooze, "tom"), ["Tomorrow"]);
         // The looks, with the one in use named.
         let current = |app: &mut App, view: View| {
-            rows(app, view, "");
+            rows(app, view, " ");
             app.commands(app.palette.as_ref().unwrap()).into_iter().filter(|c| c.when.is_some()).map(|c| c.label).collect::<Vec<_>>()
         };
         app.dark = app.settings().dark;
-        assert_eq!((current(&mut app, View::Themes), rows(&mut app, View::Schemes, "")), (vec!["Polaris".to_owned()], ["Light", "Dark", "System"].map(str::to_owned).to_vec()));
+        assert_eq!((current(&mut app, View::Themes), rows(&mut app, View::Schemes, " ")), (vec!["Polaris".to_owned()], ["Light", "Dark", "System"].map(str::to_owned).to_vec()));
         pick(&mut app, View::Schemes, "dark");
         pick(&mut app, View::Themes, "ocean");
         assert_eq!((current(&mut app, View::Schemes), app.settings().theme.as_str()), (vec!["Dark".to_owned()], "ocean"));
@@ -714,6 +714,7 @@ mod tests {
         assert_eq!(rows(&mut app, View::Root, "copy session"), [""; 0]);
         app.store.thread_mut(&id).unwrap().session_id = Some("piers".into());
         assert_eq!(rows(&mut app, View::Root, "copy session"), ["Copy session ID"]);
+        app.store.thread_mut(&id).unwrap().session_id = None;
         // Any other time is typed.
         let own = |found: Vec<String>, start: &str| assert!(found.len() == 1 && found[0].starts_with(start), "{found:?}");
         own(rows(&mut app, View::Snooze, "90m"), "Until ");
