@@ -576,20 +576,18 @@ impl<M, T, R: iced::advanced::Renderer> Widget<M, T, R> for SmoothScroll<'_, M, 
             let grab_zone = thumb.map(|t| Rectangle { x: t.x - 6.0, width: t.width + 9.0, y: bounds.y, height: bounds.height });
             match event {
                 Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
-                    if let (Some(p), Some(zone), Some(th)) = (cursor.position(), grab_zone, thumb) {
-                        if zone.contains(p) {
-                            if !th.contains(p) {
-                                // Click on the track: jump there, then drag from the thumb's middle.
-                                let max = st.max();
-                                let frac = ((p.y - bounds.y - th.height / 2.0) / (st.view_h - th.height)).clamp(0.0, 1.0);
-                                st.glide_to(frac * max, 0.18);
-                            }
-                            st.drag = Some((p.y, st.target));
-                            st.last_scroll = Some(Instant::now());
-                            shell.capture_event();
-                            shell.request_redraw();
-                            return;
+                    if let (Some(p), Some(zone), Some(th)) = (cursor.position(), grab_zone, thumb) && zone.contains(p) {
+                        if !th.contains(p) {
+                            // Click on the track: jump there, then drag from the thumb's middle.
+                            let max = st.max();
+                            let frac = ((p.y - bounds.y - th.height / 2.0) / (st.view_h - th.height)).clamp(0.0, 1.0);
+                            st.glide_to(frac * max, 0.18);
                         }
+                        st.drag = Some((p.y, st.target));
+                        st.last_scroll = Some(Instant::now());
+                        shell.capture_event();
+                        shell.request_redraw();
+                        return;
                     }
                 }
                 Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) if st.drag.is_some() => {
@@ -959,14 +957,12 @@ impl<M: Clone + 'static, T, R: iced::advanced::Renderer> Widget<M, T, R> for Hov
             renderer.fill_quad(Quad { bounds, border, shadow, snap: false }, bg);
         }
         let a = st.active.value();
-        if let Some((bg, border)) = self.selected {
-            if a > 0.001 {
-                let border = border.map(|b| Border { color: crate::theme::edge(bg, Color { a: b.a * a, ..b }), width: 1.0, radius: radius.into() });
-                renderer.fill_quad(
-                    Quad { bounds, border: border.unwrap_or(Border { radius: radius.into(), ..Default::default() }), snap: false, ..Default::default() },
-                    Color { a: bg.a * a, ..bg },
-                );
-            }
+        if let Some((bg, border)) = self.selected && a > 0.001 {
+            let border = border.map(|b| Border { color: crate::theme::edge(bg, Color { a: b.a * a, ..b }), width: 1.0, radius: radius.into() });
+            renderer.fill_quad(
+                Quad { bounds, border: border.unwrap_or(Border { radius: radius.into(), ..Default::default() }), snap: false, ..Default::default() },
+                Color { a: bg.a * a, ..bg },
+            );
         }
         // A menu's row is lit or not, as the Electron app's: one row at a time, the keyboard's
         // while the keyboard has the highlight.
@@ -1529,10 +1525,8 @@ impl<M, T, R: iced::advanced::Renderer> Widget<M, T, R> for Switch<M> {
                     shell.request_redraw();
                 }
             }
-            e if is_redraw(e) => {
-                if st.pos.running() || st.hover.running() {
-                    shell.request_redraw();
-                }
+            e if is_redraw(e) && (st.pos.running() || st.hover.running()) => {
+                shell.request_redraw();
             }
             _ => {}
         }

@@ -34,10 +34,8 @@ fn scan(dir: &Path, out: &mut Vec<Skill>) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     for e in entries.flatten() {
         let file = e.path().join("SKILL.md");
-        if let Ok(text) = std::fs::read_to_string(&file) {
-            if let Some((name, description)) = parse_frontmatter(&text) {
-                out.push(Skill { name, description, path: file });
-            }
+        if let Ok(text) = std::fs::read_to_string(&file) && let Some((name, description)) = parse_frontmatter(&text) {
+            out.push(Skill { name, description, path: file });
         }
     }
 }

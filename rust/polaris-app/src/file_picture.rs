@@ -53,7 +53,7 @@ impl Picture {
         resvg::render(&tree, tiny_skia::Transform::from_scale(scale, scale), &mut pixels.as_mut());
         let (width, height) = (pixels.width(), pixels.height());
         let mut pixels = pixels.take();
-        pixels.chunks_exact_mut(4).for_each(crate::icons::straight);
+        pixels.as_chunks_mut::<4>().0.iter_mut().for_each(crate::icons::straight);
         Some(Picture::new(size, RgbaImage::from_raw(width, height, pixels)?, largest))
     }
 

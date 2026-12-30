@@ -436,7 +436,7 @@ impl Talk {
             Mouse::Pressed(button, clicks) | Mouse::Released(button, clicks) => {
                 let pressed = matches!(does, Mouse::Pressed(..));
                 if pressed { page.down |= button.bit() } else { page.down &= !button.bit() }
-                page.pressed = Some(Instant::now()).filter(|_| pressed).or(page.pressed);
+                page.pressed = pressed.then(Instant::now).or(page.pressed);
                 // A move that waits comes before it.
                 let waiting = page.move_to.take();
                 event["type"] = if pressed { "mousePressed" } else { "mouseReleased" }.into();

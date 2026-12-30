@@ -253,6 +253,9 @@ pub enum Flag {
     ConfirmDeleteThread,
     WriteTitles,
     OpenLastThread,
+    AutoResume,
+    SnoozeLimited,
+    ContinueAfterRestart,
     RightPanel,
     Details,
     Calm,
@@ -740,7 +743,7 @@ pub enum Msg {
     OpenCodeLoaded(Result<polaris_core::quota::OpenCode, String>),
     CodexLimitsLoaded(Result<Vec<polaris_core::usage::Window>, String>),
     /// The usage limit cut a turn short: ask the agent to go on.
-    ContinueAfterLimit,
+    Limit(crate::by_itself::LimitMsg),
     Imported(Result<polaris_core::import::Found, String>),
     /// Polaris was started again: come to the front, with this folder open.
     Asked(Option<PathBuf>),
@@ -1200,6 +1203,7 @@ pub struct App {
     /// Threads whose running turn is a command that had to go alone, so what their agent has to
     /// know of the talk before is still untold.
     untold_turns: HashSet<String>,
+    pub by_itself: crate::by_itself::ByItself,
     /// Where the composer's card stands, for the list on its top edge.
     pub composer_at: Option<iced::Rectangle>,
     /// The open list of stashed prompts, and the prompt that just went into it.
@@ -1333,6 +1337,7 @@ impl App {
             mention_shut: None,
             known_commands: Default::default(),
             untold_turns: HashSet::new(),
+            by_itself: Default::default(),
             composer_at: None,
             stash_menu: None,
             stash_pulse: None,
@@ -1628,6 +1633,9 @@ impl App {
         if polaris_core::queue::hold_all(&mut app.store.state.threads) {
             app.save_soon = true;
         }
+        // A turn that ran then is over, too. With a setting for that on it goes on in a moment.
+        app.save_soon |= app.store.state.threads.iter().any(|t| t.at_work);
+        app.by_itself = crate::by_itself::ByItself::new(&mut app.store.state.threads);
         // Nor does a subagent: one the last run left at work is over.
         if polaris_core::subagent::stop_all(&mut app.store.state.threads) {
             app.save_soon = true;
@@ -1695,8 +1703,7 @@ impl App {
 
     /// A thread ran out of usage: its limit is at 0 %, or its last turn ended on a limit error.
     pub fn out_of_usage(&self, t: &Thread) -> bool {
-        let hit = matches!(t.ended_on(), Some(Message::Error { text }) if is_limit_error(text));
-        hit || self.usage_left_for(t.provider, t.model.as_deref()).is_some_and(|l| l <= 0.0)
+        self.ran_dry(t) || self.usage_left_for(t.provider, t.model.as_deref()).is_some_and(|l| l <= 0.0)
     }
 
     pub fn fetch_usage(&mut self) -> Task<Msg> {
@@ -2288,11 +2295,6 @@ impl App {
         thread.as_deref().is_none_or(|id| self.thread(id).is_some())
     }
 
-    /// Whether the back (or forward) arrow leads anywhere.
-    pub fn can_step(&self, forward: bool) -> bool {
-        if forward { self.nav.ahead().any(|p| self.place_lives(p)) } else { self.nav.behind().any(|p| self.place_lives(p)) }
-    }
-
     /// One step through the places opened before (or after) this one, past threads deleted since.
     fn step(&mut self, forward: bool) -> Task<Msg> {
         let hops = if forward { self.nav.ahead().position(|p| self.place_lives(p)) } else { self.nav.behind().position(|p| self.place_lives(p)) };
@@ -2436,19 +2438,19 @@ impl App {
             Msg::AntigravityLoaded(r) => {
                 self.quota_pending = self.quota_pending.saturating_sub(1);
                 self.antigravity = Some(r);
+                self.limits_read(ProviderKind::Antigravity);
             }
             Msg::OpenCodeLoaded(r) => {
                 self.quota_pending = self.quota_pending.saturating_sub(1);
                 self.opencode = Some(r);
+                self.limits_read(ProviderKind::OpenCode);
             }
             Msg::CodexLimitsLoaded(r) => {
                 self.quota_pending = self.quota_pending.saturating_sub(1);
                 self.codex_limits = Some(r);
+                self.limits_read(ProviderKind::Codex);
             }
-            Msg::ContinueAfterLimit => {
-                let Some(id) = self.active_thread.clone() else { return Task::none() };
-                return self.start_turn(id, CONTINUE_PROMPT.to_owned(), vec![]);
-            }
+            Msg::Limit(msg) => return self.limit_update(msg),
             Msg::Imported(r) => {
                 self.importing = false;
                 match r.and_then(|found| polaris_core::import::add(&mut self.store, found).map_err(|e| format!("{e:#}"))) {
@@ -2532,15 +2534,13 @@ impl App {
             Msg::DocEditor(action) => {
                 let edit = action.is_edit();
                 self.doc_editor.perform(action);
-                if edit {
-                    if let Some(id) = self.active_doc.clone() {
-                        let text = self.doc_editor.text();
-                        if let Some(d) = self.store.doc_mut(&id) {
-                            d.text = text;
-                            d.updated_at = now_secs();
-                        }
-                        self.persist();
+                if edit && let Some(id) = self.active_doc.clone() {
+                    let text = self.doc_editor.text();
+                    if let Some(d) = self.store.doc_mut(&id) {
+                        d.text = text;
+                        d.updated_at = now_secs();
                     }
+                    self.persist();
                 }
             }
             Msg::DocTitle(title) => {
@@ -2756,18 +2756,16 @@ impl App {
             }
             Msg::NicknameSave => {
                 // A name with no words in it takes the nickname away, as Reset does.
-                if let Some(ModelMenu { model_id, naming: Some(name), .. }) = self.model_menu.take() {
-                    if self.store.state.settings.set_nickname(&model_id, &name) {
-                        self.persist();
-                    }
+                if let Some(ModelMenu { model_id, naming: Some(name), .. }) = self.model_menu.take()
+                    && self.store.state.settings.set_nickname(&model_id, &name)
+                {
+                    self.persist();
                 }
                 return iced::widget::operation::focus(crate::popups::MODEL_SEARCH_ID);
             }
             Msg::NicknameReset => {
-                if let Some(menu) = self.model_menu.take() {
-                    if self.store.state.settings.set_nickname(&menu.model_id, "") {
-                        self.persist();
-                    }
+                if let Some(menu) = self.model_menu.take() && self.store.state.settings.set_nickname(&menu.model_id, "") {
+                    self.persist();
                 }
                 return iced::widget::operation::focus(crate::popups::MODEL_SEARCH_ID);
             }
@@ -2960,6 +2958,9 @@ impl App {
                     Flag::ConfirmDeleteThread => s.confirm_delete_thread = !s.confirm_delete_thread,
                     Flag::WriteTitles => s.write_titles = !s.write_titles,
                     Flag::OpenLastThread => s.open_last_thread = !s.open_last_thread,
+                    Flag::AutoResume => s.auto_resume = !s.auto_resume,
+                    Flag::SnoozeLimited => s.snooze_limited = !s.snooze_limited,
+                    Flag::ContinueAfterRestart => s.continue_after_restart = !s.continue_after_restart,
                     Flag::RightPanel => s.show_right_panel = !s.show_right_panel,
                     Flag::Details => s.show_details = !s.show_details,
                     Flag::Calm => s.calm = !s.calm,
@@ -3118,21 +3119,15 @@ impl App {
                 }
             }
             Msg::RenameSubmit => {
-                if let Some(ProjectMenu { project_id, mode: Menu::Rename(name), .. }) = self.menu.take() {
-                    if !name.trim().is_empty() {
-                        let r = self.store.rename_project(&project_id, name.trim().to_owned()); self.report(r);
-                    }
+                if let Some(ProjectMenu { project_id, mode: Menu::Rename(name), .. }) = self.menu.take() && !name.trim().is_empty() {
+                    let r = self.store.rename_project(&project_id, name.trim().to_owned()); self.report(r);
                 }
             }
             Msg::SetHidden(id, hidden) => {
                 self.menu = None;
                 let r = self.store.set_hidden(&id, hidden); self.report(r);
-                if hidden {
-                    if let Some(t) = self.active_thread.clone() {
-                        if self.thread(&t).is_some_and(|t| t.project_id == id) {
-                            self.active_thread = None;
-                        }
-                    }
+                if hidden && let Some(t) = self.active_thread.clone() && self.thread(&t).is_some_and(|t| t.project_id == id) {
+                    self.active_thread = None;
                 }
             }
             Msg::DeleteProject(id) => {
@@ -3249,10 +3244,8 @@ impl App {
             Msg::Undo(msg) => return self.undo_update(msg),
             Msg::Terminal(id) => {
                 self.thread_menu = None;
-                if let Some(dir) = self.thread_dir(&id) {
-                    if let Err(e) = polaris_core::platform::open_terminal(&dir) {
-                        self.failed("Could not open a terminal", e);
-                    }
+                if let Some(dir) = self.thread_dir(&id) && let Err(e) = polaris_core::platform::open_terminal(&dir) {
+                    self.failed("Could not open a terminal", e);
                 }
             }
             Msg::CreateWorktree(id) => {
@@ -3810,7 +3803,7 @@ impl App {
                 let signing_in = if self.setup.tick() { self.setup_update(crate::providers_view::SetupMsg::Check) } else { Task::none() };
                 // Scheduled tasks are checked every 15 s.
                 let tasks = if self.ticks % 3 == 0 { self.run_due_tasks() } else { Task::none() };
-                let tasks = Task::batch([tasks, self.link_missed(), self.pull_beat(), self.fetch_beat(), self.storage_tick()]);
+                let tasks = Task::batch([tasks, self.link_missed(), self.pull_beat(), self.fetch_beat(), self.storage_tick(), self.sends_on()]);
                 // The composer glow and usage button need fresh limits without opening the popup.
                 if self.ticks % 60 == 0 {
                     return Task::batch([tasks, signing_in, self.fetch_usage(), self.fetch_quota(false), self.load_history()]);
@@ -3831,6 +3824,7 @@ impl App {
                     }
                     Err(e) => self.usage_error = Some(e),
                 }
+                self.limits_read(ProviderKind::Claude);
             }
             Msg::Shot(s) => return crate::shot::save(s),
             Msg::Agent(thread_id, turn, ev) => {
@@ -3862,15 +3856,17 @@ impl App {
                 }
                 if over {
                     // What is queued goes on after a turn that ended well, and waits after one that failed.
-                    let mut news = None;
+                    let (mut news, mut dry) = (None, false);
                     if let Some(t) = self.store.thread_mut(&thread_id) {
                         let how = polaris_core::queue::ended(&t.messages);
                         t.turn_ended(how);
                         let limit = t.messages.iter().rev().find_map(|m| if let Message::Error { text } = m { Some(is_limit_error(text)) } else { None }).unwrap_or(false);
+                        dry = limit && how == polaris_core::queue::Ended::Failed;
                         news = polaris_core::notify::ended_news(how, !t.queued.is_empty() && !t.queue_held, limit);
                     }
                     let news = news.filter(|news| !self.tells_later(&thread_id, *news));
                     let told = news.map_or(Task::none(), |news| self.tell(&thread_id, news));
+                    let told = if dry { Task::batch([told, self.ran_out(&thread_id)]) } else { told };
                     // The queue goes on once the turn's changed files are noted (`Msg::TurnChanges`).
                     let next = match self.turn_files(&thread_id) {
                         Some(files) => files,
@@ -4788,6 +4784,7 @@ impl App {
         });
         let (task, handle) = Task::run(stream, |m| m).abortable();
         self.companion.start(&thread_id);
+        self.under_way(&thread_id);
         self.running.insert(thread_id, handle);
         Task::batch([task, follow, recorded, named])
     }
@@ -4964,6 +4961,9 @@ impl App {
             t.unread = true;
         }
         self.running.remove(thread_id);
+        if let Some(t) = self.store.thread_mut(thread_id) {
+            t.at_work = false;
+        }
         let turn = self.live.remove(thread_id);
         if !self.resting.contains_key(thread_id) {
             self.turns.end(thread_id);
@@ -5499,9 +5499,6 @@ fn draft_of(text: &str) -> String {
     if text.trim().is_empty() { String::new() } else { text.strip_suffix('\n').unwrap_or(text).to_owned() }
 }
 
-/// What "Continue" sends after a usage limit cut a turn short.
-pub const CONTINUE_PROMPT: &str = "Continue where you left off.";
-
 /// Whether a Claude limit counts for `model`: one that names a model ("Weekly · Opus") only for
 /// the models that go by that name.
 fn limit_applies(label: &str, model: &str) -> bool {
@@ -5730,10 +5727,10 @@ mod frost_tests {
     fn the_card_names_the_model_in_use() {
         let (c, st) = (ProviderKind::Claude, Settings::default());
         // A running turn: what the agent reported beats the pick.
-        assert_eq!(card_model(&st, c, Some("claude-opus-5-5"), Some("claude-sonnet-5-5"), None), "Claude Opus 5.5");
+        assert_eq!(card_model(&st, c, Some("claude-opus-5-6"), Some("claude-sonnet-5-6"), None), "Claude Opus 5.6");
         // Between turns: the pick, else what the agent last reported, else the default.
-        assert_eq!(card_model(&st, c, None, Some("claude-fable-5-2"), Some("claude-opus-5-5")), "Claude Fable 5.2");
-        assert_eq!(card_model(&st, c, None, None, Some("claude-opus-5-5")), "Claude Opus 5.5");
+        assert_eq!(card_model(&st, c, None, Some("claude-fable-5-2"), Some("claude-opus-5-6")), "Claude Fable 5.2");
+        assert_eq!(card_model(&st, c, None, None, Some("claude-opus-5-6")), "Claude Opus 5.6");
         assert_eq!(card_model(&st, c, None, None, None), catalog::model_name(c, None));
     }
 
@@ -5741,15 +5738,15 @@ mod frost_tests {
     fn the_card_names_a_model_by_its_nickname() {
         use polaris_core::discord::{Snapshot, Status, render};
         let (c, mut st) = (ProviderKind::Claude, Settings::default());
-        st.set_nickname("claude-opus-5-5", "Big O");
+        st.set_nickname("claude-opus-5-6", "Big O");
         // What the agent reports for the model (a context tag) is still the model with the nickname.
-        assert_eq!(card_model(&st, c, Some("claude-opus-5-5[1m]"), None, None), "Big O");
+        assert_eq!(card_model(&st, c, Some("claude-opus-5-6[1m]"), None, None), "Big O");
         assert_eq!(card_model(&st, c, None, Some("claude-fable-5-2"), None), "Claude Fable 5.2");
-        let card = render(&Snapshot { status: Some(Status::Working), model: card_model(&st, c, None, Some("claude-opus-5-5"), None), ..Default::default() });
+        let card = render(&Snapshot { status: Some(Status::Working), model: card_model(&st, c, None, Some("claude-opus-5-6"), None), ..Default::default() });
         assert_eq!(card.details, "Working with Big O");
         // Taken away again, the card is back to the model's own name.
-        st.set_nickname("claude-opus-5-5", "");
-        assert_eq!(card_model(&st, c, None, Some("claude-opus-5-5"), None), "Claude Opus 5.5");
+        st.set_nickname("claude-opus-5-6", "");
+        assert_eq!(card_model(&st, c, None, Some("claude-opus-5-6"), None), "Claude Opus 5.6");
     }
 
     #[test]
@@ -5760,12 +5757,12 @@ mod frost_tests {
 
     #[test]
     fn limits_follow_the_model() {
-        assert!(limit_applies("Weekly", "claude-sonnet-5-5"));
-        assert!(limit_applies("Weekly · Sonnet", "claude-sonnet-5-5"));
-        assert!(!limit_applies("Weekly · Opus", "claude-sonnet-5-5"));
-        assert!(limit_applies("Weekly · Opus", "claude-opus-5-5"));
-        assert!(limit_applies("Weekly · Fable", "claude-fable-5-2") && !limit_applies("Weekly · Fable", "claude-opus-5-5"), "a name this build never heard of");
-        assert!(limit_applies("Weekly · Opus 5.5", "claude-opus-5-5"));
+        assert!(limit_applies("Weekly", "claude-sonnet-5-6"));
+        assert!(limit_applies("Weekly · Sonnet", "claude-sonnet-5-6"));
+        assert!(!limit_applies("Weekly · Opus", "claude-sonnet-5-6"));
+        assert!(limit_applies("Weekly · Opus", "claude-opus-5-6"));
+        assert!(limit_applies("Weekly · Fable", "claude-fable-5-2") && !limit_applies("Weekly · Fable", "claude-opus-5-6"), "a name this build never heard of");
+        assert!(limit_applies("Weekly · Opus 5.6", "claude-opus-5-6"));
         assert!(is_limit_error("Claude AI usage limit reached|1765000000"));
         assert!(is_limit_error("You've hit your usage limit. Try again later."));
         assert!(!is_limit_error("command not found"));

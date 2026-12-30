@@ -380,7 +380,7 @@ impl Sphere {
         let period = look.period();
         let yaw = yaw_of(look, t);
         // Working · Gyro's axis circles every 5 s like a spinning top's, tipping ±10° toward you and leaning ±12° side to side.
-        let gyro = (look == Look::WorkingGyro).then(|| t / 5000.0 * TAU);
+        let gyro = (look == Look::WorkingGyro).then_some(t / 5000.0 * TAU);
         let pitch = (tilt + gyro.map_or(0.0, |g| 10.0 * g.cos())).to_radians();
         let roll = gyro.map_or(0.0, |g| (12.0 * g.sin()).to_radians());
         let (sr, cr) = (roll.sin(), roll.cos());

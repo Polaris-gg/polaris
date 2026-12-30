@@ -147,15 +147,15 @@ mod tests {
 
     #[test]
     fn labels_number_repeated_models() {
-        let (a, b, c) = (agent(ProviderKind::Claude, Some("claude-opus-5-5")), agent(ProviderKind::Codex, None), agent(ProviderKind::Claude, Some("claude-opus-5-5")));
+        let (a, b, c) = (agent(ProviderKind::Claude, Some("claude-opus-5-6")), agent(ProviderKind::Codex, None), agent(ProviderKind::Claude, Some("claude-opus-5-6")));
         let crew = [&a, &b, &c];
         let mut st = Settings::default();
-        assert_eq!(agent_label(&st, &crew, 0), "Claude Opus 5.5 1");
+        assert_eq!(agent_label(&st, &crew, 0), "Claude Opus 5.6 1");
         assert_eq!(agent_label(&st, &crew, 1), "Codex");
-        assert_eq!(agent_label(&st, &crew, 2), "Claude Opus 5.5 2");
-        assert_eq!(agent_label(&st, &crew[..2], 0), "Claude Opus 5.5");
+        assert_eq!(agent_label(&st, &crew, 2), "Claude Opus 5.6 2");
+        assert_eq!(agent_label(&st, &crew[..2], 0), "Claude Opus 5.6");
         // A model with a nickname goes by it in the tabs too.
-        st.set_nickname("claude-opus-5-5", "Big O");
+        st.set_nickname("claude-opus-5-6", "Big O");
         assert_eq!(agent_label(&st, &crew, 2), "Big O 2");
         assert_eq!(agent_label(&st, &crew[..2], 0), "Big O");
     }

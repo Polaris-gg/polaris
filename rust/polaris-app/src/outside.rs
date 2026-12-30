@@ -104,7 +104,7 @@ mod tests {
             assert_eq!(picture.len(), (BADGE * BADGE * 4) as usize);
             assert_eq!(at(&picture, 0, 0)[3], 0);
             assert_eq!(at(&picture, 16, 3), [0xe5, 0x48, 0x4d, 255]);
-            assert!(picture.chunks_exact(4).filter(|p| p[1] > 240 && p[3] == 255).count() > 20, "no number in {n}");
+            assert!(picture.as_chunks::<4>().0.iter().filter(|p| p[1] > 240 && p[3] == 255).count() > 20, "no number in {n}");
         }
         assert_eq!(badge(10), badge(250));
         assert!(badge(0).is_none());

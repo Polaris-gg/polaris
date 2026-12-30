@@ -146,7 +146,7 @@ fn read_session_context(db: &rusqlite::Connection, session: &str, started_at: u6
             latest = Some(message);
         }
     }
-    Some((latest?, (prompt > 0.0).then(|| 100.0 * read / prompt)))
+    Some((latest?, (prompt > 0.0).then_some(100.0 * read / prompt)))
 }
 
 #[cfg(test)]

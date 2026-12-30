@@ -97,10 +97,8 @@ pub async fn fetch() -> Result<Usage> {
     let creds: Value = serde_json::from_str(&raw).context("Could not read Claude Code's credentials")?;
     let oauth = &creds["claudeAiOauth"];
     let token = oauth["accessToken"].as_str().context("Claude Code is signed in without a subscription (no usage to show)")?;
-    if let Some(exp) = oauth["expiresAt"].as_u64() {
-        if exp / 1000 < crate::model::now_secs() {
-            bail!("The Claude sign-in has expired. Run Claude Code once to refresh it.");
-        }
+    if let Some(exp) = oauth["expiresAt"].as_u64() && exp / 1000 < crate::model::now_secs() {
+        bail!("The Claude sign-in has expired. Run Claude Code once to refresh it.");
     }
     let plan = oauth["subscriptionType"].as_str().map(str::to_owned);
     let (code, body) = get_with_token(

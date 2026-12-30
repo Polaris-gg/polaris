@@ -100,7 +100,7 @@ impl Mesh {
     /// Smooth normals from the triangles (what three's `computeVertexNormals` does).
     pub fn compute_normals(&mut self) {
         let mut acc = vec![Vec3::ZERO; self.vertices.len()];
-        for t in self.indices.chunks_exact(3) {
+        for t in self.indices.as_chunks::<3>().0 {
             let (a, b, c) = (t[0] as usize, t[1] as usize, t[2] as usize);
             let (pa, pb, pc) = (Vec3::from(self.vertices[a].pos), Vec3::from(self.vertices[b].pos), Vec3::from(self.vertices[c].pos));
             let n = (pc - pb).cross(pa - pb);
@@ -128,7 +128,7 @@ impl Mesh {
         let flip = |a: [f32; 3]| [-a[0], a[1], a[2]];
         Mesh {
             vertices: self.vertices.iter().map(|v| Vertex { pos: flip(v.pos), normal: flip(v.normal), color: v.color }).collect(),
-            indices: self.indices.chunks_exact(3).flat_map(|t| [t[0], t[2], t[1]]).collect(),
+            indices: self.indices.as_chunks::<3>().0.iter().flat_map(|t| [t[0], t[2], t[1]]).collect(),
         }
     }
 
@@ -220,7 +220,7 @@ fn merge_vertices(m: &Mesh) -> Mesh {
             (out.vertices.len() - 1) as u32
         });
     }
-    for t in m.indices.chunks_exact(3) {
+    for t in m.indices.as_chunks::<3>().0 {
         let (a, b, c) = (remap[t[0] as usize], remap[t[1] as usize], remap[t[2] as usize]);
         if a != b && b != c && a != c {
             out.indices.extend([a, b, c]);

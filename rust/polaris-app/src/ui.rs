@@ -75,7 +75,6 @@ pub enum Look {
 pub struct Btn<'a> {
     label: Cow<'a, str>,
     lead: Option<&'static str>,
-    mark: Option<El<'a>>,
     trail: Option<&'static str>,
     look: Look,
     height: f32,
@@ -89,7 +88,7 @@ pub struct Btn<'a> {
 
 /// An outlined button, 28 px high, that does nothing until it gets [`Btn::on`].
 pub fn btn<'a>(label: impl Into<Cow<'a, str>>) -> Btn<'a> {
-    Btn { label: label.into(), lead: None, mark: None, trail: None, look: Look::Outline, height: CONTROL, width: Length::Shrink, on: None, ink: None, start: false }
+    Btn { label: label.into(), lead: None, trail: None, look: Look::Outline, height: CONTROL, width: Length::Shrink, on: None, ink: None, start: false }
 }
 
 impl<'a> Btn<'a> {
@@ -106,12 +105,6 @@ impl<'a> Btn<'a> {
 
     pub fn icon(mut self, name: &'static str) -> Self {
         self.lead = Some(name);
-        self
-    }
-
-    /// A logo or bot in front of the label.
-    pub fn mark(mut self, mark: El<'a>) -> Self {
-        self.mark = Some(mark);
         self
     }
 
@@ -181,7 +174,7 @@ impl<'a> Btn<'a> {
             Look::Danger => (red, Some(mix_pub(red, Color::WHITE, 0.16)), Color::WHITE, Color { a: 0.12, ..Color::WHITE }),
         };
         // A button that is only an icon is a square (`icon-xs`, `icon-sm`).
-        let pad = if self.label.is_empty() && self.lead.is_some() && self.mark.is_none() && self.trail.is_none() { (t.s(self.height) - t.s(glyph)) / 2.0 } else { pad };
+        let pad = if self.label.is_empty() && self.lead.is_some() && self.trail.is_none() { (t.s(self.height) - t.s(glyph)) / 2.0 } else { pad };
         let on = self.on.is_some();
         let k = if on { 1.0 } else { 0.5 };
         let ink = fade(self.ink.unwrap_or(ink), k);
@@ -189,9 +182,6 @@ impl<'a> Btn<'a> {
         if let Some(name) = self.lead {
             let color = if self.look == Look::Outline || self.look == Look::Ghost { fade(ink, 0.8) } else { ink };
             line_of = line_of.push(icon(name, t.s(glyph), color));
-        }
-        if let Some(mark) = self.mark {
-            line_of = line_of.push(mark);
         }
         if !self.label.is_empty() {
             line_of = line_of.push(fit(self.label, t.s(size)).font(uifont::medium()).color(ink));
@@ -221,12 +211,7 @@ impl<'a> Btn<'a> {
     }
 }
 
-/// A square button with only an icon, explained by a tooltip under it.
-pub fn icon_btn<'a>(t: Tokens, name: &str, hint: impl Into<Cow<'a, str>>, on: impl Into<Option<Msg>>) -> El<'a> {
-    IconBtn::new(name).on(on).el(t, hint, None, Position::Bottom)
-}
-
-/// [`icon_btn`] at 24 px, for rows and card headers.
+/// A square button with only an icon, explained by a tooltip, for rows and card headers.
 pub fn icon_btn_small<'a>(t: Tokens, name: &str, hint: impl Into<Cow<'a, str>>, on: impl Into<Option<Msg>>) -> El<'a> {
     IconBtn::new(name).small().on(on).el(t, hint, None, Position::Top)
 }

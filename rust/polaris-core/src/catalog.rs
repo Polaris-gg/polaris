@@ -14,8 +14,8 @@ pub struct ModelInfo {
 }
 
 pub const MODELS: &[ModelInfo] = &[
-    ModelInfo { id: "claude-opus-5-5", name: "Claude Opus 5.5", provider: ProviderKind::Claude },
-    ModelInfo { id: "claude-sonnet-5-5", name: "Claude Sonnet 5.5", provider: ProviderKind::Claude },
+    ModelInfo { id: "claude-opus-5-6", name: "Claude Opus 5.6", provider: ProviderKind::Claude },
+    ModelInfo { id: "claude-sonnet-5-6", name: "Claude Sonnet 5.6", provider: ProviderKind::Claude },
     ModelInfo { id: "claude-fable-5-2", name: "Claude Fable 5.2", provider: ProviderKind::Claude },
     ModelInfo { id: "claude-haiku-5-5", name: "Claude Haiku 5.5", provider: ProviderKind::Claude },
 ];
@@ -444,7 +444,7 @@ pub fn small_model(p: ProviderKind) -> Option<ModelInfo> {
 }
 
 /// A reported model id without what a CLI adds to the listed one: a context tag
-/// (`claude-opus-5-5[1m]`) or a snapshot date (`claude-sonnet-5-5-20261001`).
+/// (`claude-opus-5-6[1m]`) or a snapshot date (`claude-sonnet-5-6-20261001`).
 fn base_id(id: &str) -> &str {
     let id = id.split_once('[').map_or(id, |(base, _)| base);
     match id.rsplit_once('-') {
@@ -464,13 +464,16 @@ pub fn listed_model(p: ProviderKind, id: Option<&str>) -> Option<ModelInfo> {
             // OpenCode's own choice is not one of its listed models.
             ProviderKind::OpenCode => None,
             ProviderKind::Codex => codex_default_id().and_then(find_model),
-            ProviderKind::Claude => {
-                let name = model_name(p, None);
-                models().into_iter().find(|m| m.provider == p && m.name == name)
-            }
+            ProviderKind::Claude => claude_default(),
             _ => find_model(default_model(p).id).filter(|m| m.provider == p),
         },
     }
+}
+
+/// What Claude Code runs with when none is picked: the newest Sonnet of the list, which has the
+/// newest first.
+fn claude_default() -> Option<ModelInfo> {
+    models().into_iter().find(|m| m.provider == ProviderKind::Claude && m.id.contains("sonnet"))
 }
 
 /// A Claude model that no list here has, named as the listed ones are: `claude-opus-5-6` is
@@ -500,7 +503,7 @@ pub fn model_name(p: ProviderKind, id: Option<&str>) -> String {
             .or_else(|| claude_name(id).filter(|_| p == ProviderKind::Claude))
             .unwrap_or_else(|| own_id(p, Some(id)).unwrap_or(id).to_owned()),
         None => match p {
-            ProviderKind::Claude => "Claude Sonnet 5.5".into(),
+            ProviderKind::Claude => claude_default().map_or("Claude", |m| m.name).into(),
             ProviderKind::Codex => codex_default_id().and_then(find_model).map(|m| m.name.to_owned()).unwrap_or_else(|| "Codex".into()),
             ProviderKind::OpenCode => "OpenCode".into(),
             ProviderKind::Antigravity => "Antigravity".into(),
@@ -660,10 +663,12 @@ pub fn effort_args(provider: ProviderKind, level: &str) -> (Option<&str>, Option
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum Access {
     Supervised,
     AutoEdits,
     Auto,
+    #[default]
     Full,
 }
 
@@ -747,11 +752,6 @@ impl std::fmt::Display for Access {
     }
 }
 
-impl Default for Access {
-    fn default() -> Self {
-        Access::Full
-    }
-}
 
 #[cfg(test)]
 mod tests {
@@ -765,7 +765,7 @@ mod tests {
     #[test]
     fn reported_ids_name_the_listed_model() {
         use super::{ProviderKind, model_name};
-        assert_eq!(model_name(ProviderKind::Claude, Some("claude-opus-5-5[1m]")), "Claude Opus 5.5");
+        assert_eq!(model_name(ProviderKind::Claude, Some("claude-opus-5-6[1m]")), "Claude Opus 5.6");
         assert_eq!(model_name(ProviderKind::Claude, Some("claude-haiku-5-5-20261001")), "Claude Haiku 5.5");
         assert!(small_model(ProviderKind::Claude).unwrap().id.contains("haiku") && small_model(ProviderKind::OpenCode).is_none());
         // One that no list has yet is named after its id.
@@ -779,8 +779,8 @@ mod tests {
     #[test]
     fn a_pick_stands_for_a_listed_model() {
         let c = ProviderKind::Claude;
-        assert_eq!(listed_model(c, Some("claude-opus-5-5")).unwrap().id, "claude-opus-5-5");
-        assert_eq!(listed_model(c, Some("claude-opus-5-5[1m]")).unwrap().id, "claude-opus-5-5");
+        assert_eq!(listed_model(c, Some("claude-opus-5-6")).unwrap().id, "claude-opus-5-6");
+        assert_eq!(listed_model(c, Some("claude-opus-5-6[1m]")).unwrap().id, "claude-opus-5-6");
         assert_eq!(listed_model(c, Some("claude-haiku-5-5-20261001")).unwrap().id, "claude-haiku-5-5");
         assert!(listed_model(c, Some("claude-mystery-9")).is_none());
         // Nothing picked: the model whose name is shown then.
@@ -846,14 +846,14 @@ mod tests {
         let m = |id: &str, levels: &[&str], default: Option<&str>| Listed { id: id.into(), name: id.to_uppercase(), levels: levels.iter().map(|l| l.to_string()).collect(), default_level: default.map(Into::into) };
         let p = ProviderKind::Grok;
         assert_eq!(default_model(p).id, "grok");
-        set_listed(p, &[m("default", &[], None), m("claude-opus-5-5", &["xhigh", "low", "high"], Some("high")), m("plain", &[], None), m("open", &["low"], None)]);
-        assert_eq!(find_model("claude-opus-5-5").unwrap().provider, ProviderKind::Claude, "the same name elsewhere is not taken over");
-        let id = Some("grok:claude-opus-5-5");
-        assert_eq!(find_model(id.unwrap()).unwrap().provider, p);
-        assert_eq!((own_id(p, id), own_id(p, Some("grok")), own_id(p, None), own_id(ProviderKind::Claude, Some("opus"))), (Some("claude-opus-5-5"), None, None, None));
+        set_listed(p, &[m("default", &[], None), m("claude-opus-5-6", &["xhigh", "low", "high"], Some("high")), m("plain", &[], None), m("open", &["low"], None)]);
+        assert_eq!(find_model("claude-opus-5-6").unwrap().provider, ProviderKind::Claude, "the same name elsewhere is not taken over");
+        let id = "grok:claude-opus-5-6";
+        assert_eq!(find_model(id).unwrap().provider, p);
+        assert_eq!((own_id(p, Some(id)), own_id(p, Some("grok")), own_id(p, None), own_id(ProviderKind::Claude, Some("opus"))), (Some("claude-opus-5-6"), None, None, None));
         assert!(find_model("grok:default").is_none(), "its default is listed once");
-        assert_eq!(levels_for(p, id).iter().map(|l| l.id).collect::<Vec<_>>(), ["low", "high", "xhigh"]);
-        assert_eq!((effective_level(p, id, None), effective_level(p, id, Some("max"))), ("high", "xhigh"));
+        assert_eq!(levels_for(p, Some(id)).iter().map(|l| l.id).collect::<Vec<_>>(), ["low", "high", "xhigh"]);
+        assert_eq!((effective_level(p, Some(id), None), effective_level(p, Some(id), Some("max"))), ("high", "xhigh"));
         assert!(levels_for(p, Some("grok:plain")).is_empty() && levels_for(p, None).is_empty());
         assert_eq!(effective_level(p, Some("grok:open"), None), "default", "no level is sent unless one is picked");
         assert_eq!(effort_args(p, "xhigh"), (Some("xhigh"), None));
@@ -887,10 +887,10 @@ mod tests {
     #[test]
     fn levels_follow_the_model() {
         let ids = |p, m| levels_for(p, m).iter().map(|l| l.id).collect::<Vec<_>>();
-        assert_eq!(ids(ProviderKind::Claude, Some("claude-opus-5-5")), ["low", "medium", "high", "xhigh", "max", "ultracode", "ultrathink"]);
-        assert!(!ids(ProviderKind::Claude, Some("claude-sonnet-5-5")).contains(&"ultracode"));
+        assert_eq!(ids(ProviderKind::Claude, Some("claude-opus-5-6")), ["low", "medium", "high", "xhigh", "max", "ultracode", "ultrathink"]);
+        assert!(!ids(ProviderKind::Claude, Some("claude-sonnet-5-6")).contains(&"ultracode"));
         assert!(!ids(ProviderKind::Claude, Some("claude-haiku-5-5")).contains(&"max"));
-        assert_eq!(ids(ProviderKind::Claude, None), ids(ProviderKind::Claude, Some("claude-sonnet-5-5")), "no pick is Sonnet");
+        assert_eq!(ids(ProviderKind::Claude, None), ids(ProviderKind::Claude, Some("claude-sonnet-5-6")), "no pick is Sonnet");
         assert_eq!(ids(ProviderKind::Codex, Some("gpt-6.3-astra")), ["low", "medium", "high", "xhigh", "max"]);
         assert!(ids(ProviderKind::OpenCode, Some("opencode/big-pickle")).is_empty());
     }
@@ -939,8 +939,8 @@ mod tests {
 
     #[test]
     fn a_level_the_model_lacks_falls_to_the_closest() {
-        assert_eq!(effective_level(ProviderKind::Claude, Some("claude-opus-5-5"), Some("ultracode")), "ultracode");
-        assert_eq!(effective_level(ProviderKind::Claude, Some("claude-sonnet-5-5"), Some("ultracode")), "max");
+        assert_eq!(effective_level(ProviderKind::Claude, Some("claude-opus-5-6"), Some("ultracode")), "ultracode");
+        assert_eq!(effective_level(ProviderKind::Claude, Some("claude-sonnet-5-6"), Some("ultracode")), "max");
         assert_eq!(effective_level(ProviderKind::Codex, None, Some("ultracode")), "xhigh");
         assert_eq!(effective_level(ProviderKind::Codex, None, Some("max")), "max");
         assert_eq!(effective_level(ProviderKind::OpenCode, None, Some("xhigh")), "default");

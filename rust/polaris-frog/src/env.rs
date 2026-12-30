@@ -72,11 +72,9 @@ impl Room {
             hit = Some((-n, 0.0, true)); // the room is seen from inside: its normals face in
         }
         for b in &self.boxes {
-            if let Some((t0, _, n)) = slab(b, Vec3::ZERO, dir) {
-                if t0 > 1e-4 && t0 < best {
-                    best = t0;
-                    hit = Some((n, b.emit, false));
-                }
+            if let Some((t0, _, n)) = slab(b, Vec3::ZERO, dir) && t0 > 1e-4 && t0 < best {
+                best = t0;
+                hit = Some((n, b.emit, false));
             }
         }
         let Some((normal, emit, _)) = hit else { return Vec3::ZERO };
@@ -92,6 +90,12 @@ impl Room {
         let window = (1.0 - (d / 28.0).powi(4)).clamp(0.0, 1.0).powi(2);
         let atten = window / (d * d).max(0.01);
         Vec3::splat(900.0 * atten * cos / PI)
+    }
+}
+
+impl Default for Room {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -358,6 +362,12 @@ impl Baked {
             }
         }
         out
+    }
+}
+
+impl Default for Baked {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

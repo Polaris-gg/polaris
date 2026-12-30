@@ -24,7 +24,6 @@ fn stop_index(levels: &[Level], current: &str) -> usize {
 
 // ---------------------------------------------------------------- the web component's constants
 
-const VIOLET_TEXT: Color = Color::from_rgb(124.0 / 255.0, 58.0 / 255.0, 237.0 / 255.0); // #7C3AED
 const KNOB: f32 = 34.0;
 const TRACK_H: f32 = 28.0;
 const SLIDER_H: f32 = 38.0;

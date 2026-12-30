@@ -215,7 +215,7 @@ fn covered(texts: &[&str], quote: &str) -> Vec<Option<(usize, usize)>> {
     let edge = ['\u{a0}', crate::named::JOIN];
     let from = texts[first][..from].trim_end_matches(edge).len();
     let to = texts[last].len() - texts[last][to..].trim_start_matches(edge).len();
-    let part = |k: usize, text: &str| ((first..=last).contains(&k)).then(|| (if k == first { from } else { 0 }, if k == last { to } else { text.len() })).filter(|(a, b)| a < b);
+    let part = |k: usize, text: &str| ((first..=last).contains(&k)).then_some((if k == first { from } else { 0 }, if k == last { to } else { text.len() })).filter(|(a, b)| a < b);
     texts.iter().enumerate().map(|(k, text)| part(k, text)).collect()
 }
 

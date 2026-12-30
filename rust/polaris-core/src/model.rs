@@ -240,6 +240,13 @@ pub struct Thread {
     /// A git worktree this thread works in instead of the project folder.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree: Option<WorktreeRef>,
+    /// A turn runs in it. Where this is still so when Polaris starts, the turn was cut off
+    /// (`go_on.rs`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub at_work: bool,
+    /// When it goes on by itself: once the usage limit it ran into is reset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_at: Option<u64>,
     /// How many of its messages the user had on screen when they last left it (`gone.rs`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seen: Option<usize>,
@@ -505,7 +512,7 @@ pub struct WorktreeRef {
 impl Thread {
     /// An empty thread.
     pub fn new(id: String, project_id: String, provider: ProviderKind, title: String, updated_at: u64) -> Thread {
-        Thread { id, project_id, provider, title, session_id: None, model: None, effort: None, fast: false, access: Default::default(), messages: vec![], updated_at, seed: None, base: None, settled: None, snoozed_until: None, snoozed_at: None, stays: false, archived: None, draft: String::new(), lead: None, worktree: None, seen: None, unread: false, fork: None, queued: vec![], queue_held: false, subagents: vec![], plans: vec![], plan_mode: false, planning: None, answered: vec![], open_questions: vec![], put_by: String::new(), handoffs: vec![], parts: vec![], marks: vec![], back: None, background: vec![], context: None }
+        Thread { id, project_id, provider, title, session_id: None, model: None, effort: None, fast: false, access: Default::default(), messages: vec![], updated_at, seed: None, base: None, settled: None, snoozed_until: None, snoozed_at: None, stays: false, archived: None, draft: String::new(), lead: None, worktree: None, at_work: false, resume_at: None, seen: None, unread: false, fork: None, queued: vec![], queue_held: false, subagents: vec![], plans: vec![], plan_mode: false, planning: None, answered: vec![], open_questions: vec![], put_by: String::new(), handoffs: vec![], parts: vec![], marks: vec![], back: None, background: vec![], context: None }
     }
 
     /// The plan that the tool call under `id` proposed.
@@ -701,6 +708,15 @@ pub struct Settings {
     /// Quiet days after which a thread settles by itself; 0 never.
     #[serde(default = "three")]
     pub auto_settle_days: u32,
+    /// A thread that ran into its agent's usage limit goes on by itself once that is reset.
+    #[serde(default)]
+    pub auto_resume: bool,
+    /// It is snoozed until then.
+    #[serde(default)]
+    pub snooze_limited: bool,
+    /// Turns that were cut off because Polaris was closed, updated or died go on when it starts.
+    #[serde(default)]
+    pub continue_after_restart: bool,
     /// The blueprint artwork at the top of the sidebar.
     #[serde(default = "yes")]
     pub sidebar_artwork: bool,
@@ -1270,17 +1286,17 @@ mod layout_tests {
     #[test]
     fn a_nickname_is_tidied_kept_and_taken_away() {
         let mut st = Settings::default();
-        assert_eq!(st.nickname("claude-opus-5-5"), None);
-        assert!(st.set_nickname("claude-opus-5-5", "  Big \n  O  "));
-        assert_eq!(st.nickname("claude-opus-5-5"), Some("Big O"), "one line, single spaces");
-        assert!(!st.set_nickname("claude-opus-5-5", "Big O"), "the same name again changes nothing");
+        assert_eq!(st.nickname("claude-opus-5-6"), None);
+        assert!(st.set_nickname("claude-opus-5-6", "  Big \n  O  "));
+        assert_eq!(st.nickname("claude-opus-5-6"), Some("Big O"), "one line, single spaces");
+        assert!(!st.set_nickname("claude-opus-5-6", "Big O"), "the same name again changes nothing");
         // No longer than the limit, counted in characters and not in bytes.
-        assert!(st.set_nickname("claude-opus-5-5", &"é".repeat(NICKNAME_MAX + 9)));
-        assert_eq!(st.nickname("claude-opus-5-5").unwrap().chars().count(), NICKNAME_MAX);
+        assert!(st.set_nickname("claude-opus-5-6", &"é".repeat(NICKNAME_MAX + 9)));
+        assert_eq!(st.nickname("claude-opus-5-6").unwrap().chars().count(), NICKNAME_MAX);
         // A name with no words takes the nickname away, once.
-        assert!(st.set_nickname("claude-opus-5-5", "   "));
-        assert_eq!(st.nickname("claude-opus-5-5"), None);
-        assert!(!st.set_nickname("claude-opus-5-5", ""));
+        assert!(st.set_nickname("claude-opus-5-6", "   "));
+        assert_eq!(st.nickname("claude-opus-5-6"), None);
+        assert!(!st.set_nickname("claude-opus-5-6", ""));
         assert!(st.model_nicknames.is_empty());
     }
 
@@ -1288,18 +1304,18 @@ mod layout_tests {
     fn a_model_goes_by_its_nickname() {
         let mut st = Settings::default();
         let c = ProviderKind::Claude;
-        assert_eq!(st.model_label(c, Some("claude-opus-5-5")), "Claude Opus 5.5");
-        st.set_nickname("claude-opus-5-5", "Big O");
-        assert_eq!(st.model_label(c, Some("claude-opus-5-5")), "Big O");
+        assert_eq!(st.model_label(c, Some("claude-opus-5-6")), "Claude Opus 5.6");
+        st.set_nickname("claude-opus-5-6", "Big O");
+        assert_eq!(st.model_label(c, Some("claude-opus-5-6")), "Big O");
         // What a CLI reports for it (a context tag, a snapshot date) is the same model.
-        assert_eq!(st.model_label(c, Some("claude-opus-5-5[1m]")), "Big O");
-        assert_eq!(st.model_label(c, Some("claude-opus-5-5-20261001")), "Big O");
+        assert_eq!(st.model_label(c, Some("claude-opus-5-6[1m]")), "Big O");
+        assert_eq!(st.model_label(c, Some("claude-opus-5-6-20261001")), "Big O");
         // Other models keep their names; one that is not listed is named after its id.
         assert_eq!(st.model_label(c, Some("claude-haiku-5-5")), "Claude Haiku 5.5");
         assert_eq!(st.model_label(c, Some("claude-mystery-9")), "Claude Mystery 9");
         // Nothing picked: the model named then is the one whose nickname shows.
         assert_eq!(st.model_label(c, None), crate::catalog::model_name(c, None));
-        st.set_nickname("claude-sonnet-5-5", "Sonny");
+        st.set_nickname("claude-sonnet-5-6", "Sonny");
         assert_eq!(st.model_label(c, None), "Sonny");
         // OpenCode's own choice is no listed model: it has no nickname to show.
         st.set_nickname("default", "Mine");
@@ -1360,8 +1376,8 @@ mod layout_tests {
         assert!(old.model_nicknames.is_empty());
         assert!(!serde_json::to_string(&old).unwrap().contains("model_nicknames"));
         let mut st = old;
-        st.set_nickname("claude-opus-5-5", "Big O");
+        st.set_nickname("claude-opus-5-6", "Big O");
         let back: Settings = serde_json::from_str(&serde_json::to_string(&st).unwrap()).unwrap();
-        assert_eq!(back.nickname("claude-opus-5-5"), Some("Big O"));
+        assert_eq!(back.nickname("claude-opus-5-6"), Some("Big O"));
     }
 }

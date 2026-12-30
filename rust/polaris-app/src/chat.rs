@@ -870,7 +870,7 @@ impl App {
         // The marks overlap, three at most, then how many more there are (`-space-x-1.5`).
         // A stack is as wide as its first layer: that one is the room all of them take.
         let step = t.s(18.0);
-        let shown = group.len().min(4).max(1);
+        let shown = group.len().clamp(1, 4);
         let mut marks = iced::widget::Stack::new().push(space().width(step * (shown - 1) as f32 + t.s(24.0)).height(t.s(24.0)));
         for (k, s) in group.iter().take(3).enumerate() {
             marks = marks.push(container(sub_mark(t, thread.provider, (group.len() == 1).then_some(s.status))).padding(Padding { left: step * k as f32, ..Padding::ZERO }));
@@ -1218,7 +1218,7 @@ impl App {
             }
             // The web's error alert: tinted surface, the reason in the error's own ink.
             Message::Error { text: s } => container(
-                row![container(icon("circle-alert", t.s(16.0), t.error)).center_y(t.s(BODY * BODY_LINE)), prose(t, s.as_str()).size(t.s(BODY)).line_height(BODY_LINE).color(fade(t.error_text, 0.9)).width(Length::Fill)].spacing(8).align_y(Alignment::Start),
+                row![container(icon("circle-alert", t.s(16.0), t.error)).center_y(t.s(BODY * BODY_LINE)), prose(t, polaris_core::go_on::readable(s)).size(t.s(BODY)).line_height(BODY_LINE).color(fade(t.error_text, 0.9)).width(Length::Fill)].spacing(8).align_y(Alignment::Start),
             )
             .padding([12, 14])
             .width(Length::Fill)
@@ -1302,10 +1302,10 @@ impl App {
                         _ => {}
                     }
                 }
-                if let Key::Character(c) = &kp.key {
-                    if c.as_str().eq_ignore_ascii_case("v") && kp.modifiers.command() && !kp.modifiers.shift() && matches!(kp.status, text_editor::Status::Focused { .. }) {
-                        return Some(text_editor::Binding::Custom(Msg::Paste));
-                    }
+                if let Key::Character(c) = &kp.key
+                    && c.as_str().eq_ignore_ascii_case("v") && kp.modifiers.command() && !kp.modifiers.shift() && matches!(kp.status, text_editor::Status::Focused { .. })
+                {
+                    return Some(text_editor::Binding::Custom(Msg::Paste));
                 }
                 // A shortcut must not also type its character (Alt+1, say) or begin a new line: the
                 // window's own listener does what it is for.
@@ -1521,9 +1521,12 @@ impl App {
         if let Some(work) = self.work_banner(t, thread) {
             strips.push(work);
         }
-        if !running && self.out_of_usage(thread) {
-            strips.push(self.limit_bar(t, thread));
-        } else if let Some(banner) = self.put_away_banner(t, thread).filter(|_| !thread.messages.is_empty()).or_else(|| self.resume_banner(t, thread)) {
+        let limited = !running && self.out_of_usage(thread);
+        if limited {
+            strips.push(self.limit_bar(t, thread, width));
+        }
+        // One that is out of the way until its limit is reset says both.
+        if let Some(banner) = self.put_away_banner(t, thread).filter(|_| !thread.messages.is_empty()).or_else(|| self.resume_banner(t, thread).filter(|_| !limited)) {
             strips.push(banner);
         }
         // Snow lies on whatever is topmost: the first strip, or else the composer itself.
@@ -1899,17 +1902,6 @@ impl App {
             Place::Snoozed => Some(self.banner(t, "clock", t.muted_foreground, "This thread is snoozed".into(), "Send a message to wake".into(), Some(action("Wake", Msg::Wake(lead))))),
             Place::Active => None,
         }
-    }
-
-    /// Over the composer once the thread's usage ran out: when it resets, and Continue.
-    fn limit_bar<'a>(&'a self, t: Tokens, thread: &'a Thread) -> El<'a> {
-        let reset = self.limits_for(thread.provider, thread.model.as_deref()).into_iter().filter(|w| w.used >= 100.0).filter_map(|w| w.resets_at).max().filter(|at| *at > now_secs());
-        let note = match reset {
-            Some(at) => format!("Resets in {}", crate::popups::ago_long(at - now_secs())),
-            None => "Continue once it has reset".to_owned(),
-        };
-        let go = ui::btn("Continue").icon("play").ghost().small().on(Msg::ContinueAfterLimit).el(t);
-        self.banner(t, "gauge", t.warning, "Usage limit reached".into(), note, Some(go))
     }
 }
 

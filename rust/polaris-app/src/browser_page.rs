@@ -21,7 +21,6 @@ use iced::advanced::{Clipboard, Layout, Shell, Widget, layout, mouse};
 use iced::widget::{Column, Row, column, container, mouse_area, opaque, row, space, stack, text_input};
 use iced::{Alignment, Color, Element, Event, Length, Padding, Rectangle, Shadow, Size, Vector, window};
 use polaris_core::browser::{self, Asks, Look, Question, Visit};
-use polaris_core::model::now_secs;
 use polaris_core::ports::Site;
 use std::time::{Duration, Instant};
 
@@ -232,7 +231,7 @@ impl App {
                     if fine { look } else { text_input::Style { border: look.border.color(fade(t.error, 0.64)), ..look } }
                 })
             });
-            fields::heeded(field, move |focused| if focused { Msg::Nothing } else { Msg::Web(WebMsg::Do(id, Deed::Resize)) }).into()
+            fields::heeded(field, move |focused| if focused { Msg::Nothing } else { Msg::Web(WebMsg::Do(id, Deed::Resize)) })
         };
         let button = |name: &str, on: bool, deed: Deed, hint: &'static str| IconBtn::new(name).small().active(on).on(act(tab, deed)).el(t, hint, None, Position::Top);
         let locked = device.ratio.is_some();
@@ -538,7 +537,7 @@ mod tests {
 
     #[test]
     fn a_visit_is_a_while_ago() {
-        let now = now_secs();
+        let now = polaris_core::model::now_secs();
         assert_eq!([0, 30, 90, 7300, 200_000].map(|past| while_ago(now - past)), ["just now", "just now", "1m ago", "2h ago", "2d ago"]);
         assert_eq!(while_ago(now + 60), "just now", "the clock was set back");
     }

@@ -614,17 +614,15 @@ pub fn github_url(project: &Path) -> Option<String> {
     for line in cfg.lines().map(str::trim) {
         if line.starts_with('[') {
             in_origin = line.replace(' ', "") == "[remote\"origin\"]";
-        } else if in_origin {
-            if let Some(url) = line.strip_prefix("url").and_then(|r| r.trim_start().strip_prefix('=')) {
-                let url = url.trim();
-                let path = url
-                    .strip_prefix("git@github.com:")
-                    .or_else(|| url.strip_prefix("ssh://git@github.com/"))
-                    .or_else(|| url.strip_prefix("https://github.com/"))
-                    .or_else(|| url.strip_prefix("http://github.com/"))?;
-                let path = path.trim_end_matches('/').trim_end_matches(".git");
-                return (path.split('/').count() == 2).then(|| format!("https://github.com/{path}"));
-            }
+        } else if in_origin && let Some(url) = line.strip_prefix("url").and_then(|r| r.trim_start().strip_prefix('=')) {
+            let url = url.trim();
+            let path = url
+                .strip_prefix("git@github.com:")
+                .or_else(|| url.strip_prefix("ssh://git@github.com/"))
+                .or_else(|| url.strip_prefix("https://github.com/"))
+                .or_else(|| url.strip_prefix("http://github.com/"))?;
+            let path = path.trim_end_matches('/').trim_end_matches(".git");
+            return (path.split('/').count() == 2).then(|| format!("https://github.com/{path}"));
         }
     }
     None

@@ -133,7 +133,7 @@ mod tests {
         assert_eq!(recallable("  typed  "), "typed");
         // Comments on lines went with that message, and stay there.
         let comment = crate::remark::on_file("a.rs", &crate::diff::FileDiff::whole("a.rs".into(), "one\n"), 1, 1, "Why?");
-        assert_eq!(recallable(&crate::context::with_quotes(&[comment.clone()], "Fix this.")), "Fix this.");
+        assert_eq!(recallable(&crate::context::with_quotes(std::slice::from_ref(&comment), "Fix this.")), "Fix this.");
         assert!(entries(&[user(&crate::context::with_quotes(&[comment], ""))]).is_empty());
     }
 

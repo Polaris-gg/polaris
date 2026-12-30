@@ -77,9 +77,9 @@ impl App {
                     FileMsg::Reveal => self.reveal_file(path),
                     FileMsg::With(id) => self.open_file_with(path, id, place),
                     FileMsg::CopyPath(true) => self.copied("Full path", path.display().to_string()),
-                    FileMsg::CopyPath(false) => self.copied("Relative path", self.from_project(&path)),
+                    FileMsg::CopyPath(false) => self.copied("Relative path", self.inside_project(&path)),
                     FileMsg::Mention(copy) => {
-                        let path = self.from_project(&path);
+                        let path = self.inside_project(&path);
                         let words = crate::mention::at_file(&path);
                         if copy { self.copied_as("Mention", format!("{words} "), path) } else { self.insert_keyword(&words) }
                     }
@@ -92,7 +92,7 @@ impl App {
 
     /// A path from the folder on that the thread works in, as an agent writes it. All of it for a
     /// file elsewhere.
-    fn from_project(&self, path: &Path) -> String {
+    fn inside_project(&self, path: &Path) -> String {
         let dir = self.active_thread.as_deref().and_then(|id| self.thread_dir(id));
         match dir.as_deref().and_then(|dir| path.strip_prefix(dir).ok()) {
             Some(inside) => inside.components().map(|part| part.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/"),

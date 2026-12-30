@@ -159,6 +159,8 @@ impl App {
             return Some(Need::Resume(thread.queued.len()));
         }
         match thread.ended_on() {
+            // One that goes on by itself does not wait for the user.
+            Some(Message::Error { .. }) if thread.resume_at.is_some() => None,
             Some(Message::Error { text }) => Some(Need::Again(is_limit_error(text))),
             Some(Message::Assistant { text, .. }) => gone::question(text).map(|asks| Need::Answer(unseen::line(asks, LINE), 0)),
             _ => None,
@@ -434,5 +436,8 @@ mod tests {
         app.store.thread_mut(&id).unwrap().queued.clear();
         app.store.thread_mut(&id).unwrap().messages.push(Message::Error { text: "Usage limit reached".into() });
         assert_eq!(app.need_of(app.thread(&id).unwrap()), Some(Need::Again(true)));
+        app.store.thread_mut(&id).unwrap().resume_at = Some(polaris_core::model::now_secs() + 60);
+        assert_eq!(app.need_of(app.thread(&id).unwrap()), None, "it goes on by itself");
+        app.store.thread_mut(&id).unwrap().resume_at = None;
     }
 }

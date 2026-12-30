@@ -326,11 +326,9 @@ async fn run_once(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>, program: 
 
     while let Some(line) = lines.next_line().await? {
         let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
-        if session.is_none() {
-            if let Some(id) = msg["sessionID"].as_str() {
-                session = Some(id.to_owned());
-                let _ = tx.send(AgentEvent::Session(id.to_owned()));
-            }
+        if session.is_none() && let Some(id) = msg["sessionID"].as_str() {
+            session = Some(id.to_owned());
+            let _ = tx.send(AgentEvent::Session(id.to_owned()));
         }
         let part = &msg["part"];
         match msg["type"].as_str() {

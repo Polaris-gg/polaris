@@ -520,6 +520,24 @@ pub(crate) fn real(path: &Path) -> PathBuf {
     }
 }
 
+impl Store {
+    pub fn add_doc(&mut self) -> Result<String> {
+        let id = new_id("doc");
+        self.state.docs.push(Doc { id: id.clone(), title: "Untitled".into(), text: String::new(), updated_at: now_secs() });
+        self.save()?;
+        Ok(id)
+    }
+
+    pub fn doc_mut(&mut self, id: &str) -> Option<&mut Doc> {
+        self.state.docs.iter_mut().find(|d| d.id == id)
+    }
+
+    pub fn delete_doc(&mut self, id: &str) -> Result<()> {
+        self.state.docs.retain(|d| d.id != id);
+        self.save()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1011,23 +1029,5 @@ mod tests {
         assert!(p.computer && p.name == "Computer" && p.remote.is_none());
         let s2 = Store::open(dir.join("s.json")).unwrap();
         assert!(s2.state.projects[0].computer, "kept in the state file");
-    }
-}
-
-impl Store {
-    pub fn add_doc(&mut self) -> Result<String> {
-        let id = new_id("doc");
-        self.state.docs.push(Doc { id: id.clone(), title: "Untitled".into(), text: String::new(), updated_at: now_secs() });
-        self.save()?;
-        Ok(id)
-    }
-
-    pub fn doc_mut(&mut self, id: &str) -> Option<&mut Doc> {
-        self.state.docs.iter_mut().find(|d| d.id == id)
-    }
-
-    pub fn delete_doc(&mut self, id: &str) -> Result<()> {
-        self.state.docs.retain(|d| d.id != id);
-        self.save()
     }
 }

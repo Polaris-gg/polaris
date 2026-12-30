@@ -119,10 +119,10 @@ mod tests {
     #[test]
     fn a_row_keeps_what_belongs_to_it_wherever_it_goes() {
         let other = || Element::from(mouse_area(space().width(9).height(9)));
-        let mut tree = Tree::new(&Element::from(keyed([(1, field()), (2, field()), (3, other())])));
+        let mut tree = Tree::new(Element::from(keyed([(1, field()), (2, field()), (3, other())])));
         tree.children[1].state.downcast_mut::<Field>().focus();
         let mut seen = |rows: Vec<(u64, Element<'static, ()>)>| {
-            tree.diff(&Element::from(keyed(rows)));
+            tree.diff(Element::from(keyed(rows)));
             focused(&tree)
         };
         assert_eq!(seen(vec![(1, field()), (2, field()), (3, other())]), [false, true, false]);

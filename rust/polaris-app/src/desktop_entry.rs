@@ -40,6 +40,7 @@ pub fn entry_text(exe: &str) -> String {
 }
 
 /// Writes `path` only when its content differs. Returns whether it wrote.
+#[cfg(target_os = "linux")]
 fn write_if_changed(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<bool> {
     if std::fs::read(path).is_ok_and(|old| old == bytes) {
         return Ok(false);

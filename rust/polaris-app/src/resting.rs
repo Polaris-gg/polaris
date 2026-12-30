@@ -176,6 +176,7 @@ impl App {
         self.started.insert(thread_id.to_owned(), Instant::now());
         self.snapshots.remove(thread_id);
         self.companion.start(thread_id);
+        self.under_way(thread_id);
         self.running.insert(thread_id.to_owned(), rest.handle);
         self.record(thread_id, began, key)
     }
@@ -310,7 +311,7 @@ mod tests {
         heard.insert(1, says("the door too", 12, true));
         heard.extend(over);
         let before = read(&heard);
-        assert!(!said_late(&mut heard, 14) && !said_late(&mut vec![], 14));
+        assert!(!said_late(&mut heard, 14) && !said_late(&mut [], 14));
         assert_eq!(read(&heard), before);
     }
 

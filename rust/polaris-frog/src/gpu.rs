@@ -382,7 +382,7 @@ impl Renderer {
         let data = buffer.slice(..).get_mapped_range();
         let mut out = Vec::with_capacity((w * h * 4) as usize);
         for y in 0..h as usize {
-            for px in data[y * row as usize..y * row as usize + w as usize * 4].chunks_exact(4) {
+            for px in data[y * row as usize..y * row as usize + w as usize * 4].as_chunks::<4>().0 {
                 let a = px[3] as f32 / 255.0;
                 if a <= 0.0 {
                     out.extend_from_slice(&[0, 0, 0, 0]);

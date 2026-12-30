@@ -668,7 +668,7 @@ mod tests {
             let mut motion = Motion::default();
             let p = motion.step(state, "", 0., 0.8, 1., [0.; 2], 1., true);
             let img = m.render_smooth(80, 1, p, 0.8, 0., 1., 1., state);
-            assert!(img.chunks_exact(4).filter(|p| p[3] > 0).count() > 1300);
+            assert!(img.as_chunks::<4>().0.iter().filter(|p| p[3] > 0).count() > 1300);
             assert!(fingerprints.insert(img));
         }
         for action in ACTIONS {
