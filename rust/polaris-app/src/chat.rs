@@ -1284,7 +1284,7 @@ impl App {
         let editor = text_editor(typed);
         let editor = if here { editor.id(crate::app::COMPOSER_ID) } else { editor }
             .font(uifont::current())
-            .placeholder(self.composer_hint(thread))
+            .placeholder(if folded { String::new() } else { self.composer_hint(thread) })
             .on_action(Msg::Editor)
             .height(Length::Shrink)
             .min_height(t.s(if folded { 32.0 } else { 70.0 }))
@@ -1484,10 +1484,12 @@ impl App {
             body = body.push(container(chips).padding(Padding { top: 16.0, left: 16.0, right: 16.0, bottom: 0.0 }));
         }
         // The text stands in the same place among the widgets either way: it keeps the focus. A
-        // press on the folded one is not for the text, which moves while the composer unfolds.
+        // press on the folded one is not for the text, which moves while the composer unfolds. The
+        // hint is cut to its one line, where the field's own would go on in another.
         let cover = folded.then(|| {
             let unfold = Msg::Feed(thread.id.clone(), crate::feed::Scrolled::Unfold);
-            mouse_area(space().width(Length::Fill).height(Length::Fill)).on_press(unfold).interaction(iced::mouse::Interaction::Text)
+            let line = typed.is_empty().then(|| fit(self.composer_hint(thread), t.s(BODY)).color(hint).line(t.s(BODY) * BODY_LINE));
+            mouse_area(container(Column::new().push(line)).padding(4).width(Length::Fill).height(Length::Fill)).on_press(unfold).interaction(iced::mouse::Interaction::Text)
         });
         let field = container(stack![editor].push(cover)).width(Length::Fill);
         let mut under = None;

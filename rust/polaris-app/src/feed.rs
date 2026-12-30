@@ -489,7 +489,27 @@ mod tests {
         assert_eq!(app.composer_folded.as_deref(), Some(id.as_str()));
         tokio::time::sleep(AWAY + Duration::from_millis(20)).await;
         hand.look(&mut app);
-        assert_eq!(app.away, [id.clone()]);
+        assert_eq!(app.away, std::slice::from_ref(&id));
+
+        // Its controls stand in the strip under it and take presses there. One on the line of the
+        // text unfolds it.
+        let settled = Duration::from_secs_f32(FOLDS) + Duration::from_millis(20);
+        tokio::time::sleep(settled).await;
+        hand.look(&mut app);
+        hand.look(&mut app);
+        let pill = app.pill_at[&PopupKind::Model];
+        assert!(pill.height < 28.0 && pill.y > 700.0, "{pill:?}");
+        let click = |hand: &mut crate::alone::Hand, app: &mut App, at: Point| {
+            hand.press(app, at);
+            hand.release(app, at);
+        };
+        click(&mut hand, &mut app, pill.center());
+        assert!(app.popup.as_ref().is_some_and(|popup| popup.kind == PopupKind::Model) && app.composer_folded.is_some());
+        drop(app.update(Msg::ClosePopup));
+        click(&mut hand, &mut app, Point::new(600.0, pill.center_y() - 48.0));
+        assert_eq!(app.composer_folded, None);
+        turn(&mut hand, &mut app, 1.0);
+        assert!(app.composer_folded.is_some());
 
         // A letter unfolds it, and it folds again at the next turn of the wheel.
         let types = |app: &mut App, words: &str| drop(app.update(Msg::Editor(text_editor::Action::Edit(text_editor::Edit::Paste(Arc::new(words.to_owned()))))));
