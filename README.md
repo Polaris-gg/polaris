@@ -57,7 +57,7 @@ The Linux builds need glibc 2.35 or later. Make the AppImage executable (`chmod 
 - **macOS:** drag **Polaris Rust** to Applications, then right-click it and choose **Open**. If macOS says it is damaged, run `xattr -dr com.apple.quarantine "/Applications/Polaris Rust.app"`.
 - **Windows:** the `-setup.exe` installer puts Polaris in your user folder with Start Menu and desktop shortcuts (no admin prompt). SmartScreen shows "Windows protected your PC": click **More info**, then **Run anyway**.
 
-What differs outside Linux: no isolation; no pasting images or files from the clipboard (drop or attach them); on macOS no Claude usage limits (Claude Code keeps that sign-in in the Keychain, which Polaris does not read); on Windows SnapShots capture the whole screen only, installing OpenCode needs Node.js, and OpenCode installed that way may refuse prompts that contain line breaks.
+What differs outside Linux: no isolation; no pasting images or files from the clipboard (drop or attach them); on macOS no Claude usage limits (Claude Code keeps that sign-in in the Keychain, which Polaris does not read); on Windows SnapShots capture the whole screen only, and installing OpenCode needs Node.js.
 
 ## Build it yourself (Linux)
 
