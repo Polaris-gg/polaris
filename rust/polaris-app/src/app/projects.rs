@@ -27,6 +27,10 @@ impl App {
                     }
                     a.error = None;
                 }
+                // That for several repositories has another one before it.
+                if src.is_some_and(|src| src != AddSource::Many) {
+                    return iced::widget::operation::focus(crate::add_project::FIELD);
+                }
             }
             Msg::AddInput(s) => {
                 if let Some(a) = &mut self.add {

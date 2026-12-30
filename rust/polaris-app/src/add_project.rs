@@ -107,6 +107,9 @@ pub fn tilde(p: &Path) -> String {
     }
 }
 
+/// The field of the dialog: a folder, a name or a repository.
+pub(crate) const FIELD: &str = "add-project-field";
+
 fn field<'a>(
     t: Tokens,
     placeholder: &str,
@@ -325,7 +328,7 @@ impl App {
                     col = col.push(label("Repositories and organizations, one per line")).push(repos_field(t, a));
                     col = col.push(label("Each repository gets its own folder in the project. Private ones of an organization are found where gh (GitHub) or fj (Forgejo) is signed in."));
                 }
-                col = col.push(label(prompt)).push(field(t, &placeholder, &a.input, Msg::AddInput, |i| i.on_submit(Msg::AddSubmit)));
+                col = col.push(label(prompt)).push(field(t, &placeholder, &a.input, Msg::AddInput, |i| i.id(FIELD).on_submit(Msg::AddSubmit)));
                 if let AddSource::Clone(host) = src {
                     col = col.push(self.recent_clones(t, host, &a.input));
                 }

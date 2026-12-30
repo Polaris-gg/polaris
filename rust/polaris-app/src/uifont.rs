@@ -53,7 +53,7 @@ static CURRENT: RwLock<Face> = RwLock::new(INTER);
 static CODE: RwLock<Option<&'static str>> = RwLock::new(None);
 /// Those that only the terminals wear, and the text being typed in the composer.
 static TERMINAL: RwLock<(Option<&'static str>, u32)> = RwLock::new((None, 12));
-static PROMPT: RwLock<Option<&'static str>> = RwLock::new(None);
+static PROMPT: RwLock<(Option<&'static str>, u32)> = RwLock::new((None, 14));
 static NAMES: Mutex<Option<HashMap<String, &'static str>>> = Mutex::new(None);
 
 /// iced wants `&'static str` names, so each distinct family is leaked once and reused.
@@ -158,7 +158,7 @@ pub fn set_code(family: Option<&str>) {
 pub fn set_own(st: &polaris_core::model::Settings) {
     set_code(st.code_font_family.as_deref());
     *TERMINAL.write().unwrap() = (slot(st.terminal_font_family.as_deref()), st.terminal_font_size.clamp(8, 20));
-    *PROMPT.write().unwrap() = slot(st.prompt_font_family.as_deref());
+    *PROMPT.write().unwrap() = (slot(st.prompt_font_family.as_deref()), st.prompt_font_size.clamp(12, 20));
 }
 
 fn styled(slot: usize) -> Font {
@@ -204,9 +204,10 @@ pub fn terminal() -> (Font, f32) {
     (family.map_or_else(code_font, Font::with_name), size as f32)
 }
 
-/// What is typed in the composer, the interface font unless it has one.
-pub fn prompt() -> Font {
-    PROMPT.read().unwrap().and_then(named).map_or_else(current, |face| Font { weight: face.weights[0], ..Font::with_name(face.family) })
+/// What is typed in the composer, the interface font unless it has one, and how large.
+pub fn prompt() -> (Font, f32) {
+    let (family, size) = *PROMPT.read().unwrap();
+    (family.and_then(named).map_or_else(current, |face| Font { weight: face.weights[0], ..Font::with_name(face.family) }), size as f32)
 }
 
 /// `iced::widget::text` wearing the current interface font.
@@ -235,14 +236,14 @@ mod tests {
     #[test]
     fn terminals_and_the_composer_can_have_fonts_of_their_own() {
         use polaris_core::model::Settings;
-        let own = |family: &str| Settings { terminal_font_family: Some(family.into()), terminal_font_size: 15, prompt_font_family: Some(family.into()), ..Settings::default() };
+        let own = |family: &str| Settings { terminal_font_family: Some(family.into()), terminal_font_size: 15, prompt_font_family: Some(family.into()), prompt_font_size: 17, ..Settings::default() };
         set_own(&own(BUNDLED_FAMILY));
-        assert_eq!((terminal(), prompt()), ((Font::with_name(BUNDLED_FAMILY), 15.0), Font { weight: INTER.weights[0], ..Font::with_name(BUNDLED_FAMILY) }));
+        assert_eq!((terminal(), prompt()), ((Font::with_name(BUNDLED_FAMILY), 15.0), (Font { weight: INTER.weights[0], ..Font::with_name(BUNDLED_FAMILY) }, 17.0)));
         // One that is not on this computer: what everything else in the window is written in.
         set_own(&own("No Such Family 7"));
-        assert_eq!(prompt().family, current().family);
+        assert_eq!(prompt().0.family, current().family);
         set_own(&Settings::default());
-        assert_eq!((terminal(), prompt()), ((code_font(), 12.0), current()));
+        assert_eq!((terminal(), prompt()), ((code_font(), 12.0), (current(), 14.0)));
     }
 
     #[test]

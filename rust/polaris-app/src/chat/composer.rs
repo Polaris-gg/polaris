@@ -219,11 +219,15 @@ impl App {
         let caret = typed.cursor();
         let caret = (caret.position.line, caret.position.column, caret.selection.is_some());
         // The size that is picked for what is typed here, and a line of it with the field's edges.
-        let size = t.s(self.settings().prompt_font_size.clamp(12, 20) as f32);
+        let (font, size) = uifont::prompt();
+        let size = t.s(size);
         let line = (size * BODY_LINE + 8.0).max(t.s(32.0));
+        // More lines than the field shows: Page Up and Page Down are its own.
+        let tall = typed.line_count() as f32 * size * BODY_LINE > t.s(220.0);
+        let chat = thread.id.clone();
         let editor = text_editor(typed);
         let editor = if here { editor.id(crate::app::COMPOSER_ID) } else { editor }
-            .font(uifont::prompt())
+            .font(font)
             .placeholder(if folded { String::new() } else { self.composer_hint(thread) })
             .on_action(Msg::Editor)
             .height(Length::Shrink)
@@ -294,6 +298,12 @@ impl App {
                 // Shift+Tab goes from building to planning and back.
                 if plans && matches!(kp.key, Key::Named(Named::Tab)) && kp.modifiers.shift() && matches!(kp.status, text_editor::Status::Focused { .. }) {
                     return Some(text_editor::Binding::Custom(Msg::Plan(PlanMsg::ToggleMode)));
+                }
+                // They go through the messages from here, too (`pageScrollController.ts`).
+                if let Key::Named(key @ (Named::PageUp | Named::PageDown)) = &kp.key
+                    && !tall && kp.modifiers.is_empty() && matches!(kp.status, text_editor::Status::Focused { .. })
+                {
+                    return Some(text_editor::Binding::Custom(Msg::Feed(chat.clone(), crate::feed::Scrolled::Page(*key == Named::PageDown))));
                 }
                 if matches!(kp.key, Key::Named(Named::Enter)) && !kp.modifiers.shift() && matches!(kp.status, text_editor::Status::Focused { .. }) {
                     return Some(text_editor::Binding::Custom(on_enter(kp.modifiers.command(), breaks, first)));
@@ -428,7 +438,7 @@ impl App {
         // hint is cut to its one line, where the field's own would go on in another.
         let cover = folded.then(|| {
             let unfold = Msg::Feed(thread.id.clone(), crate::feed::Scrolled::Unfold);
-            let line = typed.is_empty().then(|| fit(self.composer_hint(thread), size).font(uifont::prompt()).color(hint).line(size * BODY_LINE));
+            let line = typed.is_empty().then(|| fit(self.composer_hint(thread), size).font(font).color(hint).line(size * BODY_LINE));
             mouse_area(container(Column::new().push(line)).padding(4).width(Length::Fill).height(Length::Fill)).on_press(unfold).interaction(iced::mouse::Interaction::Text)
         });
         let field = container(stack![editor].push(cover)).width(Length::Fill);
