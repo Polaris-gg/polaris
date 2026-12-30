@@ -135,14 +135,17 @@ pub fn save(s: iced::window::Screenshot) -> Task<Msg> {
 
 /// `POLARIS_SHOT_GLOW` forces the composer's beam for screenshots: a reasoning level
 /// (`low`, `medium`, `high`, `xhigh`, `max`, `neutral`) as a running turn shows it, `typing-<level>`
-/// for its preview while a message is written, `flash` for the low-usage warning or `idle`.
+/// for its preview while a message is written, `flames` or `embers` for a level with a magic word,
+/// `flash` for the low-usage warning or `idle`.
 pub fn forced_glow() -> Option<crate::fx::Glow> {
-    use crate::fx::{Glow, Tier, tier_for};
+    use crate::fx::{Glow, Heat, Tier, tier_for};
     let named = std::env::var("POLARIS_SHOT_GLOW").ok()?;
     let level = |name: &str| Some(tier_for(Some(name))).filter(|t| !matches!(t, Tier::None | Tier::Neutral) || name == "neutral");
     match named.as_str() {
         "flash" => Some(Glow::LowQuota),
         "idle" => Some(Glow::Idle),
+        "flames" => Some(Glow::Keyword(Heat::Flames)),
+        "embers" => Some(Glow::Keyword(Heat::Embers)),
         other => match other.strip_prefix("typing-") {
             Some(name) => level(name).map(Glow::Typing),
             None => level(other).map(Glow::Working),

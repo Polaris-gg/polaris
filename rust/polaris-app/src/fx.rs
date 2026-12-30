@@ -3,6 +3,8 @@
 //! `composerFxState.ts`) and `polaris/quota/quotaLow.ts`. `beam.rs` draws a look.
 
 use iced::Color;
+use polaris_core::catalog::effort_args;
+use polaris_core::model::ProviderKind;
 use std::time::Instant;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,6 +38,21 @@ pub fn tier_for(level: Option<&str>) -> Tier {
         "max" => Tier::Max,
         _ => Tier::Neutral,
     }
+}
+
+/// Whether a message goes out with one of Claude's magic words: its level adds it ("ultracode",
+/// "ultrathink"), or "ultrathink" stands in the message itself.
+pub fn keyword(provider: ProviderKind, level: &str, words: &str) -> bool {
+    let whole = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    effort_args(provider, level).1.is_some() || provider == ProviderKind::Claude && words.split(|c| !whole(c)).any(|w| w.eq_ignore_ascii_case("ultrathink"))
+}
+
+/// How a level with a magic word shows (`flames.rs` draws both).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Heat {
+    Flames,
+    /// A ring of embers that stands still.
+    Embers,
 }
 
 /// How a look moves: the beam library's "size".
@@ -142,6 +159,8 @@ pub fn flash_look(color: Color, since: Instant, dark: bool) -> Look {
 pub enum Glow {
     /// Usage just fell to a fifth: a red ring pulses for four seconds.
     LowQuota,
+    /// A turn runs with a magic word, or a message with one is being written.
+    Keyword(Heat),
     /// A turn is running: the beam of its reasoning level.
     Working(Tier),
     /// A message is being written: the beam it will run with, slower and fainter.
@@ -165,18 +184,23 @@ pub struct Scene {
     /// There is something in the composer to send.
     pub typing: bool,
     pub tier: Tier,
+    /// The running turn, or else the message being written, has a magic word ([`keyword`]).
+    pub keyword: bool,
 }
 
-/// One effect at a time, most pressing first (`resolveComposerFx`): the low-usage flash, the
-/// running turn's beam, the typing preview, then the idle beam. A level without reasoning has
-/// no beam.
+/// One effect at a time, most pressing first (`resolveComposerFx`): the low-usage flash, a magic
+/// word's flames, the running turn's beam, the typing preview, then the idle beam. A level
+/// without reasoning has no beam.
 pub fn pick(s: Scene) -> Option<Glow> {
     if s.calm {
-        return None;
+        return (s.beam && s.keyword && s.typing && !s.running).then_some(Glow::Keyword(Heat::Embers));
     }
     if s.beam {
         if s.flashing {
             return Some(Glow::LowQuota);
+        }
+        if s.keyword && (s.running || s.typing) {
+            return Some(Glow::Keyword(Heat::Flames));
         }
         if s.tier != Tier::None && s.running {
             return Some(Glow::Working(s.tier));
@@ -188,10 +212,12 @@ pub fn pick(s: Scene) -> Option<Glow> {
     s.idle_beam.then_some(Glow::Idle)
 }
 
-/// How a glow is drawn. `warn` is the theme's error colour, and `since` when the flash began.
+/// The beam a glow is drawn with; flames and embers have none. `warn` is the theme's error colour,
+/// and `since` when the flash began.
 pub fn glow_look(glow: Glow, dark: bool, warn: Color, since: Instant) -> Option<Look> {
     match glow {
         Glow::LowQuota => Some(flash_look(warn, since, dark)),
+        Glow::Keyword(_) => None,
         Glow::Working(tier) => look(tier, dark),
         Glow::Typing(tier) => typing_look(tier, dark),
         Glow::Idle => Some(idle_look(dark)),
@@ -271,7 +297,26 @@ mod tests {
     use std::time::Duration;
 
     fn scene() -> Scene {
-        Scene { calm: false, beam: true, idle_beam: false, flashing: false, running: false, typing: false, tier: Tier::High }
+        Scene { calm: false, beam: true, idle_beam: false, flashing: false, running: false, typing: false, tier: Tier::High, keyword: false }
+    }
+
+    #[test]
+    fn a_magic_word_burns() {
+        let word = Scene { tier: Tier::Max, keyword: true, ..scene() };
+        assert_eq!(pick(word), None, "the level alone lights nothing");
+        assert_eq!(pick(Scene { typing: true, ..word }), Some(Glow::Keyword(Heat::Flames)));
+        assert_eq!(pick(Scene { running: true, ..word }), Some(Glow::Keyword(Heat::Flames)));
+        assert_eq!(pick(Scene { running: true, flashing: true, ..word }), Some(Glow::LowQuota));
+        assert_eq!(pick(Scene { running: true, beam: false, ..word }), None);
+        // Nothing moves in Calm mode: a still ring while the message is written, and no more.
+        assert_eq!(pick(Scene { typing: true, calm: true, ..word }), Some(Glow::Keyword(Heat::Embers)));
+        assert_eq!(pick(Scene { running: true, typing: true, calm: true, ..word }), None);
+
+        let claude = |level: &str, words: &str| keyword(ProviderKind::Claude, level, words);
+        assert!(claude("ultracode", "") && claude("ultrathink", "count the piers"));
+        assert!(claude("low", "Please UltraThink, then count") && claude("low", "(ultrathink)"));
+        assert!(!claude("max", "count the piers") && !claude("low", "ultrathinking ultra_think my_ultrathink"));
+        assert!(!keyword(ProviderKind::Codex, "ultra", "ultrathink"), "only Claude knows the word");
     }
 
     #[test]
