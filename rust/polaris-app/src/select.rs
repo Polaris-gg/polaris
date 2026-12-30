@@ -1368,7 +1368,7 @@ mod tests {
         let area = |y: f32| Rectangle { x: 0.0, y, width: 100.0, height: 20.0 };
         let heard = |spot: &mut Spot, top: Option<f32>| spot.heard = vec![Heard { bounds: area(900.0), text: "Use a mutex".into(), chips: vec![], top }];
         let mut spot = Spot { key: 7, source: 3, quote: "mutex".into(), stage: Stage::Going(Instant::now(), false), still: false, asking: true, heard: vec![], found: vec![] };
-        let track = Track { key: 7, top: 40.0, offset: 0.0, view: 600.0, to: 0.0, goal: None };
+        let track = Track { key: 7, top: 40.0, offset: 0.0, view: 600.0, to: 0.0, goal: None, ..Default::default() };
         // Nothing is laid out yet: it waits.
         assert_eq!(spot.step(track, |_| panic!()), (true, true));
         // Found, but where its line is comes with the next answer.

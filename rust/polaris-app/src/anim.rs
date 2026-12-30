@@ -93,6 +93,10 @@ impl Tween {
     pub(crate) fn running(&self) -> bool {
         self.start.elapsed().as_secs_f32() < self.dur
     }
+    /// Where it ends.
+    pub(crate) fn to(&self) -> f32 {
+        self.to
+    }
     pub(crate) fn set(&mut self, to: f32, dur: f32) {
         if (to - self.to).abs() < f32::EPSILON {
             return;
@@ -120,6 +124,10 @@ pub struct Track {
     pub view: f32,
     /// Where it is going, or is.
     pub to: f32,
+    /// How far it goes.
+    pub max: f32,
+    /// Room under its last row, in px (see [`spare`]).
+    pub spare: f32,
     /// Go there: a place in the list that is to be at its top.
     pub goal: Option<f32>,
 }
@@ -144,6 +152,11 @@ pub fn go(key: u64, to: f32) {
             track.goal = Some(to);
         }
     });
+}
+
+/// So much room there is to be under the last row of the chat's list `key`, from its next layout on.
+pub fn spare(key: u64, room: f32) {
+    TRACKS.with_borrow_mut(|tracks| tracks.entry(key).or_default().spare = room);
 }
 
 /// These chats are on screen now: the others are nowhere.
@@ -497,7 +510,7 @@ impl<M, T, R: iced::advanced::Renderer> Widget<M, T, R> for SmoothScroll<'_, M, 
         let st = tree.state.downcast_mut::<ScrollState>();
         let old_max = st.max();
         let was_at_bottom = st.target >= old_max - 8.0;
-        st.content_h = child.size().height;
+        st.content_h = child.size().height + if self.bottom { TRACKS.with_borrow(|tracks| tracks.get(&self.key).map_or(0.0, |track| track.spare)) } else { 0.0 };
         st.view_h = size.height;
         let new_max = st.max();
         let fresh = !st.init || st.key != self.key;
@@ -633,11 +646,12 @@ impl<M, T, R: iced::advanced::Renderer> Widget<M, T, R> for SmoothScroll<'_, M, 
         }
         let st = tree.state.downcast_mut::<ScrollState>();
         if self.bottom && is_redraw(event) {
-            if let Some(to) = track(self.key).goal {
+            let Track { goal, spare, .. } = track(self.key);
+            if let Some(to) = goal {
                 st.glide_to(to, GO);
                 st.last_scroll = Some(Instant::now());
             }
-            let now = Track { key: self.key, top: bounds.y, offset: st.offset(), view: st.view_h, to: st.target, goal: None };
+            let now = Track { key: self.key, top: bounds.y, offset: st.offset(), view: st.view_h, to: st.target, max: st.max(), spare, goal: None };
             TRACKS.with_borrow_mut(|tracks| tracks.insert(self.key, now));
         }
         // With something dragged over it the layer that shows this has the pointer.

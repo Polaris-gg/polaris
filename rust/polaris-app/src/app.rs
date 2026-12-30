@@ -262,6 +262,7 @@ pub enum Flag {
     FontSmoothing,
     ComposerBeam,
     IdleBeam,
+    FoldComposer,
     Snow,
     Ice,
     UsageAlways,
@@ -783,6 +784,8 @@ pub enum Msg {
     Cite,
     /// The quotes in the composer and over sent messages (`citations.rs`).
     Quote(crate::citations::QuoteMsg),
+    /// The messages of this thread were scrolled, or what stands over them was pressed (`feed.rs`).
+    Feed(String, crate::feed::Scrolled),
     /// Comments on lines of a file or a diff (`remarks.rs`).
     Remark(crate::remarks::RemarkMsg),
     /// Copies the first, and says the second.
@@ -970,6 +973,10 @@ pub struct App {
     pub(crate) opened_drafts: Vec<(String, Option<String>)>,
     /// What was typed went out with this message: there is no draft of it to keep.
     typed_went: bool,
+    /// The thread whose composer is folded, and the threads that are away from their end
+    /// (`feed.rs`).
+    pub(crate) composer_folded: Option<String>,
+    pub(crate) away: Vec<String>,
     /// Replies quoted in the composer, and comments on lines: they go with the next prompt
     /// (`context::with_quotes`).
     pub quotes: Vec<Quote>,
@@ -1288,6 +1295,8 @@ impl App {
             attachments_of: HashMap::new(),
             opened_drafts: vec![],
             typed_went: false,
+            composer_folded: None,
+            away: vec![],
             quotes: vec![],
             comment: None,
             remarks: vec![],
@@ -2001,6 +2010,7 @@ impl App {
             self.link.notices.touch();
         }
         let was = self.modal_open();
+        let wrote = matches!(&msg, Msg::Editor(action) if !matches!(action, text_editor::Action::Scroll { .. }));
         let stepping = matches!(msg, Msg::NavBack | Msg::NavForward | Msg::Shortcut(crate::keys::Action::Back | crate::keys::Action::Forward));
         let (page_before, thread_before, text_before) = (self.page, self.active_thread.clone(), self.editor.text());
         let sight_before = self.sight();
@@ -2015,6 +2025,7 @@ impl App {
             // The page fades in when it shows something else, not when a thread comes or goes
             // beside one that stays.
             self.scene += u32::from(!sight.iter().any(|id| sight_before.contains(id)));
+            self.away.retain(|id| sight.contains(id));
             let lists: Vec<u64> = sight.iter().map(crate::view::key_of).collect();
             crate::select::shown(&lists);
             crate::anim::tracked(&lists);
@@ -2060,6 +2071,7 @@ impl App {
         let retyped = !self.questions.is_empty() && self.editor.text() != text_before;
         let moved_on = self.page != page_before || self.active_thread != thread_before || self.editor.text() != text_before;
         self.swap_draft(thread_before, text_before);
+        self.fold_sync(wrote || moved_on);
         self.split_words();
         self.drafts_opened(&sight_before);
         self.hover_sync();
@@ -2993,6 +3005,7 @@ impl App {
                     Flag::FontSmoothing => s.font_smoothing = !s.font_smoothing,
                     Flag::ComposerBeam => s.composer_beam = !s.composer_beam,
                     Flag::IdleBeam => s.idle_beam = !s.idle_beam,
+                    Flag::FoldComposer => s.fold_composer = !s.fold_composer,
                     Flag::Snow => s.snow = !s.snow,
                     Flag::Ice => s.ice = !s.ice,
                     Flag::UsageAlways => s.usage_always_show = !s.usage_always_show,
@@ -3640,6 +3653,7 @@ impl App {
             Msg::SendOther => return self.send(polaris_core::queue::mode(self.settings().follow_up, true)),
             Msg::SendAs(mode) => return self.send(mode),
             Msg::SendAway => return self.send_away(),
+            Msg::Feed(id, scrolled) => return self.feed_update(id, scrolled),
             Msg::Queue(msg) => return self.queue_update(msg),
             Msg::Question(msg) => return self.question_update(msg),
             Msg::Plan(msg) => return self.plan_update(msg),

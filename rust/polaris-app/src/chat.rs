@@ -414,15 +414,15 @@ impl App {
             let rows = self.timeline(t, thread, width);
             // Its text can be selected (`select.rs`): the area is what scrolls.
             let list = crate::select::area(key_of(&thread.id), place(rows.padding(Padding { top: 16.0, bottom: 8.0, ..Padding::ZERO }).into())).on_select(Msg::Selected);
-            let feed = container(smooth(t, list, key_of(&thread.id), true)).height(Length::Fill);
             let mut body = Column::new();
             if let Some(strip) = self.crew_strip(t, thread) {
                 body = body.push(strip);
             }
             let composer = crate::split::resting(self.composer(t, thread, project, running, width, true), asleep);
             let composer = container(place(composer)).padding(Padding { top: 8.0, bottom: 19.0, ..Padding::ZERO });
+            let feed = self.feed(t, thread, smooth(t, list, key_of(&thread.id), true), composer.into(), &place);
             let room = iced::Size { height: self.window.height - self.drawer_room(lead), ..self.window };
-            crate::minimap::minimap(t, body.push(feed).push(composer).into(), thread, key_of(&thread.id), left, room, !self.covered())
+            crate::minimap::minimap(t, body.push(feed).into(), thread, key_of(&thread.id), left, room, !self.covered())
         };
         // The window's corners over these bars: with two, their buttons lie on top (`chat_pane`).
         let alone = first && last;
@@ -468,7 +468,7 @@ impl App {
 
     /// The chat's column in the main area, or in its half of that: (left padding, width, right
     /// padding).
-    fn lane(&self, with_project: bool) -> (f32, f32, f32) {
+    pub(crate) fn lane(&self, with_project: bool) -> (f32, f32, f32) {
         let room = self.chat_room();
         let (left, width) = lane_frame(room, self.details_shown(with_project), self.settings().chat_width.most());
         // Our main area starts 1 px further right than the Electron one.
@@ -1251,6 +1251,8 @@ impl App {
         // composer is not over this one.
         let here = self.has_focus(thread);
         let (typed, files, quotes) = (self.words_of(thread), self.files_of(thread), self.quotes_in(&thread.id));
+        // Folded it is a single line, and its controls are in a strip under it (`feed.rs`).
+        let folded = here && perch && self.is_folded(thread);
         // While a list is open over the composer (`mention.rs`), these keys are the list's.
         let (listing, rows) = (self.mention.is_some(), self.mention.as_ref().is_some_and(|m| !m.items.is_empty()));
         let stashed = self.stash_walks();
@@ -1285,8 +1287,8 @@ impl App {
             .placeholder(self.composer_hint(thread))
             .on_action(Msg::Editor)
             .height(Length::Shrink)
-            .min_height(t.s(70.0))
-            .max_height(t.s(228.0))
+            .min_height(t.s(if folded { 32.0 } else { 70.0 }))
+            .max_height(t.s(if folded { 32.0 } else { 228.0 }))
             .size(t.s(BODY))
             .line_height(BODY_LINE)
             .padding(4)
@@ -1382,26 +1384,29 @@ impl App {
         // threads side by side, say) drops the arrows and the lines between too, and what is left
         // is the model's name's: Send stays in view.
         let tight = width < 440.0 + wider;
-        let model = control(t, crate::popups::model_mark_at(t, thread.provider, thread.model.as_deref(), 16.0), Some(self.settings().model_label(thread.provider, thread.model.as_deref())), open(PopupKind::Model), PopupKind::Model, "Model", keys::hint(Action::ModelPicker), false);
-        let effort_ink = if open(PopupKind::Tune) { t.foreground } else { t.muted_foreground };
-        let effort = control(t, icon("brain", t.s(16.0), effort_ink).into(), (width >= effort_from).then(|| thread.reasoning_label()), open(PopupKind::Tune), PopupKind::Tune, "Reasoning", keys::hint(Action::Effort), tight);
-        let access_ink = if open(PopupKind::Access) { t.foreground } else { t.muted_foreground };
-        let access = control(t, icon(crate::popups::access_icon_name(thread.access), t.s(16.0), access_ink).into(), (width >= access_from).then(|| thread.access.label().to_owned()), open(PopupKind::Access), PopupKind::Access, "Access", keys::hint(Action::Access), tight);
+        let (room, mark) = if folded { (Room::Small, 14.0) } else { (if tight { Room::Tight } else { Room::Full }, 16.0) };
+        let model = control(t, crate::popups::model_mark_at(t, thread.provider, thread.model.as_deref(), mark), Some(self.settings().model_label(thread.provider, thread.model.as_deref())), open(PopupKind::Model), PopupKind::Model, "Model", keys::hint(Action::ModelPicker), if room == Room::Tight { Room::Full } else { room });
+        let effort = control(t, icon("brain", t.s(mark), room.ink(t, open(PopupKind::Tune))).into(), (width >= effort_from).then(|| thread.reasoning_label()), open(PopupKind::Tune), PopupKind::Tune, "Reasoning", keys::hint(Action::Effort), room);
+        let access = control(t, icon(crate::popups::access_icon_name(thread.access), t.s(mark), room.ink(t, open(PopupKind::Access))).into(), (width >= access_from).then(|| thread.access.label().to_owned()), open(PopupKind::Access), PopupKind::Access, "Access", keys::hint(Action::Access), room);
         let sep = || -> El<'a> {
-            let line = space().width(if tight { 0.0 } else { 1.0 }).height(16);
-            container(container(line).style(move |_| surface(t.border, Color::TRANSPARENT, 0.0))).padding([0, if tight { 0 } else { 6 }]).into()
+            let (wide, high, apart) = match room {
+                Room::Full => (1.0, 16.0, 6),
+                Room::Tight => (0.0, 16.0, 0),
+                Room::Small => (1.0, 14.0, 6),
+            };
+            container(container(space().width(wide).height(high)).style(move |_| surface(t.border, Color::TRANSPARENT, 0.0))).padding([0, apart]).into()
         };
         let mut left = vec![model, sep(), effort, sep(), access];
         if plans {
             // Its word is the first to go where room is short.
-            left.extend([sep(), mode_switch(t, &thread.id, thread.plan_mode, width >= access_from + 15.0, tight)]);
+            left.extend([sep(), mode_switch(t, &thread.id, thread.plan_mode, width >= access_from + 15.0, room)]);
         }
         // Where the project runs: isolated or not, or on another machine.
-        if let Some(p) = project.filter(|p| !tight || p.isolated || p.remote.is_some()) {
+        if let Some(p) = project.filter(|p| room == Room::Full || p.isolated || p.remote.is_some()) {
             left.push(sep());
             left.push(match p.remote.as_ref().map(|_| self.location(p)) {
-                Some(at) => ui::tip(t, container(icon("link", t.s(16.0), t.primary_text)).center(t.s(28.0)), format!("Runs on {at}"), None, Position::Top),
-                None => IconBtn::new("shield")
+                Some(at) => ui::tip(t, container(icon("link", t.s(mark), t.primary_text)).center(t.s(if folded { 24.0 } else { 28.0 })), format!("Runs on {at}"), None, Position::Top),
+                None => if folded { IconBtn::new("shield").small() } else { IconBtn::new("shield") }
                     .ink(if p.isolated { t.primary_text } else { t.muted_foreground })
                     .active(p.isolated)
                     .on(Msg::Isolate(p.id.clone(), !p.isolated))
@@ -1471,7 +1476,6 @@ impl App {
             }
         }
         let left = container(crate::fit::giving(left, 0, 0.0)).width(Length::Fill);
-        let controls = row![left, right].align_y(Alignment::Center).height(t.s(32.0));
 
         let mut body = Column::new();
         if !files.is_empty() || !quotes.is_empty() {
@@ -1479,12 +1483,27 @@ impl App {
             let chips = row(quotes.chain(attachment_chips(t, files, true))).spacing(6).align_y(Alignment::Center).wrap();
             body = body.push(container(chips).padding(Padding { top: 16.0, left: 16.0, right: 16.0, bottom: 0.0 }));
         }
-        body = body.push(container(editor).padding(Padding { top: 12.0, right: 12.0, bottom: 4.0, left: 12.0 }));
-        // The user's keywords, where they are turned on (`keywords.rs`).
-        if let Some(strip) = self.keyword_strip(t, here) {
-            body = body.push(container(strip).padding(Padding { top: 2.0, right: 16.0, bottom: 8.0, left: 16.0 }));
+        // The text stands in the same place among the widgets either way: it keeps the focus. A
+        // press on the folded one is not for the text, which moves while the composer unfolds.
+        let cover = folded.then(|| {
+            let unfold = Msg::Feed(thread.id.clone(), crate::feed::Scrolled::Unfold);
+            mouse_area(space().width(Length::Fill).height(Length::Fill)).on_press(unfold).interaction(iced::mouse::Interaction::Text)
+        });
+        let field = container(stack![editor].push(cover)).width(Length::Fill);
+        let mut under = None;
+        if folded {
+            let field = field.padding(Padding { top: 8.0, right: 8.0, bottom: 8.0, left: 12.0 });
+            body = body.push(row![field, container(right).padding(Padding { right: 16.0, ..Padding::ZERO })].align_y(Alignment::Center));
+            under = Some(strip_under(t, row![left], 8.0));
+        } else {
+            body = body.push(row![field.padding(Padding { top: 12.0, right: 12.0, bottom: 4.0, left: 12.0 })]);
+            // The user's keywords, where they are turned on (`keywords.rs`).
+            if let Some(strip) = self.keyword_strip(t, here) {
+                body = body.push(container(strip).padding(Padding { top: 2.0, right: 16.0, bottom: 8.0, left: 16.0 }));
+            }
+            let controls = row![left, right].align_y(Alignment::Center).height(t.s(32.0));
+            body = body.push(container(controls).padding(Padding { top: 0.0, right: 16.0, bottom: 16.0, left: 6.0 }));
         }
-        body = body.push(container(controls).padding(Padding { top: 0.0, right: 16.0, bottom: 16.0, left: 6.0 }));
         let card_bg = Color { a: t.card.a * 0.8, ..t.card };
         let line = if t.dark { Color { a: 0.05, ..Color::WHITE } } else { t.border };
         let mut card: El<'a> = container(body)
@@ -1571,6 +1590,7 @@ impl App {
         // It lies where it fell when the thread changes, but not on two composers at once.
         let snow_key = if self.split_shown() { key_of(&("composer", &thread.id)) } else { key_of(&"composer") };
         all = all.push(crate::winter::frost(card, COMPOSER_RADIUS).snow(snow).key(snow_key));
+        all = all.push(under);
         // Under a new thread's composer: where it will work (`composer-context-strip`).
         if thread.messages.is_empty() && project.is_some_and(|p| !p.computer) {
             all = all.push(self.context_strip(t, thread, project));
@@ -1593,14 +1613,7 @@ impl App {
         if let Some(b) = branch {
             line = line.push(chip("git-branch", ellipsize(&b, 35), PopupKind::Branch));
         }
-        let bg = if t.dark { Color { a: 0.018, ..Color::WHITE } } else { t.muted };
-        let edge = if t.dark { Color { a: 0.07, ..Color::WHITE } } else { t.border };
-        let strip = container(line).padding(Padding { top: 4.0, right: 8.0, bottom: 4.0, left: 4.0 }).width(Length::Fill).style(move |_| container::Style {
-            background: Some(Background::Color(bg)),
-            border: Border { color: crate::theme::edge(t.background, edge), width: 1.0, radius: iced::border::bottom(16.0) },
-            ..Default::default()
-        });
-        container(strip).padding([0, 22]).into()
+        strip_under(t, line, 4.0)
     }
 
     /// A notice on the composer's top edge (`ComposerBanner.tsx`): icon, what is the matter, a
@@ -2024,13 +2037,15 @@ fn implement_split<'a>(t: Tokens) -> El<'a> {
 
 /// The composer's Build/Plan switch (`ComposerFooterModeControls`): a quiet button that stays
 /// lit while the thread plans. `worded`: there is room for its word.
-fn mode_switch<'a>(t: Tokens, thread_id: &str, plan: bool, worded: bool, tight: bool) -> El<'a> {
-    let ink = if plan { t.foreground } else { t.muted_foreground };
-    let mut line = row![if plan { icon("pencil-ruler", t.s(16.0), ink) } else { icon("bot", t.s(18.0), ink) }].spacing(6).align_y(Alignment::Center);
+fn mode_switch<'a>(t: Tokens, thread_id: &str, plan: bool, worded: bool, room: Room) -> El<'a> {
+    let ink = room.ink(t, plan);
+    let Sizes { height, pad, gap, size } = room.sizes();
+    let mark = size + 2.0;
+    let mut line = row![if plan { icon("pencil-ruler", t.s(mark), ink) } else { icon("bot", t.s(mark + 2.0), ink) }].spacing(gap).align_y(Alignment::Center);
     if worded {
-        line = line.push(text(if plan { "Plan" } else { "Build" }).size(t.s(14.0)).font(uifont::medium()).color(ink).wrapping(Wrapping::None));
+        line = line.push(text(if plan { "Plan" } else { "Build" }).size(t.s(size)).font(room.font()).color(ink).wrapping(Wrapping::None));
     }
-    let face = quiet(container(line).center_y(t.s(28.0)).padding([0, if tight { 6 } else { 10 }]), Msg::Plan(PlanMsg::Mode(thread_id.to_owned(), !plan)), t.accent, 8.0).selected(plan, t.accent, None);
+    let face = quiet(container(line).center_y(t.s(height)).padding([0.0, pad]), Msg::Plan(PlanMsg::Mode(thread_id.to_owned(), !plan)), t.accent, 8.0).selected(plan, t.accent, None);
     ui::tip(t, face, if plan { "Plan mode — click to return to normal build mode" } else { "Default mode — click to enter plan mode" }, None, Position::Top)
 }
 
@@ -2059,17 +2074,68 @@ pub(crate) fn sub_mark<'a>(t: Tokens, provider: ProviderKind, status: Option<Sub
     stack![ringed, container(dot).width(t.s(24.0)).height(t.s(24.0)).align_x(Alignment::End).align_y(Alignment::End)].into()
 }
 
+/// What is tucked under the composer: its lower half shows (`composer-context-strip`).
+fn strip_under<'a>(t: Tokens, line: Row<'a, Msg>, left: f32) -> El<'a> {
+    let bg = if t.dark { Color { a: 0.018, ..Color::WHITE } } else { t.muted };
+    let edge = if t.dark { Color { a: 0.07, ..Color::WHITE } } else { t.border };
+    let strip = container(line).padding(Padding { top: 4.0, right: 8.0, bottom: 4.0, left }).width(Length::Fill).style(move |_| container::Style {
+        background: Some(Background::Color(bg)),
+        border: Border { color: crate::theme::edge(t.background, edge), width: 1.0, radius: iced::border::bottom(16.0) },
+        ..Default::default()
+    });
+    container(strip).padding([0, 22]).into()
+}
+
+/// The room that the composer's controls have (`size` in `ComposerControl.tsx`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Room {
+    Full,
+    /// Two threads side by side: no arrows, and no lines between.
+    Tight,
+    /// The strip under a folded composer.
+    Small,
+}
+
+/// A control's height, its padding at the sides, the gaps in it, and the size of its words.
+struct Sizes {
+    height: f32,
+    pad: f32,
+    gap: f32,
+    size: f32,
+}
+
+impl Room {
+    fn sizes(self) -> Sizes {
+        match self {
+            Room::Full => Sizes { height: 28.0, pad: 10.0, gap: 6.0, size: 14.0 },
+            Room::Tight => Sizes { height: 28.0, pad: 6.0, gap: 6.0, size: 14.0 },
+            Room::Small => Sizes { height: 24.0, pad: 7.0, gap: 4.0, size: 12.0 },
+        }
+    }
+
+    fn ink(self, t: Tokens, on: bool) -> Color {
+        let ink = if on { t.foreground } else { t.muted_foreground };
+        if self == Room::Small { fade(ink, if on { 0.8 } else { 0.7 }) } else { ink }
+    }
+
+    fn font(self) -> iced::Font {
+        if self == Room::Small { uifont::current() } else { uifont::medium() }
+    }
+}
+
 /// One of the composer's quiet buttons (`ComposerControl.tsx`): what it sets, its value, a chevron.
 /// Opens `kind` above itself.
-fn control<'a>(t: Tokens, lead: El<'a>, label: Option<String>, open: bool, kind: PopupKind, hint: &'a str, keys: Option<&'static str>, tight: bool) -> El<'a> {
-    let ink = if open { t.foreground } else { t.muted_foreground };
+fn control<'a>(t: Tokens, lead: El<'a>, label: Option<String>, open: bool, kind: PopupKind, hint: &'a str, keys: Option<&'static str>, room: Room) -> El<'a> {
+    let Sizes { height, pad, gap, size } = room.sizes();
     let mut line = vec![lead];
-    line.extend(label.map(|label| fit(label, t.s(14.0)).font(uifont::medium()).color(ink).into()));
+    line.extend(label.map(|label| fit(label, t.s(size)).font(room.font()).color(room.ink(t, open)).into()));
     let words = line.len() - 1;
-    if !tight {
-        line.push(icon("chevron-down", t.s(14.0), t.muted_foreground).into());
+    match room {
+        Room::Full => line.push(icon("chevron-down", t.s(14.0), t.muted_foreground).into()),
+        Room::Small => line.push(icon("chevron-down", t.s(12.0), fade(t.muted_foreground, 0.5)).into()),
+        Room::Tight => {}
     }
-    let face = quiet(container(crate::fit::giving(line, words, 6.0)).center_y(t.s(28.0)).padding([0, if tight { 6 } else { 10 }]), Msg::OpenPopup(kind), t.accent, 8.0).selected(open, t.accent, None);
+    let face = quiet(container(crate::fit::giving(line, words, gap)).center_y(t.s(height)).padding([0.0, pad]), Msg::OpenPopup(kind), t.accent, 8.0).selected(open, t.accent, None);
     let face = iced::widget::mouse_area(face).on_right_press(Msg::OpenPopup(kind));
     // The pop-up opens above this very button.
     crate::anim::probe(ui::tip(t, face, if open { "" } else { hint }, keys, Position::Top), move |r| Msg::PillAt(kind, r))

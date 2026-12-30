@@ -778,6 +778,9 @@ pub struct Settings {
     /// Quiet days after which a thread settles by itself; 0 never.
     #[serde(default = "three")]
     pub auto_settle_days: u32,
+    /// The composer of a thread folds up while its messages are scrolled.
+    #[serde(default = "yes")]
+    pub fold_composer: bool,
     /// Which keys send a message.
     #[serde(default)]
     pub send_key: SendKey,
