@@ -264,6 +264,27 @@ impl App {
         (room - MODEL_SEARCH_H - 2.0 - GAP - 8.0).clamp(110.0, MODEL_LIST_H)
     }
 
+    /// The models in the picker: those of the agent in view, or all that a search finds, by their
+    /// nicknames as well as by their own names. Starred ones come first.
+    fn models_listed(&self) -> Vec<catalog::ModelInfo> {
+        let st = self.settings();
+        let sought = self.model_query.to_lowercase();
+        let starred = |m: &catalog::ModelInfo| st.favorites.iter().any(|id| id == m.id);
+        let mut all = catalog::models();
+        all.retain(|m| match self.rail {
+            _ if !sought.is_empty() => std::iter::once(m.name).chain(st.nickname(m.id)).any(|name| name.to_lowercase().contains(&sought)),
+            Rail::Starred => starred(m),
+            Rail::Of(p) => m.provider == p,
+        });
+        all.sort_by_key(|m| !starred(m));
+        all
+    }
+
+    /// The nth of them that can be picked.
+    pub(crate) fn nth_model(&self, n: usize) -> Option<&'static str> {
+        self.models_listed().into_iter().filter(|m| self.provider_available(m.provider)).nth(n).map(|m| m.id)
+    }
+
     fn model_popup<'a>(&'a self, t: Tokens, thread: &'a Thread, list_h: f32) -> El<'a> {
         let fav = &self.settings().favorites;
         let hair = fade(t.border, 0.7);
@@ -294,28 +315,20 @@ impl App {
             rail = rail.push(rail_btn(crate::icons::provider_logo(crate::pages::logo_id(p), t.s(20.0), t), Rail::Of(p), hint));
         }
 
-        let q = self.model_query.to_lowercase();
         let field = crate::fields::input("Search models...", &self.model_query, Msg::ModelQuery, |i| i.id(MODEL_SEARCH_ID).font(uifont::current()).size(t.s(14.0)).padding(0).style(move |_, s| ui::bare_style(t, s)));
         let search = column![row![icon("search", t.s(16.0), fade(t.muted_foreground, 0.55)), field].spacing(4).align_y(Alignment::Center).height(t.s(26.0)), space().height(6), ui::rule_of(t.primary)];
         let search = container(search).padding(Padding { top: 10.0, right: 12.0, bottom: 0.0, left: 12.0 }).height(MODEL_SEARCH_H);
 
         let mut list = Column::new().spacing(2);
-        let mut any = false;
-        // Starred models are pinned to the top of every list; `i` stays the model's number key.
-        let mut all: Vec<_> = catalog::models().into_iter().enumerate().collect();
-        all.sort_by_key(|(_, m)| !fav.iter().any(|f| f == m.id));
-        for (i, m) in all {
-            let in_rail = match self.rail {
-                Rail::Starred => fav.iter().any(|f| f == m.id),
-                Rail::Of(p) => m.provider == p,
-            };
+        let listed = self.models_listed();
+        if listed.is_empty() {
+            let words = if self.rail == Rail::Starred && self.model_query.is_empty() { "Star a model to pin it here." } else { "No models found" };
+            list = list.push(container(text(words).size(t.s(12.0)).color(t.muted_foreground)).padding(12));
+        }
+        // The number keys go by those that can be picked.
+        let mut numbers = 0..;
+        for m in listed {
             let nick = self.settings().nickname(m.id);
-            // A search finds a model by its nickname as well as by its own name.
-            let hit = if q.is_empty() { in_rail } else { m.name.to_lowercase().contains(&q) || nick.is_some_and(|n| n.to_lowercase().contains(&q)) };
-            if !hit {
-                continue;
-            }
-            any = true;
             let locked = !self.provider_available(m.provider);
             let chosen = in_use(thread, &m);
             let starred = fav.iter().any(|f| f == m.id);
@@ -331,8 +344,8 @@ impl App {
             let mut tail = row![].spacing(6).align_y(Alignment::Center);
             if locked {
                 tail = tail.push(icon("lock", t.s(12.0), t.muted_foreground));
-            } else if let Some(combo) = keys::hint(keys::Action::Model(i)) {
-                tail = tail.push(ui::kbd(t, combo));
+            } else {
+                tail = tail.push(numbers.next().and_then(|n| keys::hint(keys::Action::Nth(n))).map(|combo| ui::kbd(t, combo)));
             }
             let star = if starred { crate::icons::icon_filled("star", t.s(12.0), t.warning) } else { icon("star", t.s(12.0), t.muted_foreground) };
             let star = crate::anim::hover(button(container(star).center(t.s(24.0))).padding(0).on_press(Msg::ToggleFavorite(m.id.to_owned())).style(|_, _| button::Style::default()), t.accent, 8.0);
@@ -342,10 +355,6 @@ impl App {
             let line = menu_row(t, row![words, tail].spacing(8).align_y(Alignment::Center), chosen, msg);
             // Right-click: the model's own menu, where it is given a nickname.
             list = list.push(mouse_area(line).on_right_press(Msg::OpenModelMenu(m.id.to_owned())));
-        }
-        if !any {
-            let words = if self.rail == Rail::Starred && q.is_empty() { "Star a model to pin it here." } else { "No models found" };
-            list = list.push(container(text(words).size(t.s(12.0)).color(t.muted_foreground)).padding(12));
         }
         // As tall as the list beside it: on a short window the agents scroll.
         let rail = iced::widget::scrollable(container(rail).padding([4, 0]))

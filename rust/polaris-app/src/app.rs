@@ -613,6 +613,10 @@ pub enum Msg {
     Keys(crate::keys_view::KeysMsg),
     /// Opens a thread and brings its row in the sidebar into sight.
     StepTo(String),
+    /// The keys that lead to a thread together with its number are held, or no longer are.
+    Leads(bool),
+    /// They were for a while.
+    LeadsStill(u64),
     /// Light, dark, or as the system has it: the next of the three.
     NextScheme,
     /// Copies the number of a pull request.
@@ -660,7 +664,6 @@ pub enum Msg {
     NicknameReset,
     /// An arrow key at the edge of the composer: a step through the thread's sent prompts.
     Recall(polaris_core::recall::Direction),
-    QuickModel(usize),
     /// A key nobody else took while a chat is open: focus the composer and type it there.
     TypeAhead(String),
     OpenSettings,
@@ -1056,6 +1059,7 @@ pub struct App {
     pub(crate) keys: crate::keys_view::KeysPage,
     /// The thread last gone to with the keys, whose row is to be in sight, and how many there were.
     pub(crate) row_sought: (u64, String),
+    pub(crate) leads: crate::next_up::Leads,
     /// The notes in the window's corner, and what the threads were last told to wait for
     /// (`notes.rs`).
     pub notes: crate::notes::Notes,
@@ -1362,6 +1366,7 @@ impl App {
             keywords: Default::default(),
             keys: Default::default(),
             row_sought: Default::default(),
+            leads: Default::default(),
             notes: Default::default(),
             outside: Default::default(),
             rewind: None,
@@ -1865,7 +1870,9 @@ impl App {
             A::Stash => chat.then_some(Msg::Stash(crate::stash::StashMsg::Key)),
             A::SteerQueued => self.thread(thread.as_deref()?).filter(|t| !self.covered() && self.steers_next(t)).map(|_| Msg::Queue(QueueMsg::Steer(0))),
             A::EditQueued => self.thread(thread.as_deref()?).filter(|t| self.edits_last(t)).map(|t| Msg::Queue(QueueMsg::Edit(t.queued.len() - 1))),
-            A::Model(n) => Some(Msg::QuickModel(n)),
+            // Models while they are listed, else threads.
+            A::Nth(n) if self.popup.as_ref().is_some_and(|p| p.kind == PopupKind::Model) => self.nth_model(n).map(|id| Msg::PickModel(id.to_owned())),
+            A::Nth(n) => self.thread_rows().get(n).filter(|_| !self.covered()).map(|th| Msg::StepTo(th.id.clone())),
         }
     }
 
@@ -2464,6 +2471,8 @@ impl App {
                 return Task::batch([front, open]);
             }
             Msg::ReviewNext => return self.review_next(),
+            Msg::Leads(held) => return self.leads_held(held),
+            Msg::LeadsStill(round) => self.leads.shown = round == self.leads.round,
             Msg::StepTo(id) => {
                 self.row_sought = (self.row_sought.0 + 1, id.clone());
                 return self.update_inner(Msg::SelectThread(id));
@@ -2706,13 +2715,6 @@ impl App {
                         self.editor.perform(Action::Edit(Edit::Insert(c)));
                     }
                     return iced::widget::operation::focus(COMPOSER_ID);
-                }
-            }
-            Msg::QuickModel(n) => {
-                if self.page == Page::Chat {
-                    if let Some(m) = catalog::models().get(n).filter(|m| self.provider_available(m.provider)) {
-                        return self.update(Msg::PickModel(m.id.to_owned()));
-                    }
                 }
             }
             Msg::PickAccess(a) => {
@@ -3474,6 +3476,7 @@ impl App {
             }
             Msg::WindowFocus(focused) => {
                 self.focused = focused;
+                self.leads = Default::default();
                 // Who comes back has seen what was told outside, and may have changed files elsewhere.
                 if focused {
                     drop(self.outside.clear());
@@ -5599,10 +5602,7 @@ pub(crate) fn hear_rest(ev: event::Event, status: event::Status, _window: iced::
             crate::keys::hold(iced::keyboard::Modifiers::empty());
             Some(Msg::WindowFocus(false))
         }
-        event::Event::Keyboard(iced::keyboard::Event::ModifiersChanged(held)) => {
-            crate::keys::hold(held);
-            None
-        }
+        event::Event::Keyboard(iced::keyboard::Event::ModifiersChanged(held)) => crate::keys::hold(held).map(Msg::Leads),
         event::Event::Window(iced::window::Event::FileDropped(path)) => Some(Msg::AttachPaths(vec![path])),
         event::Event::Window(iced::window::Event::FileHovered(_)) => Some(Msg::DropHover(true)),
         event::Event::Window(iced::window::Event::FilesHoveredLeft) => Some(Msg::DropHover(false)),

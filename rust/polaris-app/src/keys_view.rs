@@ -248,3 +248,138 @@ pub(crate) fn keys_button<'a>(t: Tokens, keys: Option<&Combo>, listening: bool, 
         None => ui::btn("Set shortcut").small().ghost().icon("keyboard").on(listen(true)).el(t),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::keywords::KeywordMsg;
+    use polaris_core::keywords::Keyword;
+    use polaris_core::model::ProviderKind;
+
+    #[test]
+    fn the_keys_of_a_shortcut_can_be_changed() {
+        crate::alone::run("keys_view::tests::in_the_app");
+    }
+
+    #[ignore = "the_keys_of_a_shortcut_can_be_changed runs it, as a process of its own"]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn in_the_app() {
+        let Some(dir) = crate::alone::folder() else { return };
+        std::fs::create_dir_all(dir.join("harbor")).unwrap();
+        let (mut app, _) = App::new();
+        let project = app.store.add_project(&dir.join("harbor")).unwrap();
+        let thread = app.store.add_thread(&project, ProviderKind::Claude).unwrap();
+        let row = |id: &str| SHORTCUTS.iter().position(|s| s.id == id).unwrap();
+        let settings = Page::Settings(Section::Keybindings);
+        let (sidebar, usage, pin) = (row("sidebar.toggle"), row("usage.open"), row("thread.pin"));
+        let page = |app: &mut App, msg: KeysMsg| drop(app.update(Msg::Keys(msg)));
+        let with = |keys: &str| format!("{COMMAND}+{keys}");
+        let press = |app: &mut App, keys: &str| crate::alone::keys(app, &with(keys), true);
+        let label = |row: usize| keys::keys_of(row).map(|keys| keys.label(COMMAND));
+        let clash = |app: &App| app.keys.clash.as_ref().map(|(keys, clash)| (keys.label(COMMAND), clash.row));
+        drop(app.update(Msg::GoSection(Section::Keybindings)));
+
+        // While a row listens the keys are its answer, and do nothing else.
+        page(&mut app, KeysMsg::Listen(Some(sidebar)));
+        press(&mut app, "U");
+        assert_eq!((clash(&app), app.keys.listening), (Some((with("U"), Some(usage))), Some(sidebar)));
+        assert!(app.page == settings && label(sidebar) == Some(with("B")));
+        // What a text field does with them nobody can give up. The next ones may be free.
+        press(&mut app, "C");
+        assert_eq!(clash(&app), Some((with("C"), None)));
+        page(&mut app, KeysMsg::Take);
+        assert_eq!((clash(&app), app.keys.listening, label(sidebar)), (None, Some(sidebar), Some(with("B"))));
+        press(&mut app, "U");
+        page(&mut app, KeysMsg::Take);
+        assert_eq!((app.keys.listening, label(sidebar), label(usage)), (None, Some(with("U")), None));
+        let closed = app.sidebar_closed;
+        press(&mut app, "B");
+        assert_eq!(app.sidebar_closed, closed, "they do nothing any more");
+        press(&mut app, "U");
+        assert!(app.sidebar_closed != closed && app.page == settings);
+
+        // The row that gave them up asks for them again. Escape leaves things as they are.
+        page(&mut app, KeysMsg::Reset(usage));
+        assert_eq!((clash(&app), app.keys.listening), (Some((with("U"), Some(sidebar))), Some(usage)));
+        crate::alone::keys(&mut app, "escape", false);
+        assert_eq!((app.keys.listening, app.page, label(usage)), (None, settings, None));
+        page(&mut app, KeysMsg::Reset(sidebar));
+        page(&mut app, KeysMsg::Reset(usage));
+        assert_eq!((label(sidebar), label(usage)), (Some(with("B")), Some(with("U"))));
+        assert!(app.settings().shortcuts.is_empty(), "all as they came");
+
+        // A function key does without another key, but not while something else has a use for it.
+        page(&mut app, KeysMsg::Listen(Some(usage)));
+        crate::alone::keys(&mut app, "f9", false);
+        assert_eq!(label(usage).as_deref(), Some("F9"));
+        crate::alone::keys(&mut app, "f9", true);
+        assert_eq!(app.page, settings);
+        crate::alone::keys(&mut app, "f9", false);
+        assert_eq!(app.page, Page::Usage);
+        page(&mut app, KeysMsg::Clear(pin));
+        assert_eq!(label(pin), None);
+
+        // The next start has them.
+        app.store.save().unwrap();
+        keys::bind(&Default::default(), &[]);
+        assert_eq!(label(usage), Some(with("U")));
+        let (mut app, _) = App::new();
+        assert_eq!((label(usage).as_deref(), label(pin)), (Some("F9"), None));
+
+        // All go back with a second press, unless something else was done in between.
+        page(&mut app, KeysMsg::ResetAll);
+        page(&mut app, KeysMsg::Over(pin, true));
+        assert!(app.keys.sure && app.settings().shortcuts.len() == 2);
+        page(&mut app, KeysMsg::Listen(None));
+        page(&mut app, KeysMsg::ResetAll);
+        assert_eq!(app.settings().shortcuts.len(), 2);
+        page(&mut app, KeysMsg::ResetAll);
+        assert_eq!((app.settings().shortcuts.len(), label(usage), label(pin)), (0, Some(with("U")), Some(with("Shift+P"))));
+
+        // A keyword that had the keys before the app came to use them keeps them.
+        drop(app.update(Msg::SelectThread(thread)));
+        app.store.state.settings.keywords_on = true;
+        app.store.state.settings.keywords.push(Keyword { text: "the outer pier".into(), shortcut: Some(Combo::of("p", true, false, true)) });
+        app.persist();
+        assert_eq!(label(pin), None);
+        crate::alone::keys(&mut app, &with("Shift+P"), false);
+        assert_eq!(app.editor.text().trim(), "the outer pier");
+        page(&mut app, KeysMsg::Reset(pin));
+        assert_eq!(clash(&app), Some((with("Shift+P"), None)));
+        // Another page ends the listening.
+        drop(app.update(Msg::GoHome));
+        assert!(app.keys.listening.is_none() && app.keys.clash.is_none());
+        drop(app.update(Msg::Keyword(KeywordMsg::Remove(0))));
+        assert_eq!(label(pin), Some(with("Shift+P")));
+    }
+
+    #[test]
+    fn the_page_shows_what_is_sought() {
+        crate::alone::run("keys_view::tests::on_the_page");
+    }
+
+    #[ignore = "the_page_shows_what_is_sought runs it, as a process of its own"]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn on_the_page() {
+        if crate::alone::folder().is_none() {
+            return;
+        }
+        let (mut app, _) = App::new();
+        app.window = iced::Size::new(1366.0, 768.0);
+        let mut hand = crate::alone::Hand::new().await;
+        drop(app.update(Msg::GoSection(Section::Keybindings)));
+        let mut found = |app: &App| SHORTCUTS.iter().filter(|s| hand.find(app, &[ui::row_id(s.what)]).is_some()).map(|s| s.id).collect::<Vec<_>>();
+        assert_eq!(found(&app).len(), SHORTCUTS.len(), "the composer's own is among those of the fields");
+        // By what they do, or by their keys.
+        for (typed, rows) in [("PIN thread", &["thread.pin"][..]), ("shift+m", &["modelPicker.toggle"]), ("nothing like it", &[])] {
+            drop(app.update(Msg::Keys(KeysMsg::Search(Some(typed.into())))));
+            assert_eq!(found(&app), rows, "{typed}");
+        }
+        // A field left empty closes.
+        drop(app.update(Msg::Keys(KeysMsg::SearchLeft)));
+        assert!(app.keys.search.is_some());
+        drop(app.update(Msg::Keys(KeysMsg::Search(Some(" ".into())))));
+        drop(app.update(Msg::Keys(KeysMsg::SearchLeft)));
+        assert!(app.keys.search.is_none());
+    }
+}

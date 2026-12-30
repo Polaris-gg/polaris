@@ -310,13 +310,14 @@ impl App {
     fn models(&self) -> Vec<Command> {
         let Some(thread) = self.thread_here() else { return vec![] };
         let settings = self.settings();
-        let mut all: Vec<_> = catalog::models().into_iter().enumerate().filter(|(_, m)| self.provider_available(m.provider)).collect();
-        all.sort_by_key(|(_, m)| !settings.favorites.iter().any(|id| id == m.id));
-        let row = |(i, m): (usize, catalog::ModelInfo)| {
+        let mut all = catalog::models();
+        all.retain(|m| self.provider_available(m.provider));
+        all.sort_by_key(|m| !settings.favorites.iter().any(|id| id == m.id));
+        let row = |m: catalog::ModelInfo| {
             let (nick, by) = (settings.nickname(m.id), m.provider.label());
             let note = if nick.is_some() { format!("{by} · {}", m.name) } else { by.to_owned() };
             let when = crate::popups::in_use(thread, &m).then(|| "In use".to_owned());
-            Command { when, ..Command::new("sparkles", nick.unwrap_or(m.name), &[m.name, by, "switch model"], Msg::PickModel(m.id.to_owned())).note(note).keys(Action::Model(i)) }
+            Command { when, ..Command::new("sparkles", nick.unwrap_or(m.name), &[m.name, by, "switch model"], Msg::PickModel(m.id.to_owned())).note(note) }
         };
         all.into_iter().map(row).collect()
     }

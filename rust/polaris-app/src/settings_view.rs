@@ -867,6 +867,11 @@ mod tests {
             assert_eq!(hand.find(&app, &on_page(title)).is_some(), !whole.contains(title), "{title}");
         }
 
+        for (title, section) in search_settings("keybindings") {
+            drop(app.update(Msg::GoSetting(title, section)));
+            assert!(hand.find(&app, &on_page(title)).is_some(), "{title}");
+        }
+
         // The page is shown with the row in the middle, where its switch can be pressed.
         let mut press = async |app: &mut App, title: &'static str| {
             drop(app.update(Msg::GoSetting(title, Section::General)));

@@ -57,8 +57,9 @@ pub enum Action {
     CopyPull,
     /// Light, dark, or as the system has it.
     Appearance,
-    /// The nth model of the list (0 is the first).
-    Model(usize),
+    /// The nth thread of the sidebar, and while the model picker is open the nth model it lists
+    /// (0 is the first).
+    Nth(usize),
 }
 
 /// A row of the table: what it does, and the keys it comes with. The command key (Ctrl; Cmd on a
@@ -106,6 +107,15 @@ pub const SHORTCUTS: &[Shortcut] = &[
     on("navigation.forward", "]", Action::Forward, "Go forward"),
     shift("thread.previous", "[", Action::ThreadAbove, "Open the thread above in the sidebar"),
     shift("thread.next", "]", Action::ThreadBelow, "Open the thread below in the sidebar"),
+    on("thread.jump.1", "1", Action::Nth(0), "Open the first thread, or pick the first model in the picker"),
+    on("thread.jump.2", "2", Action::Nth(1), "Open the second thread, or pick the second model in the picker"),
+    on("thread.jump.3", "3", Action::Nth(2), "Open the third thread, or pick the third model in the picker"),
+    on("thread.jump.4", "4", Action::Nth(3), "Open the fourth thread, or pick the fourth model in the picker"),
+    on("thread.jump.5", "5", Action::Nth(4), "Open the fifth thread, or pick the fifth model in the picker"),
+    on("thread.jump.6", "6", Action::Nth(5), "Open the sixth thread, or pick the sixth model in the picker"),
+    on("thread.jump.7", "7", Action::Nth(6), "Open the seventh thread, or pick the seventh model in the picker"),
+    on("thread.jump.8", "8", Action::Nth(7), "Open the eighth thread, or pick the eighth model in the picker"),
+    on("thread.jump.9", "9", Action::Nth(8), "Open the ninth thread, or pick the ninth model in the picker"),
     shift("thread.reviewNext", "r", Action::ReviewNext, "Open the next thread that needs you"),
     shift("thread.otherSide", "b", Action::OtherSide, "Go to the other of two threads side by side"),
     on("chat.new", "n", Action::NewThread, "New thread"),
@@ -117,15 +127,6 @@ pub const SHORTCUTS: &[Shortcut] = &[
     shift("modelPicker.toggle", "m", Action::ModelPicker, "Choose the model"),
     shift("composer.effort", "e", Action::Effort, "Choose the reasoning level"),
     shift("composer.mode", "a", Action::Access, "Choose what the agent may do"),
-    on("modelPicker.jump.1", "1", Action::Model(0), "Switch to the first model of the list"),
-    on("modelPicker.jump.2", "2", Action::Model(1), "Switch to the second model"),
-    on("modelPicker.jump.3", "3", Action::Model(2), "Switch to the third model"),
-    on("modelPicker.jump.4", "4", Action::Model(3), "Switch to the fourth model"),
-    on("modelPicker.jump.5", "5", Action::Model(4), "Switch to the fifth model"),
-    on("modelPicker.jump.6", "6", Action::Model(5), "Switch to the sixth model"),
-    on("modelPicker.jump.7", "7", Action::Model(6), "Switch to the seventh model"),
-    on("modelPicker.jump.8", "8", Action::Model(7), "Switch to the eighth model"),
-    on("modelPicker.jump.9", "9", Action::Model(8), "Switch to the ninth model"),
     on("terminal.toggle", "j", Action::Terminal, "Show or hide the terminals"),
     shift("preview.toggle", "j", Action::Browser, "Show or hide the browser"),
     alt("rightPanel.toggle", "b", Action::RightPanel, "Show or hide the right panel"),
@@ -235,12 +236,22 @@ pub fn hint_of(id: &str) -> Option<String> {
 
 static SHIFT: AtomicBool = AtomicBool::new(false);
 static COMMANDED: AtomicBool = AtomicBool::new(false);
+static LEADING: AtomicBool = AtomicBool::new(false);
 
 /// Notes which modifiers are down. A click does not tell, and to hear of each through a message
-/// would draw the window anew at every capital letter.
-pub fn hold(held: Modifiers) {
+/// would draw the window anew at every capital letter. Says when they come to be those that lead
+/// to a thread together with its number, or no longer are.
+pub fn hold(held: Modifiers) -> Option<bool> {
     SHIFT.store(held.shift(), Ordering::Relaxed);
     COMMANDED.store(held.command(), Ordering::Relaxed);
+    let leads = leads(held);
+    (LEADING.swap(leads, Ordering::Relaxed) != leads).then_some(leads)
+}
+
+/// These modifiers and no others belong to the keys of a thread's number.
+fn leads(held: Modifiers) -> bool {
+    let of = |keys: &Combo| (keys.command, keys.alt, keys.shift) == (held.command(), held.alt(), held.shift());
+    !held.is_empty() && SHORTCUTS.iter().zip(&bound().keys).any(|(s, keys)| matches!(s.action, Action::Nth(_)) && keys.as_ref().is_some_and(of))
 }
 
 /// Whether Shift is held.
@@ -287,6 +298,11 @@ const NAMED: [(Named, &str); 26] = [
     (Named::F11, "f11"),
     (Named::F12, "f12"),
 ];
+
+/// The key of this name.
+pub fn named(name: &str) -> Option<Named> {
+    NAMED.iter().find(|(_, own)| *own == name).map(|(key, _)| *key)
+}
 
 /// The keys of a shortcut, when a key press is one: a key with the command key or Alt held, or a
 /// function key. AltGr is Ctrl+Alt on Windows: a key that types a character there is none.
@@ -424,7 +440,7 @@ mod tests {
         assert_eq!(action(&with("b")), Some(Action::Sidebar));
         assert_eq!(action(&Combo::of("B", true, true, false)), Some(Action::RightPanel));
         assert_eq!(action(&with_shift("m")), Some(Action::ModelPicker));
-        assert_eq!(action(&with("3")), Some(Action::Model(2)));
+        assert_eq!(action(&with("3")), Some(Action::Nth(2)));
         assert_eq!(action(&with_shift("enter")), Some(Action::SteerQueued));
         // Shift makes it another key: Ctrl+Shift+[ is not Back.
         assert_eq!((action(&with("[")), action(&with_shift("["))), (Some(Action::Back), Some(Action::ThreadAbove)));
@@ -479,6 +495,14 @@ mod tests {
         let why = clash(&with_shift("d"), Asks::Row(row("terminal.toggle")), &[]).unwrap().why;
         assert_eq!(why, format!("{COMMAND}+Shift+D is taken in a terminal: “Split the terminal, one above the other”."));
         assert_eq!(clash(&with_shift("d"), Asks::Row(row("usage.open")), &[]), None, "the others are not heard there");
+    }
+
+    #[test]
+    fn some_modifiers_lead_to_a_thread() {
+        assert!(leads(Modifiers::COMMAND));
+        for held in [Modifiers::empty(), Modifiers::SHIFT, Modifiers::ALT, Modifiers::COMMAND | Modifiers::SHIFT, Modifiers::COMMAND | Modifiers::ALT] {
+            assert!(!leads(held), "{held:?}");
+        }
     }
 
     #[test]
@@ -540,7 +564,7 @@ mod tests {
         assert_eq!(hint(Action::RightPanel), Some(format!("{COMMAND}+Alt+B").as_str()));
         assert_eq!(hint(Action::SteerQueued), Some(format!("{COMMAND}+Shift+Enter").as_str()));
         assert_eq!(hint(Action::EditQueued), Some("Alt+Up"), "no command key with this one");
-        assert_eq!(hint(Action::Model(0)), Some(format!("{COMMAND}+1").as_str()));
+        assert_eq!(hint(Action::Nth(0)), Some(format!("{COMMAND}+1").as_str()));
         assert_eq!(hint(Action::Appearance), Some(format!("{COMMAND}+Alt+Shift+A").as_str()));
         assert_eq!(hint_of("chat.newToo"), Some(format!("{COMMAND}+Shift+O")));
         // The same words are kept once.
