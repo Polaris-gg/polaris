@@ -176,7 +176,7 @@ pub fn real(path: &Path) -> PathBuf {
 
 /// Whether a worktree has uncommitted changes (including new files).
 pub fn dirty(path: &Path) -> bool {
-    git(path, &["status", "--porcelain"]).map(|s| !s.is_empty()).unwrap_or(false)
+    git(path, &["status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none"]).map(|s| !s.is_empty()).unwrap_or(false)
 }
 
 /// Commits made on the worktree's branch since it left `base`.

@@ -110,25 +110,39 @@ fn folders(root: &Path) -> Vec<PathBuf> {
 fn at_rest(dir: &Path) -> Option<(String, String)> {
     // The main checkout of a repository has a folder there.
     dir.join(".git").symlink_metadata().ok().filter(|m| m.is_file())?;
-    let ask = |args: &[&str]| git_sync(dir, args);
-    let about = ask(&["rev-parse", "--absolute-git-dir", "HEAD", "--symbolic-full-name", "HEAD"])?;
+    let about = git_sync(dir, &["rev-parse", "--absolute-git-dir", "HEAD", "--symbolic-full-name", "HEAD"])?;
     let mut about = about.lines();
     let (own, head, branch) = (about.next()?, about.next()?, about.next()?.strip_prefix("refs/heads/")?);
-    let nothing_new = ask(&["status", "--porcelain", "--ignore-submodules=none"])?.is_empty() && nothing_hidden(dir) && modules_saved(Path::new(own));
-    nothing_new.then(|| (branch.to_owned(), head.to_owned()))
+    (nothing_new(dir) && modules_saved(Path::new(own))).then(|| (branch.to_owned(), head.to_owned()))
 }
 
-/// What git ignores in a checkout, and in those of its submodules, all comes back.
-fn nothing_hidden(dir: &Path) -> bool {
-    let Some(ignored) = git_sync(dir, &["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"]) else { return false };
-    if !ignored.split('\0').filter(|p| !p.is_empty()).all(|p| comes_back(dir, p)) {
-        return false;
+/// Every file in a checkout, and in those of its submodules, is committed or comes back.
+fn nothing_new(dir: &Path) -> bool {
+    // Said in so many words: the user's settings can keep git from telling of new files, and those
+    // of a submodule from telling of what changed in it.
+    let changes = git_sync(dir, &["status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none"]);
+    let ignored = git_sync(dir, &["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"]);
+    let known = git_sync(dir, &["ls-files", "-v", "--stage", "-z"]);
+    let (Some(changes), Some(ignored), Some(known)) = (changes, ignored, known) else { return false };
+    let each = |list: &str, is: &dyn Fn(&str) -> bool| list.split('\0').filter(|entry| !entry.is_empty()).all(is);
+    changes.is_empty() && each(&ignored, &|path| comes_back(dir, path)) && each(&known, &|entry| as_committed(dir, entry))
+}
+
+/// Whether git would have told of a change in what an entry of its index is about, such as
+/// `H 100644 <hash> 0<tab><path>`.
+fn as_committed(dir: &Path, entry: &str) -> bool {
+    let Some((about, path)) = entry.split_once('\t') else { return false };
+    let at = dir.join(path);
+    if about.contains(" 160000 ") {
+        // Another repository's commit. Without its repository git does not look into the folder at
+        // all, and one that is in the folder itself, not linked to, would go with it.
+        return match at.join(".git").symlink_metadata() {
+            Ok(link) => link.is_file() && nothing_new(&at),
+            Err(_) => std::fs::read_dir(&at).is_ok_and(|mut inside| inside.next().is_none()),
+        };
     }
-    if !dir.join(".gitmodules").exists() {
-        return true;
-    }
-    let listed = git_sync(dir, &["config", "--file", ".gitmodules", "--get-regexp", r"^submodule\..*\.path$"]).unwrap_or_default();
-    listed.lines().filter_map(|line| Some(dir.join(line.split_once(' ')?.1))).filter(|part| part.join(".git").exists()).all(|part| nothing_hidden(&part))
+    // Another letter: git was told not to look whether the file changes.
+    about.starts_with('H') || at.symlink_metadata().is_err()
 }
 
 /// The repositories of a worktree's submodules go with it: a remote has every commit in them.
@@ -302,6 +316,33 @@ mod tests {
         assert_eq!(harbor.spare(&Rules { deleted: true, ..Rules::default() }, &Known::default()).await, ["clean", "empty"]);
         worktree::put_away(&harbor.repo, &clean).unwrap();
         assert!(!clean.exists() && empty.exists() && worktree::list(&harbor.repo).len() == 4);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_git_does_not_tell_of_stays_too() {
+        let harbor = Harbor::new();
+        commit(&harbor.repo, "notes.txt");
+        run(&harbor.repo, &["config", "status.showUntrackedFiles", "no"]);
+        let [_, new, unwatched, inner, folder] = ["clean", "new", "unwatched", "inner", "folder"].map(|name| harbor.tree(name));
+        fs::write(new.join("work.txt"), "").unwrap();
+        run(&unwatched, &["update-index", "--skip-worktree", "notes.txt"]);
+        fs::write(unwatched.join("notes.txt"), "mine\n").unwrap();
+        // A repository in it that is no submodule, with a commit that is nowhere else.
+        let boat = inner.join("boat");
+        fs::create_dir_all(&boat).unwrap();
+        run(&boat, &["init", "-q", "-b", "main"]);
+        commit(&boat, "hull.txt");
+        run(&inner, &["add", "boat"]);
+        run(&inner, &["commit", "-q", "-m", "boat"]);
+        // A file where a submodule would be that nobody fetched.
+        run(&folder, &["update-index", "--add", "--cacheinfo", &format!("160000,{},lib", "1".repeat(40))]);
+        run(&folder, &["commit", "-q", "-m", "lib"]);
+        fs::create_dir_all(folder.join("lib")).unwrap();
+        let deleted = Rules { deleted: true, ..Rules::default() };
+        assert_eq!(harbor.spare(&deleted, &Known::default()).await, ["clean", "folder"]);
+        fs::write(folder.join("lib/mine.txt"), "").unwrap();
+        assert_eq!(harbor.spare(&deleted, &Known::default()).await, ["clean"]);
+        assert!(worktree::dirty(&new) && worktree::remove(&harbor.repo, &new, false).is_err());
     }
 
     #[tokio::test(flavor = "multi_thread")]
