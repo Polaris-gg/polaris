@@ -640,6 +640,10 @@ pub struct Settings {
     /// unless another way is chosen.
     #[serde(default, skip_serializing_if = "crate::streaming::Mode::is_default")]
     pub response_streaming: crate::streaming::Mode,
+    /// The keyboard shortcuts that the user changed, by the names the app has for them: other
+    /// keys, or `None` where there are to be none.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub shortcuts: std::collections::BTreeMap<String, Option<crate::keywords::Combo>>,
     /// Keywords over the composer ([`crate::keywords`]): off until they are asked for.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keywords_on: bool,
@@ -761,6 +765,8 @@ pub struct Settings {
     /// Links in the chat and the terminals open beside the chat, not in the system's browser.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub links_inside: bool,
+    #[serde(default, skip_serializing_if = "NewPage::is_default")]
+    pub new_page: NewPage,
     /// The composer's list after `/` has the skills too. After `$` they always are.
     #[serde(default = "yes")]
     pub slash_skills: bool,
@@ -795,6 +801,24 @@ pub struct DiffLook {
 }
 
 impl DiffLook {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// What a page that is opened beside the chat begins with.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NewPage {
+    /// The device it is as large as, by its name. Nothing: it fills the panel.
+    pub device: Option<String>,
+    /// In hundredths. Nothing: 100.
+    pub zoom: Option<u16>,
+    /// It is told to be dark, or light. Nothing: whatever Polaris is.
+    pub dark: Option<bool>,
+}
+
+impl NewPage {
     fn is_default(&self) -> bool {
         *self == Self::default()
     }
@@ -1297,6 +1321,17 @@ mod layout_tests {
         assert!(written.contains("\"notification_mode\":\"notifications-and-sound\"") && written.contains("\"in_app_notifications\":true"));
         let back: Settings = serde_json::from_str(&written).unwrap();
         assert!(back.notification_mode == Mode::NotificationsAndSound && back.in_app_notifications);
+    }
+
+    #[test]
+    fn changed_shortcuts_are_an_optional_part_of_the_settings() {
+        use crate::keywords::Combo;
+        let mut st: Settings = serde_json::from_str("{}").unwrap();
+        assert!(st.shortcuts.is_empty() && !serde_json::to_string(&st).unwrap().contains("shortcuts"));
+        st.shortcuts = [("sidebar.toggle".to_owned(), Some(Combo::of("e", true, false, false))), ("usage.open".to_owned(), None)].into();
+        let written = serde_json::to_string(&st).unwrap();
+        assert!(written.contains(r#""shortcuts":{"sidebar.toggle":{"key":"e","command":true},"usage.open":null}"#), "{written}");
+        assert_eq!(serde_json::from_str::<Settings>(&written).unwrap().shortcuts, st.shortcuts);
     }
 
     #[test]

@@ -207,47 +207,28 @@ fn stroke(words: &str) -> Option<(Pressed, keyboard::Modifiers)> {
     let mut held = Modifiers::empty();
     let mut key = None;
     for part in words.split('+') {
-        let named = match part.to_ascii_lowercase().as_str() {
-            "shift" => {
-                held |= Modifiers::SHIFT;
-                continue;
-            }
-            "ctrl" => {
-                held |= Modifiers::CTRL;
-                continue;
-            }
-            "alt" => {
-                held |= Modifiers::ALT;
-                continue;
-            }
-            "cmd" => {
-                held |= Modifiers::LOGO;
-                continue;
-            }
-            "tab" => Named::Tab,
-            "enter" => Named::Enter,
-            "escape" => Named::Escape,
-            "backspace" => Named::Backspace,
-            "delete" => Named::Delete,
-            "space" => Named::Space,
-            "up" => Named::ArrowUp,
-            "down" => Named::ArrowDown,
-            "left" => Named::ArrowLeft,
-            "right" => Named::ArrowRight,
-            "home" => Named::Home,
-            "end" => Named::End,
-            _ => {
-                let mut letters = part.chars();
-                match (letters.next(), letters.next()) {
-                    (Some(one), None) => key = Some(Pressed::Char(one)),
-                    _ => return None,
-                }
-                continue;
-            }
-        };
-        key = Some(Pressed::Named(named));
+        let mut letters = part.chars();
+        match part.to_ascii_lowercase().as_str() {
+            "shift" => held |= Modifiers::SHIFT,
+            "ctrl" => held |= Modifiers::CTRL,
+            "alt" => held |= Modifiers::ALT,
+            "cmd" => held |= Modifiers::LOGO,
+            "escape" => key = Some(Pressed::Named(Named::Escape)),
+            name => match (crate::keys::named(name), letters.next(), letters.next()) {
+                (Some(named), ..) => key = Some(Pressed::Named(named)),
+                (None, Some(one), None) => key = Some(Pressed::Char(one)),
+                _ => return None,
+            },
+        }
     }
     key.map(|key| (key, held))
+}
+
+/// What the window tells while these keys are pressed, for tests.
+#[cfg(test)]
+pub fn told(words: &str) -> Vec<Event> {
+    let (pressed, held) = stroke(words).unwrap();
+    strokes(pressed, held)
 }
 
 /// A stroke as the window tells of it: the modifiers go down, the key goes down and up, and the

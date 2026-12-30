@@ -1307,9 +1307,11 @@ impl App {
                         return Some(text_editor::Binding::Custom(Msg::Paste));
                     }
                 }
-                // A keyword's shortcut (Alt+1, say) must not also type its character: the
-                // window's own listener puts the keyword in.
-                if !keyword_keys.is_empty() && crate::keys::combo(&kp.key, kp.modifiers, kp.text.as_deref()).is_some_and(|combo| keyword_keys.contains(&combo)) {
+                // A shortcut must not also type its character (Alt+1, say) or begin a new line: the
+                // window's own listener does what it is for.
+                if let Some(keys) = keys::combo(&kp.key, kp.modifiers, kp.text.as_deref())
+                    && (keyword_keys.contains(&keys) || keys::action(&keys).is_some_and(|action| action != Action::SteerQueued || steers))
+                {
                     return None;
                 }
                 if recalls && kp.modifiers.is_empty() && matches!(kp.status, text_editor::Status::Focused { .. }) {
@@ -1328,10 +1330,6 @@ impl App {
                         (0, ..) => return Some(text_editor::Binding::Move(text_editor::Motion::DocumentStart)),
                         _ => {}
                     }
-                }
-                // The window's own listener sends the queued message; it is no new line here.
-                if steers && matches!(kp.key, Key::Named(Named::Enter)) && kp.modifiers.shift() && kp.modifiers.command() {
-                    return None;
                 }
                 // Shift+Tab goes from building to planning and back.
                 if plans && matches!(kp.key, Key::Named(Named::Tab)) && kp.modifiers.shift() && matches!(kp.status, text_editor::Status::Focused { .. }) {

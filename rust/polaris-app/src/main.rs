@@ -32,6 +32,7 @@ mod diff_view;
 mod keyed;
 mod landing;
 mod keys;
+mod keys_view;
 mod keywords;
 mod leave;
 mod link;

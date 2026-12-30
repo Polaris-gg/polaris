@@ -12,7 +12,7 @@ use crate::ui::{self, IconBtn, Position};
 use crate::uifont::{self, text};
 use crate::view::*;
 use iced::widget::{Column, button, column, container, mouse_area, row, space, stack, text_input};
-use iced::{Alignment, Background, Color, Length, Padding, Point};
+use iced::{Alignment, Background, Color, Length, Padding, Point, Shadow, Vector};
 use polaris_core::model::*;
 use polaris_core::settle::{self, Place};
 
@@ -277,6 +277,9 @@ impl App {
         let lands = flight.and_then(|flight| flight.lands);
         let first = Some((Landing::Pinned(0), Landing::Pinned(0)));
         let active = Some((Landing::Active, Landing::Active));
+        // While the keys for it are held, the first rows show the number that leads to each.
+        let (numbered, mut numbers) = (self.leads.shown && !self.covered(), 0..);
+        let mut keys = || numbers.next().filter(|_| numbered).and_then(|n| crate::keys::hint(crate::keys::Action::Nth(n)));
         let mut list = zones(flight);
         if self.path_open {
             list = list.push(1, crate::fields::input("Project folder path, then Enter", &self.path_input, Msg::PathInput, |i| {
@@ -294,22 +297,22 @@ impl App {
             list = list.taking(6, first, landing::label(t, "Pinned", matches!(lands, Some(Landing::Pinned(_)))));
         }
         for (at, th) in pinned.iter().enumerate() {
-            list = list.taking(key(th), Some((Landing::Pinned(at), Landing::Pinned(at + 1))), self.thread_row(t, th));
+            list = list.taking(key(th), Some((Landing::Pinned(at), Landing::Pinned(at + 1))), self.thread_row(t, th, keys()));
         }
         if flight.is_some() {
             list = list.taking(7, active, landing::label(t, "Active", lands == Some(Landing::Active)));
         }
         for th in &inbox {
-            list = list.taking(key(th), active, self.thread_row(t, th));
+            list = list.taking(key(th), active, self.thread_row(t, th, keys()));
         }
         let none = !drafted && pinned.is_empty() && inbox.is_empty() && snoozed.is_empty() && settled.is_empty();
         // A search looks through everything.
         if searching {
             for th in &snoozed {
-                list = list.push(key(th), self.thread_line(t, th, Place::Snoozed, now));
+                list = list.push(key(th), self.thread_line(t, th, Place::Snoozed, now, keys()));
             }
             for th in &settled {
-                list = list.push(key(th), self.thread_line(t, th, Place::Settled, now));
+                list = list.push(key(th), self.thread_line(t, th, Place::Settled, now, keys()));
             }
             if none {
                 list = list.push(3, container(text("No thread matches.").size(t.s(13.0)).color(t.sidebar_muted)).padding([10, 10]));
@@ -343,7 +346,7 @@ impl App {
                 shelves = shelves.push(1, shelf(t, "Working", Tone::Quiet, working.len(), !self.hide_working, Msg::ToggleWorking));
                 if !self.hide_working {
                     for th in &working {
-                        shelves = shelves.push(key(th), self.thread_row(t, th));
+                        shelves = shelves.push(key(th), self.thread_row(t, th, keys()));
                     }
                 }
             }
@@ -351,7 +354,7 @@ impl App {
                 shelves = shelves.push(2, shelf(t, "Snoozed", Tone::Info, snoozed.len(), self.show_snoozed, Msg::ToggleSnoozed));
                 if self.show_snoozed {
                     for th in &snoozed {
-                        shelves = shelves.push(key(th), self.thread_line(t, th, Place::Snoozed, now));
+                        shelves = shelves.push(key(th), self.thread_line(t, th, Place::Snoozed, now, keys()));
                     }
                 }
             }
@@ -365,7 +368,7 @@ impl App {
                 shelves = shelves.taking(3, here, shelf(t, "Settled", tone, settled.len(), self.show_settled, Msg::ToggleSettled));
                 if self.show_settled {
                     for th in &settled {
-                        shelves = shelves.taking(key(th), here, self.thread_line(t, th, Place::Settled, now));
+                        shelves = shelves.taking(key(th), here, self.thread_line(t, th, Place::Settled, now, keys()));
                     }
                 }
             }
@@ -409,7 +412,10 @@ impl App {
 
         // The shelves keep to the lower half, so the inbox always has room.
         let room = (self.window.height * 0.5).max(180.0);
-        let (list, shelves) = (smooth_pulled(t, list, 7, false, flight.is_some()), smooth_pulled(t, shelves, 8, true, flight.is_some()));
+        // The thread that was gone to with the keys comes into sight.
+        let (n, sought) = &self.row_sought;
+        let seek = || (self.active_lead() == Some(sought.as_str())).then(|| crate::anim::Seek { n: *n, names: vec![row_name(sought)], ring: None, still: self.settings().calm });
+        let (list, shelves) = (smooth_pulled(t, list, 7, false, flight.is_some(), seek()), smooth_pulled(t, shelves, 8, true, flight.is_some(), seek()));
         let body = column![container(list).height(Length::Fill), container(shelves).max_height(room), bottom];
         sidebar_frame(self, t, head, column![search, body].into())
     }
@@ -517,8 +523,8 @@ impl App {
     }
 
     /// A thread in the inbox or on the Working shelf: project and state, title, branch and agents
-    /// (the web's `sidebar-row-card`, 78 px).
-    fn thread_row<'a>(&'a self, t: Tokens, th: &'a Thread) -> El<'a> {
+    /// (the web's `sidebar-row-card`, 78 px). `keys`: those that lead to it, while they are sought.
+    fn thread_row<'a>(&'a self, t: Tokens, th: &'a Thread, keys: Option<&'static str>) -> El<'a> {
         let pname = self.project(&th.project_id).map(|p| p.name.as_str()).unwrap_or("?");
         let active = self.page == Page::Chat && self.active_lead() == Some(th.id.as_str());
         let beside = self.beside_lead() == Some(th.id.as_str());
@@ -572,7 +578,7 @@ impl App {
             row![under, self.crew_glyphs(t, &crew)].spacing(6).height(t.s(14.0)).align_y(Alignment::Center),
         ];
         let face = button(body).on_press(Msg::Name(NameMsg::Row(th.id.clone()))).width(Length::Fill).padding([8, 10]).style(|_, _| button::Style::default());
-        let card = mouse_area(row_face(t, face, active, beside, picked, drafted))
+        let card = mouse_area(stack![row_face(t, face, active, beside, picked, drafted)].push(keys.map(|keys| keys_pill(t, keys))))
             .on_enter(Msg::Hover(th.id.clone()))
             .on_exit(Msg::Unhover(th.id.clone()))
             .on_right_press(Msg::ThreadMenu(MenuMsg::Open(th.id.clone(), MenuPage::Main)));
@@ -584,7 +590,7 @@ impl App {
     }
 
     /// A one-line row for a snoozed or settled thread (36 px): a grayed bot, the title, its age.
-    fn thread_line<'a>(&'a self, t: Tokens, th: &'a Thread, place: Place, now: u64) -> El<'a> {
+    fn thread_line<'a>(&'a self, t: Tokens, th: &'a Thread, place: Place, now: u64, keys: Option<&'static str>) -> El<'a> {
         let pname = self.project(&th.project_id).map(|p| p.name.as_str()).unwrap_or("?");
         let hovered = self.hover_thread.as_deref() == Some(th.id.as_str());
         let snoozed = place == Place::Snoozed;
@@ -617,7 +623,7 @@ impl App {
         let title = field.unwrap_or_else(|| fit(&th.title, t.s(14.0)).line(t.s(20.0)).color(ink).width(Length::Fill).into());
         let line = row![bot].push(mark).push(title).push(self.pin_mark(t, &th.id)).push(corner).spacing(10).align_y(Alignment::Center);
         let face = button(container(line).center_y(t.s(36.0)).padding(Padding { left: 10.0, right: if hovered { 4.0 } else { 10.0 }, ..Padding::ZERO }).width(Length::Fill)).padding(0).on_press(Msg::Name(NameMsg::Row(th.id.clone()))).width(Length::Fill).style(|_, _| button::Style::default());
-        let line = mouse_area(row_face(t, face, active, beside, picked, drafted))
+        let line = mouse_area(stack![row_face(t, face, active, beside, picked, drafted)].push(keys.map(|keys| keys_pill(t, keys))))
             .on_enter(Msg::Hover(th.id.clone()))
             .on_exit(Msg::Unhover(th.id.clone()))
             .on_right_press(Msg::ThreadMenu(MenuMsg::Open(th.id.clone(), MenuPage::Main)));
@@ -705,6 +711,15 @@ fn row_face<'a>(t: Tokens, face: impl Into<El<'a>>, active: bool, beside: bool, 
         _ => t.row_hover,
     };
     crate::anim::hover(face, over, 8.0).base(paper, None, Default::default()).selected(active || beside || picked, lit, ring).into()
+}
+
+/// The keys that lead to a thread, over the right end of its row, where they move nothing
+/// (`JumpHintBadge`).
+fn keys_pill<'a>(t: Tokens, keys: &'static str) -> El<'a> {
+    let shadow = Shadow { color: ui::fade(Color::BLACK, 0.05), offset: Vector::new(0.0, 1.0), blur_radius: 2.0 };
+    let pill = container(text(keys).size(t.s(10.0)).font(uifont::code_font()).color(t.foreground).wrapping(uifont::Wrapping::None)).center_y(t.s(20.0)).padding([0, 6]);
+    let pill = pill.style(move |_| container::Style { shadow, ..surface(ui::fade(t.background, 0.95), ui::fade(t.border, 0.8), 99.0) });
+    container(pill).align_right(Length::Fill).center_y(Length::Fill).padding([0, 6]).into()
 }
 
 /// That a thread is back from its snooze. A click on it is enough: seen.

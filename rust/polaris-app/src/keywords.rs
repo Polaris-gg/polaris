@@ -168,10 +168,9 @@ impl App {
             }
             KeywordMsg::Pressed(combo) => {
                 let Some(at) = self.keywords.listening else { return Task::none() };
-                let runs = || self.store.state.projects.iter().find_map(|p| crate::scripts::holder(&p.scripts, &combo, None)).map(|s| format!("{} runs “{}”.", combo.label(crate::keys::COMMAND), s.name));
-                match crate::keys::clash(&combo, &self.settings().keywords, at).or_else(runs) {
+                match self.keys_clash(&combo, crate::keys::Asks::Keyword(at)) {
                     // It goes on listening: the next keys may be free.
-                    Some(why) => self.keywords.clash = Some((at, why)),
+                    Some(clash) => self.keywords.clash = Some((at, clash.why)),
                     None => {
                         if let Some(k) = self.store.state.settings.keywords.get_mut(at) {
                             k.shortcut = Some(combo);
@@ -347,24 +346,9 @@ impl App {
                 let remove = ui::IconBtn::new("trash").on(Msg::Keyword(KeywordMsg::Remove(i))).el(t, "Remove keyword", None, Position::Top);
                 let words = fit(k.text.as_str(), t.s(14.0)).color(t.foreground).width(Length::Fill);
                 let listening = self.keywords.listening == Some(i);
-                // The keyword's shortcut: its keys (a click listens for new ones), or the
-                // button that starts listening; while listening, what to press.
-                let keys: El<'_> = match (&k.shortcut, listening) {
-                    (_, true) => {
-                        let ask = container(text(format!("Press {} or Alt with a key…", crate::keys::COMMAND)).size(t.s(12.0)).color(t.primary_text).wrapping(Wrapping::None))
-                            .center_y(t.s(24.0))
-                            .padding([0, 8])
-                            .style(move |_| surface(fade(t.primary, 0.1), fade(t.primary_text, 0.55), 6.0));
-                        row![ask, ui::btn("Cancel").small().ghost().on(Msg::Keyword(KeywordMsg::Listen(None))).el(t)].spacing(6).align_y(Alignment::Center).into()
-                    }
-                    (Some(combo), false) => {
-                        let caps = Row::with_children(combo.caps(crate::keys::COMMAND).iter().map(|cap| crate::settings_view::key_cap(t, cap))).spacing(6).align_y(Alignment::Center);
-                        let change = button(container(caps).center_y(t.s(24.0)).padding([0, 4])).padding(0).on_press(Msg::Keyword(KeywordMsg::Listen(Some(i)))).flat(None, t.accent, t.foreground, 6.0);
-                        let clear = ui::IconBtn::new("x").on(Msg::Keyword(KeywordMsg::ClearShortcut(i))).el(t, "Remove the shortcut", None, Position::Top);
-                        row![ui::tip(t, change, "Change the shortcut", None, Position::Top), clear].spacing(2).align_y(Alignment::Center).into()
-                    }
-                    (None, false) => ui::btn("Set shortcut").small().ghost().icon("keyboard").on(Msg::Keyword(KeywordMsg::Listen(Some(i)))).el(t),
-                };
+                let keys = crate::keys_view::keys_button(t, k.shortcut.as_ref(), listening, move |on| Msg::Keyword(KeywordMsg::Listen(on.then_some(i))));
+                let clear = || ui::IconBtn::new("x").on(Msg::Keyword(KeywordMsg::ClearShortcut(i))).el(t, "Remove the shortcut", None, Position::Top);
+                let keys = row![keys].push((k.shortcut.is_some() && !listening).then(clear)).spacing(2).align_y(Alignment::Center);
                 let mut line = iced::widget::column![row![words, keys, remove].spacing(12).align_y(Alignment::Center)].spacing(4);
                 if let Some((_, why)) = self.keywords.clash.as_ref().filter(|(at, _)| *at == i) {
                     line = line.push(text(why.as_str()).size(t.s(12.0)).color(t.error_text));

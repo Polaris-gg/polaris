@@ -69,7 +69,7 @@ pub enum All {
 
 impl App {
     /// The threads whose rows are in the sidebar, in their order.
-    fn thread_rows(&self) -> Vec<&Thread> {
+    pub(crate) fn thread_rows(&self) -> Vec<&Thread> {
         let all = self.listing();
         let open = |open: bool| open || !self.search.trim().is_empty();
         let shelves = [(!self.hide_working, all.working), (self.show_snoozed, all.snoozed), (self.show_settled, all.settled)];

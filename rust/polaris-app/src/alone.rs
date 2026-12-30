@@ -68,6 +68,17 @@ pub async fn see_through(app: &mut App, task: Task<Msg>) {
     }
 }
 
+/// These keys are pressed ("ctrl+k"), and the app hears of them as from its window. `taken`: a
+/// field took them for itself.
+pub fn keys(app: &mut App, words: &str, taken: bool) {
+    let status = if taken { iced::event::Status::Captured } else { iced::event::Status::Ignored };
+    for event in crate::shot::told(words) {
+        for hear in [crate::app::hear_keys, crate::app::hear_rest] {
+            hear(event.clone(), status, window::Id::unique()).into_iter().for_each(|msg| drop(app.update(msg)));
+        }
+    }
+}
+
 /// The mouse in the app's window, which is in memory only (`headless.rs`): the app is told what it
 /// does as by a real one, and shows what comes of it before the next thing happens.
 pub struct Hand {

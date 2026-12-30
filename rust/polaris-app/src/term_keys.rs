@@ -47,11 +47,10 @@ pub enum Does {
     Nothing,
 }
 
-/// The app's own keys while a terminal has the focus. It owns every other one.
+/// The app's own keys while a terminal has the focus. It owns every other one, but for the few
+/// shortcuts that hold everywhere (`keys::EVERYWHERE`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Own {
-    /// Hides the terminals.
-    Flip,
     Split,
     Stack,
     New,
@@ -59,8 +58,7 @@ pub enum Own {
 }
 
 /// Each with its key, held with the command key, whether Shift belongs to it, and what it does.
-pub const OWN: [(Own, &str, bool, &str); 5] = [
-    (Own::Flip, "j", false, "Show or hide the terminals"),
+pub const OWN: [(Own, &str, bool, &str); 4] = [
     (Own::New, "n", false, "New terminal"),
     (Own::Split, "d", false, "Split the terminal, side by side"),
     (Own::Stack, "d", true, "Split the terminal, one above the other"),
@@ -368,7 +366,7 @@ mod tests {
 
     #[test]
     fn the_app_keeps_few_keys() {
-        assert_eq!(own(&key("j"), Modifiers::COMMAND), Some(Own::Flip));
+        assert_eq!(own(&key("d"), Modifiers::COMMAND), Some(Own::Split));
         assert_eq!((own(&key("D"), Modifiers::COMMAND | Modifiers::SHIFT), own(&key("d"), Modifiers::COMMAND)), (Some(Own::Stack), Some(Own::Split)));
         assert_eq!((own(&key("k"), Modifiers::COMMAND), own(&key("j"), Modifiers::empty()), own(&key("n"), Modifiers::COMMAND | Modifiers::ALT)), (None, None, None));
         assert_eq!(hint(Own::Stack), format!("{}+Shift+D", crate::keys::COMMAND));

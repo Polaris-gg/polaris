@@ -18,7 +18,7 @@ use iced::widget::image::Handle;
 use iced::widget::operation::{focus, select_all};
 use iced::{Size, Task, mouse};
 use polaris_core::browser::{self, Asks, Browser, List, Look, News, Place, Question, View, Visit};
-use polaris_core::model::now_secs;
+use polaris_core::model::{NewPage, now_secs};
 use polaris_core::platform::{self, Pick};
 use polaris_core::ports::{Scan, Site};
 use std::collections::HashMap;
@@ -33,7 +33,7 @@ const SCANS: Duration = Duration::from_secs(3);
 /// What the zoom is now is said for this long (`ZoomIndicator.tsx`).
 pub const ZOOM_SAID: Duration = Duration::from_millis(1500);
 /// The steps of the zoom.
-const ZOOMS: [f32; 17] = [0.25, 0.33, 0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0, 5.0];
+pub const ZOOMS: [f32; 17] = [0.25, 0.33, 0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0, 5.0];
 /// The least and the most a side of a page can have, and its area (`contracts/preview.ts`).
 const SIDE: std::ops::RangeInclusive<u32> = 240..=3840;
 const AREA: u32 = 3840 * 2160;
@@ -136,6 +136,8 @@ pub enum WebMsg {
     Found(Vec<Site>),
     /// Links are to open beside the chat, or in the system's browser.
     Links(bool),
+    /// New tabs begin like this.
+    Begin(NewPage),
     /// Time has passed: look whether there is something to do.
     Look,
 }
@@ -308,6 +310,18 @@ impl Tab {
             seen: false,
             shown: false,
         }
+    }
+
+    /// It begins as the user wants new ones to.
+    fn begin(&mut self, page: &NewPage) {
+        self.zoom = page.zoom.map_or(1.0, |zoom| f32::from(zoom) / 100.0);
+        self.look = page.dark.map_or(Look::System, |dark| if dark { Look::Dark } else { Look::Light });
+        let device = page.device.as_ref().and_then(|name| DEVICES.iter().position(|device| device.0 == name));
+        self.device = device.map(|n| {
+            let mut device = Device::own((0, 0));
+            device.pick(Some(n));
+            device
+        });
     }
 
     /// It came in sight, or went. The browser hears of it with a page that it has.
@@ -581,6 +595,9 @@ impl App {
     pub(crate) fn web_new(&mut self, url: Option<String>) -> Task<Msg> {
         let Some((thread, project)) = self.term_thread().map(str::to_owned).zip(self.active_project_id()) else { return Task::none() };
         let id = self.web.add(thread, project);
+        if let Some(tab) = self.web.get_mut(id) {
+            tab.begin(&self.store.state.settings.new_page);
+        }
         self.show_surface(Surface::Browser(id));
         match url {
             Some(url) => self.web_go(id, url),
@@ -743,7 +760,6 @@ impl App {
             WebMsg::Key(own) => {
                 let Some(id) = page_view::focused().or(self.web_in_view()) else { return Task::none() };
                 return match own {
-                    Own::Flip => self.web_update(WebMsg::Flip),
                     Own::Address => focus(address_id(id)),
                     Own::Reload => self.web_do(id, Deed::Reload),
                     Own::Larger => self.web_do(id, Deed::Larger),
@@ -821,6 +837,10 @@ impl App {
             WebMsg::ShowShot(file) => return self.reveal_file(file),
             WebMsg::Links(inside) => {
                 self.store.state.settings.links_inside = inside;
+                self.persist();
+            }
+            WebMsg::Begin(page) => {
+                self.store.state.settings.new_page = page;
                 self.persist();
             }
             WebMsg::Found(sites) => {
@@ -992,6 +1012,20 @@ mod tests {
     fn the_zoom_goes_in_steps_to_its_ends() {
         assert_eq!([stepped(1.0, true), stepped(1.0, false), stepped(5.0, true), stepped(0.25, false)], [1.1, 0.9, 5.0, 0.25]);
         assert_eq!((stepped(1.05, true), stepped(1.05, false)), (1.1, 1.0));
+    }
+
+    #[test]
+    fn a_tab_begins_as_the_user_wants_new_ones_to() {
+        let mut tab = Tab::new(1, "t".into(), "p".into());
+        tab.begin(&NewPage::default());
+        assert!(tab.fit().device.is_none() && tab.zoom == 1.0 && tab.look == Look::System);
+        tab.begin(&NewPage { device: Some("iPad Mini".into()), zoom: Some(67), dark: Some(false) });
+        assert_eq!((tab.fit().device, tab.zoom, tab.look), (Some((768, 1024)), 0.67, Look::Light));
+        // From there the zoom goes on in its steps.
+        assert_eq!(stepped(tab.zoom, true), 0.75);
+        // One that a later version names, and this one does not know.
+        tab.begin(&NewPage { device: Some("iPhone 40".into()), ..NewPage::default() });
+        assert_eq!(tab.device, None);
     }
 
     #[test]

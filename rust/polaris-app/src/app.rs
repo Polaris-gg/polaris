@@ -606,9 +606,21 @@ pub enum Msg {
     PickLevel(usize),
     /// A keyboard shortcut was pressed.
     Shortcut(crate::keys::Action),
-    /// A character key pressed with the command key or Alt held, and whether no field took
-    /// it for itself: an app shortcut, a keyword's, or the answer Settings listens for.
+    /// A key pressed with the command key or Alt held, or a function key, and whether no field
+    /// took it for itself: an app shortcut, a keyword's, or the answer Settings listens for.
     Combo(polaris_core::keywords::Combo, bool),
+    /// Settings → Keybindings (`keys_view.rs`).
+    Keys(crate::keys_view::KeysMsg),
+    /// Opens a thread and brings its row in the sidebar into sight.
+    StepTo(String),
+    /// The keys that lead to a thread together with its number are held, or no longer are.
+    Leads(bool),
+    /// They were for a while.
+    LeadsStill(u64),
+    /// Light, dark, or as the system has it: the next of the three.
+    NextScheme,
+    /// Copies the number of a pull request.
+    CopyPull(u64),
     TuneStep(i32),
     TuneEnd(bool),
     Snap(crate::snapshots::SnapMsg),
@@ -652,7 +664,6 @@ pub enum Msg {
     NicknameReset,
     /// An arrow key at the edge of the composer: a step through the thread's sent prompts.
     Recall(polaris_core::recall::Direction),
-    QuickModel(usize),
     /// A key nobody else took while a chat is open: focus the composer and type it there.
     TypeAhead(String),
     OpenSettings,
@@ -1044,6 +1055,11 @@ pub struct App {
     pub recall: Option<polaris_core::recall::Position>,
     /// The keywords over the composer (`keywords.rs`).
     pub keywords: crate::keywords::Keywords,
+    /// The page with the shortcuts (`keys_view.rs`).
+    pub(crate) keys: crate::keys_view::KeysPage,
+    /// The thread last gone to with the keys, whose row is to be in sight, and how many there were.
+    pub(crate) row_sought: (u64, String),
+    pub(crate) leads: crate::next_up::Leads,
     /// The notes in the window's corner, and what the threads were last told to wait for
     /// (`notes.rs`).
     pub notes: crate::notes::Notes,
@@ -1348,6 +1364,9 @@ impl App {
             model_menu: None,
             recall: None,
             keywords: Default::default(),
+            keys: Default::default(),
+            row_sought: Default::default(),
+            leads: Default::default(),
             notes: Default::default(),
             outside: Default::default(),
             rewind: None,
@@ -1641,6 +1660,7 @@ impl App {
         let scale = iced::window::latest().and_then(iced::window::scale_factor).map(|s| { crate::bot::set_scale(s); Msg::Nothing });
         let boot = Task::batch([all_git, scale, size, probe, load_providers(), crate::open_in::look(), usage, iced::system::theme().map(Msg::SystemTheme), started_again()].into_iter().chain(custom).chain(import).chain(crate::shot::boot()));
         let boot = Task::batch([boot, app.link_boot()]);
+        app.bind_keys();
         app.split_words();
         app.drafts_opened(&[]);
         app.sight().iter().for_each(|id| app.mark_read(id));
@@ -1809,6 +1829,8 @@ impl App {
             A::Sidebar => Some(Msg::ToggleSidebar),
             A::Back => Some(Msg::NavBack),
             A::Forward => Some(Msg::NavForward),
+            A::ThreadAbove => self.thread_beside(-1).filter(|_| !self.covered()).map(Msg::StepTo),
+            A::ThreadBelow => self.thread_beside(1).filter(|_| !self.covered()).map(Msg::StepTo),
             A::ReviewNext => Some(Msg::ReviewNext),
             A::Palette => Some(Msg::Palette(crate::palette::PaletteMsg::Toggle)),
             A::GoToFile => Some(Msg::Palette(crate::palette::PaletteMsg::Find(crate::palette::View::Files))),
@@ -1828,6 +1850,18 @@ impl App {
             A::ModelPicker => popup(PopupKind::Model),
             A::Effort => popup(PopupKind::Tune),
             A::Access => popup(PopupKind::Access),
+            // The two under a new thread's composer (`context_strip`).
+            A::Checkout | A::Branch => {
+                let project = self.thread(thread.as_deref()?).filter(|t| t.messages.is_empty()).and_then(|t| self.project(&t.project_id)).filter(|p| !p.computer)?;
+                let branch = action == A::Branch;
+                popup(if branch { PopupKind::Branch } else { PopupKind::Checkout }).filter(|_| !branch || self.git.get(&project.id).is_some_and(|git| git.branch.is_some()))
+            }
+            A::Pin => {
+                let lead = self.thread(self.store.state.lead_of(thread.as_deref()?)).filter(|t| self.listed(t) && !self.unsent(t))?;
+                Some(Msg::ThreadMenu(crate::thread_menu::MenuMsg::Pin(lead.id.clone(), !self.store.state.is_pinned(&lead.id))))
+            }
+            A::CopyPull => self.pull_in_sight().map(Msg::CopyPull),
+            A::Appearance => Some(Msg::NextScheme),
             A::Settle => {
                 let lead = self.store.state.lead_of(thread.as_deref()?).to_owned();
                 let settled = self.thread(&lead).is_some_and(|t| self.place(t, now_secs()) == polaris_core::settle::Place::Settled);
@@ -1836,7 +1870,9 @@ impl App {
             A::Stash => chat.then_some(Msg::Stash(crate::stash::StashMsg::Key)),
             A::SteerQueued => self.thread(thread.as_deref()?).filter(|t| !self.covered() && self.steers_next(t)).map(|_| Msg::Queue(QueueMsg::Steer(0))),
             A::EditQueued => self.thread(thread.as_deref()?).filter(|t| self.edits_last(t)).map(|t| Msg::Queue(QueueMsg::Edit(t.queued.len() - 1))),
-            A::Model(n) => Some(Msg::QuickModel(n)),
+            // Models while they are listed, else threads.
+            A::Nth(n) if self.popup.as_ref().is_some_and(|p| p.kind == PopupKind::Model) => self.nth_model(n).map(|id| Msg::PickModel(id.to_owned())),
+            A::Nth(n) => self.thread_rows().get(n).filter(|_| !self.covered()).map(|th| Msg::StepTo(th.id.clone())),
         }
     }
 
@@ -1967,10 +2003,11 @@ impl App {
         // What a thread's agent no longer waits for is forgotten: its next wait is news again.
         let asks = &self.asks;
         self.notes.forget_waits(|thread| asks.get(thread).is_some_and(|waiting| !waiting.is_empty()));
-        // Settings listens for a keyword's shortcut only while its page is in sight.
+        // Settings listens for a shortcut only while the page that asked is in sight.
         if self.page != page_before {
             self.keywords.listening = None;
             self.keywords.clash = None;
+            self.keys = Default::default();
         }
         // A walk through the sent prompts is over once its thread is left or the recalled
         // prompt was edited, even when the edit is undone by hand afterwards.
@@ -2038,7 +2075,7 @@ impl App {
     fn layer_open(&self, layer: Layer) -> bool {
         match layer {
             Layer::Drag => self.dragged.is_some(),
-            Layer::KeywordListen => self.keywords.listening.is_some(),
+            Layer::KeywordListen => self.keywords.listening.is_some() || self.keys.listening.is_some(),
             Layer::Palette => self.palette.is_some(),
             Layer::Viewer => self.viewer.is_some(),
             Layer::Fresh => self.fresh_open,
@@ -2094,6 +2131,7 @@ impl App {
         let open = |layer| self.layer_open(layer);
         Some(match topmost(open)? {
             Layer::Drag => Msg::Split(crate::split::SplitMsg::Cancel),
+            Layer::KeywordListen if self.keys.listening.is_some() => Msg::Keys(crate::keys_view::KeysMsg::Listen(None)),
             Layer::KeywordListen => Msg::Keyword(crate::keywords::KeywordMsg::Listen(None)),
             Layer::Palette => Msg::Palette(crate::palette::PaletteMsg::Escape),
             Layer::Viewer => Msg::Viewer(crate::viewer::ViewerMsg::Close),
@@ -2433,6 +2471,28 @@ impl App {
                 return Task::batch([front, open]);
             }
             Msg::ReviewNext => return self.review_next(),
+            Msg::Leads(held) => return self.leads_held(held),
+            Msg::LeadsStill(round) => self.leads.shown = round == self.leads.round,
+            Msg::StepTo(id) => {
+                self.row_sought = (self.row_sought.0 + 1, id.clone());
+                return self.update_inner(Msg::SelectThread(id));
+            }
+            Msg::NextScheme => {
+                let st = self.settings();
+                let (next, name) = if st.follow_system {
+                    (Scheme::Light, "Light")
+                } else if st.dark {
+                    (Scheme::System, "System")
+                } else {
+                    (Scheme::Dark, "Dark")
+                };
+                self.say_on("appearance", crate::notes::Tone::Info, format!("Appearance: {name}"), "");
+                return self.update_inner(Msg::SetScheme(next));
+            }
+            Msg::CopyPull(number) => {
+                self.say_on("copied", crate::notes::Tone::Good, format!("#{number} copied"), "");
+                return self.copy(format!("#{number}"));
+            }
             Msg::GoToSaid(thread, at, words) => return self.go_to_said(thread, at, &words),
             Msg::GoneClose(id) => drop(self.gone.remove(&id)),
             Msg::GoHome => {
@@ -2555,6 +2615,7 @@ impl App {
             Msg::Storage(msg) => return self.storage_update(msg),
             Msg::Source(msg) => return self.source_update(msg),
             Msg::Diag(msg) => return self.diag_update(msg),
+            Msg::Keys(msg) => return self.keys_update(msg),
             Msg::License(msg) => self.license_update(msg),
             Msg::Split(m) => return self.split_update(m),
             Msg::Files(msg) => return self.files_update(msg),
@@ -2654,13 +2715,6 @@ impl App {
                         self.editor.perform(Action::Edit(Edit::Insert(c)));
                     }
                     return iced::widget::operation::focus(COMPOSER_ID);
-                }
-            }
-            Msg::QuickModel(n) => {
-                if self.page == Page::Chat {
-                    if let Some(m) = catalog::models().get(n).filter(|m| self.provider_available(m.provider)) {
-                        return self.update(Msg::PickModel(m.id.to_owned()));
-                    }
                 }
             }
             Msg::PickAccess(a) => {
@@ -3311,16 +3365,20 @@ impl App {
             }
             Msg::Combo(combo, free) => {
                 use crate::keywords::{Chip, KeywordMsg};
-                // Settings listens for a keyword's shortcut: these keys are the answer, and do
-                // nothing else meanwhile.
+                // Settings listens for a shortcut: these keys are the answer, and do nothing else
+                // meanwhile.
+                if self.keys.listening.is_some() {
+                    return self.keys_update(crate::keys_view::KeysMsg::Pressed(combo));
+                }
                 if self.keywords.listening.is_some() {
                     return self.keyword_update(KeywordMsg::Pressed(combo));
                 }
                 if self.scripts.listening() {
                     return self.script_update(crate::scripts::ScriptMsg::Pressed(combo));
                 }
-                if combo.command
-                    && let Some(action) = crate::keys::action_for(&combo.key, combo.shift, combo.alt)
+                // A field may have typed what is pressed with Alt alone.
+                if (combo.command || free)
+                    && let Some(action) = crate::keys::action(&combo)
                 {
                     return self.update_inner(Msg::Shortcut(action));
                 }
@@ -3418,6 +3476,7 @@ impl App {
             }
             Msg::WindowFocus(focused) => {
                 self.focused = focused;
+                self.leads = Default::default();
                 // Who comes back has seen what was told outside, and may have changed files elsewhere.
                 if focused {
                     drop(self.outside.clear());
@@ -4884,6 +4943,7 @@ impl App {
     }
 
     pub fn persist(&mut self) {
+        self.bind_keys();
         let r = self.store.save();
         self.report(r);
     }
@@ -5484,31 +5544,35 @@ async fn write_plan(file: PathBuf, words: String, relative: String) -> Result<St
 pub(crate) fn hear_keys(ev: event::Event, status: event::Status, _window: iced::window::Id) -> Option<Msg> {
     match ev {
         // A terminal with the focus owns all keys but a few.
-        event::Event::Keyboard(iced::keyboard::Event::KeyPressed { key, modifiers, repeat, .. }) if crate::term_view::focused().is_some() => {
+        event::Event::Keyboard(iced::keyboard::Event::KeyPressed { key, modifiers, text, repeat, .. }) if crate::term_view::focused().is_some() => {
             let own = || crate::term_keys::own(&key, modifiers).map(|own| Msg::Term(TermMsg::Key(own)));
-            crate::keys::everywhere(&key, modifiers).map(Msg::Shortcut).or_else(own).filter(|_| !repeat)
+            crate::keys::everywhere(&key, modifiers, text.as_deref()).map(Msg::Shortcut).or_else(own).filter(|_| !repeat)
         }
         // So does a web page.
-        event::Event::Keyboard(iced::keyboard::Event::KeyPressed { key, modifiers, repeat, .. }) if crate::page_view::focused().is_some() => {
+        event::Event::Keyboard(iced::keyboard::Event::KeyPressed { key, modifiers, text, repeat, .. }) if crate::page_view::focused().is_some() => {
             let own = || crate::page_keys::own(&key, modifiers).map(|own| Msg::Web(WebMsg::Key(own)));
-            crate::keys::everywhere(&key, modifiers).map(Msg::Shortcut).or_else(own).filter(|_| !repeat)
+            crate::keys::everywhere(&key, modifiers, text.as_deref()).map(Msg::Shortcut).or_else(own).filter(|_| !repeat)
         }
-        event::Event::Keyboard(iced::keyboard::Event::KeyPressed { key, modifiers, text, repeat, .. }) => match key.as_ref() {
-            // A key held down goes on as a shortcut of the app, not as a keyword's: a
-            // sentence put in twenty times is nobody's wish.
-            iced::keyboard::Key::Character(_) => crate::keys::combo(&key, modifiers, text.as_deref()).map(|combo| Msg::Combo(combo, status == event::Status::Ignored && !repeat)),
-            // The one shortcut on a key without a character. Held down it sends one message.
-            iced::keyboard::Key::Named(iced::keyboard::key::Named::Enter) if modifiers.is_empty() => (status == event::Status::Ignored && !repeat).then_some(Msg::Confirm),
-            iced::keyboard::Key::Named(iced::keyboard::key::Named::Enter) => (modifiers.command() && !repeat).then(|| crate::keys::action_for("Enter", modifiers.shift(), modifiers.alt())).flatten().map(Msg::Shortcut),
-            iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape) => Some(Msg::Escape),
-            iced::keyboard::Key::Named(iced::keyboard::key::Named::ArrowDown) => Some(Msg::Palette(crate::palette::PaletteMsg::Move(1))),
-            iced::keyboard::Key::Named(iced::keyboard::key::Named::ArrowRight) => Some(Msg::TuneStep(1)),
-            iced::keyboard::Key::Named(iced::keyboard::key::Named::ArrowLeft) => Some(Msg::TuneStep(-1)),
-            iced::keyboard::Key::Named(iced::keyboard::key::Named::Home) => Some(Msg::TuneEnd(false)),
-            iced::keyboard::Key::Named(iced::keyboard::key::Named::End) => Some(Msg::TuneEnd(true)),
-            iced::keyboard::Key::Named(iced::keyboard::key::Named::ArrowUp) => Some(Msg::Palette(crate::palette::PaletteMsg::Move(-1))),
-            _ => None,
-        },
+        event::Event::Keyboard(iced::keyboard::Event::KeyPressed { key, modifiers, text, repeat, .. }) => {
+            use iced::keyboard::key::Named;
+            // Held down it is one shortcut: a sentence put in twenty times, or a panel that opens
+            // and closes as often, is nobody's wish.
+            if let Some(keys) = crate::keys::combo(&key, modifiers, text.as_deref()) {
+                return (!repeat).then_some(Msg::Combo(keys, status == event::Status::Ignored));
+            }
+            let iced::keyboard::Key::Named(named) = key else { return None };
+            match named {
+                Named::Enter if modifiers.is_empty() => (status == event::Status::Ignored && !repeat).then_some(Msg::Confirm),
+                Named::Escape => Some(Msg::Escape),
+                Named::ArrowDown => Some(Msg::Palette(crate::palette::PaletteMsg::Move(1))),
+                Named::ArrowUp => Some(Msg::Palette(crate::palette::PaletteMsg::Move(-1))),
+                Named::ArrowRight => Some(Msg::TuneStep(1)),
+                Named::ArrowLeft => Some(Msg::TuneStep(-1)),
+                Named::Home => Some(Msg::TuneEnd(false)),
+                Named::End => Some(Msg::TuneEnd(true)),
+                _ => None,
+            }
+        }
         _ => None,
     }
 }
@@ -5538,10 +5602,7 @@ pub(crate) fn hear_rest(ev: event::Event, status: event::Status, _window: iced::
             crate::keys::hold(iced::keyboard::Modifiers::empty());
             Some(Msg::WindowFocus(false))
         }
-        event::Event::Keyboard(iced::keyboard::Event::ModifiersChanged(held)) => {
-            crate::keys::hold(held);
-            None
-        }
+        event::Event::Keyboard(iced::keyboard::Event::ModifiersChanged(held)) => crate::keys::hold(held).map(Msg::Leads),
         event::Event::Window(iced::window::Event::FileDropped(path)) => Some(Msg::AttachPaths(vec![path])),
         event::Event::Window(iced::window::Event::FileHovered(_)) => Some(Msg::DropHover(true)),
         event::Event::Window(iced::window::Event::FilesHoveredLeft) => Some(Msg::DropHover(false)),
@@ -5554,7 +5615,7 @@ pub(crate) fn hear_rest(ev: event::Event, status: event::Status, _window: iced::
 enum Layer {
     /// A thread on its way from the sidebar to one side of the chat.
     Drag,
-    /// Settings is listening for a keyword's shortcut: Escape is its "never mind".
+    /// Settings is listening for a shortcut: Escape is its "never mind".
     KeywordListen,
     Palette,
     /// A picture shown large.

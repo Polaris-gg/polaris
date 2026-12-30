@@ -1,6 +1,7 @@
 //! Settings: a nav sidebar (same sections as the web app) and section cards.
 
 use crate::app::*;
+use crate::browser_tab::{DEVICES, WebMsg, ZOOMS};
 use crate::diff_tab::DiffMsg;
 use crate::icons::icon;
 use crate::theme::Tokens;
@@ -30,6 +31,16 @@ fn section_icon(s: Section) -> &'static str {
         Section::Updates => "download",
         Section::Diagnostics => "activity",
         Section::Licenses => "scroll-text",
+    }
+}
+
+/// One of the ways a new tab of the browser can begin, by its name in a list.
+#[derive(Clone, PartialEq)]
+struct Way(String, NewPage);
+
+impl std::fmt::Display for Way {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
     }
 }
 
@@ -98,7 +109,7 @@ impl App {
             Section::Project => self.s_projects(t),
             Section::General => self.s_general(t),
             Section::Appearance => self.s_appearance(t),
-            Section::Keybindings => self.s_keybindings(t),
+            Section::Keybindings => self.keys_page(t),
             Section::Providers => self.s_providers(t),
             Section::AcpAgents => self.s_acp(t),
             Section::SourceControl => self.source_page(t),
@@ -113,7 +124,7 @@ impl App {
             Section::Licenses => self.licenses_page(t),
         };
         let page = container(body.spacing(32)).padding(Padding { top: 24.0, right: 24.0, bottom: 48.0, left: 24.0 });
-        let seek = self.settings_seek.1.map(|title| crate::anim::Seek { n: self.settings_seek.0, names: on_page(title), ink: t.primary, still: self.settings().calm });
+        let seek = self.settings_seek.1.map(|title| crate::anim::Seek { n: self.settings_seek.0, names: on_page(title), ring: Some(t.primary), still: self.settings().calm });
         smooth_seek(t, container(container(page).max_width(896)).center_x(Length::Fill), key_of(&s.label()), seek)
     }
 
@@ -463,6 +474,24 @@ impl App {
         .into()
     }
 
+    /// What new tabs of the browser begin with.
+    fn new_pages(&self, t: Tokens) -> [El<'_>; 3] {
+        let now = &self.settings().new_page;
+        let pick = |ways: Vec<Way>| -> El<'_> {
+            let picked = ways.iter().find(|way| way.1 == *now).cloned();
+            ghost_pick(t, ways, picked, |way: Way| Msg::Web(WebMsg::Begin(way.1))).into()
+        };
+        let devices = DEVICES.iter().map(|(name, wide, high)| Way(format!("{name} ({wide} × {high})"), NewPage { device: Some((*name).to_owned()), ..now.clone() }));
+        let sizes = std::iter::once(Way("Fill panel".into(), NewPage { device: None, ..now.clone() })).chain(devices);
+        let zooms = ZOOMS.map(|zoom| (zoom * 100.0).round() as u16).map(|zoom| Way(format!("{zoom} %"), NewPage { zoom: Some(zoom).filter(|zoom| *zoom != 100), ..now.clone() }));
+        let looks = [("System", None), ("Light", Some(false)), ("Dark", Some(true))].map(|(name, dark)| Way(name.into(), NewPage { dark, ..now.clone() }));
+        [
+            setting_row(t, "Default browser viewport", "The size of new tabs. Fill fits the panel; other sizes show the device toolbar.", pick(sizes.collect())),
+            setting_row(t, "Default browser zoom", "Page zoom applied to new browser tabs.", pick(zooms.to_vec())),
+            setting_row(t, "Default browser appearance", "The color scheme pages are told to prefer. System follows that of Polaris.", pick(looks.to_vec())),
+        ]
+    }
+
     fn s_integrations(&self, t: Tokens) -> Column<'_, Msg> {
         let st = self.settings();
         let places = [("system", "Your default browser"), ("polaris", "Polaris")].map(|(id, name)| crate::tasks::Choice(id.into(), name.into())).to_vec();
@@ -473,7 +502,8 @@ impl App {
             &format!("Where links in the chat and in terminals open: in your default browser, or in a tab beside the chat. With {} held, a link in the chat opens in your default browser either way.", crate::keys::COMMAND),
             ghost_pick(t, places, Some(picked), |c: crate::tasks::Choice| Msg::Web(crate::browser_tab::WebMsg::Links(c.0 == "polaris"))).into(),
         );
-        column![card(t, Some("Browser"), vec![links]), card(
+        let [size, zoom, look] = self.new_pages(t);
+        column![card(t, Some("Browser"), vec![links, size, zoom, look]), card(
             t,
             Some("Discord"),
             vec![
@@ -552,37 +582,6 @@ impl App {
             rows.push(setting_row(t, "Nothing hidden", "Projects you hide from the sidebar show up here.", space().into()));
         }
         Column::with_children(threads).push(card(t, Some("Hidden projects"), rows))
-    }
-
-    /// Every shortcut with its keys, each key on a cap of its own (`KeybindingsSettings.tsx`).
-    fn s_keybindings(&self, t: Tokens) -> Column<'_, Msg> {
-        let caps = |keys: &[String]| -> El<'_> { iced::widget::Row::with_children(keys.iter().map(|k| key_cap(t, k))).spacing(6).align_y(Alignment::Center).into() };
-        let rows: Vec<El<'_>> = crate::keys::SHORTCUTS.iter().map(|s| setting_row(t, s.what, "", caps(&s.caps()))).collect();
-        let count = text(format!("{} bindings", rows.len())).size(t.s(11.0)).color(t.muted_foreground);
-        let typing = [("Send the message", vec!["Enter"]), ("Start a new line", vec!["Shift", "Enter"]), ("Open a project's or a thread's menu", vec!["Right click"])];
-        let typing: Vec<El<'_>> = typing.into_iter().map(|(what, keys)| setting_row(t, what, "", caps(&keys.into_iter().map(str::to_owned).collect::<Vec<_>>()))).collect();
-        // While a terminal or a page has the keys, only these are the app's.
-        let everywhere = || crate::keys::SHORTCUTS.iter().filter(|s| crate::keys::EVERYWHERE.contains(&s.action)).map(|s| setting_row(t, s.what, "", caps(&s.caps())));
-        let terminal: Vec<El<'_>> = crate::term_keys::OWN.iter().map(|(own, .., what)| setting_row(t, what, "", caps(&crate::term_keys::caps(*own)))).chain(everywhere()).collect();
-        let page: Vec<El<'_>> = crate::page_keys::OWN.iter().map(|(own, .., what)| setting_row(t, what, "", caps(&crate::page_keys::caps(*own)))).chain(everywhere()).collect();
-        let mut all = column![
-            ui::group(t, "Keybindings", Some(count.into()), ui::rows(t, rows)),
-            ui::group(t, "In a terminal", None, ui::rows(t, terminal)),
-            ui::group(t, "In a web page", None, ui::rows(t, page)),
-            ui::group(t, "Typing", None, ui::rows(t, typing)),
-        ];
-        // The shortcuts the user gave their keywords (Settings → General → Keywords).
-        let st = self.settings();
-        let own: Vec<El<'_>> = st
-            .keywords
-            .iter()
-            .filter(|_| st.keywords_on)
-            .filter_map(|k| Some(setting_row(t, &format!("Put in “{}”", crate::chat::clip_chars(&k.text, 48)), "", caps(&k.shortcut.as_ref()?.caps(crate::keys::COMMAND)))))
-            .collect();
-        if !own.is_empty() {
-            all = all.push(ui::group(t, "Keywords", None, ui::rows(t, own)));
-        }
-        all
     }
 
     fn s_storage(&self, t: Tokens) -> Column<'_, Msg> {
@@ -717,6 +716,9 @@ pub const SEARCHABLE: &[(&str, Section)] = &[
     ("ACP agents", Section::AcpAgents),
     ("Agent registry", Section::AcpAgents),
     ("Open links in", Section::Integrations),
+    ("Default browser viewport", Section::Integrations),
+    ("Default browser zoom", Section::Integrations),
+    ("Default browser appearance", Section::Integrations),
     ("Discord Rich Presence", Section::Integrations),
     ("Show the project on Discord", Section::Integrations),
     ("Show the thread on Discord", Section::Integrations),
@@ -792,7 +794,8 @@ pub fn search_settings(query: &str) -> Vec<(&'static str, Section)> {
         let hay = format!("{} {}", title.to_lowercase(), section.label().to_lowercase());
         words.iter().all(|w| hay.contains(w.as_str()))
     };
-    let mut found: Vec<(&'static str, Section)> = SEARCHABLE.iter().filter(|x| hit(x)).copied().collect();
+    let shortcuts = crate::keys::SHORTCUTS.iter().filter(|s| !s.bare).map(|s| (s.what, Section::Keybindings));
+    let mut found: Vec<(&'static str, Section)> = SEARCHABLE.iter().copied().chain(shortcuts).filter(hit).collect();
     found.sort_by_key(|(_, s)| Section::ALL.iter().position(|x| x == s));
     found
 }
@@ -895,6 +898,11 @@ mod tests {
         for (title, section) in SEARCHABLE {
             drop(app.update(Msg::GoSetting(title, *section)));
             assert_eq!(hand.find(&app, &on_page(title)).is_some(), !whole.contains(title), "{title}");
+        }
+
+        for (title, section) in search_settings("keybindings") {
+            drop(app.update(Msg::GoSetting(title, section)));
+            assert!(hand.find(&app, &on_page(title)).is_some(), "{title}");
         }
 
         // The page is shown with the row in the middle, where its switch can be pressed.

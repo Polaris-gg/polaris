@@ -274,7 +274,7 @@ impl App {
             ScriptMsg::Pressed(combo) => {
                 let Some((project, id)) = self.scripts.editing.as_ref().filter(|e| e.listening).map(|e| (e.project.clone(), e.id.clone())) else { return Task::none() };
                 let other = self.project(&project).and_then(|p| holder(&p.scripts, &combo, id.as_deref())).map(|s| format!("{} already runs “{}”.", combo.label(COMMAND), s.name));
-                let clash = crate::keys::clash(&combo, &self.settings().keywords, usize::MAX).or(other);
+                let clash = crate::keys::clash(&combo, crate::keys::Asks::Script, &self.settings().keywords).map(|clash| clash.why).or(other);
                 if let Some(e) = &mut self.scripts.editing {
                     // Taken keys leave it listening: the next may be free.
                     e.listening = clash.is_some();

@@ -43,7 +43,7 @@ pub struct Keyword {
 /// A key pressed with modifiers held.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Combo {
-    /// One character, in lower case.
+    /// One character in lower case, or the name of a key without one: "enter", "pageup", "f5".
     pub key: String,
     /// Ctrl, or ⌘ on a Mac.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -54,9 +54,33 @@ pub struct Combo {
     pub shift: bool,
 }
 
+/// The keys without a character that a shortcut can be on, as they are kept and as they are shown.
+/// The function keys are the others.
+const NAMED: [(&str, &str); 14] = [
+    ("enter", "Enter"),
+    ("tab", "Tab"),
+    ("space", "Space"),
+    ("up", "Up"),
+    ("down", "Down"),
+    ("left", "Left"),
+    ("right", "Right"),
+    ("home", "Home"),
+    ("end", "End"),
+    ("pageup", "Page Up"),
+    ("pagedown", "Page Down"),
+    ("insert", "Insert"),
+    ("delete", "Delete"),
+    ("backspace", "Backspace"),
+];
+
+/// Whether a key is called F1 to F24. Those are shortcuts without a modifier, too.
+pub fn is_function(key: &str) -> bool {
+    key.strip_prefix('f').and_then(|number| number.parse().ok()).is_some_and(|number: u8| (1..=24).contains(&number))
+}
+
 impl Combo {
     /// The keys of a press: the character as the keyboard gives it without its modifiers, in
-    /// lower case.
+    /// lower case, or the key's name.
     pub fn of(key: &str, command: bool, alt: bool, shift: bool) -> Combo {
         Combo { key: key.to_lowercase(), command, alt, shift }
     }
@@ -74,7 +98,7 @@ impl Combo {
         if self.shift {
             caps.push("Shift".to_owned());
         }
-        caps.push(self.key.to_uppercase());
+        caps.push(NAMED.iter().find(|(key, _)| *key == self.key).map_or_else(|| self.key.to_uppercase(), |(_, shown)| (*shown).to_owned()));
         caps
     }
 
@@ -83,16 +107,16 @@ impl Combo {
         self.caps(command).join("+")
     }
 
-    /// What is wrong with it as a shortcut by itself, whatever else is bound: it must be one
-    /// letter, digit or sign, held with the command key or Alt. Shift alone would only type
-    /// the capital.
+    /// What is wrong with it as a shortcut by itself, whatever else is bound: it must be a key
+    /// that is known, held with the command key or Alt. Shift alone would only type the capital.
     pub fn fault(&self, command: &str) -> Option<String> {
         let mut chars = self.key.chars();
         let one = matches!((chars.next(), chars.next()), (Some(c), None) if !c.is_whitespace() && !c.is_control());
-        if !one {
-            return Some("A shortcut is one letter, digit or sign, with its modifiers.".to_owned());
+        let function = is_function(&self.key);
+        if !one && !function && !NAMED.iter().any(|(key, _)| *key == self.key) {
+            return Some("A shortcut is one key, with its modifiers.".to_owned());
         }
-        (!self.command && !self.alt).then(|| format!("A shortcut needs {command} or Alt held with the key."))
+        (!self.command && !self.alt && !function).then(|| format!("A shortcut needs {command} or Alt held with the key."))
     }
 }
 
@@ -300,6 +324,12 @@ mod tests {
         assert!(Combo::of("", true, false, false).fault("Ctrl").is_some());
         assert!(Combo::of("ab", true, false, false).fault("Ctrl").is_some());
         assert!(Combo::of(" ", true, false, false).fault("Ctrl").is_some());
+        // Keys without a character have names, and the function keys need nothing with them.
+        assert_eq!(Combo::of("pageup", true, false, true).label("Ctrl"), "Ctrl+Shift+Page Up");
+        assert_eq!(Combo::of("Enter", false, true, false).label("Ctrl"), "Alt+Enter");
+        let f5 = Combo::of("F5", false, false, false);
+        assert_eq!((f5.label("Ctrl").as_str(), f5.fault("Ctrl")), ("F5", None));
+        assert!(Combo::of("enter", false, false, true).fault("Ctrl").is_some() && Combo::of("f25", true, false, false).fault("Ctrl").is_some());
     }
 
     #[test]

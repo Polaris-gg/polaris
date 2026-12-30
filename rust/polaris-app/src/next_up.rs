@@ -1,5 +1,5 @@
-//! "Review next": from one thread that waits for the user to the next, by the dashboard's button
-//! or, from anywhere in the window, by its shortcut.
+//! From one thread to another by a key: to the next one that waits for the user ("Review next",
+//! also a button of the dashboard), and to the one above or below in the sidebar.
 
 use crate::app::{App, Msg, Page};
 use crate::dashboard::{needs_you, rank};
@@ -7,9 +7,20 @@ use crate::notes::Tone;
 use crate::sidebar::Status;
 use iced::Task;
 use polaris_core::model::Thread;
+use std::time::Duration;
 
 /// What the toasts of it are about.
 const TOPIC: &str = "next";
+/// How long the keys are held before the rows show their numbers (`THREAD_JUMP_HINT_SHOW_DELAY_MS`
+/// in the Electron app): not with every Ctrl+C.
+const HELD: Duration = Duration::from_millis(200);
+
+/// Whether the first rows of the sidebar show the keys that lead to them.
+#[derive(Default)]
+pub struct Leads {
+    pub(crate) round: u64,
+    pub(crate) shown: bool,
+}
 
 /// The one to open after `here`: the list's next, round its end, or its first where `here` is not
 /// in it. `None`: `here` is the only one, or there is none.
@@ -20,6 +31,34 @@ fn after<'a>(waiting: &[&'a str], here: Option<&str>) -> Option<&'a str> {
 }
 
 impl App {
+    /// The thread whose row is above that of the one on screen (`by` is -1), or below it (1)
+    /// (`resolveAdjacentThreadId` in the Electron app). From elsewhere: the last one, or the first.
+    pub(crate) fn thread_beside(&self, by: isize) -> Option<String> {
+        let rows: Vec<&Thread> = self.listing().drafts.into_iter().map(|(th, _)| th).chain(self.thread_rows()).collect();
+        let here = self.active_lead().filter(|_| self.page == Page::Chat).and_then(|id| rows.iter().position(|th| th.id == id));
+        let at = match here {
+            Some(at) => at.checked_add_signed(by)?,
+            None if by < 0 => rows.len().checked_sub(1)?,
+            None => 0,
+        };
+        rows.get(at).map(|th| th.id.clone())
+    }
+
+    /// The keys that lead to a thread together with its number are held, or no longer are.
+    pub(crate) fn leads_held(&mut self, held: bool) -> Task<Msg> {
+        let round = self.leads.round + 1;
+        self.leads = Leads { round, shown: false };
+        // A terminal and a page take them for themselves.
+        if !held || crate::term_view::focused().is_some() || crate::page_view::focused().is_some() {
+            return Task::none();
+        }
+        let wait = async move {
+            tokio::time::sleep(HELD).await;
+            round
+        };
+        Task::perform(wait, Msg::LeadsStill)
+    }
+
     /// The threads the dashboard lists, the newest first. A new one in which nothing was sent is
     /// none yet.
     pub(crate) fn threads_in_sight(&self) -> Vec<&Thread> {
@@ -146,5 +185,76 @@ mod tests {
         app.asks.retain(|id, _| *id == leave);
         assert_eq!(press(&mut app), Some(leave));
         assert_eq!(app.notes.title_after(last), Some("No other thread needs you"));
+    }
+
+    #[test]
+    fn a_key_goes_up_and_down_the_sidebar() {
+        crate::alone::run("next_up::tests::down_the_sidebar");
+    }
+
+    #[ignore = "a_key_goes_up_and_down_the_sidebar runs it, as a process of its own"]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn down_the_sidebar() {
+        use crate::app::{PopupKind, Rail};
+        use polaris_core::model::{Message, NEW_THREAD, ProviderKind, now_secs};
+        let Some(dir) = crate::alone::folder() else { return };
+        std::fs::create_dir_all(dir.join("harbor")).unwrap();
+        let (mut app, _) = App::new();
+        let harbor = app.store.add_project(&dir.join("harbor")).unwrap();
+        let mut add = |name: &str, age: u64| {
+            let id = app.store.add_thread(&harbor, ProviderKind::Claude).unwrap();
+            let th = app.store.thread_mut(&id).unwrap();
+            (th.title, th.updated_at) = (name.to_owned(), now_secs() - age);
+            if name == NEW_THREAD {
+                th.draft = "Count the piers".into();
+            } else {
+                th.messages.push(Message::User { text: "hi".into(), attachments: vec![], at: None, steer: false });
+            }
+            id
+        };
+        let [draft, pinned, _, _, settled] = [(NEW_THREAD, 0), ("pinned", 40), ("newer", 10), ("older", 20), ("settled", 30)].map(|(name, age)| add(name, age));
+        app.store.state.pin(&pinned, 0);
+        app.store.thread_mut(&settled).unwrap().settled = Some(true);
+        app.page = Page::Dashboard;
+        let go = |app: &mut App, keys: &str| {
+            crate::alone::keys(app, &format!("{}+{keys}", crate::keys::COMMAND), true);
+            app.active_thread.as_deref().filter(|_| app.page == Page::Chat).map(|id| app.thread(id).unwrap().title.clone()).unwrap_or_default()
+        };
+        let (above, below) = ("Shift+[", "Shift+]");
+        // From elsewhere to the first one or the last one, and in a thread a row further each time.
+        assert_eq!([(); 5].map(|_| go(&mut app, below)), [NEW_THREAD, "pinned", "newer", "older", "older"]);
+        assert_eq!([(); 4].map(|_| go(&mut app, above)), ["newer", "pinned", NEW_THREAD, NEW_THREAD]);
+        assert_eq!(app.row_sought.1, draft, "its row comes into sight");
+        app.page = Page::Dashboard;
+        assert_eq!(go(&mut app, above), "older");
+        // Straight to one by its number, which goes without the drafts.
+        assert_eq!(["2", "1", "3", "4"].map(|n| go(&mut app, n)), ["newer", "pinned", "older", "older"]);
+        // Those on an open shelf count, too. Under a dialog nothing moves.
+        app.show_settled = true;
+        assert_eq!(go(&mut app, below), "settled");
+        app.fresh_open = true;
+        assert_eq!([above, "1"].map(|keys| go(&mut app, keys)), ["settled"; 2]);
+        app.fresh_open = false;
+        assert_eq!([above, "4"].map(|keys| go(&mut app, keys)), ["older", "settled"]);
+
+        // The rows show their numbers when the keys are held for a while.
+        let held = app.update(Msg::Leads(true));
+        assert!(!app.leads.shown);
+        crate::alone::see_through(&mut app, held).await;
+        assert!(app.leads.shown);
+        drop(app.update(Msg::Leads(false)));
+        assert!(!app.leads.shown);
+        let held = app.update(Msg::Leads(true));
+        drop(app.update(Msg::Leads(false)));
+        crate::alone::see_through(&mut app, held).await;
+        assert!(!app.leads.shown, "let go in time");
+
+        // While the model picker is open the numbers are those of its models.
+        drop(app.update(Msg::OpenPopup(PopupKind::Model)));
+        drop(app.update(Msg::SetRail(Rail::Of(ProviderKind::Claude))));
+        assert_eq!(go(&mut app, "2"), "settled");
+        let second = polaris_core::catalog::models().into_iter().filter(|m| m.provider == ProviderKind::Claude).nth(1).unwrap().id;
+        assert_eq!((app.thread(&settled).unwrap().model.as_deref(), app.popup.is_some()), (Some(second), false));
+        assert_eq!(go(&mut app, "2"), "newer");
     }
 }

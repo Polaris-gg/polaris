@@ -300,6 +300,16 @@ impl App {
         self.ship.pulls.get(self.checkout_path(p)).filter(|f| f.branch == branch)
     }
 
+    /// The number of the pull request in sight: the one that is open on the page of them, or that of
+    /// the branch in the folder of the thread on screen.
+    pub(crate) fn pull_in_sight(&self) -> Option<u64> {
+        match self.page {
+            Page::PullRequests => self.picked_pull().map(|p| p.number),
+            Page::Chat => self.found_pull(self.project(&self.active_project_id()?)?)?.own.as_ref().map(|own| own.pull.number),
+            _ => None,
+        }
+    }
+
     /// Looks up the pull request of the branch in a project's folder, unless that was done less than
     /// `rest` ago.
     pub(crate) fn seek_pull(&mut self, project_id: &str, rest: Duration) -> Task<Msg> {
