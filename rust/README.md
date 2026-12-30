@@ -122,6 +122,15 @@ New thread, Duplicate in a new thread, Rename, Roblox Studio setup (in projects 
 
 Settings → Storage → **Wipe Polaris data** (`Store::wipe`), after a confirmation, then Polaris restarts. _Keep projects_ (the default) removes the settings, themes, fonts, docs, scheduled tasks, usage history, SnapShots, what web pages left behind and caches and keeps the projects and their threads with their attachments and worktrees; _Everything_ removes those too, and git forgets the removed worktrees (`git worktree prune`). Only what Polaris itself keeps in its data folder is removed, by name; project folders on disk are never touched. Refused while an agent works.
 
+## Cleaning up after threads
+
+Settings → Storage has rules by which Polaris removes what no thread needs any more (`polaris-core/src/storage.rs` and `polaris-app/src/storage.rs`; the Electron app's `StorageSettings.tsx`). All are off until you switch them on; then they are applied a minute after the start, every hour, and soon after a change of the rules or a deleted thread.
+
+- **Worktrees**: those of deleted threads; those whose thread was not active for some days; those whose pull request is merged and whose commits are in the default branch; and those without a commit that the default branch lacks. For the last two the remote is asked first what is new, without a prompt for a sign-in, and an isolated project's remote is not asked at all.
+- **What is never removed**: a worktree with changes that are not committed, on no branch, on another branch than its thread's, with submodules, or with files that git ignores, such as an `.env`. Only `node_modules` and folders marked as a cache (`CACHEDIR.TAG`, as Cargo's `target` is) count as nothing. One stays, too, while its thread is on screen, was active within the hour, works, waits for you, has messages queued or belongs to a scheduled task, while two threads share it, and while a terminal or a project is in it. On Windows it stays while any program has a file open in there.
+- **The branch and the thread stay.** The composer says that the worktree was removed, and your next message makes it again in the same place, runs the project's setup action and is sent once that is done. If that fails (the branch is gone, or checked out elsewhere), a strip says why and the message waits in the queue. The same happens when you deleted the folder yourself.
+- **Screenshots** that were taken in the [browser](#web-pages) and are older than some days.
+
 ## Agent setup
 
 Settings → Providers (`polaris-core/src/setup.rs`) shows each CLI's version and sign-in state from its own status command, never an address or key. **Install** shows the maker's installer command (`claude.ai/install.sh`, `chatgpt.com/codex/install.sh`, `opencode.ai/install`) and runs it only after a second click, with the output on the card and a ten-minute limit. **Update** runs the CLI's own updater. **Sign in** runs the CLI's own sign-in in a terminal on its card, which goes away once it has worked. CLIs are found on `PATH` and in the usual per-user folders, including nvm, fnm, Volta, pnpm, asdf and mise; the program's folder is added to the agent's `PATH`.
@@ -757,7 +766,7 @@ For the independent motion studio run `POLARIS_HOME="$(mktemp -d)" POLARIS_NO_DE
 
 ## Local thread tools
 
-Right-click a local thread to open a terminal window of the system in its checkout. On an empty thread, **Create worktree** starts a new branch from HEAD under the Polaris data directory. Deleting the thread leaves the checkout and branch intact.
+Right-click a local thread to open a terminal window of the system in its checkout. On an empty thread, **Create worktree** starts a new branch from HEAD under the Polaris data directory. Deleting the thread leaves the branch alone, and the checkout too unless Settings → Storage says otherwise (_Cleaning up after threads_).
 
 **Save checkpoint** replaces the thread’s manual Git snapshot. **Restore checkpoint** asks before replacing tracked files, removing newer untracked files and resetting staging. Ignored files are not saved and not removed. If one is in the place of a saved file, it is replaced and its contents go with the previous ones; a folder with ignored files in that place stops the restore before anything changes. The previous contents are kept under the safety ref shown after restore. These operations affect every thread sharing that checkout.
 

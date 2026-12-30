@@ -570,7 +570,9 @@ impl App {
                 "Bring in projects and threads from other Polaris instances, T3 Code and OpenCode.",
                 small_button(t, "Open", Msg::GoImport, false),
             )]
-        ), self.wipe_card(t)]
+        )]
+        .extend(self.storage_cards(t))
+        .push(self.wipe_card(t))
     }
 
     /// Wiping Polaris's data, with or without the projects.
@@ -681,6 +683,12 @@ const SEARCHABLE: &[(&str, Section)] = &[
     ("Project panel", Section::SourceControl),
     ("Data folder", Section::Storage),
     ("Import projects and threads", Section::Storage),
+    ("Delete worktrees with deleted threads", Section::Storage),
+    ("Delete inactive worktrees", Section::Storage),
+    ("Delete merged worktrees", Section::Storage),
+    ("Delete unchanged worktrees", Section::Storage),
+    ("Delete old page screenshots", Section::Storage),
+    ("Wipe data", Section::Storage),
     ("Your devices", Section::Connections),
     ("Pair a device", Section::Connections),
     ("Relay", Section::Connections),

@@ -377,6 +377,11 @@ impl App {
         self.active_lead().filter(|_| self.page == Page::Chat)
     }
 
+    /// The folders that the terminals began in.
+    pub(crate) fn term_dirs(&self) -> impl Iterator<Item = PathBuf> + '_ {
+        self.terms.shells.values().map(|shell| shell.terminal.dir().to_owned())
+    }
+
     /// The drawer of a thread is open, under its chat.
     pub fn drawer_open(&self, lead: &str) -> bool {
         self.page == Page::Chat && self.terms.places.shown(lead).is_some()

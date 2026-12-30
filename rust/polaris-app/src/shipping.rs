@@ -730,7 +730,8 @@ impl App {
         if let Some(work) = self.ship.works.get(dir) {
             return Some(column![working(t, work)]);
         }
-        let facts = self.panel.git.get(&p.id).filter(|f| f.dir == *dir && !f.repo && !p.computer && !p.roblox)?;
+        // A worktree that was removed has no folder to make one in.
+        let facts = self.panel.git.get(&p.id).filter(|f| f.dir == *dir && !f.repo && !p.computer && !p.roblox && dir.exists())?;
         if facts.inside.is_empty() {
             return Some(column![press(t, row![glyph(t, "git-branch-plus", t.muted_foreground), label(t, "Initialize Git", 1.0)], Some(on(ShipMsg::Init(p.id.clone()))))]);
         }

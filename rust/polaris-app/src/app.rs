@@ -693,6 +693,7 @@ pub enum Msg {
     /// The panel's Diff tab (`diff_tab.rs`).
     Diff(crate::diff_tab::DiffMsg),
     Combined(CombinedMsg),
+    Storage(crate::storage::StorageMsg),
     /// Two threads side by side (`split.rs`).
     Split(crate::split::SplitMsg),
     Files(crate::file_tab::FilesMsg),
@@ -1138,6 +1139,7 @@ pub struct App {
     pub conn: crate::connections::Connections,
     /// Other devices of yours that are let in (`link.rs`).
     pub link: crate::link::Link,
+    pub storage: crate::storage::Storage,
     pub acp: crate::acp_view::AcpUi,
     /// The state Settings shows Frogurt in.
     pub frog_preview: polaris_frog::State,
@@ -1339,6 +1341,7 @@ impl App {
             last_save: Instant::now(),
             limits: HashMap::new(),
             diffs: Default::default(),
+            storage: Default::default(),
             combined: Default::default(),
             files: Default::default(),
             terms: Default::default(),
@@ -2488,6 +2491,7 @@ impl App {
             }
             Msg::Diff(msg) => return self.diff_update(msg),
             Msg::Combined(msg) => return self.combined_update(msg),
+            Msg::Storage(msg) => return self.storage_update(msg),
             Msg::Split(m) => return self.split_update(m),
             Msg::Files(msg) => return self.files_update(msg),
             Msg::TurnPicture(id, began, picture) => {
@@ -3530,6 +3534,7 @@ impl App {
                 }
                 let r = self.store.delete_thread(&id);
                 self.report(r);
+                self.storage_soon();
             }
             Msg::Stop => {
                 if let Some(id) = self.active_thread.clone() {
@@ -3748,7 +3753,7 @@ impl App {
                 let signing_in = if self.setup.tick() { self.setup_update(crate::providers_view::SetupMsg::Check) } else { Task::none() };
                 // Scheduled tasks are checked every 15 s.
                 let tasks = if self.ticks % 3 == 0 { self.run_due_tasks() } else { Task::none() };
-                let tasks = Task::batch([tasks, self.link_missed(), self.pull_beat()]);
+                let tasks = Task::batch([tasks, self.link_missed(), self.pull_beat(), self.storage_tick()]);
                 // The composer glow and usage button need fresh limits without opening the popup.
                 if self.ticks % 60 == 0 {
                     return Task::batch([tasks, signing_in, self.fetch_usage(), self.fetch_quota(false), self.load_history()]);
@@ -3967,7 +3972,8 @@ impl App {
         // The replies quoted with it go ahead of the words.
         let prompt = polaris_core::context::with_quotes(&message.quotes, &message.text);
         let (task, went) = self.send_now(thread_id, prompt, message.attachments.clone());
-        (task, if went { Sent::Went } else { Sent::Not })
+        let waits = self.scripts.holds(thread_id);
+        (task, if waits { Sent::Waits } else if went { Sent::Went } else { Sent::Not })
     }
 
     /// Sends `prompt` in the thread now. Sent while a turn runs, it steers it
@@ -4003,7 +4009,8 @@ impl App {
         let (steer, files) = if steer && others { (false, self.turn_stopped(thread_id)) } else { (steer, Task::none()) };
         let before = self.thread(thread_id).map_or(0, |t| t.messages.len());
         let task = Task::batch([files, self.start_turn_with(thread_id.to_owned(), prompt, attachments, steer)]);
-        let went = self.thread(thread_id).is_some_and(|t| t.messages.len() > before);
+        // Or its worktree is made again first, and it waits in the queue.
+        let went = self.thread(thread_id).is_some_and(|t| t.messages.len() > before) || self.scripts.holds(thread_id);
         if steer && !went {
             // It could not go on: the turn that was stopped for it is over, as if stopped by hand.
             let files = self.turn_stopped(thread_id);
@@ -4433,6 +4440,8 @@ impl App {
         let task = self.start_turn(thread_id.to_owned(), prompt, next.attachments.clone());
         if self.thread(thread_id).is_some_and(|t| t.messages.len() > before) {
             self.queue_shifted(thread_id, 0);
+        } else if self.scripts.holds(thread_id) {
+            // It is first in line again, until its worktree is there.
         } else if let Some(t) = self.store.thread_mut(thread_id) {
             // It could not start (the notice says why): it is first in line again, and the queue waits.
             t.requeue(next);
@@ -4554,6 +4563,15 @@ impl App {
         }
         let Some(mut thread) = self.thread(&thread_id).cloned() else { return Task::none() };
         let Some(mut project) = self.project(&thread.project_id).cloned() else { return Task::none() };
+        if !steer && self.worktree_away(&thread) {
+            // The folder is made again first. The prompt goes once that is done.
+            if let Some(t) = self.store.thread_mut(&thread_id) {
+                let (quotes, words) = polaris_core::context::split_quotes(&prompt);
+                t.queued.insert(0, Queued { text: words.to_owned(), quotes, attachments });
+                t.queue_held = false;
+            }
+            return if self.scripts.holds(&thread_id) { Task::none() } else { self.bring_back(&thread_id) };
+        }
         if let Some(w) = &thread.worktree {
             if !w.path.join(".git").is_file() || project.remote.is_some() {
                 self.say(Tone::Error, "Thread worktree unavailable", "Its folder is gone, or is no Git worktree any more.");

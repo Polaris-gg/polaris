@@ -53,6 +53,7 @@ mod stacked;
 mod streamed;
 mod star;
 mod stash;
+mod storage;
 mod companion;
 mod cover;
 mod dashboard;

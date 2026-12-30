@@ -68,6 +68,7 @@ pub mod ship;
 pub mod skills;
 pub mod snapshot;
 pub mod stash;
+pub mod storage;
 pub mod store;
 pub mod streaming;
 pub mod subagent;

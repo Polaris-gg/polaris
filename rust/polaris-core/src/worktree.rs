@@ -99,6 +99,57 @@ pub fn remove(repo: &Path, path: &Path, force: bool) -> Result<()> {
     Ok(())
 }
 
+/// Ends the name of a worktree's folder that is being deleted. `create` makes no names with a dot.
+const GONE: &str = ".gone";
+
+/// Takes a worktree away that has nothing to lose, which is for the caller to know. It is moved
+/// aside before anything in it is deleted: on Windows that fails while a program has a file open in
+/// there, and then all of it stays.
+pub fn put_away(repo: &Path, path: &Path) -> Result<()> {
+    let name = path.file_name().context("not a worktree's folder")?.to_string_lossy();
+    let aside = path.with_file_name(format!("{name}{GONE}"));
+    std::fs::rename(path, &aside).context("It is in use.")?;
+    let around: Vec<&Path> = path.parent().into_iter().collect();
+    if let Err(e) = git_with(repo, &around, &["worktree", "remove", &path.to_string_lossy()]) {
+        std::fs::rename(&aside, path)?;
+        return Err(e);
+    }
+    // What stays of it is tried again by the next clean-up.
+    let _ = crate::store::remove_dir(&aside);
+    Ok(())
+}
+
+/// A folder that `put_away` could not delete all of.
+pub fn is_gone(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| name.to_string_lossy().ends_with(GONE))
+}
+
+/// Makes a worktree that is gone again, in its place and on its branch.
+pub fn bring_back(repo: &Path, path: &Path, branch: &str) -> Result<()> {
+    if std::fs::read_dir(path).is_ok_and(|mut inside| inside.next().is_some()) {
+        bail!("Its folder {} is no worktree any more.", path.display());
+    }
+    if let Some(other) = list(repo).into_iter().find(|w| w.branch == branch && real(&w.path) != real(path)) {
+        bail!("Its branch {branch} is checked out in {}.", other.path.display());
+    }
+    let parent = path.parent().context("not a worktree's folder")?;
+    std::fs::create_dir_all(parent).context("could not make the worktrees folder")?;
+    // Git may still know the folder that is gone, which is no hindrance. A branch that only a
+    // remote has is made again from there.
+    let made = git_with(repo, &[parent], &["worktree", "add", "--force", &path.to_string_lossy(), branch]);
+    if made.is_err() && !branch_exists(repo, branch) {
+        bail!("There is no branch {branch} any more.");
+    }
+    made.map(|_| ())
+}
+
+/// A path as the system names it, so that two can be compared. A folder that is not there goes by
+/// the one it was in.
+pub fn real(path: &Path) -> PathBuf {
+    let whole = path.canonicalize().ok();
+    whole.or_else(|| Some(path.parent()?.canonicalize().ok()?.join(path.file_name()?))).unwrap_or_else(|| path.to_owned())
+}
+
 /// Whether a worktree has uncommitted changes (including new files).
 pub fn dirty(path: &Path) -> bool {
     git(path, &["status", "--porcelain"]).map(|s| !s.is_empty()).unwrap_or(false)
@@ -189,6 +240,36 @@ mod tests {
         assert!(!wt.path.exists());
         assert!(branch_exists(&repo, "polaris/add-search"), "the branch outlives its folder");
         assert_eq!(list(&repo).len(), 1);
+        fs::remove_dir_all(&repo).unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn one_that_was_put_away_comes_back() {
+        let repo = repo();
+        let root = std::env::temp_dir().join(format!("polaris-wt-root-{}", crate::model::new_id("b")));
+        let [a, b] = ["a", "b"].map(|name| create(&repo, &root, name, None).unwrap());
+        fs::write(a.path.join("c.txt"), "c").unwrap();
+        git(&a.path, &["add", "."]).unwrap();
+        git(&a.path, &["-c", "user.email=t@e.com", "-c", "user.name=T", "commit", "-q", "-m", "c"]).unwrap();
+        put_away(&repo, &a.path).unwrap();
+        assert!(!a.path.exists() && list(&repo).len() == 2, "neither the folder nor git's note of it is left");
+        assert_eq!(fs::read_dir(a.path.parent().unwrap()).unwrap().count(), 1, "nor anything beside it");
+        bring_back(&repo, &a.path, &a.branch).unwrap();
+        assert!(a.path.join("c.txt").exists() && current_branch(&a.path).as_ref() == Some(&a.branch));
+        // The same for one that somebody deleted by hand, which git still lists.
+        fs::remove_dir_all(&b.path).unwrap();
+        bring_back(&repo, &b.path, &b.branch).unwrap();
+        assert!(b.path.join("a.txt").exists());
+
+        // What stands in its place stays, and a branch is not checked out twice.
+        let no = |path: &Path, branch: &str| bring_back(&repo, path, branch).unwrap_err().to_string();
+        assert!(no(&b.path, &b.branch).contains("no worktree any more"));
+        assert!(no(&root.join("c"), &b.branch).contains("is checked out in"));
+        assert_eq!(no(&root.join("c"), "polaris/c"), "There is no branch polaris/c any more.");
+        // One that git will not let go of is as it was.
+        git(&repo, &["worktree", "lock", &a.path.to_string_lossy()]).unwrap();
+        assert!(put_away(&repo, &a.path).is_err() && a.path.join("c.txt").exists());
         fs::remove_dir_all(&repo).unwrap();
         let _ = fs::remove_dir_all(&root);
     }

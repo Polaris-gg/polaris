@@ -406,6 +406,32 @@ pub async fn pull(dir: &Path) -> Result<(String, usize)> {
     Ok((copy, new))
 }
 
+/// Asks what is new on the remote that the branch goes to, and on the one it came from. Nothing in
+/// the folder changes. It runs without anybody having asked for it, so it asks nobody for a sign-in.
+pub async fn fetch(dir: &Path) -> Result<()> {
+    if crate::sandbox::is_isolated(dir) {
+        return Ok(());
+    }
+    let at = dir.to_owned();
+    let remotes = tokio::task::spawn_blocking(move || {
+        let (own, all) = both(|| standing(&at).remote, || git_sync(&at, &["remote"]).unwrap_or_default());
+        let first = all.lines().find(|r| *r == "origin").or(all.lines().next()).map(str::to_owned);
+        let mut remotes: Vec<String> = own.into_iter().filter(|own| all.lines().any(|r| r == own)).chain(first).collect();
+        remotes.dedup();
+        let forge = |r: &String| Some(pulls::forge_repo(&git_sync(&at, &["remote", "get-url", r])?, &crate::forgejo::known_hosts())?.0);
+        remotes.into_iter().map(|r| (forge(&r).unwrap_or_default(), r)).collect::<Vec<_>>()
+    });
+    let git = || {
+        let mut git = crate::git::command(dir)?;
+        git.envs([("GCM_INTERACTIVE", "never"), ("GIT_ASKPASS", ""), ("SSH_ASKPASS_REQUIRE", "never")]);
+        Ok(git)
+    };
+    for (forge, remote) in remotes.await? {
+        on_server(git, &forge, &["fetch", "--quiet", &remote], 60).await?;
+    }
+    Ok(())
+}
+
 /// The checked-out commit: its short name, and the first line of its message.
 pub fn last(dir: &Path) -> Option<(String, String)> {
     let line = git_sync(dir, &["log", "-1", "--format=%h %s"])?;
@@ -588,6 +614,16 @@ mod tests {
         assert_eq!((harbor.there("fork.git", "main"), harbor.there("server.git", "main")), ("for the fork".into(), "first".into()));
         assert_eq!(run(&app, &["rev-parse", "--abbrev-ref", "@{upstream}"]), "origin/main", "updates still come from there");
         assert_eq!((standing(&app).copy.as_deref(), standing(&app).ahead), (Some("fork/main"), 0));
+        // Both are asked what is new, and nothing changes here.
+        let mate = harbor.clone("mate");
+        save(&mate, "b.txt", "theirs");
+        for to in ["origin", &harbor.server("fork.git")] {
+            run(&mate, &["push", "-q", "--force", to, "main"]);
+        }
+        let here = run(&app, &["rev-parse", "HEAD"]);
+        wait(fetch(&app)).unwrap();
+        let theirs = run(&mate, &["rev-parse", "HEAD"]);
+        assert_eq!(run(&app, &["rev-parse", "origin/main", "fork/main", "HEAD"]).lines().collect::<Vec<_>>(), [&theirs, &theirs, &here]);
 
         // Somebody's pull request, as `gh pr checkout` leaves it: an address, and their branch's name.
         run(&harbor.0, &["init", "-q", "--bare", "-b", "main", "theirs.git"]);

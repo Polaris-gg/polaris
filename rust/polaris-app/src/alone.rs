@@ -2,16 +2,33 @@
 //! program share. So such a test starts itself again as a process of its own, with folders of its
 //! own and no agent on its path.
 
-use crate::app::App;
+use crate::app::{App, Msg};
 use iced::advanced::{clipboard, mouse, renderer::Headless};
-use iced::{Event, Point, window};
+use iced::futures::{StreamExt, stream::SelectAll};
+use iced::{Event, Point, Task, window};
 use iced_runtime::user_interface::{Cache, UserInterface};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 const FOLDER: &str = "POLARIS_TEST_ALONE";
 
 /// Runs `test`, which is ignored otherwise, in a process of its own.
 pub fn run(test: &str) {
+    run_with(test, |home| home.to_owned());
+}
+
+/// The same with git on its path, but without what else is there: that can be an agent.
+pub fn run_with_git(test: &str) {
+    run_with(test, |home| {
+        let name = format!("git{}", std::env::consts::EXE_SUFFIX);
+        let git = std::env::split_paths(&std::env::var_os("PATH").unwrap()).map(|dir| dir.join(&name)).find(|git| git.is_file()).expect("git is on the path");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&git, home.join(name)).unwrap();
+        // Git for Windows has a folder of its own, and works only from there.
+        if cfg!(windows) { git.parent().unwrap().to_owned() } else { home.to_owned() }
+    });
+}
+
+fn run_with(test: &str, path: impl Fn(&Path) -> PathBuf) {
     let dir = std::env::temp_dir().join(format!("polaris-{}-{}", test.replace("::", "-"), std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("home")).unwrap();
@@ -21,7 +38,7 @@ pub fn run(test: &str) {
         .env("POLARIS_HOME", dir.join("polaris"))
         .env("POLARIS_NO_DESKTOP_ENTRY", "1")
         .envs(["HOME", "USERPROFILE", "XDG_CONFIG_HOME", "APPDATA", "LOCALAPPDATA"].map(|k| (k, dir.join("home"))))
-        .env("PATH", dir.join("home"))
+        .env("PATH", path(&dir.join("home")))
         .output()
         .unwrap();
     let said = format!("{}\n{}", String::from_utf8_lossy(&run.stdout), String::from_utf8_lossy(&run.stderr));
@@ -33,6 +50,17 @@ pub fn run(test: &str) {
 /// tests.
 pub fn folder() -> Option<PathBuf> {
     std::env::var_os(FOLDER).map(PathBuf::from)
+}
+
+/// Does what the app asked for, and what comes of that, until there is nothing left to do.
+pub async fn see_through(app: &mut App, task: Task<Msg>) {
+    let mut work = SelectAll::new();
+    work.extend(iced_runtime::task::into_stream(task));
+    while let Some(action) = work.next().await {
+        if let iced_runtime::Action::Output(msg) = action {
+            work.extend(iced_runtime::task::into_stream(app.update(msg)));
+        }
+    }
 }
 
 /// The mouse in the app's window, which is in memory only (`headless.rs`): the app is told what it
