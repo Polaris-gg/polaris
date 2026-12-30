@@ -68,7 +68,7 @@ pub enum ScriptMsg {
     Done(String, Result<(), String>),
     /// The worktree of a thread that goes on is there again, or the one that it was to get (which is
     /// this), or it could not be made.
-    Back(String, Result<Option<WorktreeRef>, String>),
+    Back(String, Result<Made, String>),
     Cancel(String),
     Again(String),
     Dismiss(String),
@@ -91,6 +91,15 @@ pub struct Editing {
     listening: bool,
     trouble: Option<String>,
     doubt: bool,
+}
+
+/// What came of making a worktree.
+#[derive(Clone, Debug, Default)]
+pub struct Made {
+    /// The one that the thread was to get.
+    new: Option<WorktreeRef>,
+    /// Why there is nothing in its submodules.
+    lacks: Option<String>,
 }
 
 /// What the folder of a thread waits for.
@@ -316,8 +325,11 @@ impl App {
                 match end {
                     // One that is there again is as good as new: it is set up as one, and then what
                     // was sent goes.
-                    Ok(new) if waited.is_some() => {
-                        if let Some(w) = new {
+                    Ok(made) if waited.is_some() => {
+                        if let Some(why) = made.lacks {
+                            self.say(crate::notes::Tone::Warn, "The worktree lacks its submodules", why);
+                        }
+                        if let Some(w) = made.new {
                             self.say(crate::notes::Tone::Good, "Worktree created", format!("The thread works on {} now.", w.branch));
                             if let Some(t) = self.store.thread_mut(&thread) {
                                 t.worktree = Some(w);
@@ -451,7 +463,7 @@ impl App {
         let Some(t) = self.thread(thread_id) else { return Task::none() };
         let Some((p, w)) = self.project(&t.project_id).zip(t.worktree.clone()) else { return Task::none() };
         let (name, work) = (w.branch.clone(), self.worktree_again(p.path.clone(), w));
-        self.wait_for_worktree(thread_id, Step::Again, name, async move { work.await.map(|()| None) })
+        self.wait_for_worktree(thread_id, Step::Again, name, async move { work.await.map(|lacks| Made { new: None, lacks }) })
     }
 
     /// Gives a thread that has not begun a worktree of its own.
@@ -459,26 +471,30 @@ impl App {
         let Some(t) = self.thread(thread_id).filter(|_| self.movable(thread_id)) else { return Task::none() };
         let Some(p) = self.project(&t.project_id).filter(|p| p.remote.is_none()) else { return Task::none() };
         let (repo, name) = (p.path.clone(), t.title.clone());
-        let prefix = polaris_core::source_control::prefix_of(&self.settings().source_control.prefix);
+        let st = self.settings();
+        let prefix = polaris_core::source_control::prefix_of(&st.source_control.prefix);
+        let (from_remote, modules) = (st.worktree_from_remote, st.worktree_submodules);
         let here = Arc::new(());
         let waits = Arc::downgrade(&here);
-        let make = move || {
-            let base = worktree::current_branch(&repo);
-            let made = worktree::create(&repo, &polaris_core::store::home_dir().join("worktrees"), &prefix, &name, None).map_err(|e| format!("{e:#}"))?;
-            // It was cancelled meanwhile, or the thread is gone.
-            if waits.strong_count() == 0 {
-                let _ = worktree::undo(&repo, &made);
-            }
-            Ok(Some(WorktreeRef { path: made.path, branch: made.branch, base }))
-        };
         self.wait_for_worktree(thread_id, Step::New, String::new(), async move {
             let _here = here;
+            let from = if from_remote { polaris_core::ship::newest(&repo).await } else { None };
+            let make = move || {
+                let base = worktree::current_branch(&repo);
+                let made = worktree::create(&repo, &polaris_core::store::home_dir().join("worktrees"), &prefix, &name, from.as_deref()).map_err(|e| format!("{e:#}"))?;
+                let lacks = worktree::fill(&repo, &made.path, modules).err().map(|e| format!("{e:#}"));
+                // It was cancelled meanwhile, or the thread is gone.
+                if waits.strong_count() == 0 {
+                    let _ = worktree::undo(&repo, &made);
+                }
+                Ok(Made { new: Some(WorktreeRef { path: made.path, branch: made.branch, base }), lacks })
+            };
             tokio::task::spawn_blocking(make).await.unwrap_or_else(|e| Err(e.to_string()))
         })
     }
 
     /// The thread's messages wait until its worktree is there.
-    fn wait_for_worktree(&mut self, thread_id: &str, step: Step, name: String, work: impl Future<Output = Result<Option<WorktreeRef>, String>> + Send + 'static) -> Task<Msg> {
+    fn wait_for_worktree(&mut self, thread_id: &str, step: Step, name: String, work: impl Future<Output = Result<Made, String>> + Send + 'static) -> Task<Msg> {
         let id = thread_id.to_owned();
         let (task, work) = Task::perform(work, move |end| Msg::Script(ScriptMsg::Back(id.clone(), end))).abortable();
         // They wait for this now, not for the one that failed before.

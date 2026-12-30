@@ -359,7 +359,6 @@ impl App {
             .map(|t| t.id.clone())
     }
 
-    /// Changes where a thread sits in the sidebar, and saves.
     /// Polaris's projects folder, where new projects go.
     pub fn projects_root(&self) -> PathBuf {
         polaris_core::clone::projects_root(&self.settings().projects_in)

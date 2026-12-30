@@ -93,14 +93,32 @@ pub struct ModelMenu {
     pub naming: Option<String>,
 }
 
+/// A setting that is picked from a list.
+#[derive(Clone, Debug)]
+pub enum Set {
+    StartPage(StartPage),
+    UsageLow(u32),
+    DiffColors(DiffColors),
+    Submodules(Submodules),
+    /// Nothing: the font of code.
+    TerminalFont(Option<String>),
+    TerminalSize(u32),
+    /// Nothing: the interface font.
+    PromptFont(Option<String>),
+    PromptSize(u32),
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum Flag {
     IsolateNew,
     SidebarArtwork,
     ConfirmDelete,
     ConfirmDeleteThread,
+    ConfirmUnpin,
+    ConfirmArchive,
     WriteTitles,
-    OpenLastThread,
+    WorktreeFromRemote,
+    WordWrap,
     AutoResume,
     SnoozeLimited,
     ContinueAfterRestart,
@@ -655,6 +673,7 @@ pub enum Msg {
     SetSendKey(polaris_core::model::SendKey),
     SetChatWidth(polaris_core::model::ChatWidth),
     SetHours(polaris_core::clock::Hours),
+    Set(Set),
     SetResponseStreaming(polaris_core::streaming::Mode),
     /// Time to look at the replies being written (`streamed.rs`).
     Streaming,

@@ -309,7 +309,8 @@ impl App {
             app.settings().hours.set();
         }
         crate::uifont::set(ui_family(app.settings()).as_deref());
-        crate::uifont::set_code(app.settings().code_font_family.as_deref());
+        crate::uifont::set_own(app.settings());
+        app.blocks.straight = app.settings().code_straight;
         // Before the first glyph is drawn: the glyph cache keeps whatever it rasterized first.
         cosmic_text::set_smoothing(app.settings().font_smoothing);
         let layout = app.store.state.layout.clone();
@@ -454,8 +455,10 @@ impl App {
             }
             _ => {}
         }
+        let start_page = app.settings().start_page;
         if app.active_thread.is_none()
             && app.store.state.settings.open_last_thread
+            && start_page != StartPage::NewThread
             && let Some(split) = &layout.split
         {
             app.split_restore(split);
@@ -471,6 +474,10 @@ impl App {
                 .map(|t| t.id.clone());
         }
         app.drop_empty_threads();
+        // What was asked for on the command line, or by a scripted run, goes before the setting.
+        if app.page == Page::Dashboard && std::env::var_os("POLARIS_SHOT_PAGE").is_none() {
+            app.open_start_page(start_page);
+        }
         let all_git = Task::batch([app.git_all(), app.refresh_git()]);
         let first_run = app.store.state.projects.is_empty() && polaris_core::import::default_db().exists();
         let import = if first_run {
@@ -530,6 +537,30 @@ impl App {
     }
 
     /// Puts a saved arrangement back (at startup).
+    /// Turns from the dashboard to the page that Polaris is to open on, where there is something to
+    /// show there.
+    fn open_start_page(&mut self, page: StartPage) {
+        match page {
+            StartPage::Dashboard => return,
+            StartPage::LastThread if self.active_thread.is_none() => return,
+            StartPage::LastThread => {}
+            StartPage::NewThread => {
+                let Some(project) = self.latest_project() else { return };
+                let Ok(id) = self.fresh_thread(&project, None) else { return };
+                self.active_thread = Some(id);
+            }
+        }
+        self.page = Page::Chat;
+    }
+
+    /// The project of the thread in which something happened last, else the one added last.
+    fn latest_project(&self) -> Option<String> {
+        let shown: Vec<&Project> = self.store.state.projects.iter().filter(|p| !p.hidden).collect();
+        let of = |t: &Thread| shown.iter().find(|p| p.id == t.project_id).map(|p| p.id.clone());
+        let latest = self.store.state.threads.iter().filter(|t| of(t).is_some()).max_by_key(|t| t.updated_at).and_then(of);
+        latest.or_else(|| shown.last().map(|p| p.id.clone()))
+    }
+
     pub(super) fn restore_layout(&mut self, l: &Layout) {
         use crate::pages::{ImportTab, UsageTab};
         use crate::panel::Surface;

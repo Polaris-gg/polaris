@@ -277,7 +277,7 @@ impl App {
         let head = column![
             text(p.title.clone()).size(t.s(19.0)),
             text(meta).size(t.s(12.0)).color(t.muted_foreground),
-            row![text(format!("+{}", p.additions)).size(t.s(12.0)).color(t.primary_text), text(format!("−{}", p.deletions)).size(t.s(12.0)).color(t.error)].spacing(8),
+            row![text(format!("+{}", p.additions)).size(t.s(12.0)).color(t.added()), text(format!("−{}", p.deletions)).size(t.s(12.0)).color(t.removed())].spacing(8),
             row![
                 button_of("bot", "Review in a thread".into(), PrMsg::Review),
                 button_of("git-branch", "Check out".into(), PrMsg::Checkout),
@@ -385,8 +385,8 @@ fn diff_view<'a>(t: Tokens, d: &'a Detail) -> El<'a> {
     for (path, added, removed) in d.files.iter().take(200) {
         files = files.push(row![
             text(path.clone()).size(t.s(12.0)).width(Length::Fill),
-            text(format!("+{added}")).size(t.s(12.0)).color(t.primary_text),
-            text(format!("−{removed}")).size(t.s(12.0)).color(t.error),
+            text(format!("+{added}")).size(t.s(12.0)).color(t.added()),
+            text(format!("−{removed}")).size(t.s(12.0)).color(t.removed()),
         ]
         .spacing(10));
     }
@@ -398,9 +398,9 @@ fn diff_view<'a>(t: Tokens, d: &'a Detail) -> El<'a> {
         } else if line.starts_with("+++") || line.starts_with("---") || line.starts_with("index ") || line.starts_with("@@") {
             (t.muted_foreground, None)
         } else if line.starts_with('+') {
-            (t.primary_text, Some(Color { a: 0.12, ..t.primary_text }))
+            (t.added(), Some(Color { a: 0.12, ..t.added() }))
         } else if line.starts_with('-') {
-            (t.error, Some(Color { a: 0.12, ..t.error }))
+            (t.removed(), Some(Color { a: 0.12, ..t.removed() }))
         } else {
             (t.foreground, None)
         };

@@ -137,7 +137,7 @@ pub(crate) fn stats<'a>(t: Tokens, added: usize, removed: usize) -> El<'a> {
 }
 
 fn stat<'a>(t: Tokens, sign: char, lines: usize, size: f32) -> El<'a> {
-    text(format!("{sign}{}", count(lines))).size(t.s(size)).font(uifont::code_font()).color(if sign == '+' { t.success } else { t.error }).wrapping(Wrapping::None).into()
+    text(format!("{sign}{}", count(lines))).size(t.s(size)).font(uifont::code_font()).color(if sign == '+' { t.added() } else { t.removed() }).wrapping(Wrapping::None).into()
 }
 
 /// The same in a column of its own, four characters wide.

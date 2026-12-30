@@ -2,12 +2,15 @@
 //! `apps/web/src/index.css` (read from its running page, so mixes and contrast steps are in).
 
 use iced::Color;
+use polaris_core::model::DiffColors;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Tokens {
     pub dark: bool,
     /// Text size multiplier from Settings → Appearance.
     pub scale: f32,
+    /// What tells lines that came from lines that went.
+    pub changes: DiffColors,
     pub background: Color,
     pub foreground: Color,
     /// Cards and the composer.
@@ -194,6 +197,7 @@ impl Tokens {
         Self {
             dark: false,
             scale: 1.0,
+            changes: DiffColors::RedGreen,
             background: hex(0xfcfcfc),
             foreground: hex(0x27272a),
             card: white,
@@ -239,6 +243,7 @@ impl Tokens {
         Self {
             dark: true,
             scale: 1.0,
+            changes: DiffColors::RedGreen,
             background: hex(0x0a0a0a),
             foreground: hex(0xf5f5f5),
             card: hex(0x111111),
@@ -369,6 +374,24 @@ impl Tokens {
             error_surface: get("errorSurface", self.error_surface),
             warning: get("warning", self.warning),
             ..self
+        }
+    }
+
+    /// Lines that came, and how many (`--diff-addition`).
+    pub fn added(&self) -> Color {
+        match (self.changes, self.dark) {
+            (DiffColors::RedGreen, _) => self.success,
+            (DiffColors::BlueOrange, true) => oklch(0.707, 0.165, 254.624),
+            (DiffColors::BlueOrange, false) => oklch(0.546, 0.245, 262.881),
+        }
+    }
+
+    /// Lines that went (`--diff-deletion`).
+    pub fn removed(&self) -> Color {
+        match (self.changes, self.dark) {
+            (DiffColors::RedGreen, _) => self.error,
+            (DiffColors::BlueOrange, true) => oklch(0.75, 0.183, 55.934),
+            (DiffColors::BlueOrange, false) => oklch(0.646, 0.222, 41.116),
         }
     }
 

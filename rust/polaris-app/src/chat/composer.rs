@@ -218,15 +218,18 @@ impl App {
         let (steers, edits) = (self.steers_next(thread), self.edits_last(thread));
         let caret = typed.cursor();
         let caret = (caret.position.line, caret.position.column, caret.selection.is_some());
+        // The size that is picked for what is typed here, and a line of it with the field's edges.
+        let size = t.s(self.settings().prompt_font_size.clamp(12, 20) as f32);
+        let line = (size * BODY_LINE + 8.0).max(t.s(32.0));
         let editor = text_editor(typed);
         let editor = if here { editor.id(crate::app::COMPOSER_ID) } else { editor }
-            .font(uifont::current())
+            .font(uifont::prompt())
             .placeholder(if folded { String::new() } else { self.composer_hint(thread) })
             .on_action(Msg::Editor)
             .height(Length::Shrink)
-            .min_height(t.s(if folded { 32.0 } else { 70.0 }))
-            .max_height(t.s(if folded { 32.0 } else { 228.0 }))
-            .size(t.s(BODY))
+            .min_height(if folded { line } else { t.s(70.0) })
+            .max_height(if folded { line } else { t.s(228.0) })
+            .size(size)
             .line_height(BODY_LINE)
             .padding(4)
             .key_binding(move |kp| {
@@ -425,7 +428,7 @@ impl App {
         // hint is cut to its one line, where the field's own would go on in another.
         let cover = folded.then(|| {
             let unfold = Msg::Feed(thread.id.clone(), crate::feed::Scrolled::Unfold);
-            let line = typed.is_empty().then(|| fit(self.composer_hint(thread), t.s(BODY)).color(hint).line(t.s(BODY) * BODY_LINE));
+            let line = typed.is_empty().then(|| fit(self.composer_hint(thread), size).font(uifont::prompt()).color(hint).line(size * BODY_LINE));
             mouse_area(container(Column::new().push(line)).padding(4).width(Length::Fill).height(Length::Fill)).on_press(unfold).interaction(iced::mouse::Interaction::Text)
         });
         let field = container(stack![editor].push(cover)).width(Length::Fill);

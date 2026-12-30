@@ -33,8 +33,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-/// Letters are this large, a row this much taller, and so much stays free around the cells.
-const LETTERS: f32 = 12.0;
+/// A row is this much taller than its letters are large, and so much stays free around the cells.
 const LINE: f32 = 1.35;
 const PAD: f32 = 4.0;
 /// The cursor is there for this long, then away for as long.
@@ -395,16 +394,14 @@ fn parts(c: char, w: f32, h: f32, one: f32) -> Vec<(Rectangle, f32)> {
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Face {
     font: Font,
-    scale: f32,
     letters: f32,
     cell: Size,
 }
 
 impl Face {
-    fn new(font: Font, scale: f32) -> Face {
-        let letters = LETTERS * scale;
+    fn new(font: Font, letters: f32) -> Face {
         let ten = Paragraph::with_text(content("MMMMMMMMMM", letters, letters * LINE, font));
-        Face { font, scale, letters, cell: Size::new(ten.min_bounds().width / 10.0, (letters * LINE).round()) }
+        Face { font, letters, cell: Size::new(ten.min_bounds().width / 10.0, (letters * LINE).round()) }
     }
 
     /// What there is room for. `None`: for nothing yet.
@@ -418,7 +415,8 @@ impl Face {
 
 /// What a terminal has room for in a window that looks like this.
 pub fn fits(t: Tokens, room: Size) -> terminal::Size {
-    let face = Face::new(uifont::code_font(), t.scale);
+    let (font, size) = uifont::terminal();
+    let face = Face::new(font, size * t.scale);
     face.fits(room).unwrap_or(terminal::Size { columns: 80, rows: 24, cell: (8, 16) })
 }
 
@@ -770,9 +768,10 @@ impl<M> Widget<M, iced::Theme, iced::Renderer> for TermView<'_, M> {
 
     fn layout(&mut self, tree: &mut Tree, _renderer: &iced::Renderer, limits: &layout::Limits) -> layout::Node {
         let state = tree.state.downcast_mut::<State>();
-        let (font, scale) = (uifont::code_font(), self.t.scale);
-        if state.face.is_none_or(|face| (face.font, face.scale) != (font, scale)) {
-            state.face = Some(Face::new(font, scale));
+        let (font, size) = uifont::terminal();
+        let letters = size * self.t.scale;
+        if state.face.is_none_or(|face| (face.font, face.letters) != (font, letters)) {
+            state.face = Some(Face::new(font, letters));
             state.shaped.get_mut().words.clear();
         }
         layout::Node::new(limits.max())
@@ -1272,7 +1271,7 @@ mod tests {
 
     #[test]
     fn a_terminal_has_the_cells_there_is_room_for() {
-        let face = Face { font: Font::MONOSPACE, scale: 1.0, letters: 12.0, cell: Size::new(7.2, 16.0) };
+        let face = Face { font: Font::MONOSPACE, letters: 12.0, cell: Size::new(7.2, 16.0) };
         let fits = |w: f32, h: f32| face.fits(Size::new(w, h)).map(|size| (size.columns, size.rows));
         assert_eq!((fits(80.0, 56.0), fits(79.0, 55.0)), (Some((10, 3)), Some((9, 2))));
         assert_eq!((fits(12.0, 100.0), fits(100.0, 10.0)), (None, None), "it has the size it had");

@@ -1034,8 +1034,8 @@ pub(crate) fn plural(n: usize) -> &'static str {
 fn file_line<'a>(t: Tokens, f: &polaris_core::model::FileChange) -> El<'a> {
     row![
         text(f.path.clone()).size(t.s(12.0)).width(Length::Fill).wrapping(crate::uifont::Wrapping::WordOrGlyph),
-        text(format!("+{}", f.added)).size(t.s(11.0)).color(t.success),
-        text(format!("−{}", f.removed)).size(t.s(11.0)).color(t.error),
+        text(format!("+{}", f.added)).size(t.s(11.0)).color(t.added()),
+        text(format!("−{}", f.removed)).size(t.s(11.0)).color(t.removed()),
     ]
     .spacing(6)
     .align_y(Alignment::Center)

@@ -63,8 +63,10 @@ pub(super) fn weighted(spans: Vec<Span>) -> Vec<Span> {
 /// What the reader switched on single blocks of replies. A block is known by its text.
 #[derive(Default)]
 pub struct Blocks {
-    /// Code whose lines do not wrap.
-    pub unwrapped: std::collections::HashSet<u64>,
+    /// Lines of code do not wrap unless their block is switched to it.
+    pub straight: bool,
+    /// Code that was switched to the other way.
+    pub turned: std::collections::HashSet<u64>,
     /// Tables whose cells are cut to one line.
     pub collapsed: std::collections::HashSet<u64>,
     /// The diagrams, and which of them show their code.
@@ -411,7 +413,7 @@ impl<'a, 'b: 'a> markdown::Viewer<'a, Msg> for CopyViewer<'b> {
         let t = self.t;
         let source = code.trim_end_matches('\n');
         let key = block_key(source);
-        let wraps = self.blocks.is_none_or(|b| !b.unwrapped.contains(&key));
+        let wraps = self.blocks.is_none_or(|b| b.turned.contains(&key) == b.straight);
         let (language, file) = crate::code::fence(language.unwrap_or_default());
         let mut tools = Row::new().spacing(2).align_y(Alignment::Center);
         if let Some(blocks) = self.blocks.filter(|_| !self.writing && language.eq_ignore_ascii_case("mermaid") && !source.trim().is_empty()) {
