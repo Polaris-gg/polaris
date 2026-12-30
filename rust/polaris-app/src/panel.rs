@@ -1194,7 +1194,7 @@ impl App {
             if tree.rows.is_empty() {
                 note(t, "The folder is empty.")
             } else {
-                let show = self.panel.seek.as_ref().and_then(|(n, _)| Some(Show { n: *n, at: tree.sought?, to: To::Middle, at_once: true }));
+                let show = self.panel.seek.as_ref().and_then(|(n, _)| Some(Show { n: *n, at: tree.sought?, within: None, to: To::Middle, at_once: true }));
                 let rows = Column::with_children(tree.rows).padding(Padding { left: TREE_SIDE, right: TREE_SIDE, bottom: 8.0, top: 0.0 }).width(Length::Fill);
                 let list = crate::anim::smooth_scroll_show(rows, key_of(&("panel", "files", &p.id)), Color { a: 0.5, ..t.muted_foreground }, show, fits);
                 mouse_area(list).on_enter(Msg::Panel(PanelMsg::TreeHover(true))).on_exit(Msg::Panel(PanelMsg::TreeHover(false))).into()

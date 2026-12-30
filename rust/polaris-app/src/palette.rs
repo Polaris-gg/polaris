@@ -4,6 +4,7 @@
 //! that look through the project's files (`finder.rs`).
 
 use crate::app::*;
+use crate::diff_tab::combined::CombinedMsg;
 use crate::finder::{Finder, FinderMsg};
 use crate::fit::fit;
 use crate::icons::icon;
@@ -315,6 +316,7 @@ impl App {
             c("folder-plus", "Add project", &["folder", "clone", "repository", "repositories", "organization", "import"], Msg::OpenAdd),
             c("layout-dashboard", "Home", &["dashboard", "overview", "today", "activity", "page"], Msg::GoHome),
             c("git-pull-request", "Pull requests", &["pr", "review", "page"], Msg::GoPulls),
+            c("git-compare", "Combined review", &["changes", "diff", "several threads", "features", "page"], Msg::Combined(CombinedMsg::Open(self.active_project_id().filter(|_| self.page == Page::Chat)))),
             c("gauge", "Usage", &["limits", "tokens", "cost", "page"], Msg::GoUsage).keys(Action::Usage),
             c("book-open", "Skills", &["skill.md", "agents", "prompts", "page"], Msg::GoSkills),
             c("archive", "Import", &["claude code", "codex", "sessions", "history", "page"], Msg::GoImport),

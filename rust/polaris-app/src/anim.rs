@@ -160,6 +160,8 @@ pub struct Show {
     pub n: u64,
     /// The place of the box among the others.
     pub at: usize,
+    /// One of those within it, by its place there.
+    pub within: Option<usize>,
     pub to: To,
     /// Without a glide.
     pub at_once: bool,
@@ -176,7 +178,14 @@ pub enum To {
 
 impl Show {
     fn sight((n, at): (u64, usize)) -> Show {
-        Show { n, at, to: To::Sight, at_once: false }
+        Show { n, at, within: None, to: To::Sight, at_once: false }
+    }
+
+    /// Where it is in the content.
+    fn find(&self, content: &layout::Node) -> Option<Rectangle> {
+        let outer = content.children().get(self.at)?;
+        let Some(within) = self.within else { return Some(outer.bounds()) };
+        Some(outer.children().get(within)?.bounds() + (outer.bounds().position() - Point::ORIGIN))
     }
 }
 
@@ -384,7 +393,7 @@ impl<M, T, R: iced::advanced::Renderer> Widget<M, T, R> for SmoothScroll<'_, M, 
             st.jump(kept.map_or(if self.bottom { new_max } else { 0.0 }, |(at, _)| at));
             st.asked = self.show.map_or(0, |show| show.n);
             if let Some(show) = self.show.filter(|show| show.to != To::Sight && kept.is_none_or(|(_, asked)| asked != show.n))
-                && let Some(to) = child.children().get(show.at).and_then(|c| st.way(show.to, c.bounds()))
+                && let Some(to) = show.find(&child).and_then(|room| st.way(show.to, room))
             {
                 st.jump(to);
             }
@@ -402,7 +411,7 @@ impl<M, T, R: iced::advanced::Renderer> Widget<M, T, R> for SmoothScroll<'_, M, 
             && show.n != st.asked
         {
             st.asked = show.n;
-            if let Some(to) = child.children().get(show.at).and_then(|c| st.way(show.to, c.bounds())) {
+            if let Some(to) = show.find(&child).and_then(|room| st.way(show.to, room)) {
                 if show.at_once { st.jump(to) } else { st.glide_to(to, 0.2) }
             }
         }
@@ -2047,7 +2056,21 @@ mod place_tests {
     }
 
     fn middle(n: u64, at: usize) -> Option<Show> {
-        Some(Show { n, at, to: To::Middle, at_once: true })
+        Some(Show { n, at, within: None, to: To::Middle, at_once: true })
+    }
+
+    #[test]
+    fn a_box_within_another_is_brought_into_sight() {
+        let laid = |show: Show| {
+            let group = |rows: usize| Column::with_children((0..rows).map(|_| space().height(10).into())).into();
+            let groups: Column<'_, (), iced::Theme, ()> = Column::with_children([group(20), group(30)]);
+            let mut list = smooth_scroll_show(groups, 5, Color::BLACK, Some(show), false);
+            let mut tree = Tree::new(list.as_widget());
+            list.as_widget_mut().layout(&mut tree, &(), &layout::Limits::new(Size::ZERO, Size::new(50.0, 100.0)));
+            tree.state.downcast_ref::<ScrollState>().target
+        };
+        let show = |n: u64, at: usize, within: Option<usize>| Show { n, at, within, to: To::Top, at_once: true };
+        assert_eq!([laid(show(1, 1, None)), laid(show(2, 1, Some(4))), laid(show(3, 0, Some(4)))], [200.0, 240.0, 40.0]);
     }
 
     #[test]

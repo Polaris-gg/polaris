@@ -537,7 +537,8 @@ impl App {
                 let Some(file) = self.files.get(id) else { return Task::none() };
                 let Some(Ok(Shown::Text { lines, .. })) = &file.shown else { return Task::none() };
                 let about = remark::on_file(&file.known_as(), &lines[0], first.1, last.1, "");
-                return self.remark_begin(about, (first, last));
+                let thread = self.active_thread.clone().unwrap_or_default();
+                return self.remark_begin(&thread, about, (first, last));
             }
             // It has no head, and nothing is left out of it.
             FilesMsg::Act(..) => {}

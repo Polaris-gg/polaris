@@ -7,6 +7,7 @@ use iced::{Color, Point, Subscription, Task, event, mouse};
 use crate::add_project::{AddProject, AddSource};
 use crate::notes::Tone;
 use crate::browser_tab::WebMsg;
+use crate::diff_tab::combined::CombinedMsg;
 use crate::resting::Place;
 use crate::terminals::TermMsg;
 use polaris_core::platform::Pick;
@@ -216,6 +217,8 @@ pub enum Page {
     Usage,
     Import,
     PullRequests,
+    /// The changes of several threads in one list.
+    Combined,
     Chat,
     Settings(Section),
 }
@@ -297,6 +300,8 @@ pub enum PopupKind {
     Details,
     /// The tools a tool's page can switch to (the arrow beside its name in the title bar).
     Tools,
+    /// The projects whose threads can be reviewed together.
+    Combined,
     /// The other way to carry out a plan (the arrow beside "Implement").
     Implement,
     /// Which changes the Diff tab shows, and what it compares a branch with.
@@ -687,6 +692,7 @@ pub enum Msg {
     ShowFrom(String, usize),
     /// The panel's Diff tab (`diff_tab.rs`).
     Diff(crate::diff_tab::DiffMsg),
+    Combined(CombinedMsg),
     Files(crate::file_tab::FilesMsg),
     /// What was not committed as a turn began, where its folder could not be recorded (`turn_files.rs`).
     TurnPicture(String, u64, crate::turn_files::Picture),
@@ -1045,6 +1051,7 @@ pub struct App {
     last_save: Instant,
     pub limits: HashMap<String, usize>,
     pub diffs: crate::diff_tab::DiffTab,
+    pub combined: crate::diff_tab::combined::Combined,
     /// The files that are open in the right panel.
     pub files: crate::file_tab::Files,
     pub terms: crate::terminals::Terms,
@@ -1322,6 +1329,7 @@ impl App {
             last_save: Instant::now(),
             limits: HashMap::new(),
             diffs: Default::default(),
+            combined: Default::default(),
             files: Default::default(),
             terms: Default::default(),
             web: Default::default(),
@@ -1413,6 +1421,7 @@ impl App {
                 }
             }
             Ok("dashboard") => app.page = Page::Dashboard,
+            Ok("combined") => drop(app.combined_update(CombinedMsg::Open(None))),
             Ok("workspace") => app.page = Page::Workspace,
             Ok("keybindings") => app.page = Page::Settings(Section::Keybindings),
             Ok("integrations") => app.page = Page::Settings(Section::Integrations),
@@ -1916,7 +1925,7 @@ impl App {
         }
         self.quota_low.step(self.usage_left(), Instant::now());
         // Whatever moved the composer's caret may have opened, changed or closed its list.
-        let task = Task::batch([task, self.refresh_mention(), self.link_tell(), self.files_sync(), self.terms_sync(), self.web_sync(), self.diff_sync(), self.strip_sync()]);
+        let task = Task::batch([task, self.refresh_mention(), self.link_tell(), self.files_sync(), self.terms_sync(), self.web_sync(), self.diff_sync(), self.combined_sync(), self.strip_sync()]);
         // The stash's list is a quick pick, not a panel: typing on, or anything else opening, ends it.
         if self.stash_menu.is_some() && (moved_on || self.mention.is_some() || self.popup_held() || self.modal_open()) {
             self.stash_menu = None;
@@ -2184,6 +2193,7 @@ impl App {
             (Page::Usage, _) => Msg::GoUsage,
             (Page::Import, _) => Msg::GoImport,
             (Page::PullRequests, _) => Msg::GoPulls,
+            (Page::Combined, _) => Msg::Combined(CombinedMsg::Open(self.combined.project.clone())),
             (Page::Settings(section), _) => Msg::GoSection(section),
         };
         self.update_inner(go)
@@ -2350,6 +2360,7 @@ impl App {
                     Page::Import => Msg::GoImport,
                     Page::Usage => Msg::GoUsage,
                     Page::PullRequests => Msg::GoPulls,
+                    Page::Combined => Msg::Combined(CombinedMsg::Open(self.combined.project.clone())),
                     _ => Msg::GoSkills,
                 };
                 return self.update_inner(go);
@@ -2447,6 +2458,7 @@ impl App {
                 *shown = all.saturating_sub(at).max(*shown);
             }
             Msg::Diff(msg) => return self.diff_update(msg),
+            Msg::Combined(msg) => return self.combined_update(msg),
             Msg::Files(msg) => return self.files_update(msg),
             Msg::TurnPicture(id, began, picture) => {
                 if self.running.contains_key(&id) && self.thread(&id).and_then(|t| crate::turn_files::last_sent(&t.messages)) == Some(began) {
@@ -3341,6 +3353,7 @@ impl App {
                 // Who comes back may have changed files elsewhere.
                 if focused {
                     self.diffs.stale = true;
+                    self.combined.stale_all();
                     self.files.stale();
                 }
             }
@@ -3467,6 +3480,7 @@ impl App {
                     self.end_rest(g);
                     self.md.remove(g);
                     self.diffs.forget(g);
+                    self.combined.stale_all();
                     self.remarks.retain(|f| !f.is_of(g));
                     self.streams.forget(g);
                     self.plan_md.remove(g);
