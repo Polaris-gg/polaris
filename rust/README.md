@@ -89,7 +89,9 @@ It is written in the background (`polaris-core/src/saving.rs`), so the window do
 
 - `polaris-core`: no UI. `model`/`store` (projects, threads, messages), `provider/{claude,codex,opencode,acp,…}` (drivers → `AgentEvent`), `sandbox` (bubblewrap), `remote` (ssh), `history` (usage), `pulls`, `schedule`, `snapshot`, `themes`.
 - `polaris-link`: connections to your other devices (see _Polaris Link_).
-- `polaris-app`: Iced 0.14 UI. `theme.rs` holds the design tokens copied from `apps/web/src/index.css` (oklch converted at startup), `app.rs` state and updates, `view.rs` drawing.
+- `polaris-app`: Iced 0.14 UI. `theme.rs` holds the design tokens copied from `apps/web/src/index.css` (oklch converted at startup), `app.rs` the state and what each message changes in it (sending, a turn of an agent, questions, the pop-ups and more in `app/`), `chat.rs` with `chat/` the chat, `view.rs` the window around it.
+
+A module that got too long for one file keeps its name and has its parts in a folder beside it: `pulls.rs` and `pulls/signing.rs`. A part sees what its module sees (`use super::*`), and the module hands on what others use.
 
 ## Providers
 
