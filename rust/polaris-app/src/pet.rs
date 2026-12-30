@@ -36,13 +36,13 @@ impl App {
         self.out_of_usage(thread).then_some("Out of usage")
     }
 
-    /// The composer with the pet sitting on its top edge, at the right, its word beside it.
     /// The pet stands on the composer's top edge, at its right end.
     pub fn pet_perches(&self) -> bool {
         self.settings().mascot != Mascot::Star || self.star_visible()
     }
 
-    /// The composer with the pet on its top edge, `aside` px further in than at its right end.
+    /// The composer with the pet on its top edge, its word beside it, `aside` px further in than
+    /// at the right end.
     pub fn perched<'a>(&'a self, t: Tokens, thread: &'a Thread, running: bool, composer: El<'a>, aside: f32) -> El<'a> {
         if !self.pet_perches() {
             return composer;

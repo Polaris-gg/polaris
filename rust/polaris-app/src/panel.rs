@@ -73,7 +73,7 @@ const CARD_AROUND: Padding = Padding { left: 8.0, right: 8.0, bottom: STACK_GAP,
 pub enum Surface {
     /// The project itself: its folder, version control and threads (`details.rs`).
     Project,
-    /// What changed, line by line (`diff_page.rs`).
+    /// What changed, line by line (`diff_tab.rs`).
     Diff,
     Files,
     Git,
