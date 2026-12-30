@@ -540,7 +540,9 @@ pub fn setting<'a>(t: Tokens, title: impl Into<Cow<'a, str>>, note: impl Into<Co
     let id = row_id(&title);
     let mut words = column![container(text(title).size(t.s(14.0)).font(uifont::medium()).color(t.foreground)).center_y(t.s(20.0))].spacing(4).width(Length::Fill);
     if !note.is_empty() {
-        words = words.push(container(text(note).size(t.s(12.0)).line_height(1.5).color(fade(t.muted_foreground, 0.8))).max_width(t.s(576.0)));
+        // A path can be one word, and longer than the row has room for.
+        let note = text(note).size(t.s(12.0)).line_height(1.5).color(fade(t.muted_foreground, 0.8)).wrapping(uifont::Wrapping::WordOrGlyph);
+        words = words.push(container(note).max_width(t.s(576.0)));
     }
     container(row![words, control.into()].spacing(32).align_y(Alignment::Center)).padding([12, 16]).width(Length::Fill).id(id).into()
 }
