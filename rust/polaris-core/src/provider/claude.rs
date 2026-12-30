@@ -24,7 +24,7 @@ mod tasks;
 use self::program::Program;
 use self::talk::Talk;
 use super::leaving::{Held, SESSION_LIMIT};
-use super::{ASKED, AgentEvent, Ask, AskKind, Choice, Decision, GIVEN, Inbox, Prompt, Question, SubState, TurnRequest, session_gone, short, whole};
+use super::{ASKED, AgentEvent, Ask, AskKind, Choice, Decision, GIVEN, Inbox, Once, Prompt, Question, SubState, TurnRequest, session_gone, short, whole};
 use crate::catalog::Access;
 use crate::compaction::Compaction;
 use crate::marks::Point;
@@ -82,8 +82,18 @@ pub fn args(req: &TurnRequest) -> Vec<OsString> {
     if in_messages(req) {
         a.extend(["--input-format".into(), "stream-json".into()]);
     }
+    if req.once != Once::No {
+        a.push("--no-session-persistence".into());
+    }
+    if req.once == Once::Words {
+        // The prompt may hold the names of skills and tools: they are nothing to act on.
+        a.extend(["--tools", "", "--disable-slash-commands", "--strict-mcp-config", "--settings", NO_HOOKS].map(Into::into));
+    }
     a
 }
+
+/// Settings under which the user's own programs do not run at Claude Code's events.
+const NO_HOOKS: &str = r#"{"disableAllHooks":true}"#;
 
 /// The permission mode a turn begins in. Plan mode takes the place of the access mode's own,
 /// whichever that is (the Electron app's `permissionModeForClaudeRuntimePolicy`). What the user is
@@ -579,7 +589,7 @@ pub async fn fetch_commands(program: &Path, folder: Option<&Path>) -> Result<Vec
 }
 
 fn ask_args(in_folder: bool) -> Vec<&'static str> {
-    let mut a = vec!["-p", "--output-format", "stream-json", "--verbose", "--input-format", "stream-json", "--no-session-persistence", "--strict-mcp-config", "--settings", r#"{"disableAllHooks":true}"#];
+    let mut a = vec!["-p", "--output-format", "stream-json", "--verbose", "--input-format", "stream-json", "--no-session-persistence", "--strict-mcp-config", "--settings", NO_HOOKS];
     a.push(if in_folder { "--setting-sources=user,project,local" } else { "--setting-sources=user" });
     a
 }
@@ -837,6 +847,15 @@ mod tests {
         assert!(!args(&req).iter().any(|x| x == "--mcp-config"));
         req.mcp = Some("/p/roblox-mcp.json".into());
         assert!(has(&args(&req), "--mcp-config", "/p/roblox-mcp.json"));
+    }
+
+    #[test]
+    fn a_question_on_the_side_leaves_no_session() {
+        let kept = |once| {
+            let a = args(&TurnRequest { once, ..request(Access::Supervised, false) });
+            (a.iter().any(|x| x == "--no-session-persistence"), has(&a, "--tools", ""))
+        };
+        assert_eq!((kept(Once::No), kept(Once::Looks), kept(Once::Words)), ((false, false), (true, false), (true, true)));
     }
 
     #[test]

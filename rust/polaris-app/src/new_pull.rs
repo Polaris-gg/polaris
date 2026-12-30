@@ -16,7 +16,7 @@ use iced::futures::{SinkExt, future};
 use iced::{Alignment, Background, Border, Color, Length, Shadow, Task, Vector};
 use polaris_core::catalog::ModelInfo;
 use polaris_core::model::ProviderKind;
-use polaris_core::provider::{AgentEvent, TurnRequest};
+use polaris_core::provider::{AgentEvent, Once, TurnRequest};
 use polaris_core::pulls::{Outline, Plan, RepoCheck};
 use polaris_core::writing::{self, What};
 use std::path::PathBuf;
@@ -178,6 +178,7 @@ pub(crate) fn writing_turn(model: ModelInfo, project_dir: PathBuf, sandbox: bool
         hold: None,
         seat: None,
         mcp: None,
+        once: Once::Looks,
     }
 }
 

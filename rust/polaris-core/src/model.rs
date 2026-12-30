@@ -221,6 +221,12 @@ pub struct Thread {
     pub snoozed_until: Option<u64>,
     #[serde(default)]
     pub snoozed_at: Option<u64>,
+    /// It does not settle by itself, however long it is quiet.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stays: bool,
+    /// When the user put it into the archive. No list has it then but that one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived: Option<u64>,
     /// What was typed in the composer and not sent yet.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub draft: String,
@@ -496,7 +502,7 @@ pub struct WorktreeRef {
 impl Thread {
     /// An empty thread.
     pub fn new(id: String, project_id: String, provider: ProviderKind, title: String, updated_at: u64) -> Thread {
-        Thread { id, project_id, provider, title, session_id: None, model: None, effort: None, fast: false, access: Default::default(), messages: vec![], updated_at, seed: None, base: None, settled: None, snoozed_until: None, snoozed_at: None, draft: String::new(), lead: None, worktree: None, seen: None, unread: false, fork: None, queued: vec![], queue_held: false, subagents: vec![], plans: vec![], plan_mode: false, planning: None, answered: vec![], open_questions: vec![], put_by: String::new(), handoffs: vec![], parts: vec![], marks: vec![], back: None, background: vec![], context: None }
+        Thread { id, project_id, provider, title, session_id: None, model: None, effort: None, fast: false, access: Default::default(), messages: vec![], updated_at, seed: None, base: None, settled: None, snoozed_until: None, snoozed_at: None, stays: false, archived: None, draft: String::new(), lead: None, worktree: None, seen: None, unread: false, fork: None, queued: vec![], queue_held: false, subagents: vec![], plans: vec![], plan_mode: false, planning: None, answered: vec![], open_questions: vec![], put_by: String::new(), handoffs: vec![], parts: vec![], marks: vec![], back: None, background: vec![], context: None }
     }
 
     /// The plan that the tool call under `id` proposed.

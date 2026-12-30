@@ -11,7 +11,7 @@ use super::{approval, hello, mode};
 use crate::background::{Report, Work};
 use crate::provider::input::Input;
 use crate::provider::leaving::Held;
-use crate::provider::{AgentEvent, Answer, Decision, Inbox, Prompt, Setting, TurnRequest, next_answer, next_prompt, next_steer, ready, session_gone};
+use crate::provider::{AgentEvent, Answer, Decision, Inbox, Once, Prompt, Setting, TurnRequest, next_answer, next_prompt, next_steer, ready, session_gone};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -478,6 +478,10 @@ impl<'a> Talk<'a> {
         if let Some(m) = &req.model {
             params["model"] = json!(m);
         }
+        if req.once != Once::No {
+            // Codex keeps nothing of it.
+            params["ephemeral"] = json!(true);
+        }
         let method = match (&req.from, &req.session_id) {
             _ if self.anew => "thread/start",
             (Some(from), _) => {
@@ -729,6 +733,25 @@ mod tests {
         .await;
         let named = |p: &Value| json!([p["threadId"], p["lastTurnId"], p["input"][0]["text"]]);
         (got[2..].iter().map(|msg| (msg["method"].as_str().unwrap().to_owned(), named(&msg["params"]))).collect(), ended, told)
+    }
+
+    #[tokio::test]
+    async fn codex_keeps_nothing_of_a_question_on_the_side() {
+        for (once, kept) in [(Once::No, true), (Once::Looks, false), (Once::Words, false)] {
+            let mut turns = 0;
+            let req = TurnRequest { once, ..request(Access::Supervised, false) };
+            let (got, ended, _) = talk(&req, |msg| {
+                let mut out = usual(msg, &mut turns);
+                if msg["method"] == "turn/start" {
+                    out.push(over(1, "completed"));
+                }
+                out
+            })
+            .await;
+            ended.unwrap();
+            let start = got.iter().find(|msg| msg["method"] == "thread/start").unwrap();
+            assert_eq!(start["params"]["ephemeral"] != true, kept, "{once:?}");
+        }
     }
 
     #[tokio::test]

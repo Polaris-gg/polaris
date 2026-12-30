@@ -11,10 +11,12 @@ mod ended;
 pub mod grok;
 mod input;
 mod leaving;
+pub mod once;
 pub mod opencode;
 pub mod pi;
 
 pub use leaving::left;
+pub use once::Once;
 
 use crate::model::ProviderKind;
 use serde::{Deserialize, Serialize};
@@ -449,6 +451,8 @@ pub struct TurnRequest {
     /// A file with MCP servers for this turn only (Claude Code's; the other agents take no
     /// notice). It must be there: Claude Code does not start without it.
     pub mcp: Option<PathBuf>,
+    /// The turn is a question on the side, not a thread's.
+    pub once: Once,
 }
 
 impl TurnRequest {
@@ -535,6 +539,7 @@ pub(crate) fn test_request(provider: ProviderKind, access: crate::catalog::Acces
         hold: None,
         seat: None,
         mcp: None,
+        once: Once::No,
     }
 }
 

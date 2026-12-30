@@ -3,12 +3,13 @@
 //! (`UsageActivityHeatmap.tsx`, `usageHeatmap.ts`). Days and hours are counted in UTC, as
 //! everywhere in this app.
 
-use crate::activity::{civil, day_label};
+use crate::activity::day_label;
 use crate::app::Msg;
 use crate::theme::Tokens;
 use iced::alignment::{Horizontal, Vertical};
 use iced::widget::canvas::{self, Frame, Geometry, Path, Stroke, Text};
 use iced::{Color, Point, Rectangle, Renderer, Size, Theme, mouse};
+use polaris_core::calendar::{MONTHS, civil};
 use polaris_core::discord::{fmt_cost, fmt_tokens};
 use polaris_core::model::{ProviderKind, UsageRecord};
 
@@ -356,7 +357,7 @@ impl canvas::Program<Msg> for Heat {
             months.pop();
         }
         for (week, month) in months {
-            f.fill_text(words(crate::activity::MONTHS[(month - 1) as usize].to_owned(), Point::new(x_of(week), 0.0), small, t.muted_foreground, Horizontal::Left, Vertical::Top));
+            f.fill_text(words(MONTHS[(month - 1) as usize].to_owned(), Point::new(x_of(week), 0.0), small, t.muted_foreground, Horizontal::Left, Vertical::Top));
         }
         for weekday in [1, 3, 5] {
             f.fill_text(words(WEEKDAYS[weekday].to_owned(), Point::new(0.0, y_of(weekday) + cell / 2.0), small, t.muted_foreground, Horizontal::Left, Vertical::Center));

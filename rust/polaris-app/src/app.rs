@@ -4724,6 +4724,7 @@ impl App {
             hold,
             seat,
             mcp,
+            once: provider::Once::No,
         };
         let lost = lost.is_some() && !sent_as.alone;
         self.live.insert(thread_id.clone(), Live { thinking: true, tool: None, since: now_secs(), thought: None, model: thread.model.clone(), who: Who::of(&thread), setup, place, next: next_tx, lost });
