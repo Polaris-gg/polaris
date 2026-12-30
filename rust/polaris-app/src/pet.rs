@@ -33,7 +33,7 @@ impl App {
             let thinking = matches!(thread.messages.last(), Some(Message::Thinking { .. }));
             return Some(self.thread_orb(thread, thinking).1);
         }
-        self.out_of_usage().then_some("Out of usage")
+        self.out_of_usage(thread).then_some("Out of usage")
     }
 
     /// The composer with the pet sitting on its top edge, at the right, its word beside it.
@@ -57,18 +57,23 @@ impl App {
             Some(word) => crate::anim::shimmer(text(word).size(t.s(13.0)), t.muted_foreground),
             None => space().into(),
         });
-        seat = seat.push(self.pet(t, thread, running, size, 2));
+        // It stands with the thread that has the focus; its place on the other one is kept.
+        let here = self.has_focus(thread);
+        seat = seat.push(if here { self.pet(t, thread, running, size, 2) } else { space().width(size).height(size).into() });
         // The chat puts all of this in its column: the pet keeps to the column's right end.
         let layer = container(seat).width(Length::Fill).align_right(Length::Fill).padding(Padding { right: t.s(26.0) + aside, ..Padding::ZERO });
         let lowered = column![space().height(size - sink), composer];
-        let menu: El<'a> = if self.settings().mascot == Mascot::Star { container(self.star_menu(t)).width(Length::Fill).align_right(Length::Fill).into() } else { space().height(0).into() };
-        column![menu, stack![lowered, layer]].into()
+        // Its box is there without one too: a column leaves out what has no height, and the composer
+        // would start over (and forget the button being pressed) when the focus comes or goes.
+        let menu = if here && self.settings().mascot == Mascot::Star { self.star_menu(t) } else { space().into() };
+        column![container(menu).width(Length::Fill).align_right(Length::Fill), stack![lowered, layer]].into()
     }
 
     /// The pet as the new-thread hero, larger, with its name under it for Frogurt.
     pub fn hero_pet<'a>(&'a self, t: Tokens, thread: &'a Thread) -> El<'a> {
         let calm = self.settings().calm;
         match self.settings().mascot {
+            _ if !self.has_focus(thread) => space().height(0).into(),
             Mascot::Star if !self.star_visible() => space().height(0).into(),
             Mascot::Star => column![self.star_pet(Some(&thread.id), t.s(120.0), None), self.star_menu(t)].spacing(6).align_x(Alignment::Center).into(),
             Mascot::Frog => crate::frog_view::framed(t, polaris_frog::State::Idle, t.s(150.0), 3, !calm, self.frog_gpu(), Some("Frogurt")),

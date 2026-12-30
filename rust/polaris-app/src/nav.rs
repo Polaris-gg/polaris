@@ -34,6 +34,17 @@ impl<P: PartialEq + Clone> Nav<P> {
         self.at = self.seen.len() - 1;
     }
 
+    /// The same place shows something else now: no step to go back.
+    pub fn turn(&mut self, place: P) {
+        if let Some(now) = self.seen.get_mut(self.at) {
+            *now = place;
+        }
+        if self.at > 0 && self.seen[self.at - 1] == self.seen[self.at] {
+            self.seen.remove(self.at);
+            self.at -= 1;
+        }
+    }
+
     pub fn can_back(&self) -> bool {
         self.at > 0
     }
@@ -106,6 +117,21 @@ mod tests {
         nav.visit("home");
         nav.visit("home");
         assert!(!nav.can_back());
+    }
+
+    #[test]
+    fn a_place_can_turn_into_another() {
+        let mut nav = Nav::default();
+        nav.visit("home");
+        nav.visit("left");
+        nav.turn("right");
+        assert_eq!((nav.current().copied(), nav.back()), (Some("right"), Some("home")));
+        // Where the one before it is the same place, they are one.
+        for place in ["left", "right"] {
+            nav.visit(place);
+        }
+        nav.turn("left");
+        assert_eq!((nav.current().copied(), nav.back()), (Some("left"), Some("home")));
     }
 
     #[test]

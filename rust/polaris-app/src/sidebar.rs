@@ -413,6 +413,7 @@ impl App {
     fn thread_row<'a>(&'a self, t: Tokens, th: &'a Thread) -> El<'a> {
         let pname = self.project(&th.project_id).map(|p| p.name.as_str()).unwrap_or("?");
         let active = self.page == Page::Chat && self.active_lead() == Some(th.id.as_str());
+        let beside = self.beside_lead() == Some(th.id.as_str());
         let crew = self.store.state.crew(&th.id);
         let status = crew.iter().filter_map(|a| status_of(a, self.status_now(&a.id))).max();
         let busy = status == Some(Status::Working);
@@ -443,7 +444,7 @@ impl App {
             None => space::horizontal().into(),
         };
         // What is open, new or needs a look stands out; what was read steps back.
-        let recedes = !active && status.is_none_or(|s| matches!(s, Status::Working | Status::Waiting));
+        let recedes = !active && !beside && status.is_none_or(|s| matches!(s, Status::Working | Status::Waiting));
         let weight = if recedes { uifont::current() } else { uifont::medium() };
         let title = fit(&th.title, t.s(14.0)).line(t.s(20.0)).font(weight).color(if recedes { t.meta } else { ui::fade(t.sidebar_foreground, 0.9) });
         let body = column![
@@ -461,15 +462,15 @@ impl App {
             row![under, self.crew_glyphs(t, &crew)].spacing(6).height(t.s(14.0)).align_y(Alignment::Center),
         ];
         let face = button(body).on_press(Msg::SelectThread(th.id.clone())).width(Length::Fill).padding([8, 10]).style(|_, _| button::Style::default());
-        let ring = (t.row_ring.a > 0.0).then_some(t.row_ring);
-        let card = mouse_area(crate::anim::hover(face, t.row_hover, 8.0).selected(active, t.row_active, ring))
+        let card = mouse_area(row_face(t, face, active, beside))
             .on_enter(Msg::Hover(th.id.clone()))
             .on_exit(Msg::Unhover(th.id.clone()))
             .on_right_press(Msg::OpenThreadMenu(th.id.clone()));
         // Only the open thread's row has a face for frost and snow to hold on to.
         let hold = if active { 1.0 } else { 0.0 };
         let card = crate::winter::frost(card, 8.0).ice(0.9 * hold).snow(5.0 * hold).key(crate::view::key_of(&("row", &th.id)));
-        container(crate::peek::peek(card, self.window, !self.covered(), move || self.thread_card(t, th))).padding([2, 0]).into()
+        let row = container(crate::peek::peek(card, self.window, !self.covered(), move || self.thread_card(t, th))).padding([2, 0]);
+        crate::split::draggable(row, &th.id, self.takes_beside())
     }
 
     /// A one-line row for a snoozed or settled thread (36 px): a grayed bot, the title, its age.
@@ -478,7 +479,8 @@ impl App {
         let hovered = self.hover_thread.as_deref() == Some(th.id.as_str());
         let snoozed = place == Place::Snoozed;
         let active = self.page == Page::Chat && self.active_lead() == Some(th.id.as_str());
-        let lit = hovered || active;
+        let beside = self.beside_lead() == Some(th.id.as_str());
+        let lit = hovered || active || beside;
         let quiet = ui::fade(t.muted_foreground, 0.7);
         let corner: El<'a> = if hovered {
             let (name, hint, msg) = if snoozed { ("alarm-clock-off", "Wake now", Msg::Wake(th.id.clone())) } else { ("undo-2", "Un-settle thread", Msg::Settle(th.id.clone(), false)) };
@@ -494,12 +496,11 @@ impl App {
         let bot: El<'a> = if lit { project_bot(t, pname, t.s(BOT), mood_for(false, th.updated_at), false) } else { faded_bot(pname, t.s(BOT)) };
         let line = row![bot, fit(&th.title, t.s(14.0)).line(t.s(20.0)).color(if lit { ui::fade(t.sidebar_foreground, 0.9) } else { quiet }).width(Length::Fill), corner].spacing(10).align_y(Alignment::Center);
         let face = button(container(line).center_y(t.s(36.0)).padding(Padding { left: 10.0, right: if hovered { 4.0 } else { 10.0 }, ..Padding::ZERO }).width(Length::Fill)).padding(0).on_press(Msg::SelectThread(th.id.clone())).width(Length::Fill).style(|_, _| button::Style::default());
-        let ring = (t.row_ring.a > 0.0).then_some(t.row_ring);
-        let line = mouse_area(crate::anim::hover(face, t.row_hover, 8.0).selected(active, t.row_active, ring))
+        let line = mouse_area(row_face(t, face, active, beside))
             .on_enter(Msg::Hover(th.id.clone()))
             .on_exit(Msg::Unhover(th.id.clone()))
             .on_right_press(Msg::OpenThreadMenu(th.id.clone()));
-        crate::peek::peek(line, self.window, !self.covered(), move || self.thread_card(t, th))
+        crate::split::draggable(crate::peek::peek(line, self.window, !self.covered(), move || self.thread_card(t, th)), &th.id, self.takes_beside())
     }
 
     /// What the card beside a thread's row tells (`SidebarThreadTooltip` in `Sidebar.tsx`): the
@@ -577,6 +578,9 @@ impl App {
             }
         }
         rows.push(ui::menu_rule(t));
+        if self.takes_beside() && !self.in_sight(self.store.state.lead_of(&id)) {
+            rows.push(it("columns-2", "Open beside", Msg::Split(crate::split::SplitMsg::Open(id.clone()))).el(t));
+        }
         if !menu.snoozing && self.project(&th.project_id).is_some_and(|p| p.remote.is_none()) {
             rows.push(it("terminal", "Open terminal", Msg::Terminal(id.clone())).el(t));
             if self.store.state.movable_draft(&id) {
@@ -604,6 +608,13 @@ impl App {
         let height = rows.len() as f32 * 28.0 + 16.0;
         ui::floating(t, self.window, ui::menu(t, 248.0, rows), menu.at, iced::Size::new(t.s(248.0), t.s(height)), Msg::CloseThreadMenu)
     }
+}
+
+/// The face of a thread's row: lit while the thread is open, and quieter while it is only beside
+/// the one with the focus.
+fn row_face<'a>(t: Tokens, face: impl Into<El<'a>>, active: bool, beside: bool) -> El<'a> {
+    let ring = (t.row_ring.a > 0.0 && active).then_some(t.row_ring);
+    crate::anim::hover(face, t.row_hover, 8.0).selected(active || beside, if active { t.row_active } else { t.row_hover }, ring).into()
 }
 
 /// "Back" at the foot of the settings sidebar: a row of the sidebar's own menu (32 px, medium).

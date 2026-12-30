@@ -458,8 +458,9 @@ impl Widget<Msg, iced::Theme, iced::Renderer> for Puppet<'_> {
             }
             let status = own.event_status();
             shell.merge(own, std::convert::identity);
-            // A key goes on to the window's own listeners, with what the widgets made of it.
-            if !matches!(act, Event::Keyboard(_)) {
+            // A key goes on to the window's own listeners, with what the widgets made of it, and so
+            // does letting go of the mouse button.
+            if !matches!(act, Event::Keyboard(_) | Event::Mouse(mouse::Event::ButtonReleased(_))) {
                 continue;
             }
             let window = iced::window::Id::unique();

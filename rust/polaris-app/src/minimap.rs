@@ -3,7 +3,7 @@
 //! asked and answered, a click goes there, and the arrows over and under them step from turn to
 //! turn. It stands in the margin beside the conversation, never on it.
 
-use crate::anim::{TRACK, Tween};
+use crate::anim::{self, Tween};
 use crate::app::Msg;
 use crate::fit::fit;
 use crate::icons::icon;
@@ -46,16 +46,18 @@ const ANSWER: usize = 120;
 /// A dash gone to that never shows up (its thread was left, say) is given up after this.
 const PATIENCE: Duration = Duration::from_secs(1);
 
-/// Where the messages in sight of the list are laid out: thread, then place of the message in it
-/// to its top and height.
-#[derive(Default)]
-struct Marks {
-    key: u64,
-    at: HashMap<usize, (f32, f32)>,
-}
+/// Where the messages of a list are laid out: the place of each in its thread, to its top and
+/// height.
+type Marks = HashMap<usize, (f32, f32)>;
 
 thread_local! {
-    static MARKS: RefCell<Marks> = RefCell::default();
+    /// By the keys of the lists on screen.
+    static MARKS: RefCell<HashMap<u64, Marks>> = RefCell::default();
+}
+
+/// These lists are on screen now: where the messages of others were is forgotten.
+pub fn shown(keys: &[u64]) {
+    MARKS.with_borrow_mut(|marks| marks.retain(|key, _| keys.contains(key)));
 }
 
 // ------------------------------------------------------------------- The rules
@@ -156,12 +158,7 @@ impl Widget<Msg, iced::Theme, iced::Renderer> for Mark<'_> {
     fn update(&mut self, tree: &mut Tree, event: &Event, layout: Layout<'_>, cursor: mouse::Cursor, renderer: &iced::Renderer, clipboard: &mut dyn Clipboard, shell: &mut Shell<'_, Msg>, viewport: &Rectangle) {
         if let Event::Window(window::Event::RedrawRequested(_)) = event {
             let b = layout.bounds();
-            MARKS.with_borrow_mut(|m| {
-                if m.key != self.key {
-                    *m = Marks { key: self.key, at: HashMap::new() };
-                }
-                m.at.insert(self.at, (b.y, b.height));
-            });
+            MARKS.with_borrow_mut(|marks| marks.entry(self.key).or_default().insert(self.at, (b.y, b.height)));
         }
         self.row.as_widget_mut().update(tree, event, layout, cursor, renderer, clipboard, shell, viewport);
     }
@@ -258,15 +255,18 @@ impl<'a> Minimap<'a> {
 
     /// Brings the dashes in step with where the list is. `true`: something moves.
     fn follow(&self, st: &mut State) -> bool {
-        let track = TRACK.get();
-        let marks: Vec<Option<(f32, f32)>> = MARKS.with_borrow(|m| self.items.iter().map(|at| m.at.get(at).filter(|_| m.key == self.key).map(|(y, h)| (y - track.top, *h))).collect());
+        let track = anim::track(self.key);
+        let marks: Vec<Option<(f32, f32)>> = MARKS.with_borrow(|marks| {
+            let list = marks.get(&self.key);
+            self.items.iter().map(|at| list?.get(at).map(|(y, h)| (y - track.top, *h))).collect()
+        });
         let (from, to) = (track.offset, track.offset + track.view);
         let known = track.key == self.key;
         st.at = current(&marks, from, to).filter(|_| known);
         if let Some((i, since)) = st.want {
             match marks.get(i) {
                 Some(Some((y, _))) if known => {
-                    TRACK.set(crate::anim::Track { goal: Some(y - ABOVE), ..track });
+                    anim::go(self.key, y - ABOVE);
                     st.want = None;
                 }
                 Some(_) if since.elapsed() < PATIENCE => {}
@@ -278,7 +278,7 @@ impl<'a> Minimap<'a> {
             st.key = self.key;
             st.dashes.resize(self.items.len(), (Tween::at_rest(dash_width(None)), Tween::at_rest(0.0)));
         }
-        let mut moving = st.want.is_some() || TRACK.get().goal.is_some();
+        let mut moving = st.want.is_some() || anim::track(self.key).goal.is_some();
         for (i, (width, bright)) in st.dashes.iter_mut().enumerate() {
             width.set(dash_width(st.active.map(|a| a.abs_diff(i))), 0.15);
             let seen = known && marks[i].is_some_and(|m| in_sight(m, from, to));
@@ -294,7 +294,7 @@ impl<'a> Minimap<'a> {
     fn go(&self, st: &mut State, i: usize, shell: &mut Shell<'_, Msg>) {
         let Some(&at) = self.items.get(i) else { return };
         st.want = Some((i, Instant::now()));
-        if MARKS.with_borrow(|m| m.key != self.key || !m.at.contains_key(&at)) {
+        if MARKS.with_borrow(|marks| marks.get(&self.key).is_none_or(|list| !list.contains_key(&at))) {
             // One of the earlier messages: the list has to show them first.
             shell.publish(Msg::ShowFrom(self.thread.to_owned(), at));
         }

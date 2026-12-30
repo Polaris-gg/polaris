@@ -17,6 +17,7 @@ use crate::mdtable::Align;
 use crate::named::{Apart, Span};
 use crate::orb::Orb;
 use crate::select::Sep;
+use crate::split::SplitMsg;
 use crate::terminals::TermMsg;
 use crate::theme::Tokens;
 use crate::ui::{self, IconBtn, Position, fade};
@@ -354,12 +355,50 @@ impl App {
             return column![self.bar(t, head, space().into()), ui::line(t), container(words).center(Length::Fill)].into();
         };
         let project = self.project(&thread.project_id);
+        let docked = project.filter(|_| self.settings().show_right_panel);
+        let panel = |p| self.right_panel(t, p, thread, self.panel_switches(t, thread, project));
+        if let Some(p) = docked.filter(|_| self.panel.maximized) {
+            return panel(p);
+        }
+        // One thread or two side by side (`split.rs`), from the left.
+        let mut sides = vec![thread];
+        if let Some(other) = self.beside_thread() {
+            sides.insert(if self.beside.as_ref().is_some_and(|b| b.left) { 0 } else { 1 }, other);
+        }
+        let last = sides.len() - 1;
+        let sides = sides.into_iter().enumerate().map(|(i, th)| (key_of(&th.id), self.has_focus(th), self.chat_side(t, th, i == 0, i == last, docked.is_some()))).collect();
+        let look = crate::split::Look { paper: t.background, line: t.border, mark: t.primary, bar: t.s(BAR), fades: self.backdrop().is_none() && self.glass().is_none() };
+        // The window's own buttons lie over the title bars of two: they belong to neither.
+        let corners: El<'a> = match last {
+            0 => space().into(),
+            _ => {
+                let all = Row::new().push(self.sidebar_hidden().then(|| self.sidebar_switch(t))).push(space::horizontal()).push(docked.is_none().then(|| caption_buttons(t)));
+                container(all.align_y(Alignment::Center)).center_y(t.s(BAR)).width(Length::Fill).into()
+            }
+        };
+        let line = row![stack![crate::split::panes(sides, look), corners]];
+        // The right panel is as tall as the window: the end of the title bar is its own, with its
+        // tabs, the layout switches and the window's buttons.
+        let Some(p) = docked else { return stack![line].into() };
+        let width = self.panel_width() + EDGE + 1.0;
+        // The handle lies over the panel's left line, 4 px to each side of it.
+        let handle = container(self.panel_handle(t)).width(Length::Fill).height(Length::Fill).align_x(Alignment::End).padding(Padding { right: width - 4.0, ..Padding::ZERO });
+        stack![line.push(container(panel(p)).width(width).height(Length::Fill)), handle].into()
+    }
+
+    /// One thread's chat: its title bar, the messages over the composer, and its terminals.
+    /// `first`, `last`: nothing stands left of it, nothing right of it but the right panel.
+    fn chat_side<'a>(&'a self, t: Tokens, thread: &'a Thread, first: bool, last: bool, docked: bool) -> El<'a> {
+        let project = self.project(&thread.project_id);
         let running = self.running.contains_key(&thread.id);
+        let lead = self.store.state.lead_of(&thread.id);
         let (left, width, right) = self.lane(project.is_some());
         let place = move |el: El<'a>| -> El<'a> { container(container(el).width(width)).padding(Padding { left, right, ..Padding::ZERO }).width(Length::Fill).into() };
+        // Another one has the focus: the composer is only looked at until it is pressed.
+        let asleep = !self.has_focus(thread);
 
         let main: El<'a> = if thread.messages.is_empty() {
-            self.draft_screen(t, thread, project, running, width, &place)
+            crate::split::resting(self.draft_screen(t, thread, project, running, width, &place), asleep)
         } else {
             let rows = self.timeline(t, thread, width);
             // Its text can be selected (`select.rs`): the area is what scrolls.
@@ -369,48 +408,45 @@ impl App {
             if let Some(strip) = self.crew_strip(t, thread) {
                 body = body.push(strip);
             }
-            let composer = container(place(self.composer(t, thread, project, running, width, true))).padding(Padding { top: 8.0, bottom: 19.0, ..Padding::ZERO });
-            let room = iced::Size { height: self.window.height - self.drawer_room(), ..self.window };
+            let composer = crate::split::resting(self.composer(t, thread, project, running, width, true), asleep);
+            let composer = container(place(composer)).padding(Padding { top: 8.0, bottom: 19.0, ..Padding::ZERO });
+            let room = iced::Size { height: self.window.height - self.drawer_room(lead), ..self.window };
             crate::minimap::minimap(t, body.push(feed).push(composer).into(), thread, key_of(&thread.id), left, room, !self.covered())
         };
+        // The window's corners over these bars: with two, their buttons lie on top (`chat_pane`).
+        let alone = first && last;
+        let corner = |at: bool| if !at { Corner::Else } else if alone { Corner::Here } else { Corner::Kept };
+        let bar = self.bar_line(t, self.crumbs(t, thread, project, running), self.chat_switches(t, thread, project, docked, last, !alone), corner(first), corner(last && !docked));
         // The terminals are under the chat, over its whole width.
-        let page = |top: El<'a>| {
-            let page = column![top, self.under_details(t, project, main)];
-            if let Some(drawer) = self.drawer(t) { page.push(drawer) } else { page }
-        };
-        let crumbs = self.crumbs(t, thread, project, running);
-        let Some(p) = project.filter(|_| self.settings().show_right_panel) else {
-            return page(self.bar(t, crumbs, self.bar_toggles(t, project, false))).into();
-        };
-        // The right panel is as tall as the window: the end of the title bar is its own, with its
-        // tabs, the layout switches and the window's buttons. The chat keeps the details switch.
-        let pane = self.right_panel(t, p, thread, self.bar_toggles(t, project, true));
-        if self.panel.maximized {
-            return pane;
-        }
-        let chat = page(self.bar_line(t, crumbs, self.details_toggle(t), false)).width(Length::Fill);
-        let width = self.panel_width() + EDGE + 1.0;
-        let split = row![chat, container(pane).width(width).height(Length::Fill)];
-        // The handle lies over the panel's left line, 4 px to each side of it.
-        let handle = container(self.panel_handle(t)).width(Length::Fill).height(Length::Fill).align_x(Alignment::End).padding(Padding { right: width - 4.0, ..Padding::ZERO });
-        stack![split, handle].into()
+        column![bar, self.under_details(t, project, main)].push(self.drawer(t, lead)).width(Length::Fill).into()
     }
 
-    /// The right panel is docked beside this thread's chat.
-    fn panel_beside(&self, with_project: bool) -> bool {
-        with_project && self.settings().show_right_panel
+    /// The right panel is docked beside the chat.
+    fn docked(&self) -> bool {
+        self.settings().show_right_panel && self.active_thread.as_deref().and_then(|id| self.thread(id)).is_some_and(|th| self.project(&th.project_id).is_some())
     }
 
-    /// The chat's room as the Electron app counts it: the main area without the right panel.
-    pub(crate) fn chat_room(&self) -> f32 {
-        let with_project = self.active_thread.as_deref().and_then(|id| self.thread(id)).is_some_and(|th| self.project(&th.project_id).is_some());
-        let panel = if self.panel_beside(with_project) { self.panel_width() } else { 0.0 };
+    /// The room for the chat, or for two of them, as the Electron app counts it: the main area
+    /// without the right panel.
+    pub(crate) fn chat_area(&self) -> f32 {
+        let panel = if self.docked() { self.panel_width() } else { 0.0 };
         (self.main_row() - panel).max(0.0)
+    }
+
+    /// How wide that is here. It ends 4 px later than in the Electron app, except beside the
+    /// panel, which starts 1 px earlier.
+    pub(crate) fn chat_width(&self) -> f32 {
+        self.chat_area() + if self.docked() { -1.0 } else { EDGE }
+    }
+
+    /// The room of one thread's chat.
+    pub(crate) fn chat_room(&self) -> f32 {
+        if self.split_shown() { crate::split::half(self.chat_width()) } else { self.chat_area() }
     }
 
     /// The details card has room beside the chat; otherwise its switch opens it over the chat.
     pub(crate) fn details_fit(&self) -> bool {
-        details_fit(self.chat_room())
+        !self.split_shown() && details_fit(self.chat_room())
     }
 
     /// The details card is in sight beside the chat: it is switched on, it fits, and there is a
@@ -419,28 +455,27 @@ impl App {
         with_project && self.settings().show_details && self.details_fit()
     }
 
-    /// The chat's column in the main area: (left padding, width, right padding).
+    /// The chat's column in the main area, or in its half of that: (left padding, width, right
+    /// padding).
     fn lane(&self, with_project: bool) -> (f32, f32, f32) {
         let room = self.chat_room();
         let (left, width) = lane_frame(room, self.details_shown(with_project));
-        // Our main area starts 1 px further right than the Electron one. It ends 4 px later too,
-        // except beside the panel, which starts where the Electron one does.
-        let left = (left - 1.0).max(0.0);
-        let ours = room + if self.panel_beside(with_project) { -1.0 } else { EDGE };
-        (left, width, (ours - left - width).max(0.0))
+        // Our main area starts 1 px further right than the Electron one.
+        let (left, whole) = if self.split_shown() { (left, room) } else { ((left - 1.0).max(0.0), self.chat_width()) };
+        (left, width, (whole - left - width).max(0.0))
     }
 
     /// The chat with the thread details card floating at its top right, when that is on.
     fn under_details<'a>(&'a self, t: Tokens, project: Option<&'a Project>, main: El<'a>) -> El<'a> {
-        let main = container(main).width(Length::Fill).height(Length::Fill);
+        let main = stack![container(main).width(Length::Fill).height(Length::Fill)];
         match project.filter(|_| self.details_shown(true)) {
             Some(p) => {
-                let edge = if self.panel_beside(true) { 0.0 } else { EDGE + 1.0 };
+                let edge = if self.docked() { 0.0 } else { EDGE + 1.0 };
                 let card = container(crate::anim::reveal(self.details_card(t, p), t.background, 22.0).rise(4.0).duration(0.18))
                     .width(Length::Fill)
                     .align_x(Alignment::End)
                     .padding(Padding { top: DETAILS_GAP, right: DETAILS_GAP + edge, ..Padding::ZERO });
-                stack![main, card].into()
+                main.push(card).into()
             }
             None => main.into(),
         }
@@ -483,29 +518,37 @@ impl App {
 
     /// The switch for the thread details, pressed while they show. Where the card has no room
     /// beside the chat it opens over it, under this button.
-    fn details_toggle<'a>(&'a self, t: Tokens) -> El<'a> {
-        let on = if self.details_fit() { self.settings().show_details } else { self.popup.as_ref().is_some_and(|p| p.kind == PopupKind::Details) };
-        crate::anim::probe(bar_toggle(t, "square-menu", "Toggle thread details", None, on, Msg::Toggle(Flag::Details)), |r| Msg::PillAt(PopupKind::Details, r))
+    fn details_toggle<'a>(&'a self, t: Tokens, thread: &Thread) -> El<'a> {
+        let here = self.has_focus(thread);
+        let on = if self.details_fit() { self.settings().show_details } else { here && self.popup.as_ref().is_some_and(|p| p.kind == PopupKind::Details) };
+        let at = move |r| if here { Msg::PillAt(PopupKind::Details, r) } else { Msg::Split(SplitMsg::Pill(PopupKind::Details, r)) };
+        crate::anim::probe(bar_toggle(t, "square-menu", "Toggle thread details", None, on, Msg::Toggle(Flag::Details)), at)
     }
 
-    /// The title bar's right side: the switches for thread details, the terminals, and the right
-    /// panel. In the panel's own bar the first lets the panel fill the main area.
-    fn bar_toggles<'a>(&'a self, t: Tokens, project: Option<&'a Project>, in_panel: bool) -> El<'a> {
-        let st = self.settings();
-        let mut line = Row::new().spacing(4).align_y(Alignment::Center);
-        if in_panel {
-            let (name, hint) = if self.panel.maximized { ("minimize-2", "Restore panel size") } else { ("maximize-2", "Maximize panel") };
-            line = line.push(bar_toggle(t, name, hint, None, self.panel.maximized, Msg::Panel(crate::panel::PanelMsg::Maximize)));
-        } else if project.is_some() {
-            line = line.push(self.details_toggle(t));
-        }
-        if project.is_some_and(|p| p.remote.is_none()) {
-            line = line.push(bar_toggle(t, "panel-bottom", "Toggle terminal drawer", keys::hint(Action::Terminal), self.drawer_open(), Msg::Term(TermMsg::Flip)));
-        }
-        if project.is_some() {
-            line = line.push(bar_toggle(t, "panel-right", "Toggle right panel", keys::hint(Action::RightPanel), st.show_right_panel, Msg::Toggle(Flag::RightPanel)));
-        }
-        line.into()
+    /// The switch for a thread's terminals.
+    fn drawer_toggle<'a>(&'a self, t: Tokens, thread: &Thread, project: Option<&'a Project>) -> Option<El<'a>> {
+        let open = self.drawer_open(self.store.state.lead_of(&thread.id));
+        project.filter(|p| p.remote.is_none()).map(|_| bar_toggle(t, "panel-bottom", "Toggle terminal drawer", keys::hint(Action::Terminal), open, Msg::Term(TermMsg::Flip)))
+    }
+
+    fn panel_toggle<'a>(&'a self, t: Tokens) -> El<'a> {
+        bar_toggle(t, "panel-right", "Toggle right panel", keys::hint(Action::RightPanel), self.settings().show_right_panel, Msg::Toggle(Flag::RightPanel))
+    }
+
+    /// The right side of a chat's title bar: the switches for thread details, the terminals, and
+    /// the right panel. Beside that one the last two stand in its bar. One of two threads side by
+    /// side can be closed.
+    fn chat_switches<'a>(&'a self, t: Tokens, thread: &Thread, project: Option<&'a Project>, docked: bool, last: bool, split: bool) -> El<'a> {
+        let line = Row::new().spacing(4).align_y(Alignment::Center).push(project.map(|_| self.details_toggle(t, thread)));
+        let line = if docked { line } else { line.push(self.drawer_toggle(t, thread, project)).push(project.filter(|_| last).map(|_| self.panel_toggle(t))) };
+        line.push(split.then(|| bar_toggle(t, "x", "Close this side", None, false, Msg::Split(SplitMsg::Close)))).into()
+    }
+
+    /// The same in the right panel's bar, where the first lets the panel fill the main area.
+    fn panel_switches<'a>(&'a self, t: Tokens, thread: &Thread, project: Option<&'a Project>) -> El<'a> {
+        let (name, hint) = if self.panel.maximized { ("minimize-2", "Restore panel size") } else { ("maximize-2", "Maximize panel") };
+        let grows = bar_toggle(t, name, hint, None, self.panel.maximized, Msg::Panel(crate::panel::PanelMsg::Maximize));
+        Row::new().spacing(4).align_y(Alignment::Center).push(grows).push(self.drawer_toggle(t, thread, project)).push(self.panel_toggle(t)).into()
     }
 
     // --------------------------------------------------------- the new thread
@@ -1105,7 +1148,7 @@ impl App {
                 // "Edit from here" stands next to Copy (`RevertUserMessageButton`) under a prompt
                 // that began a turn, in the thread on screen.
                 let copy = copy_mini(t, s, self.copied.as_deref(), "Copy message");
-                if !*steer && self.active_thread.as_deref() == Some(thread_id) {
+                if !*steer && self.sight().iter().any(|id| id == thread_id) {
                     actions = actions.push(row![edit_mini(t, thread_id, idx, !self.running.contains_key(thread_id)), copy].spacing(2));
                 } else {
                     actions = actions.push(copy);
@@ -1120,7 +1163,7 @@ impl App {
                 let md = self.md.get(thread_id).and_then(|c| c.get(idx)).and_then(|c| c.as_ref());
                 let body: El<'a> = match md {
                     Some(r) => {
-                        let viewer = CopyViewer::new(t, self.copied.as_deref()).reply(&self.blocks, r, width - 8.0, idx).within(self.thread_dir(thread_id)).writing(streaming).runs(self.term_takes());
+                        let viewer = CopyViewer::new(t, self.copied.as_deref()).reply(&self.blocks, r, width - 8.0, idx).within(self.thread_dir(thread_id)).writing(streaming).runs(self.thread(thread_id).is_some_and(|th| self.term_takes(th)));
                         let settings = md_settings(t);
                         // A block that lands while the reply is written fades in
                         // (`.chat-markdown[data-streaming] > *`), unless motion is not wanted. One
@@ -1186,6 +1229,10 @@ impl App {
         let turn = running;
         let running = running || crate::shot::forced_running();
         let hint = fade(t.muted_foreground, 0.75);
+        // The other of two threads has its own words and files here, and what is open over the
+        // composer is not over this one.
+        let here = self.has_focus(thread);
+        let (typed, files, quotes) = (self.words_of(thread), self.files_of(thread), self.quotes_in(&thread.id));
         // While a list is open over the composer (`mention.rs`), these keys are the list's.
         let (listing, rows) = (self.mention.is_some(), self.mention.as_ref().is_some_and(|m| !m.items.is_empty()));
         let stashed = self.stash_walks();
@@ -1201,17 +1248,17 @@ impl App {
             .chain(self.project(&thread.project_id).into_iter().flat_map(|p| p.scripts.iter().filter_map(|s| s.shortcut.clone())))
             .collect();
         let walking = self.recall.is_some();
-        let recalls = (walking || self.editor.is_empty())
-            && self.attachments.is_empty()
-            && self.quotes.is_empty()
+        let recalls = (walking || typed.is_empty())
+            && files.is_empty()
+            && quotes.is_empty()
             && self.queue_edit.is_none()
             && self.asks.get(&thread.id).is_none_or(|asks| asks.is_empty());
         // The two keys of the queue: steer with its first message, rewrite its last.
         let (steers, edits) = (self.steers_next(thread), self.edits_last(thread));
-        let caret = self.editor.cursor();
+        let caret = typed.cursor();
         let caret = (caret.position.line, caret.position.column, caret.selection.is_some());
-        let editor = text_editor(&self.editor)
-            .id(crate::app::COMPOSER_ID)
+        let editor = text_editor(typed);
+        let editor = if here { editor.id(crate::app::COMPOSER_ID) } else { editor }
             .font(uifont::current())
             .placeholder(self.composer_hint(thread))
             .on_action(Msg::Editor)
@@ -1292,9 +1339,9 @@ impl App {
                 text_editor::Binding::from_key_press(kp)
             })
             .style(move |_, _| text_editor::Style { background: Background::Color(Color::TRANSPARENT), border: Border::default(), placeholder: hint, value: t.foreground, selection: t.primary_subtle });
-        let editor = crate::fields::editor(editor, &format!("composer:{}", thread.id), &self.editor, Msg::Editor);
+        let editor = crate::fields::editor(editor, &format!("composer:{}", thread.id), typed, Msg::Editor);
 
-        let open = |kind: PopupKind| self.popup.as_ref().is_some_and(|p| p.kind == kind);
+        let open = |kind: PopupKind| here && self.popup.as_ref().is_some_and(|p| p.kind == kind);
         // An agent's questions wait: the buttons for them are wider than Send, and the labels
         // at the left make room sooner.
         let asking = self.question_of(&thread.id).filter(|_| !self.queue_edit.as_ref().is_some_and(|e| e.thread_id == thread.id));
@@ -1308,22 +1355,28 @@ impl App {
         } + if plans { 51.0 } else { 0.0 }
             + if self.context_metered(thread) { 36.0 } else { 0.0 };
         let (effort_from, access_from) = if asking.is_some() { (860.0, 860.0) } else { (560.0 + wider, 660.0 + wider) };
-        // A narrow column keeps the icons and drops labels from the right, so Send stays in view.
-        let model = control(t, crate::popups::model_mark_at(t, thread.provider, thread.model.as_deref(), 16.0), Some(self.settings().model_label(thread.provider, thread.model.as_deref())), open(PopupKind::Model), PopupKind::Model, "Model", keys::hint(Action::ModelPicker));
+        // A narrow column keeps the icons and drops labels from the right. A narrower one (two
+        // threads side by side, say) drops the arrows and the lines between too, and what is left
+        // is the model's name's: Send stays in view.
+        let tight = width < 440.0 + wider;
+        let model = control(t, crate::popups::model_mark_at(t, thread.provider, thread.model.as_deref(), 16.0), Some(self.settings().model_label(thread.provider, thread.model.as_deref())), open(PopupKind::Model), PopupKind::Model, "Model", keys::hint(Action::ModelPicker), false);
         let effort_ink = if open(PopupKind::Tune) { t.foreground } else { t.muted_foreground };
-        let effort = control(t, icon("brain", t.s(16.0), effort_ink).into(), (width >= effort_from).then(|| thread.reasoning_label()), open(PopupKind::Tune), PopupKind::Tune, "Reasoning", keys::hint(Action::Effort));
+        let effort = control(t, icon("brain", t.s(16.0), effort_ink).into(), (width >= effort_from).then(|| thread.reasoning_label()), open(PopupKind::Tune), PopupKind::Tune, "Reasoning", keys::hint(Action::Effort), tight);
         let access_ink = if open(PopupKind::Access) { t.foreground } else { t.muted_foreground };
-        let access = control(t, icon(crate::popups::access_icon_name(thread.access), t.s(16.0), access_ink).into(), (width >= access_from).then(|| thread.access.label().to_owned()), open(PopupKind::Access), PopupKind::Access, "Access", keys::hint(Action::Access));
-        let sep = || -> El<'a> { container(container(space().width(1).height(16)).style(move |_| surface(t.border, Color::TRANSPARENT, 0.0))).padding([0, 6]).into() };
-        let mut left = row![model, sep(), effort, sep(), access].align_y(Alignment::Center);
+        let access = control(t, icon(crate::popups::access_icon_name(thread.access), t.s(16.0), access_ink).into(), (width >= access_from).then(|| thread.access.label().to_owned()), open(PopupKind::Access), PopupKind::Access, "Access", keys::hint(Action::Access), tight);
+        let sep = || -> El<'a> {
+            let line = space().width(if tight { 0.0 } else { 1.0 }).height(16);
+            container(container(line).style(move |_| surface(t.border, Color::TRANSPARENT, 0.0))).padding([0, if tight { 0 } else { 6 }]).into()
+        };
+        let mut left = vec![model, sep(), effort, sep(), access];
         if plans {
             // Its word is the first to go where room is short.
-            left = left.push(sep()).push(mode_switch(t, &thread.id, thread.plan_mode, width >= access_from + 15.0));
+            left.extend([sep(), mode_switch(t, &thread.id, thread.plan_mode, width >= access_from + 15.0, tight)]);
         }
         // Where the project runs: isolated or not, or on another machine.
-        if let Some(p) = project {
-            left = left.push(sep());
-            left = left.push(match p.remote.as_ref().map(|_| self.location(p)) {
+        if let Some(p) = project.filter(|p| !tight || p.isolated || p.remote.is_some()) {
+            left.push(sep());
+            left.push(match p.remote.as_ref().map(|_| self.location(p)) {
                 Some(at) => ui::tip(t, container(icon("link", t.s(16.0), t.primary_text)).center(t.s(28.0)), format!("Runs on {at}"), None, Position::Top),
                 None => IconBtn::new("shield")
                     .ink(if p.isolated { t.primary_text } else { t.muted_foreground })
@@ -1333,7 +1386,7 @@ impl App {
             });
         }
 
-        let ready = !self.editor.text().trim().is_empty() || !self.attachments.is_empty() || !self.quotes.is_empty();
+        let ready = !typed.text().trim().is_empty() || !files.is_empty() || !quotes.is_empty();
         // `ComposerPrimaryActions.tsx`: send, steer the running turn with what is typed, or stop it.
         let editing = self.queue_edit.as_ref().is_some_and(|e| e.thread_id == thread.id);
         let queues = self.settings().follow_up == FollowUp::Queue;
@@ -1354,7 +1407,9 @@ impl App {
         if self.settings().snapshots {
             right = right.push(IconBtn::new("camera").on(Msg::Snap(crate::snapshots::SnapMsg::Take(polaris_core::snapshot::Mode::Region))).el(t, "Take a snapshot", None, Position::Top));
         }
-        right = right.push(IconBtn::new("paperclip").on(Msg::PickAttachments).el(t, "Attach files", None, Position::Top));
+        if !tight || (asking.is_none() && answer.is_none()) {
+            right = right.push(IconBtn::new("paperclip").on(Msg::PickAttachments).el(t, "Attach files", None, Position::Top));
+        }
         right = right.extend(self.meters(t, thread));
         // An agent's questions wait (`pendingAction` in `ComposerPrimaryActions.tsx`): the
         // button goes on to the next question or hands the answers in, "Previous" goes back,
@@ -1365,7 +1420,7 @@ impl App {
                 // In a narrow composer the buttons are the short ones (`compact`).
                 let compact = width < polaris_core::questions::COMPACT_UNDER;
                 // Words in the composer answer the question on show, or an option picked for it.
-                let answered = !self.editor.text().trim().is_empty() || q.draft.can_advance(&ask.questions);
+                let answered = !typed.text().trim().is_empty() || q.draft.can_advance(&ask.questions);
                 if running {
                     right = right.push(ui::tip(t, crate::send::button(t, crate::send::Primary::Stop, false, self.settings().calm), crate::send::Primary::Stop.label(), None, Position::Top));
                 }
@@ -1387,17 +1442,18 @@ impl App {
                 })
             }
         }
-        let controls = row![left, space::horizontal(), right].align_y(Alignment::Center).height(t.s(32.0));
+        let left = container(crate::fit::giving(left, 0, 0.0)).width(Length::Fill);
+        let controls = row![left, right].align_y(Alignment::Center).height(t.s(32.0));
 
         let mut body = Column::new();
-        if !self.attachments.is_empty() || !self.quotes.is_empty() {
-            let quotes = self.quotes.iter().enumerate().map(|(i, q)| crate::citations::chip(t, q, Place::Composer(&thread.id, i, self.comment.as_ref().is_some_and(|c| c.is_on(i)))));
-            let chips = row(quotes.chain(attachment_chips(t, &self.attachments, true))).spacing(6).align_y(Alignment::Center).wrap();
+        if !files.is_empty() || !quotes.is_empty() {
+            let quotes = quotes.iter().enumerate().map(|(i, q)| crate::citations::chip(t, q, Place::Composer(&thread.id, i, here && self.comment.as_ref().is_some_and(|c| c.is_on(i)))));
+            let chips = row(quotes.chain(attachment_chips(t, files, true))).spacing(6).align_y(Alignment::Center).wrap();
             body = body.push(container(chips).padding(Padding { top: 16.0, left: 16.0, right: 16.0, bottom: 0.0 }));
         }
         body = body.push(container(editor).padding(Padding { top: 12.0, right: 12.0, bottom: 4.0, left: 12.0 }));
         // The user's keywords, where they are turned on (`keywords.rs`).
-        if let Some(strip) = self.keyword_strip(t) {
+        if let Some(strip) = self.keyword_strip(t, here) {
             body = body.push(container(strip).padding(Padding { top: 2.0, right: 16.0, bottom: 8.0, left: 16.0 }));
         }
         body = body.push(container(controls).padding(Padding { top: 0.0, right: 16.0, bottom: 16.0, left: 6.0 }));
@@ -1421,7 +1477,7 @@ impl App {
         // preview of it while a message is written, the low-usage flash, or the idle beam.
         let st = self.settings();
         let now = std::time::Instant::now();
-        let flash = self.quota_low.flashing(now);
+        let flash = self.quota_low.flashing(now).filter(|_| here);
         let glow = crate::shot::forced_glow().or_else(|| {
             fx::pick(fx::Scene { calm: st.calm, beam: st.composer_beam, idle_beam: st.idle_beam, flashing: flash.is_some(), running, typing: ready, tier: fx::tier_for(Some(thread.level())) })
         });
@@ -1459,7 +1515,7 @@ impl App {
         if let Some(work) = self.work_banner(t, thread) {
             strips.push(work);
         }
-        if !running && self.out_of_usage() {
+        if !running && self.out_of_usage(thread) {
             strips.push(self.limit_bar(t, thread));
         } else if let Some(banner) = self.put_away_banner(t, thread).filter(|_| !thread.messages.is_empty()).or_else(|| self.resume_banner(t, thread)) {
             strips.push(banner);
@@ -1471,7 +1527,7 @@ impl App {
         let pet = perch && self.pet_perches();
         let (mut all, mut aside) = (Column::new(), 0.0);
         if self.stash_shown(&thread.id) {
-            let tab = container(crate::winter::frost(self.stash_tab(t, pet && bare), 16.0).ice(0.8).el()).padding(Padding { right: 22.0, ..Padding::ZERO });
+            let tab = container(crate::winter::frost(self.stash_tab(t, pet && bare, here), 16.0).ice(0.8).el()).padding(Padding { right: 22.0, ..Padding::ZERO });
             // The strips end 22 px before their own right edge: the tab comes 4 px after them.
             all = all.push(row![strips.width(Length::Fill), tab].spacing(-18.0).align_y(Alignment::End));
             if !bare {
@@ -1481,7 +1537,9 @@ impl App {
             all = all.push(strips);
         }
         let snow = if bare { 9.0 } else { 0.0 };
-        all = all.push(crate::winter::frost(card, COMPOSER_RADIUS).snow(snow).key(crate::view::key_of(&"composer")));
+        // It lies where it fell when the thread changes, but not on two composers at once.
+        let snow_key = if self.split_shown() { key_of(&("composer", &thread.id)) } else { key_of(&"composer") };
+        all = all.push(crate::winter::frost(card, COMPOSER_RADIUS).snow(snow).key(snow_key));
         // Under a new thread's composer: where it will work (`composer-context-strip`).
         if thread.messages.is_empty() && project.is_some_and(|p| !p.computer) {
             all = all.push(self.context_strip(t, thread, project));
@@ -1789,7 +1847,7 @@ impl App {
             }
             // Words in the composer are the answer: then no option counts as picked. Not so
             // where only an option can be the answer.
-            let own = !q.choices_only && !self.editor.text().trim().is_empty();
+            let own = !q.choices_only && !self.words_of(thread).text().trim().is_empty();
             let picked = state.draft.picked(at);
             let mut options = Column::new().spacing(2);
             for (i, o) in q.options.iter().enumerate() {
@@ -1946,13 +2004,13 @@ fn implement_split<'a>(t: Tokens) -> El<'a> {
 
 /// The composer's Build/Plan switch (`ComposerFooterModeControls`): a quiet button that stays
 /// lit while the thread plans. `worded`: there is room for its word.
-fn mode_switch<'a>(t: Tokens, thread_id: &str, plan: bool, worded: bool) -> El<'a> {
+fn mode_switch<'a>(t: Tokens, thread_id: &str, plan: bool, worded: bool, tight: bool) -> El<'a> {
     let ink = if plan { t.foreground } else { t.muted_foreground };
     let mut line = row![if plan { icon("pencil-ruler", t.s(16.0), ink) } else { icon("bot", t.s(18.0), ink) }].spacing(6).align_y(Alignment::Center);
     if worded {
         line = line.push(text(if plan { "Plan" } else { "Build" }).size(t.s(14.0)).font(uifont::medium()).color(ink).wrapping(Wrapping::None));
     }
-    let face = quiet(container(line).center_y(t.s(28.0)).padding([0, 10]), Msg::Plan(PlanMsg::Mode(thread_id.to_owned(), !plan)), t.accent, 8.0).selected(plan, t.accent, None);
+    let face = quiet(container(line).center_y(t.s(28.0)).padding([0, if tight { 6 } else { 10 }]), Msg::Plan(PlanMsg::Mode(thread_id.to_owned(), !plan)), t.accent, 8.0).selected(plan, t.accent, None);
     ui::tip(t, face, if plan { "Plan mode — click to return to normal build mode" } else { "Default mode — click to enter plan mode" }, None, Position::Top)
 }
 
@@ -1983,14 +2041,15 @@ pub(crate) fn sub_mark<'a>(t: Tokens, provider: ProviderKind, status: Option<Sub
 
 /// One of the composer's quiet buttons (`ComposerControl.tsx`): what it sets, its value, a chevron.
 /// Opens `kind` above itself.
-fn control<'a>(t: Tokens, lead: El<'a>, label: Option<String>, open: bool, kind: PopupKind, hint: &'a str, keys: Option<&'static str>) -> El<'a> {
+fn control<'a>(t: Tokens, lead: El<'a>, label: Option<String>, open: bool, kind: PopupKind, hint: &'a str, keys: Option<&'static str>, tight: bool) -> El<'a> {
     let ink = if open { t.foreground } else { t.muted_foreground };
-    let mut line = row![lead].spacing(6).align_y(Alignment::Center);
-    if let Some(label) = label {
-        line = line.push(fit(label, t.s(14.0)).font(uifont::medium()).color(ink));
+    let mut line = vec![lead];
+    line.extend(label.map(|label| fit(label, t.s(14.0)).font(uifont::medium()).color(ink).into()));
+    let words = line.len() - 1;
+    if !tight {
+        line.push(icon("chevron-down", t.s(14.0), t.muted_foreground).into());
     }
-    line = line.push(icon("chevron-down", t.s(14.0), t.muted_foreground));
-    let face = quiet(container(line).center_y(t.s(28.0)).padding([0, 10]), Msg::OpenPopup(kind), t.accent, 8.0).selected(open, t.accent, None);
+    let face = quiet(container(crate::fit::giving(line, words, 6.0)).center_y(t.s(28.0)).padding([0, if tight { 6 } else { 10 }]), Msg::OpenPopup(kind), t.accent, 8.0).selected(open, t.accent, None);
     let face = iced::widget::mouse_area(face).on_right_press(Msg::OpenPopup(kind));
     // The pop-up opens above this very button.
     crate::anim::probe(ui::tip(t, face, if open { "" } else { hint }, keys, Position::Top), move |r| Msg::PillAt(kind, r))

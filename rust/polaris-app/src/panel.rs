@@ -34,7 +34,7 @@ use std::path::{Path, PathBuf};
 /// the most of the window it takes (`usePreviewPanelInlineSize.ts`).
 pub const WIDTH: f32 = 540.0;
 pub const MIN_WIDTH: f32 = 360.0;
-const CHAT_MIN: f32 = 360.0;
+pub const CHAT_MIN: f32 = 360.0;
 const MAX_SHARE: f32 = 0.7;
 /// Commits read under the branch, and shown before "Show all".
 const COMMITS: usize = 25;
@@ -190,15 +190,15 @@ impl Surface {
 }
 
 /// The widest the panel gets in a window `window` wide whose main area is `row` wide: 70 % of
-/// the window, and what leaves the chat its least width, but never under its own least.
-pub fn max_width(window: f32, row: f32) -> f32 {
-    MIN_WIDTH.max((window * MAX_SHARE).floor().min(row.floor() - CHAT_MIN))
+/// the window, and what leaves the chat its least width `chat`, but never under its own least.
+pub fn max_width(window: f32, row: f32, chat: f32) -> f32 {
+    MIN_WIDTH.max((window * MAX_SHARE).floor().min(row.floor() - chat))
 }
 
 /// The width the panel takes when `wanted` was asked for (0: never dragged).
-pub fn fitted_width(wanted: f32, window: f32, row: f32) -> f32 {
+pub fn fitted_width(wanted: f32, window: f32, row: f32, chat: f32) -> f32 {
     let wanted = if wanted > 0.0 { wanted } else { WIDTH };
-    wanted.clamp(MIN_WIDTH, max_width(window, row))
+    wanted.clamp(MIN_WIDTH, max_width(window, row, chat))
 }
 
 /// Takes `closed` out of the tabs, and says which tab is in view after that: the one that took
@@ -496,7 +496,14 @@ impl App {
 
     /// How wide the panel is in this window, its left line included.
     pub(crate) fn panel_width(&self) -> f32 {
-        fitted_width(self.panel.width, self.window.width, self.main_row())
+        fitted_width(self.panel.width, self.window.width, self.main_row(), self.chat_least())
+    }
+
+    /// What the panel leaves the chat at least: room for two threads, where there are two and the
+    /// window has it.
+    fn chat_least(&self) -> f32 {
+        let two = 2.0 * CHAT_MIN + 1.0;
+        if self.beside.is_some() && self.main_row() - MIN_WIDTH >= two { two } else { CHAT_MIN }
     }
 
     /// How wide a surface is: the panel without its own line and the strip along the window's edge.
@@ -644,14 +651,15 @@ impl App {
             PanelMsg::Maximize => self.panel.maximized = !self.panel.maximized,
             PanelMsg::Drag(held) => {
                 self.panel.dragging = held;
-                // The same button lets go of the terminals' edge.
+                // The same button lets go of the terminals' edge, and of a thread.
                 if !held {
                     self.terms.let_go();
+                    return self.split_drop();
                 }
             }
             PanelMsg::DragTo(x) => {
                 if self.panel.dragging {
-                    self.panel.width = fitted_width(self.window.width - 2.0 - EDGE - x, self.window.width, self.main_row());
+                    self.panel.width = fitted_width(self.window.width - 2.0 - EDGE - x, self.window.width, self.main_row(), self.chat_least());
                 }
             }
             PanelMsg::TabHover(s, true) => self.panel.tab_hover = Some(s),
@@ -1651,14 +1659,16 @@ mod tests {
     #[test]
     fn the_panel_keeps_to_its_widths() {
         // The Electron app's own numbers: 540 until dragged, never under 360.
-        assert_eq!(fitted_width(0.0, 1920.0, 1658.0), 540.0);
-        assert_eq!(fitted_width(200.0, 1920.0, 1658.0), 360.0);
+        assert_eq!(fitted_width(0.0, 1920.0, 1658.0, CHAT_MIN), 540.0);
+        assert_eq!(fitted_width(200.0, 1920.0, 1658.0, CHAT_MIN), 360.0);
         // 70 % of the window at the most.
-        assert_eq!(fitted_width(5000.0, 1920.0, 1658.0), 1298.0);
+        assert_eq!(fitted_width(5000.0, 1920.0, 1658.0, CHAT_MIN), 1298.0);
         // The chat beside it keeps 360: in a 1100 px window the row is 838 and the panel 478.
-        assert_eq!(fitted_width(0.0, 1100.0, 838.0), 478.0);
+        assert_eq!(fitted_width(0.0, 1100.0, 838.0, CHAT_MIN), 478.0);
         // A window too small for both leaves the panel its least width.
-        assert_eq!(fitted_width(0.0, 900.0, 638.0), 360.0);
+        assert_eq!(fitted_width(0.0, 900.0, 638.0, CHAT_MIN), 360.0);
+        // Two threads keep that each, and the line between them.
+        assert_eq!(fitted_width(0.0, 1366.0, 1104.0, 721.0), 383.0);
     }
 
     #[test]

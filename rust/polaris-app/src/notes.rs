@@ -2,7 +2,7 @@
 //! threads (`polaris_core::notify`) with their sound and their call for attention. They are the
 //! Electron app's, as its `ui/toast.tsx` draws them.
 
-use crate::app::{App, Msg, Page};
+use crate::app::{App, Msg};
 use crate::browser_tab::WebMsg;
 use crate::fit::fit;
 use crate::icons::{self, icon};
@@ -226,7 +226,7 @@ impl App {
         // An agent added to a thread tells under that thread's name.
         let lead = self.store.state.lead_of(thread_id).to_owned();
         let Some(title) = self.thread(&lead).map(|t| t.title.clone()) else { return phones };
-        let open = self.page == Page::Chat && self.active_lead() == Some(lead.as_str());
+        let open = self.in_sight(&lead);
         let route = notify::route(mode, in_app, self.focused, open);
         if route.sound {
             play(news.sound());

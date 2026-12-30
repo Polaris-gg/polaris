@@ -21,7 +21,7 @@ use iced::advanced::text::{self, LineHeight, Paragraph as _, Renderer as _, Shap
 use iced::advanced::widget::{Operation, Tree, tree};
 use iced::advanced::{Clipboard, Renderer as _, Shell, Widget, clipboard, overlay, renderer};
 use iced::{Color, Element, Event, Font, Length, Pixels, Point, Rectangle, Size, Vector, keyboard, mouse, window};
-use crate::anim::{TRACK, Track};
+use crate::anim::{self, Track};
 use crate::chips::{Chip, Press, REST, Tip};
 use std::cell::RefCell;
 use std::time::{Duration, Instant};
@@ -83,6 +83,17 @@ pub struct Selected {
 thread_local! {
     // The interface runs on one thread, and at most one list holds a selection.
     static SEL: RefCell<Selection> = RefCell::new(Selection::default());
+    /// The list whose texts are at work: two can stand side by side, and only the one that was
+    /// pressed holds the selection.
+    static HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The two ends of the selection in the list `key`, if it holds one.
+fn ends_in(key: u64) -> Option<(Point, Point, Grain)> {
+    SEL.with(|s| {
+        let s = s.borrow();
+        s.ends.filter(|_| s.key == key).map(|(a, b)| (a, b, s.grain))
+    })
 }
 
 /// Forgets the selection (the list changed under it).
@@ -166,10 +177,13 @@ pub fn unmark() {
     SPOT.with(|s| *s.borrow_mut() = None);
 }
 
-/// The list `key` is on screen now, or none: a mark in another one goes. The way to one in this
-/// list goes on.
-pub fn shown(key: Option<u64>) {
-    SPOT.with(|s| drop(s.borrow_mut().take_if(|spot| Some(spot.key) != key)));
+/// These lists are on screen now: a mark or a selection in another one goes. The way to a quote in
+/// one of these goes on.
+pub fn shown(keys: &[u64]) {
+    SPOT.with(|s| drop(s.borrow_mut().take_if(|spot| !keys.contains(&spot.key))));
+    if SEL.with(|s| !keys.contains(&s.borrow().key)) {
+        clear();
+    }
 }
 
 /// How strong the mark on a quote is after `secs`; `None` once it is over.
@@ -648,10 +662,7 @@ impl<'a, Link: Clone + 'static, Message> Rich<'a, Link, Message> {
 
     /// The bytes of this text that are selected, for the place it is laid out at.
     fn selected(&self, state: &State<Link>, bounds: Rectangle) -> Option<(usize, usize)> {
-        let (a, b, grain) = SEL.with(|s| {
-            let s = s.borrow();
-            s.ends.map(|(a, b)| (a, b, s.grain))
-        })?;
+        let (a, b, grain) = ends_in(HERE.get())?;
         let (a_side, b_side) = (side(a, bounds, self.beside), side(b, bounds, self.beside));
         if matches!((a_side, b_side), (Side::Before, Side::Before) | (Side::After, Side::After)) {
             return None;
@@ -988,9 +999,12 @@ impl<Message> Area<'_, Message> {
         SPOT.with(|s| {
             let mut s = s.borrow_mut();
             let Some(spot) = s.as_mut() else { return false };
+            // One in the list beside this one is that one's.
+            if spot.key != self.key {
+                return false;
+            }
             let going = matches!(spot.stage, Stage::Going(..));
             let end = match event {
-                _ if spot.key != self.key => true,
                 Event::Keyboard(keyboard::Event::KeyPressed { key: keyboard::Key::Named(keyboard::key::Named::Escape), .. }) => spot.stage != Stage::Held,
                 Event::Mouse(mouse::Event::WheelScrolled { .. }) => going && over,
                 Event::Mouse(mouse::Event::ButtonPressed(_)) => going,
@@ -1050,18 +1064,13 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Area<'_, Message>
         let node = self.content.as_widget_mut().layout(&mut tree.children[0], renderer, limits);
         let state = tree.state.downcast_mut::<AreaState>();
         let width = node.size().width;
-        // Another list, or the same one at another width (its lines broke anew): the two points
-        // no longer mean the text they were put on.
+        // At another width its lines broke anew: the two points no longer mean the text they were
+        // put on.
         let moved = (state.width - width).abs() > 0.5;
         state.width = width;
-        SEL.with(|s| {
-            let mut s = s.borrow_mut();
-            if s.key != self.key || moved {
-                s.key = self.key;
-                s.ends = None;
-                s.dragging = false;
-            }
-        });
+        if moved && ends_in(self.key).is_some() {
+            clear();
+        }
         node
     }
 
@@ -1084,8 +1093,10 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Area<'_, Message>
         // The texts hand over their selected parts while they see the event that asks for them:
         // the copy keys, and the end of a drag (on Linux what is selected is also what the middle
         // button pastes).
-        let copying = is_copy(event) && SEL.with(|s| s.borrow().ends.is_some());
-        let dropped = matches!(event, Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))) && SEL.with(|s| s.borrow().dragging);
+        let selected = || ends_in(self.key).is_some();
+        let dragged = || selected() && SEL.with(|s| s.borrow().dragging);
+        let copying = is_copy(event) && selected();
+        let dropped = matches!(event, Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))) && dragged();
         if copying || dropped {
             SEL.with(|s| {
                 let mut s = s.borrow_mut();
@@ -1094,12 +1105,14 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Area<'_, Message>
             });
         }
         let marking = self.mark_quote(event, cursor.is_over(bounds), shell);
+        let before = HERE.replace(self.key);
         self.content.as_widget_mut().update(&mut tree.children[0], event, layout, cursor, renderer, clipboard, shell, viewport);
+        HERE.set(before);
         if marking {
-            let track = TRACK.get();
+            let track = anim::track(self.key);
             let again = SPOT.with(|s| {
                 let mut s = s.borrow_mut();
-                let (on, again) = s.as_mut().map_or((false, false), |spot| spot.step(track, |goal| TRACK.set(Track { goal: Some(goal.max(0.0)), ..track })));
+                let (on, again) = s.as_mut().map_or((false, false), |spot| spot.step(track, |goal| anim::go(self.key, goal.max(0.0))));
                 if !on {
                     *s = None;
                 }
@@ -1155,13 +1168,14 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Area<'_, Message>
                 }
                 state.pointer = Some(*position);
                 let to = reach(*position, state.scrolled);
-                SEL.with(|s| {
-                    let mut s = s.borrow_mut();
-                    if s.dragging && let Some((_, end)) = &mut s.ends && *end != to {
-                        *end = to;
-                        shell.request_redraw();
-                    }
-                });
+                if dragged() {
+                    SEL.with(|s| {
+                        if let Some((_, end)) = &mut s.borrow_mut().ends && *end != to {
+                            *end = to;
+                            shell.request_redraw();
+                        }
+                    });
+                }
             }
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => match cursor.position_over(bounds) {
                 Some(here) if !shell.is_event_captured() => {
@@ -1172,9 +1186,10 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Area<'_, Message>
                         click::Kind::Double => Grain::Word,
                         click::Kind::Triple => Grain::Block,
                     };
-                    let extend = state.modifiers.shift() && grain == Grain::Letter;
+                    let extend = state.modifiers.shift() && grain == Grain::Letter && selected();
                     SEL.with(|s| {
                         let mut s = s.borrow_mut();
+                        s.key = self.key;
                         s.ends = match s.ends {
                             Some((start, _)) if extend => Some((start, here)),
                             _ => Some((here, here)),
@@ -1187,41 +1202,40 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Area<'_, Message>
                 // A button or a link took the press: what is selected stays.
                 Some(_) => {}
                 None => {
-                    if SEL.with(|s| s.borrow().ends.is_some()) {
+                    if selected() {
                         clear();
                         shell.request_redraw();
                     }
                 }
             },
-            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) if dragged() => {
                 SEL.with(|s| {
                     let mut s = s.borrow_mut();
-                    if s.dragging {
-                        s.dragging = false;
-                        // A click that went nowhere selects nothing.
-                        if s.grain == Grain::Letter && s.ends.is_some_and(|(a, b)| a == b) {
-                            s.ends = None;
-                        }
-                        shell.request_redraw();
+                    s.dragging = false;
+                    // A click that went nowhere selects nothing.
+                    if s.grain == Grain::Letter && s.ends.is_some_and(|(a, b)| a == b) {
+                        s.ends = None;
                     }
                 });
+                shell.request_redraw();
             }
             // The list may scroll under a pointer that stays where it is.
             Event::Window(window::Event::RedrawRequested(_)) => {
                 if let (Some(here), Some(window)) = (cursor.position(), state.pointer) {
                     state.scrolled = here.y - window.y;
-                    SEL.with(|s| {
-                        let mut s = s.borrow_mut();
-                        if s.dragging && let Some((_, end)) = &mut s.ends {
-                            *end = here;
-                        }
-                    });
+                    if dragged() {
+                        SEL.with(|s| {
+                            if let Some((_, end)) = &mut s.borrow_mut().ends {
+                                *end = here;
+                            }
+                        });
+                    }
                 }
             }
             _ => {}
         }
         // Gone, however that came about (a click, another thread, the app): the app hears it.
-        if state.told && SEL.with(|s| s.borrow().ends.is_none()) {
+        if state.told && !selected() {
             state.told = false;
             if let Some(on_select) = &self.on_select {
                 shell.publish(on_select(None));
@@ -1234,7 +1248,9 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Area<'_, Message>
     }
 
     fn draw(&self, tree: &Tree, renderer: &mut iced::Renderer, theme: &iced::Theme, style: &renderer::Style, layout: Layout<'_>, cursor: mouse::Cursor, viewport: &Rectangle) {
+        let before = HERE.replace(self.key);
         self.content.as_widget().draw(&tree.children[0], renderer, theme, style, layout, cursor, viewport);
+        HERE.set(before);
     }
 
     fn overlay<'b>(
