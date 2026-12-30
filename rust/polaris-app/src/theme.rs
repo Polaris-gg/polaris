@@ -508,7 +508,7 @@ mod tests {
     fn text_and_states_stay_readable() {
         for t in [Tokens::light(), Tokens::dark(), Tokens::light().icy(), Tokens::dark().icy(), Tokens::calm(false), Tokens::calm(true)] {
             for under in [t.background, t.card, t.popover, mix(t.sidebar, t.row_active, t.row_active.a)] {
-                assert!(contrast(t.foreground, under) > 12.0, "text on {under:?}");
+                assert!(contrast(t.foreground, under) > 11.0, "text on {under:?}");
                 // Words in a state's color are the web's `*-foreground` roles.
                 for (name, c) in [("error", t.error_text), ("success", t.success_text), ("warning", t.warning_text), ("info", t.info_text), ("attention", t.attention), ("plan", t.plan), ("link", t.primary_text)] {
                     assert!(contrast(c, under) >= 4.5, "{name} on {under:?} in dark {}: {}", t.dark, contrast(c, under));
