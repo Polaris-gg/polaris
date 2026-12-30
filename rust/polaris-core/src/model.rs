@@ -757,6 +757,11 @@ pub struct Settings {
     /// open thread's agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text_model: Option<String>,
+    /// What Polaris puts away by itself.
+    #[serde(default, skip_serializing_if = "crate::storage::Rules::is_default")]
+    pub cleanup: crate::storage::Rules,
+    #[serde(default, skip_serializing_if = "crate::source_control::SourceControl::is_default")]
+    pub source_control: crate::source_control::SourceControl,
 }
 
 /// How the Diff tab shows changes. All off at first, as in the Electron app.

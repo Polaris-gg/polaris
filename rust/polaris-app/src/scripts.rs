@@ -64,6 +64,8 @@ pub enum ScriptMsg {
     /// The setup action of a thread's worktree printed a line, or came to its end.
     Line(String, String),
     Done(String, Result<(), String>),
+    /// The worktree of a thread that goes on is there again, or could not be made.
+    Back(String, Result<(), String>),
     Cancel(String),
     Again(String),
     Dismiss(String),
@@ -91,6 +93,8 @@ pub struct Editing {
 /// The setup action of a thread's worktree, while it runs and after it failed.
 pub struct SettingUp {
     name: String,
+    /// It makes the worktree itself, which was gone.
+    checkout: bool,
     /// The thread's messages wait for its end.
     wait: bool,
     lines: VecDeque<String>,
@@ -126,6 +130,11 @@ impl Scripts {
     /// Whether a thread's messages wait for its worktree to be set up.
     pub fn holds(&self, thread_id: &str) -> bool {
         self.setting_up.get(thread_id).is_some_and(|s| s.wait && s.failed.is_none())
+    }
+
+    /// Whether the thread's worktree is being set up.
+    pub fn sets_up(&self, thread_id: &str) -> bool {
+        self.setting_up.contains_key(thread_id)
     }
 
     /// Stops what runs (the window closes).
@@ -275,17 +284,29 @@ impl App {
                 // What was sent meanwhile goes now, also when it failed, as in the Electron app.
                 return self.queue_next(&thread);
             }
+            ScriptMsg::Back(thread, end) => {
+                let waited = self.scripts.setting_up.remove(&thread);
+                match end {
+                    // It is as good as new: it is set up as one, and then what was sent goes.
+                    Ok(()) if waited.is_some() => return Task::batch([self.set_up_worktree(&thread), self.refresh_git(), self.queue_next(&thread)]),
+                    Err(why) if waited.is_some() => {
+                        self.task_stopped(&thread, &why);
+                        self.scripts.setting_up.extend(waited.map(|s| (thread.clone(), SettingUp { failed: Some((now_secs(), why)), ..s })));
+                        self.hold_queue(&thread);
+                    }
+                    // It was cancelled.
+                    _ => {}
+                }
+            }
             ScriptMsg::Cancel(thread) => {
                 self.scripts.setting_up.remove(&thread);
                 // What waits for it is not sent into a folder that is half set up.
-                if let Some(t) = self.store.thread_mut(&thread).filter(|t| !t.queued.is_empty()) {
-                    t.queue_held = true;
-                    self.persist();
-                }
+                self.task_stopped(&thread, "Its worktree was not set up.");
+                self.hold_queue(&thread);
             }
             ScriptMsg::Again(thread) => {
-                self.scripts.setting_up.remove(&thread);
-                return self.set_up_worktree(&thread);
+                let checkout = self.scripts.setting_up.remove(&thread).is_some_and(|s| s.checkout);
+                return if checkout { self.bring_back(&thread) } else { self.set_up_worktree(&thread) };
             }
             ScriptMsg::Dismiss(thread) => {
                 self.scripts.setting_up.remove(&thread);
@@ -377,6 +398,30 @@ impl App {
         }
     }
 
+    /// What waits to be sent in a thread waits until the user lets it go.
+    fn hold_queue(&mut self, thread_id: &str) {
+        if let Some(t) = self.store.thread_mut(thread_id).filter(|t| !t.queued.is_empty()) {
+            t.queue_held = true;
+            self.persist();
+        }
+    }
+
+    /// A thread goes on whose worktree was removed: it is made again. What is sent meanwhile waits.
+    pub(crate) fn bring_back(&mut self, thread_id: &str) -> Task<Msg> {
+        let Some(t) = self.thread(thread_id) else { return Task::none() };
+        let Some((p, w)) = self.project(&t.project_id).zip(t.worktree.clone()) else { return Task::none() };
+        let (id, name) = (thread_id.to_owned(), w.branch.clone());
+        let work = Task::perform(self.worktree_again(p.path.clone(), w), move |end| Msg::Script(ScriptMsg::Back(id.clone(), end)));
+        let (task, work) = work.abortable();
+        // It waits for this now, not for the one that failed before.
+        if let Some(t) = self.store.thread_mut(thread_id) {
+            t.queue_held = false;
+        }
+        self.scripts.setting_up.insert(thread_id.to_owned(), SettingUp { name, checkout: true, wait: true, lines: VecDeque::new(), since: now_secs(), failed: None, _work: work.abort_on_drop() });
+        self.persist();
+        task
+    }
+
     /// Runs the project's setup action, if it has one, in the worktree a thread just got.
     pub fn set_up_worktree(&mut self, thread_id: &str) -> Task<Msg> {
         let Some(t) = self.thread(thread_id) else { return Task::none() };
@@ -398,7 +443,7 @@ impl App {
             let _ = out.send(Msg::Script(ScriptMsg::Done(id, end))).await;
         });
         let (task, work) = Task::run(stream, |m| m).abortable();
-        self.scripts.setting_up.insert(thread_id.to_owned(), SettingUp { name, wait, lines: VecDeque::new(), since: now_secs(), failed: None, _work: work.abort_on_drop() });
+        self.scripts.setting_up.insert(thread_id.to_owned(), SettingUp { name, checkout: false, wait, lines: VecDeque::new(), since: now_secs(), failed: None, _work: work.abort_on_drop() });
         task
     }
 
@@ -455,15 +500,23 @@ impl App {
 
     /// What the setup action of the thread's worktree is doing, on the composer's top edge.
     pub(crate) fn setup_banner<'a>(&'a self, t: Tokens, thread: &'a Thread) -> Option<El<'a>> {
-        let s = self.scripts.setting_up.get(&thread.id)?;
         let (muted, size) = (t.muted_foreground, t.s(12.0));
+        let Some(s) = self.scripts.setting_up.get(&thread.id) else {
+            let words = fit("The worktree of this thread was removed. Your next message makes it again.", size).color(muted).width(Length::Fill);
+            let clear = space().width(if self.pet_perches() { t.s(58.0) } else { 10.0 });
+            let strip = row![container(icon("git-branch", size, muted)).center_x(t.s(28.0)), words, clear].spacing(6).align_y(Alignment::Center);
+            return self.worktree_away(thread).then(|| crate::chat::banner_strip(t, strip.into()));
+        };
         let id = || thread.id.clone();
         let (glyph, ink, says, until) = match &s.failed {
+            None if s.checkout => ("git-branch", muted, "Making the worktree again…", now_secs()),
             None => ("terminal", muted, "Setting up worktree…", now_secs()),
+            Some((at, _)) if s.checkout => ("circle-alert", t.warning_text, "The worktree could not be made again", *at),
             Some((at, _)) => ("circle-alert", t.warning_text, "Worktree ready, setup script failed", *at),
         };
         let name = match &s.failed {
             None => s.name.clone(),
+            Some((_, why)) if s.checkout => why.clone(),
             Some((_, why)) => format!("{}: {why}", s.name),
         };
         let mut head = row![
@@ -477,7 +530,7 @@ impl App {
         head = match s.failed {
             None => head.push(ui::btn("Cancel").ghost().small().on(Msg::Script(ScriptMsg::Cancel(id()))).el(t)),
             Some(_) => head
-                .push(ui::btn("Run again").ghost().small().on(Msg::Script(ScriptMsg::Again(id()))).el(t))
+                .push(ui::btn(if s.checkout { "Try again" } else { "Run again" }).ghost().small().on(Msg::Script(ScriptMsg::Again(id()))).el(t))
                 .push(IconBtn::new("x").small().on(Msg::Script(ScriptMsg::Dismiss(id()))).el(t, "Dismiss", None, Position::Top)),
         };
         // The pet stands on this edge, at its right end: the buttons keep clear of its feet.

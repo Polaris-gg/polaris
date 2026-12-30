@@ -87,7 +87,8 @@ pub enum Action {
 }
 
 /// How a pull request is merged.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Method {
     #[default]
     Merge,
@@ -1570,15 +1571,19 @@ pub(crate) fn cap(mut s: String, max: usize) -> String {
 }
 
 /// What the agent is asked: write the description, from the facts given, and nothing else.
-pub fn describe_prompt(outline: &Outline, base: &str, branch: &str, title: &str, diff: &str) -> String {
+pub fn describe_prompt(outline: &Outline, base: &str, branch: &str, title: &str, diff: &str, notes: &str, template: Option<&str>) -> String {
     let commits: String = outline.commits.iter().rev().map(|c| format!("- {} {}\n", c.hash, c.subject)).collect();
     let title = if title.trim().is_empty() { "(none yet)" } else { title.trim() };
+    let shape = match template {
+        Some(_) => "Follow the repository's template below: keep its headings and its structure, fill in its sections for this change, and leave its HTML comments out.",
+        None => "Start with a short summary of what the change does and why, then a \"Changes\" list of the notable changes, and add a \"Testing\" section only if the diff shows tests.",
+    };
+    let template = template.map(|t| format!("\nThe repository's template:\n{t}\n")).unwrap_or_default();
     format!(
         "Write the description for a GitHub pull request.\n\n\
          Reply with the description only, in GitHub Markdown: no preamble, no closing remarks, not wrapped in a code block. \
-         Start with a short summary of what the change does and why, then a \"Changes\" list of the notable changes, \
-         and add a \"Testing\" section only if the diff shows tests. Be concise and concrete; do not invent facts the diff does not show. \
-         Do not edit files or run commands: everything needed is below.\n\n\
+         {shape} Be concise and concrete; do not invent facts the diff does not show. \
+         Do not edit files or run commands: everything needed is below.\n{notes}{template}\n\
          Branch: {branch} → {base}\nTitle: {title}\n\nCommits:\n{commits}\nDiff:\n```diff\n{diff}\n```\n",
         commits = if commits.is_empty() { "(none yet)\n".to_owned() } else { commits },
     )
@@ -1663,10 +1668,13 @@ mod tests {
     #[test]
     fn the_agent_is_asked_for_the_description_only() {
         let o = Outline { branch: "fix".into(), remote: "origin".into(), base: "main".into(), commits: vec![commit("Second"), commit("First")], ..Default::default() };
-        let p = describe_prompt(&o, "main", "fix", "Fix it", "+a");
+        let p = describe_prompt(&o, "main", "fix", "Fix it", "+a", "\nAdditional instructions:\nRhyme.\n", None);
+        assert!(p.contains("\"Changes\" list") && p.contains("is below.\n\nAdditional instructions:\nRhyme.\n\nBranch: fix"));
+        let by = describe_prompt(&o, "main", "fix", "Fix it", "+a", "", Some("## What"));
+        assert!(!by.contains("\"Changes\" list") && by.contains("The repository's template:\n## What\n\nBranch: fix"));
         assert!(p.contains("Branch: fix → main") && p.contains("Title: Fix it") && p.contains("```diff\n+a\n```"));
         assert!(p.find("First").unwrap() < p.find("Second").unwrap(), "oldest commit first");
-        assert!(describe_prompt(&o, "main", "fix", " ", "").contains("Title: (none yet)"));
+        assert!(describe_prompt(&o, "main", "fix", " ", "", "", None).contains("Title: (none yet)"));
         assert_eq!(clean_description("```markdown\n## Summary\nX\n```\n"), "## Summary\nX");
         assert_eq!(clean_description("  plain\n"), "plain");
         assert_eq!(cap("ééé".into(), 3), "é\n\n[diff cut here: too long to include whole]");

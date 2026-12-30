@@ -27,7 +27,7 @@ pub fn private_dir(dir: &Path) -> std::io::Result<()> {
 }
 
 /// Deletes a folder. What a program had open until a moment ago can be in the way a little longer.
-fn remove_dir(dir: &Path) -> std::io::Result<()> {
+pub(crate) fn remove_dir(dir: &Path) -> std::io::Result<()> {
     for _ in 0..20 {
         if std::fs::remove_dir_all(dir).is_ok() {
             return Ok(());

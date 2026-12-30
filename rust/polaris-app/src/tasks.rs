@@ -307,7 +307,7 @@ impl App {
         }
         let before = self.notes.latest();
         let turn = self.start_turn(thread_id.clone(), task.prompt.clone(), vec![]);
-        if !self.running.contains_key(&thread_id) {
+        if !self.running.contains_key(&thread_id) && !self.scripts.holds(&thread_id) {
             // It could not begin, and nobody may be there to read why.
             let why = self.notes.take_after(before).unwrap_or_else(|| "The agent could not be started.".into());
             self.task_stopped(&thread_id, &why);
@@ -493,6 +493,14 @@ mod tests {
         app.store.thread_mut(&thread).unwrap().worktree = Some(WorktreeRef { path: dir.join("gone"), branch: "summary".into(), base: None });
         drop(app.run_task("t1"));
         let how = |app: &App| (app.store.state.tasks[0].last_status, app.store.state.tasks[0].last_error.clone());
+        assert_eq!(how(&app), (RunStatus::Running, None), "it is made again first");
+        drop(app.update(Msg::Script(crate::scripts::ScriptMsg::Back(thread.clone(), Err("no such branch".into())))));
+        assert_eq!(how(&app), (RunStatus::Failed, Some("no such branch".into())));
+        // One that something else stands in for is not touched.
+        std::fs::create_dir_all(dir.join("gone")).unwrap();
+        app.store.thread_mut(&thread).unwrap().queued.clear();
+        drop(app.update(Msg::Script(crate::scripts::ScriptMsg::Dismiss(thread.clone()))));
+        drop(app.run_task("t1"));
         assert_eq!(how(&app), (RunStatus::Failed, Some("Thread worktree unavailable: Its folder is gone, or is no Git worktree any more.".into())));
         // Where it can, it runs until its turn is over.
         app.store.thread_mut(&thread).unwrap().worktree = None;

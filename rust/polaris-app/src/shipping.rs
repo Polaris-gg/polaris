@@ -20,11 +20,12 @@ use iced::widget::{Column, button, column, container, row, space, stack, text_ed
 use iced::{Alignment, Border, Color, Length, Padding, Task};
 use polaris_core::catalog;
 use polaris_core::git::GitInfo;
-use polaris_core::model::{FileChange, Project, now_secs};
+use polaris_core::model::{FileChange, Project, ProviderKind, now_secs};
 use polaris_core::own_pull::{self, Next, OwnPull};
 use polaris_core::provider::{AgentEvent, TurnRequest};
 use polaris_core::pulls::{Action, Checks, Method};
 use polaris_core::ship::{self, Offer, Plan, Sheet, Standing, Step};
+use polaris_core::writing::{self, What, Writing};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -146,7 +147,7 @@ pub struct Trouble {
 
 /// A step under way.
 enum Job {
-    Commit { sheet: Box<Sheet>, plan: Plan, writer: Option<Box<TurnRequest>>, push: bool, to: Option<String> },
+    Commit { sheet: Box<Sheet>, plan: Plan, writer: Option<Box<(TurnRequest, Writing)>>, push: bool, to: Option<String> },
     /// `off`: from a new branch.
     Push { to: Option<String>, off: bool },
     Pull { branch: String },
@@ -231,9 +232,9 @@ async fn carry_out(dir: &Path, job: Job, row: &mut Teller) -> Result<(String, St
     let failed = |title: &'static str| move |e: anyhow::Error| Trouble { title, why: format!("{e:#}"), message: None };
     match job {
         Job::Commit { sheet, mut plan, writer, push, to } => {
-            if let Some(turn) = writer {
+            if let Some((turn, style)) = writer.map(|w| *w) {
                 row.say("Generating commit message...").await;
-                plan.message = written(dir, &sheet, &plan, *turn).await.map_err(|why| Trouble { title: "Could not write a message", why, message: Some(String::new()) })?;
+                plan.message = written(dir, &sheet, &plan, turn, style).await.map_err(|why| Trouble { title: "Could not write a message", why, message: Some(String::new()) })?;
             }
             row.say("Committing...").await;
             let made = ship::commit(dir, &sheet, &plan).await;
@@ -265,10 +266,11 @@ async fn carry_out(dir: &Path, job: Job, row: &mut Teller) -> Result<(String, St
 }
 
 /// Asks an agent for the message of a commit.
-async fn written(dir: &Path, sheet: &Sheet, plan: &Plan, turn: TurnRequest) -> Result<String, String> {
-    let (folder, files) = (dir.to_owned(), plan.files.clone());
-    let diff = tokio::task::spawn_blocking(move || ship::changes_text(&folder, &files)).await.unwrap_or_default();
-    let turn = TurnRequest { prompt: ship::message_prompt(sheet.standing.branch.as_deref(), &plan.files, &diff), ..turn };
+async fn written(dir: &Path, sheet: &Sheet, plan: &Plan, turn: TurnRequest, style: Writing) -> Result<String, String> {
+    let (folder, files, claude) = (dir.to_owned(), plan.files.clone(), turn.provider == ProviderKind::Claude);
+    let read = move || (ship::changes_text(&folder, &files), writing::notes(&folder, &style, What::Message, claude));
+    let (diff, notes) = tokio::task::spawn_blocking(read).await.unwrap_or_default();
+    let turn = TurnRequest { prompt: ship::message_prompt(sheet.standing.branch.as_deref(), &plan.files, &diff, &notes), ..turn };
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let listen = async {
         let (mut said, mut wrong) = (String::new(), None);
@@ -294,6 +296,11 @@ impl App {
     /// How the branch stands in the folder that a project's open thread works in, once that was read.
     pub(crate) fn standing(&self, p: &Project) -> Option<&Standing> {
         self.panel.git.get(&p.id).filter(|f| f.dir == *self.checkout_path(p)).map(|f| &f.standing)
+    }
+
+    /// A commit, push or pull goes on in this folder.
+    pub(crate) fn shipping(&self, dir: &Path) -> bool {
+        self.ship.works.contains_key(dir)
     }
 
     /// An agent works in this folder.
@@ -323,8 +330,8 @@ impl App {
         if !due {
             return Task::none();
         }
-        let of = (dir.clone(), branch.clone());
-        Task::perform(async move { own_pull::of_branch(&dir, &id, &branch, &repo).await.map_err(|e| format!("{e:#}")) }, move |r| on(ShipMsg::Found(of.0.clone(), of.1.clone(), r)))
+        let (of, prefer) = ((dir.clone(), branch.clone()), self.settings().source_control.merge);
+        Task::perform(async move { own_pull::of_branch(&dir, &id, &branch, &repo, prefer).await.map_err(|e| format!("{e:#}")) }, move |r| on(ShipMsg::Found(of.0.clone(), of.1.clone(), r)))
     }
 
     /// The same for the open thread, as facts of its folder came in.
@@ -555,7 +562,7 @@ impl App {
         let Some(Dialog::Commit(c)) = self.ship.dialog.take() else { return Task::none() };
         let Some(Ok(sheet)) = c.sheet else { return Task::none() };
         let isolated = self.project(&c.project_id).is_some_and(|p| p.isolated);
-        let writer = model.map(|m| Box::new(writing_turn(m, c.dir.clone(), isolated)));
+        let writer = model.map(|m| Box::new((writing_turn(m, c.dir.clone(), isolated), self.settings().source_control.writing.clone())));
         self.ship.drafts.insert(c.dir.clone(), Draft { message: plan.message.clone(), left: c.left, why: None });
         let to = sheet.standing.repo.as_ref().map(|(_, repo)| repo.clone());
         self.set_off(c.project_id, c.dir, Job::Commit { sheet: Box::new(sheet), plan, writer, push: c.push, to })
@@ -730,7 +737,8 @@ impl App {
         if let Some(work) = self.ship.works.get(dir) {
             return Some(column![working(t, work)]);
         }
-        let facts = self.panel.git.get(&p.id).filter(|f| f.dir == *dir && !f.repo && !p.computer && !p.roblox)?;
+        // A worktree that was removed has no folder to make one in.
+        let facts = self.panel.git.get(&p.id).filter(|f| f.dir == *dir && !f.repo && !p.computer && !p.roblox && dir.exists())?;
         if facts.inside.is_empty() {
             return Some(column![press(t, row![glyph(t, "git-branch-plus", t.muted_foreground), label(t, "Initialize Git", 1.0)], Some(on(ShipMsg::Init(p.id.clone()))))]);
         }

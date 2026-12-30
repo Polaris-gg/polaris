@@ -77,8 +77,8 @@ impl OwnPull {
 }
 
 /// The pull request that `branch`, pushed to `repo`, belongs to: the open one, else the one with the
-/// latest change. `None` when there is none.
-pub async fn of_branch(dir: &Path, project_id: &str, branch: &str, repo: &(Forge, String)) -> Result<Option<OwnPull>> {
+/// latest change. `None` when there is none. `prefer`: how to merge it if the repository allows that.
+pub async fn of_branch(dir: &Path, project_id: &str, branch: &str, repo: &(Forge, String), prefer: Option<Method>) -> Result<Option<OwnPull>> {
     let (forge, repo) = repo;
     let owner = repo.split('/').next().unwrap_or_default();
     match forge {
@@ -89,7 +89,7 @@ pub async fn of_branch(dir: &Path, project_id: &str, branch: &str, repo: &(Forge
             let args = ["pr", "list", "--head", branch, "--state", "all", "--limit", "20", "--json", fields];
             let json = gh_env(dir, &args, None, relay.as_ref().map(|r| r.environment()).unwrap_or_default()).await?;
             let Some(own) = pick(github(&json, project_id, branch, owner)?) else { return Ok(None) };
-            let merge = if own.clone().decide(Some(Method::Merge)).next == Some(Next::Merge(Method::Merge)) { github_method(dir, &own.pull.repository).await } else { None };
+            let merge = if own.clone().decide(Some(Method::Merge)).next == Some(Next::Merge(Method::Merge)) { github_ways(dir, &own.pull.repository).await.and_then(|ways| way(ways, prefer)) } else { None };
             Ok(Some(own.decide(merge)))
         }
         Forge::Forgejo(host) => {
@@ -100,7 +100,7 @@ pub async fn of_branch(dir: &Path, project_id: &str, branch: &str, repo: &(Forge
                 let status = get(host, &format!("repos/{repo}/commits/{sha}/status")).await.unwrap_or(Value::Null);
                 own.checks = status["statuses"].as_array().into_iter().flatten().map(|c| (c["context"].as_str().unwrap_or("check").to_owned(), forgejo_check(c["status"].as_str().unwrap_or_default()))).collect();
             }
-            let merge = if own.is_open() { get(host, &format!("repos/{repo}")).await.ok().as_ref().and_then(forgejo_method) } else { None };
+            let merge = if own.is_open() { get(host, &format!("repos/{repo}")).await.ok().as_ref().and_then(|v| way(forgejo_ways(v), prefer)) } else { None };
             Ok(Some(own.decide(merge)))
         }
     }
@@ -158,30 +158,35 @@ fn forgejo(list: &Value, project_id: &str, branch: &str, owner: &str, repo: &str
     list.as_array().into_iter().flatten().filter(ours).map(one).collect()
 }
 
+/// Whether you may merge into a repository with a merge commit, squashed, and rebased.
+type Ways = [bool; 3];
+
+/// The way that is preferred, if it is allowed, else the first that is.
+fn way(ways: Ways, prefer: Option<Method>) -> Option<Method> {
+    let allowed = || [Method::Merge, Method::Squash, Method::Rebase].into_iter().zip(ways).filter(|(_, is)| *is).map(|(m, _)| m);
+    allowed().find(|m| Some(*m) == prefer).or_else(|| allowed().next())
+}
+
 /// How you may merge into a repository on GitHub. Asked once.
-async fn github_method(dir: &Path, repo: &str) -> Option<Method> {
-    static KNOWN: Mutex<Option<HashMap<String, Option<Method>>>> = Mutex::new(None);
-    let known = |f: &dyn Fn(&mut HashMap<String, Option<Method>>) -> Option<Option<Method>>| f(KNOWN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default());
-    if let Some(method) = known(&|all| all.get(repo).copied()) {
-        return method;
+async fn github_ways(dir: &Path, repo: &str) -> Option<Ways> {
+    static KNOWN: Mutex<Option<HashMap<String, Ways>>> = Mutex::new(None);
+    let known = |f: &dyn Fn(&mut HashMap<String, Ways>) -> Option<Ways>| f(KNOWN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default());
+    if let Some(ways) = known(&|all| all.get(repo).copied()) {
+        return Some(ways);
     }
     let json = gh(dir, &["repo", "view", repo, "--json", "mergeCommitAllowed,squashMergeAllowed,rebaseMergeAllowed,viewerPermission"], None).await.ok()?;
-    let method = method_of(&serde_json::from_str(&json).ok()?);
-    known(&|all| all.insert(repo.to_owned(), method));
-    method
+    let ways = ways_of(&serde_json::from_str(&json).ok()?);
+    known(&|all| all.insert(repo.to_owned(), ways));
+    Some(ways)
 }
 
-fn method_of(v: &Value) -> Option<Method> {
-    let may = ["ADMIN", "MAINTAIN", "WRITE"].contains(&v["viewerPermission"].as_str()?);
-    allowed(may, [&v["mergeCommitAllowed"], &v["squashMergeAllowed"], &v["rebaseMergeAllowed"]])
+fn ways_of(v: &Value) -> Ways {
+    let may = v["viewerPermission"].as_str().is_some_and(|may| ["ADMIN", "MAINTAIN", "WRITE"].contains(&may));
+    ["mergeCommitAllowed", "squashMergeAllowed", "rebaseMergeAllowed"].map(|way| may && v[way] == true)
 }
 
-fn forgejo_method(v: &Value) -> Option<Method> {
-    allowed(v["permissions"]["push"].as_bool() == Some(true), [&v["allow_merge_commits"], &v["allow_squash_merge"], &v["allow_rebase"]])
-}
-
-fn allowed(may: bool, ways: [&Value; 3]) -> Option<Method> {
-    [Method::Merge, Method::Squash, Method::Rebase].into_iter().zip(ways).find(|(_, is)| may && is.as_bool() == Some(true)).map(|(m, _)| m)
+fn forgejo_ways(v: &Value) -> Ways {
+    ["allow_merge_commits", "allow_squash_merge", "allow_rebase"].map(|way| v["permissions"]["push"] == true && v[way] == true)
 }
 
 /// What an agent is asked when the branch and its base no longer go together (`buildResolveConflictsPrompt`).
@@ -269,13 +274,15 @@ mod tests {
 
     #[test]
     fn you_merge_the_way_the_repository_allows() {
-        let of = |permission: &str, ways: [bool; 3]| method_of(&json!({ "viewerPermission": permission, "mergeCommitAllowed": ways[0], "squashMergeAllowed": ways[1], "rebaseMergeAllowed": ways[2] }));
+        let of = |permission: &str, ways: Ways| way(ways_of(&json!({ "viewerPermission": permission, "mergeCommitAllowed": ways[0], "squashMergeAllowed": ways[1], "rebaseMergeAllowed": ways[2] })), None);
         assert_eq!(of("WRITE", [true, true, true]), Some(Method::Merge));
         assert_eq!(of("ADMIN", [false, true, true]), Some(Method::Squash));
         assert_eq!(of("MAINTAIN", [false, false, true]), Some(Method::Rebase));
         assert_eq!(of("READ", [true, true, true]), None, "that is for others to do");
-        assert_eq!(forgejo_method(&json!({ "permissions": { "push": true }, "allow_merge_commits": false, "allow_squash_merge": true })), Some(Method::Squash));
-        assert_eq!(forgejo_method(&json!({ "allow_merge_commits": true })), None);
+        assert_eq!(way(forgejo_ways(&json!({ "permissions": { "push": true }, "allow_merge_commits": false, "allow_squash_merge": true })), None), Some(Method::Squash));
+        assert_eq!(way(forgejo_ways(&json!({ "allow_merge_commits": true })), None), None);
+        // The preferred one goes first, where it may.
+        assert_eq!([Method::Rebase, Method::Squash].map(|prefer| way([true, false, true], Some(prefer))), [Some(Method::Rebase), Some(Method::Merge)]);
     }
 
     #[test]
