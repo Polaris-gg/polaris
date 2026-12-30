@@ -71,6 +71,10 @@ pub enum MenuMsg {
     /// The thread settles by itself, or it does not.
     Settles(String, bool),
     Archive(String, bool),
+    /// Keeps the thread on top of the sidebar, or no longer.
+    Pin(String, bool),
+    /// Throws away what waits in its composer.
+    Discard(String),
     /// Another thread where this one works: in its worktree, or on the project's branch.
     NewLike(String),
 }
@@ -122,16 +126,20 @@ impl App {
                 }
             }
             MenuMsg::Archive(id, on) => return self.archive(&id, on),
+            MenuMsg::Pin(id, true) => {
+                // It is in sight from now on, wherever it was put away before.
+                let now = now_secs();
+                let away = self.thread(&id).is_some_and(|th| self.place(th, now) != Place::Active);
+                self.store.state.pin(&id, 0);
+                return self.file(&id, None, |th| if away { th.revive() });
+            }
+            MenuMsg::Pin(id, false) => return self.file(&id, Some(Deed::Unpinned), |_| {}),
+            MenuMsg::Discard(id) => return self.discard_draft(&id),
             MenuMsg::NewLike(id) => {
                 self.thread_menu = None;
-                let Some(like) = self.thread(&id).cloned() else { return Task::none() };
-                match self.store.add_thread(&like.project_id, self.provider) {
-                    Ok(new) => {
-                        if let Some(th) = self.store.thread_mut(&new) {
-                            th.worktree = like.worktree;
-                        }
-                        return self.update_inner(Msg::SelectThread(new));
-                    }
+                let Some((project, tree)) = self.thread(&id).map(|like| (like.project_id.clone(), like.worktree.clone())) else { return Task::none() };
+                match self.fresh_thread(&project, tree.as_ref()) {
+                    Ok(new) => return self.update_inner(Msg::SelectThread(new)),
                     Err(e) => self.failed("Could not create thread", e),
                 }
             }
@@ -234,6 +242,7 @@ impl App {
     pub fn thread_menu_overlay<'a>(&'a self, t: Tokens, menu: &'a ThreadMenu) -> El<'a> {
         let Some(th) = self.thread(&menu.thread_id) else { return space().into() };
         let mut rows = match menu.page {
+            MenuPage::Main if self.unsent(th) => self.draft_rows(t, th),
             MenuPage::Main => self.main_rows(t, menu, th),
             MenuPage::Snooze => self.snooze_rows(t, menu, th),
             MenuPage::Copy => self.copy_rows(t, th),
@@ -288,6 +297,12 @@ impl App {
             Some(branch) => ui::item(format!("New thread on {branch}")).icon("message-square-plus").on(on(MenuMsg::NewLike(id()))).el(t),
             None => item("message-square-plus", "New thread here", Msg::NewThread(th.project_id.clone())).el(t),
         });
+        let pinned = self.store.state.is_pinned(lead);
+        rows.push(if pinned {
+            item("pin-off", "Unpin thread", on(MenuMsg::Pin(lead.to_owned(), false))).el(t)
+        } else {
+            item("pin", "Pin thread", on(MenuMsg::Pin(lead.to_owned(), true))).el(t)
+        });
         rows.push(match place {
             Place::Settled => item("undo-2", "Un-settle", Msg::Settle(id(), false)).el(t),
             _ => item("check", "Settle", Msg::Settle(id(), true)).el(t),
@@ -312,7 +327,8 @@ impl App {
             let label = if only { "Show all projects".to_owned() } else { format!("Filter by {}", p.name) };
             rows.push(ui::item(label).icon("folder-tree").on(Msg::FilterProject((!only).then(|| p.id.clone()))).el(t));
         }
-        if self.settings().auto_settle_days > 0 {
+        // A pinned one does not anyway.
+        if self.settings().auto_settle_days > 0 && !pinned {
             let settles = !th.stays;
             let hint = if settles { "On" } else { "Off" };
             rows.push(ui::item("Settle by itself").icon("timer").hint(t, hint).on(on(MenuMsg::Settles(id(), !settles))).el(t));
@@ -350,6 +366,16 @@ impl App {
             item("trash", "Delete thread", Msg::DeleteThread(id())).danger().el(t)
         });
         rows
+    }
+
+    /// The menu of a new thread in which nothing was sent yet (`buildDraftActionMenuItems`).
+    fn draft_rows<'a>(&'a self, t: Tokens, th: &'a Thread) -> Vec<El<'a>> {
+        vec![
+            ui::item("Copy").icon("copy").on(on(MenuMsg::Page(MenuPage::Copy))).trail(icon("chevron-right", t.s(12.0), t.muted_foreground)).el(t),
+            item("folder", "Project…", Msg::ProjectMenuFromThread(th.project_id.clone())).el(t),
+            ui::menu_rule(t),
+            item("trash", "Discard draft", on(MenuMsg::Discard(th.id.clone()))).danger().el(t),
+        ]
     }
 
     /// The choices, and a field for any other time.

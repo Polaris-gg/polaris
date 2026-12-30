@@ -258,8 +258,16 @@ impl App {
                 let settled = place == Place::Settled;
                 let (icon, label) = if settled { ("undo-2", "Un-settle thread") } else { ("check", "Settle thread") };
                 rows.push(c(icon, label, &["done", "finish", "put away"], Msg::Settle(lead.to_owned(), !settled)));
+                if !typed.is_empty() {
+                    let pinned = self.store.state.is_pinned(lead);
+                    let (icon, label) = if pinned { ("pin-off", "Unpin thread") } else { ("pin", "Pin thread") };
+                    rows.push(c(icon, label, &["keep", "top", "favorite"], Msg::ThreadMenu(MenuMsg::Pin(lead.to_owned(), !pinned))));
+                }
             }
             None => {}
+        }
+        if !typed.is_empty() && self.unsent(thread) && self.draft_says(thread).is_some() {
+            rows.push(c("trash", "Discard draft", &["delete", "remove", "clear"], Msg::ThreadMenu(MenuMsg::Discard(thread.id.clone()))));
         }
         rows.push(Command { more: true, ..c("sparkles", "Switch model…", &["agent", "provider", "change", "pick"], Msg::Palette(PaletteMsg::List(View::Model))) });
         // The rest of its menu is there for who looks for it.

@@ -945,6 +945,8 @@ pub struct App {
     pub attachments: Vec<polaris_core::attachment::Attachment>,
     /// Attachments picked in other threads and not sent yet (kept until the app closes).
     pub(crate) attachments_of: HashMap<String, Vec<polaris_core::attachment::Attachment>>,
+    /// What was in the composer of each thread on screen when it was opened (`drafts.rs`).
+    pub(crate) opened_drafts: Vec<(String, Option<String>)>,
     /// Replies quoted in the composer, and comments on lines: they go with the next prompt
     /// (`context::with_quotes`).
     pub quotes: Vec<Quote>,
@@ -1248,6 +1250,7 @@ impl App {
             editor: text_editor::Content::new(),
             attachments: vec![],
             attachments_of: HashMap::new(),
+            opened_drafts: vec![],
             quotes: vec![],
             comment: None,
             remarks: vec![],
@@ -1575,10 +1578,11 @@ impl App {
                 .state
                 .threads
                 .iter()
-                .filter(|t| app.in_a_list(t))
+                .filter(|t| app.in_a_list(t) && (!app.unsent(t) || app.draft_says(t).is_some()))
                 .max_by_key(|t| t.updated_at)
                 .map(|t| t.id.clone());
         }
+        app.drop_empty_threads();
         let all_git = Task::batch([app.git_all(), app.refresh_git()]);
         let first_run = app.store.state.projects.is_empty() && polaris_core::import::default_db().exists();
         let import = if first_run {
@@ -1627,6 +1631,7 @@ impl App {
         let boot = Task::batch([all_git, scale, size, probe, load_providers(), crate::open_in::look(), usage, iced::system::theme().map(Msg::SystemTheme), started_again()].into_iter().chain(custom).chain(import).chain(crate::shot::boot()));
         let boot = Task::batch([boot, app.link_boot()]);
         app.split_words();
+        app.drafts_opened(&[]);
         app.sight().iter().for_each(|id| app.mark_read(id));
         app.note_place();
         (app, boot)
@@ -1769,7 +1774,7 @@ impl App {
     /// The latest thread of the project in a folder. Both are made when they are not there yet.
     fn thread_in(&mut self, dir: &Path) -> Option<String> {
         let id = self.store.add_project(dir).ok()?;
-        self.latest_thread_of(&id).or_else(|| self.store.add_thread(&id, ProviderKind::Claude).ok())
+        self.latest_thread_of(&id).or_else(|| self.fresh_thread(&id, None).ok())
     }
 
     pub fn latest_thread_of(&self, project_id: &str) -> Option<String> {
@@ -1777,7 +1782,7 @@ impl App {
             .state
             .threads
             .iter()
-            .filter(|t| t.project_id == project_id && self.in_a_list(t))
+            .filter(|t| t.project_id == project_id && self.in_a_list(t) && !self.unsent(t))
             .max_by_key(|t| t.updated_at)
             .map(|t| t.id.clone())
     }
@@ -1980,6 +1985,7 @@ impl App {
         let moved_on = self.page != page_before || self.active_thread != thread_before || self.editor.text() != text_before;
         self.swap_draft(thread_before, text_before);
         self.split_words();
+        self.drafts_opened(&sight_before);
         if retyped {
             self.question_typed();
         }
@@ -2785,7 +2791,7 @@ impl App {
                 match self.store.add_project(&path) {
                     Ok(id) => {
                         self.page = Page::Chat;
-                        self.active_thread = self.latest_thread_of(&id).or_else(|| self.store.add_thread(&id, self.provider).ok());
+                        self.active_thread = self.latest_thread_of(&id).or_else(|| self.fresh_thread(&id, None).ok());
                         if roblox {
                             if let Some(p) = self.store.project_mut(&id) {
                                 p.roblox = true;
@@ -2927,7 +2933,7 @@ impl App {
             Msg::NewThread(project_id) => {
                 self.menu = None;
                 self.page = Page::Chat;
-                match self.store.add_thread(&project_id, self.provider) {
+                match self.fresh_thread(&project_id, None) {
                     Ok(id) => self.active_thread = Some(id),
                     Err(e) => self.failed("Could not create thread", e),
                 }
@@ -2935,7 +2941,7 @@ impl App {
             Msg::NewComputerThread => {
                 self.menu = None;
                 self.page = Page::Chat;
-                match self.store.computer_project().and_then(|p| self.store.add_thread(&p, self.provider)) {
+                match self.store.computer_project().and_then(|p| self.fresh_thread(&p, None)) {
                     Ok(id) => self.active_thread = Some(id),
                     Err(e) => self.failed("Could not create thread", e),
                 }
@@ -2986,7 +2992,7 @@ impl App {
                 match self.store.add_project(&path) {
                     Ok(id) => {
                         self.path_input.clear();
-                        match self.store.add_thread(&id, self.provider) {
+                        match self.fresh_thread(&id, None) {
                             Ok(t) => self.active_thread = Some(t),
                             Err(e) => self.failed("Could not create thread", e),
                         }
@@ -3129,7 +3135,7 @@ impl App {
                             (p.isolated, p.roblox, p.scripts) = (isolated, roblox, scripts);
                         }
                         self.page = Page::Chat;
-                        self.active_thread = self.store.add_thread(&id, self.provider).ok();
+                        self.active_thread = self.fresh_thread(&id, None).ok();
                         self.hush("duplicate");
                         self.persist();
                         return self.refresh_git();
@@ -3828,7 +3834,9 @@ impl App {
             return polaris_core::settle::Place::Active;
         }
         let running = crew.iter().any(|a| self.running.contains_key(&a.id));
-        polaris_core::settle::place(t, now, self.settings().auto_settle_days, running)
+        // A pinned one stays until the user puts it away.
+        let days = if self.store.state.is_pinned(&t.id) { 0 } else { self.settings().auto_settle_days };
+        polaris_core::settle::place(t, now, days, running)
     }
 
     pub(crate) fn report(&mut self, r: anyhow::Result<()>) {

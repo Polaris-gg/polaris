@@ -10,7 +10,7 @@ use crate::thread_menu::{MenuMsg, MenuPage};
 use crate::ui::{self, IconBtn, Position};
 use crate::uifont::{self, text};
 use crate::view::*;
-use iced::widget::{Column, button, column, container, mouse_area, row, space, stack, text_input};
+use iced::widget::{Column, button, column, container, keyed_column, mouse_area, row, space, stack, text_input};
 use iced::{Alignment, Background, Color, Length, Padding, Point};
 use polaris_core::model::*;
 use polaris_core::settle::{self, Place};
@@ -136,14 +136,34 @@ pub(crate) fn section_head<'a>(t: Tokens, label: impl iced::widget::text::IntoFr
     button(container(line).center_y(t.s(32.0)).padding([0, 8]).width(Length::Fill)).padding(0).width(Length::Fill).on_press(msg).style(|_, _| button::Style::default()).into()
 }
 
-/// The header of a shelf of the sidebar. The snoozed one is the blue one.
-fn shelf<'a>(t: Tokens, label: &'static str, snoozed: bool, open: bool, msg: Msg) -> El<'a> {
-    container(section_head(t, label, snoozed, None, open, msg)).padding([0, 2]).into()
+/// The header of a shelf of the sidebar, with how much is on it while it is folded. The snoozed one
+/// is the blue one.
+fn shelf<'a>(t: Tokens, label: &'static str, many: usize, open: bool, msg: Msg) -> El<'a> {
+    let says = if open { label.to_owned() } else { format!("{label} ({many})") };
+    container(section_head(t, says, label == "Snoozed", None, open, msg)).padding([0, 2]).into()
+}
+
+/// A word button among the actions of a row: gray, and lit under the pointer.
+pub(crate) fn act<'a>(t: Tokens, label: &'static str, name: &'static str, size: f32, hint: &'static str, msg: Msg) -> El<'a> {
+    let words = (!label.is_empty()).then(|| text(label).size(t.s(12.0)).color(t.sidebar_muted).wrapping(uifont::Wrapping::None));
+    let line = row![icon(name, t.s(size), t.sidebar_muted)].push(words).spacing(4).align_y(Alignment::Center);
+    let face = button(container(line).center_y(t.s(20.0)).padding([0, 6])).padding(0).on_press(msg).style(|_, _| button::Style::default());
+    ui::tip(t, crate::anim::hover(face, t.row_hover, 8.0), hint, None, Position::Top)
+}
+
+/// A hairline between two parts of the list.
+fn divider<'a>(t: Tokens) -> El<'a> {
+    let ink = ui::fade(t.sidebar_line, 0.6);
+    container(container(space().height(1)).width(Length::Fill).style(move |_| surface(ink, Color::TRANSPARENT, 0.0))).padding([6, 10]).into()
 }
 
 /// The threads of the sidebar, each where it is listed.
 #[derive(Default)]
 pub(crate) struct Listing<'a> {
+    /// New threads in which nothing was sent, and what their rows say (`drafts.rs`).
+    pub drafts: Vec<(&'a Thread, String)>,
+    /// What the user pinned stays here, also while it works, in the user's order.
+    pub pinned: Vec<&'a Thread>,
     pub inbox: Vec<&'a Thread>,
     /// What runs waits on its own shelf and comes back up when it has something to say.
     pub working: Vec<&'a Thread>,
@@ -159,10 +179,13 @@ impl App {
 
     pub(crate) fn listing(&self) -> Listing<'_> {
         let (now, shown, query) = (now_secs(), self.narrowed_to(), self.search.trim().to_lowercase());
-        let named = |th: &Thread| th.title.to_lowercase().contains(&query) || self.project(&th.project_id).is_some_and(|p| p.name.to_lowercase().contains(&query));
-        let mut all = Listing::default();
-        for th in self.threads_in_sight().into_iter().filter(|th| shown.is_none_or(|p| p.id == th.project_id) && (query.is_empty() || named(th))) {
+        let has = |words: &str| words.to_lowercase().contains(&query);
+        let wanted = |th: &Thread, called: &str| shown.is_none_or(|p| p.id == th.project_id) && (query.is_empty() || has(called) || self.project(&th.project_id).is_some_and(|p| has(&p.name)));
+        let mut all = Listing { drafts: self.drafts().into_iter().filter(|(th, says)| wanted(th, says)).collect(), ..Default::default() };
+        let pins = &self.store.state.pins;
+        for th in self.threads_in_sight().into_iter().filter(|th| wanted(th, &th.title)) {
             match self.place(th, now) {
+                Place::Active if pins.contains(&th.id) => all.pinned.push(th),
                 Place::Active if query.is_empty() && self.busy(th) => all.working.push(th),
                 Place::Active => all.inbox.push(th),
                 Place::Snoozed => all.snoozed.push(th),
@@ -170,6 +193,7 @@ impl App {
             }
         }
         all.snoozed.sort_by_key(|th| th.snoozed_until);
+        all.pinned.sort_by_key(|th| pins.iter().position(|pin| *pin == th.id));
         all
     }
 
@@ -177,7 +201,7 @@ impl App {
     /// settled (`planForwardNavigation` in `Sidebar.tsx`).
     pub(crate) fn next_card(&self, lead: &str) -> Option<String> {
         let all = self.listing();
-        let cards: Vec<&str> = all.inbox.iter().chain(&all.working).map(|th| th.id.as_str()).collect();
+        let cards: Vec<&str> = all.pinned.iter().chain(&all.inbox).chain(&all.working).map(|th| th.id.as_str()).collect();
         let at = cards.iter().position(|id| *id == lead).map_or(0, |at| at + 1);
         cards[at..].iter().chain(&cards[..at]).find(|id| **id != lead).map(|id| (*id).to_owned())
     }
@@ -211,33 +235,45 @@ impl App {
 
         let now = now_secs();
         let searching = !self.search.trim().is_empty();
-        let Listing { inbox, working, snoozed, settled } = self.listing();
+        let Listing { drafts, pinned, inbox, working, snoozed, settled } = self.listing();
 
-        // Cards are 2 px apart from each other and 1 px from what follows, as the web's list.
-        let mut list = Column::new().spacing(1).padding(Padding { top: 0.0, right: 8.0, bottom: 8.0, left: 8.0 });
+        // Cards are 2 px apart from each other and 1 px from what follows, as the web's list. The
+        // rows go by their thread: one that moves takes along what the pointer lit.
+        let key = |th: &Thread| key_of(&("row", &th.id));
+        let rows = || keyed_column(Vec::<(u64, El<'_>)>::new()).spacing(1).padding(Padding { top: 0.0, right: 8.0, bottom: 8.0, left: 8.0 });
+        let mut list = rows();
         if self.path_open {
-            list = list.push(crate::fields::input("Project folder path, then Enter", &self.path_input, Msg::PathInput, |i| {
+            list = list.push(1, crate::fields::input("Project folder path, then Enter", &self.path_input, Msg::PathInput, |i| {
                 i.font(uifont::current()).on_submit(Msg::AddProject).size(t.s(13.0)).padding(8).style(move |_, s| input_style(t, s))
             }));
         }
-        for th in &inbox {
-            list = list.push(self.thread_row(t, th));
+        let drafted = !drafts.is_empty();
+        for (th, says) in drafts {
+            list = list.push(key(th), self.draft_row(t, th, says));
         }
+        if drafted {
+            list = list.push(2, divider(t));
+        }
+        for th in pinned.iter().chain(&inbox) {
+            list = list.push(key(th), self.thread_row(t, th));
+        }
+        let none = !drafted && pinned.is_empty() && inbox.is_empty() && snoozed.is_empty() && settled.is_empty();
         // A search looks through everything.
         if searching {
             for th in &snoozed {
-                list = list.push(self.thread_line(t, th, Place::Snoozed, now));
+                list = list.push(key(th), self.thread_line(t, th, Place::Snoozed, now));
             }
             for th in &settled {
-                list = list.push(self.thread_line(t, th, Place::Settled, now));
+                list = list.push(key(th), self.thread_line(t, th, Place::Settled, now));
             }
-            if inbox.is_empty() && snoozed.is_empty() && settled.is_empty() {
-                list = list.push(container(text("No thread matches.").size(t.s(13.0)).color(t.sidebar_muted)).padding([10, 10]));
+            if none {
+                list = list.push(3, container(text("No thread matches.").size(t.s(13.0)).color(t.sidebar_muted)).padding([10, 10]));
             }
         }
         let visible = || self.store.state.projects.iter().filter(|p| !p.hidden);
         if visible().next().is_none() && !searching {
             list = list.push(
+                4,
                 container(
                     column![
                         text("No projects yet").size(t.s(13.0)).color(t.sidebar_muted),
@@ -249,47 +285,47 @@ impl App {
                 .center_x(Length::Fill)
                 .padding([28, 0]),
             );
-        } else if !searching && inbox.is_empty() && working.is_empty() && snoozed.is_empty() && settled.is_empty() {
+        } else if !searching && none && working.is_empty() {
             // A project with no thread has no row of its own, as on the web: the folder button
             // lists every project, and the list says that it is empty (`Sidebar.tsx`).
             let words = text(empty_words(shown.map(|p| p.name.as_str()))).size(t.s(12.0)).color(ui::fade(t.muted_foreground, 0.6)).align_x(Alignment::Center).width(Length::Fill);
-            list = list.push(container(words).padding([24, 8]));
+            list = list.push(5, container(words).padding([24, 8]));
         }
 
-        let mut shelves = Column::new().spacing(1).padding(Padding { top: 0.0, right: 8.0, bottom: 8.0, left: 8.0 });
+        let mut shelves = rows();
         if !searching {
             if !working.is_empty() {
-                shelves = shelves.push(shelf(t, "Working", false, !self.hide_working, Msg::ToggleWorking));
+                shelves = shelves.push(1, shelf(t, "Working", working.len(), !self.hide_working, Msg::ToggleWorking));
                 if !self.hide_working {
                     for th in &working {
-                        shelves = shelves.push(self.thread_row(t, th));
+                        shelves = shelves.push(key(th), self.thread_row(t, th));
                     }
                 }
             }
             if !snoozed.is_empty() {
-                shelves = shelves.push(shelf(t, "Snoozed", true, self.show_snoozed, Msg::ToggleSnoozed));
+                shelves = shelves.push(2, shelf(t, "Snoozed", snoozed.len(), self.show_snoozed, Msg::ToggleSnoozed));
                 if self.show_snoozed {
                     for th in &snoozed {
-                        shelves = shelves.push(self.thread_line(t, th, Place::Snoozed, now));
+                        shelves = shelves.push(key(th), self.thread_line(t, th, Place::Snoozed, now));
                     }
                 }
             }
             if !settled.is_empty() {
-                shelves = shelves.push(shelf(t, "Settled", false, self.show_settled, Msg::ToggleSettled));
+                shelves = shelves.push(3, shelf(t, "Settled", settled.len(), self.show_settled, Msg::ToggleSettled));
                 if self.show_settled {
                     for th in &settled {
-                        shelves = shelves.push(self.thread_line(t, th, Place::Settled, now));
+                        shelves = shelves.push(key(th), self.thread_line(t, th, Place::Settled, now));
                     }
                 }
             }
         }
         let hidden: Vec<&Project> = self.store.state.projects.iter().filter(|p| p.hidden).collect();
         if !hidden.is_empty() {
-            shelves = shelves.push(shelf(t, "Hidden projects", false, self.show_hidden, Msg::ToggleHiddenSection));
+            shelves = shelves.push(4, shelf(t, "Hidden projects", hidden.len(), self.show_hidden, Msg::ToggleHiddenSection));
             if self.show_hidden {
                 for p in hidden {
                     let line = row![faded_bot(&p.name, t.s(BOT)), fit(&p.name, t.s(14.0)).color(ui::fade(t.muted_foreground, 0.7)).width(Length::Fill)].spacing(10).align_y(Alignment::Center);
-                    shelves = shelves.push(mouse_area(container(line).center_y(t.s(36.0)).padding([0, 10]).width(Length::Fill)).on_right_press(Msg::OpenMenu(p.id.clone())));
+                    shelves = shelves.push(key_of(&("hidden", &p.id)), mouse_area(container(line).center_y(t.s(36.0)).padding([0, 10]).width(Length::Fill)).on_right_press(Msg::OpenMenu(p.id.clone())));
                 }
             }
         }
@@ -438,20 +474,18 @@ impl App {
         let status = crew.iter().filter_map(|a| status_of(a, self.status_now(&a.id))).max();
         let busy = status == Some(Status::Working);
         let hovered = self.hover_thread.as_deref() == Some(th.id.as_str());
-        // A word button of the hover actions: gray, and the text's own color under the pointer.
-        let act = |label: &'static str, name: &'static str, size: f32, hint: &'static str, msg: Msg| -> El<'a> {
-            let mut line = row![icon(name, t.s(size), t.sidebar_muted)].spacing(4).align_y(Alignment::Center);
-            if !label.is_empty() {
-                line = line.push(text(label).size(t.s(12.0)).color(t.sidebar_muted).wrapping(uifont::Wrapping::None));
-            }
-            let face = button(container(line).center_y(t.s(20.0)).padding([0, 6])).padding(0).on_press(msg).style(|_, _| button::Style::default());
-            ui::tip(t, crate::anim::hover(face, t.row_hover, 8.0), hint, None, Position::Top)
-        };
-        let corner: El<'a> = if hovered && !busy {
+        // That it is back says more than that it was done before.
+        let woke = settle::woke(th, now_secs()) && status.is_none_or(|status| status == Status::Done);
+        let (mark, discard) = self.draft_mark(t, th).unzip();
+        let drafted = mark.is_some();
+        let corner: El<'a> = if hovered && (!busy || drafted) {
             // What waits for the user is not put off (`canSnooze`).
             let waits = matches!(status, Some(Status::Input | Status::Approval));
-            let snooze = (!waits).then(|| act("", "clock", 12.0, "Snooze thread", Msg::ThreadMenu(MenuMsg::Open(th.id.clone(), MenuPage::Snooze))));
-            row![].push(snooze).push(act("Settle", "check", 14.0, "Settle thread", Msg::Settle(th.id.clone(), true))).align_y(Alignment::Center).into()
+            let snooze = (!waits && !busy).then(|| act(t, "", "clock", 12.0, "Snooze thread", Msg::ThreadMenu(MenuMsg::Open(th.id.clone(), MenuPage::Snooze))));
+            let settle = (!busy).then(|| act(t, "Settle", "check", 14.0, "Settle thread", Msg::Settle(th.id.clone(), true)));
+            row![].push(woke.then(|| woke_label(t, &th.id))).push(discard).push(snooze).push(settle).align_y(Alignment::Center).into()
+        } else if woke {
+            woke_label(t, &th.id)
         } else if let Some(status) = status {
             self.status_label(t, status, &crew)
         } else {
@@ -464,29 +498,28 @@ impl App {
             None => space::horizontal().into(),
         };
         // What is open, new or needs a look stands out; what was read steps back.
-        let recedes = !active && !beside && status.is_none_or(|s| matches!(s, Status::Working | Status::Waiting));
+        let recedes = !active && !beside && !woke && status.is_none_or(|s| matches!(s, Status::Working | Status::Waiting));
         let weight = if recedes { uifont::current() } else { uifont::medium() };
-        let ink = if recedes { t.meta } else { ui::fade(t.sidebar_foreground, 0.9) };
+        let ink = if recedes && !drafted { t.meta } else { ui::fade(t.sidebar_foreground, 0.9) };
         let ink = if self.names.wanted(&th.id) { ui::fade(ink, 0.55) } else { ink };
         let field = self.name_field(t, &th.id, false);
         let naming = field.is_some();
         let title = field.unwrap_or_else(|| fit(&th.title, t.s(14.0)).line(t.s(20.0)).font(weight).color(ink).into());
+        let head = row![]
+            .push(mark)
+            .push(project_bot(t, pname, t.s(BOT), mood_for(busy, th.updated_at), busy && !self.settings().calm))
+            .push(fit(pname, t.s(12.0)).font(weight).color(t.meta).width(Length::Fill))
+            .push(self.pin_mark(t, &th.id))
+            .push(corner);
         let body = column![
-            row![
-                project_bot(t, pname, t.s(BOT), mood_for(busy, th.updated_at), busy && !self.settings().calm),
-                fit(pname, t.s(12.0)).font(weight).color(t.meta).width(Length::Fill),
-                corner,
-            ]
-            .spacing(6)
-            .height(t.s(20.0))
-            .align_y(Alignment::Center),
+            head.spacing(6).height(t.s(20.0)).align_y(Alignment::Center),
             space().height(t.s(4.0)),
             title,
             space().height(t.s(2.0)),
             row![under, self.crew_glyphs(t, &crew)].spacing(6).height(t.s(14.0)).align_y(Alignment::Center),
         ];
         let face = button(body).on_press(Msg::Name(NameMsg::Row(th.id.clone()))).width(Length::Fill).padding([8, 10]).style(|_, _| button::Style::default());
-        let card = mouse_area(row_face(t, face, active, beside))
+        let card = mouse_area(row_face(t, face, active, beside, drafted))
             .on_enter(Msg::Hover(th.id.clone()))
             .on_exit(Msg::Unhover(th.id.clone()))
             .on_right_press(Msg::ThreadMenu(MenuMsg::Open(th.id.clone(), MenuPage::Main)));
@@ -504,12 +537,17 @@ impl App {
         let snoozed = place == Place::Snoozed;
         let active = self.page == Page::Chat && self.active_lead() == Some(th.id.as_str());
         let beside = self.beside_lead() == Some(th.id.as_str());
-        let lit = hovered || active || beside;
+        let mark = self.draft_mark(t, th).map(|(pen, _)| pen);
+        let (drafted, woke) = (mark.is_some(), settle::woke(th, now));
+        let lit = hovered || active || beside || drafted;
         let quiet = ui::fade(t.muted_foreground, 0.7);
         let corner: El<'a> = if hovered {
             let (name, hint, msg) = if snoozed { ("alarm-clock-off", "Wake now", Msg::Wake(th.id.clone())) } else { ("undo-2", "Un-settle thread", Msg::Settle(th.id.clone(), false)) };
             let face = button(container(icon(name, t.s(14.0), t.sidebar_muted)).center_x(t.s(26.0)).center_y(t.s(24.0))).padding(0).on_press(msg).style(|_, _| button::Style::default());
-            ui::tip(t, crate::anim::hover(face, t.row_hover, 8.0), hint, None, Position::Top)
+            let button = ui::tip(t, crate::anim::hover(face, t.row_hover, 8.0), hint, None, Position::Top);
+            row![].push(woke.then(|| woke_label(t, &th.id))).push(button).align_y(Alignment::Center).into()
+        } else if woke {
+            woke_label(t, &th.id)
         } else {
             let label = match (snoozed, th.snoozed_until) {
                 (true, Some(until)) => settle::wake_label(until, now),
@@ -523,13 +561,23 @@ impl App {
         let ink = if lit { ui::fade(t.sidebar_foreground, 0.9) } else { quiet };
         let ink = if self.names.wanted(&th.id) { ui::fade(ink, 0.55) } else { ink };
         let title = field.unwrap_or_else(|| fit(&th.title, t.s(14.0)).line(t.s(20.0)).color(ink).width(Length::Fill).into());
-        let line = row![bot, title, corner].spacing(10).align_y(Alignment::Center);
+        let line = row![bot].push(mark).push(title).push(self.pin_mark(t, &th.id)).push(corner).spacing(10).align_y(Alignment::Center);
         let face = button(container(line).center_y(t.s(36.0)).padding(Padding { left: 10.0, right: if hovered { 4.0 } else { 10.0 }, ..Padding::ZERO }).width(Length::Fill)).padding(0).on_press(Msg::Name(NameMsg::Row(th.id.clone()))).width(Length::Fill).style(|_, _| button::Style::default());
-        let line = mouse_area(row_face(t, face, active, beside))
+        let line = mouse_area(row_face(t, face, active, beside, drafted))
             .on_enter(Msg::Hover(th.id.clone()))
             .on_exit(Msg::Unhover(th.id.clone()))
             .on_right_press(Msg::ThreadMenu(MenuMsg::Open(th.id.clone(), MenuPage::Main)));
         crate::split::draggable(crate::peek::peek(line, self.window, !naming && !self.covered(), move || self.thread_card(t, th)), &th.id, !naming && self.takes_beside())
+    }
+
+    /// The pin of a pinned thread, which a click takes off.
+    fn pin_mark<'a>(&self, t: Tokens, id: &str) -> Option<El<'a>> {
+        let mark = |name: &'static str, ink: Color| icon(name, t.s(12.0), ink);
+        self.store.state.is_pinned(id).then(|| {
+            let face = crate::either::either(mark("pin", ui::fade(t.muted_foreground, 0.65)), mark("pin-off", t.foreground));
+            let face = button(container(face).center_y(t.s(20.0))).padding(0).on_press(Msg::ThreadMenu(MenuMsg::Pin(id.to_owned(), false))).style(|_, _| button::Style::default());
+            ui::tip(t, face, "Unpin thread", None, Position::Top)
+        })
     }
 
     /// What the card beside a thread's row tells (`SidebarThreadTooltip` in `Sidebar.tsx`): the
@@ -585,10 +633,18 @@ impl App {
 }
 
 /// The face of a thread's row: lit while the thread is open, and quieter while it is only beside
-/// the one with the focus.
-fn row_face<'a>(t: Tokens, face: impl Into<El<'a>>, active: bool, beside: bool) -> El<'a> {
+/// the one with the focus. `drafted`: something waits to be sent in it.
+fn row_face<'a>(t: Tokens, face: impl Into<El<'a>>, active: bool, beside: bool, drafted: bool) -> El<'a> {
     let ring = (t.row_ring.a > 0.0 && active).then_some(t.row_ring);
-    crate::anim::hover(face, t.row_hover, 8.0).selected(active || beside, if active { t.row_active } else { t.row_hover }, ring).into()
+    let (paper, over) = if drafted { crate::drafts::paper(t) } else { (Color::TRANSPARENT, t.row_hover) };
+    crate::anim::hover(face, over, 8.0).base(paper, None, Default::default()).selected(active || beside, if active { t.row_active } else { t.row_hover }, ring).into()
+}
+
+/// That a thread is back from its snooze. A click on it is enough: seen.
+fn woke_label<'a>(t: Tokens, id: &str) -> El<'a> {
+    let line = row![icon("alarm-clock", t.s(16.0), t.warning), text("Woke").size(t.s(12.0)).font(uifont::medium()).color(t.warning).wrapping(uifont::Wrapping::None)].spacing(4).align_y(Alignment::Center);
+    let face = button(container(line).center_y(t.s(20.0))).padding(0).on_press(Msg::Wake(id.to_owned())).style(|_, _| button::Style::default());
+    ui::tip(t, face, "Dismiss Woke notification", None, Position::Top)
 }
 
 /// "Back" at the foot of the settings sidebar: a row of the sidebar's own menu (32 px, medium).

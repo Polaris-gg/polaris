@@ -983,6 +983,9 @@ pub struct State {
     /// Prompts put aside from the composer (`stash.rs`), newest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stash: Vec<crate::stash::Stashed>,
+    /// The threads pinned to the top of the sidebar, in the user's order (`pins.rs`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pins: Vec<String>,
 }
 
 /// How many clone URLs `recent_clones` keeps.

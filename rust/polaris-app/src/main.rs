@@ -22,6 +22,8 @@ mod chips;
 mod citations;
 mod code;
 mod details;
+mod drafts;
+mod either;
 mod diagnostics;
 mod diagrams;
 mod diff_page;

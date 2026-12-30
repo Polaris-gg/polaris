@@ -2,13 +2,14 @@
 //! says what it was, and Ctrl+Z undoes it (`showThreadUndoNotice.ts` in the Electron app).
 
 use crate::app::*;
+use crate::drafts::Thrown;
 use crate::theme::Tokens;
 use crate::uifont::{self, text};
 use crate::view::*;
 use iced::widget::{button, container, row};
 use iced::{Alignment, Color, Task};
 use polaris_core::keywords::Combo;
-use polaris_core::model::Thread;
+use polaris_core::model::{State, Thread};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -45,6 +46,9 @@ pub enum Deed {
     Settled,
     Snoozed,
     Archived,
+    Unpinned,
+    /// What waited in a composer, and the thread if nothing was sent in it yet.
+    Discarded,
 }
 
 impl Deed {
@@ -53,7 +57,19 @@ impl Deed {
             Deed::Settled => "Settled",
             Deed::Snoozed => "Snoozed",
             Deed::Archived => "Archived",
+            Deed::Unpinned => "Unpinned",
+            Deed::Discarded => "Discarded",
         }
+    }
+
+    /// The thread is not where the user keeps an eye on it any more: its pin goes, too.
+    fn unpins(self) -> bool {
+        matches!(self, Deed::Settled | Deed::Archived | Deed::Unpinned)
+    }
+
+    /// One that is on screen makes room for the next.
+    fn leaves(self) -> bool {
+        self != Deed::Unpinned
     }
 }
 
@@ -64,24 +80,44 @@ struct Filed {
     snoozed_until: Option<u64>,
     snoozed_at: Option<u64>,
     archived: Option<u64>,
+    /// Which of the pinned ones it is.
+    pin: Option<usize>,
 }
 
 impl Filed {
-    fn of(th: &Thread) -> Self {
-        Self { settled: th.settled, snoozed_until: th.snoozed_until, snoozed_at: th.snoozed_at, archived: th.archived }
+    fn of(state: &State, th: &Thread) -> Self {
+        let pin = state.pins.iter().position(|pin| *pin == th.id);
+        Self { settled: th.settled, snoozed_until: th.snoozed_until, snoozed_at: th.snoozed_at, archived: th.archived, pin }
     }
 
-    fn put(self, th: &mut Thread) {
-        (th.settled, th.snoozed_until, th.snoozed_at, th.archived) = (self.settled, self.snoozed_until, self.snoozed_at, self.archived);
+    /// The other pins may have moved since.
+    fn holds(&self, state: &State, th: &Thread) -> bool {
+        let now = Self::of(state, th);
+        now.pin.is_some() == self.pin.is_some() && Self { pin: self.pin, ..now } == *self
     }
+
+    fn put(self, state: &mut State, id: &str) {
+        if let Some(th) = state.threads.iter_mut().find(|th| th.id == id) {
+            (th.settled, th.snoozed_until, th.snoozed_at, th.archived) = (self.settled, self.snoozed_until, self.snoozed_at, self.archived);
+        }
+        match self.pin {
+            Some(at) => state.pin(id, at),
+            None => drop(state.unpin(id)),
+        }
+    }
+}
+
+#[derive(Debug)]
+enum Was {
+    Filed { before: Filed, after: Filed },
+    Thrown(Thrown),
 }
 
 #[derive(Debug)]
 struct Step {
     thread: String,
     deed: Deed,
-    before: Filed,
-    after: Filed,
+    was: Was,
     /// It was on screen, and made room for this one.
     went: Option<String>,
 }
@@ -97,29 +133,64 @@ impl App {
     /// Files a thread in another place. `deed`: that can be taken back for a while, and a thread
     /// that is on screen makes room for the next one.
     pub(crate) fn file(&mut self, id: &str, deed: Option<Deed>, change: impl FnOnce(&mut Thread)) -> Task<Msg> {
-        (self.thread_menu, self.hover_thread) = (None, None);
-        let (shown, next) = (self.in_sight(id), self.next_card(id));
-        let Some(th) = self.store.thread_mut(id) else { return Task::none() };
-        let project = th.project_id.clone();
-        let before = Filed::of(th);
-        change(th);
-        let after = Filed::of(th);
+        self.thread_menu = None;
+        let shown = self.in_sight(id) && deed.is_none_or(Deed::leaves);
+        let next = self.next_card(id);
+        let now = polaris_core::model::now_secs();
+        let Some((project, before)) = self.thread(id).map(|th| (th.project_id.clone(), Filed::of(&self.store.state, th))) else { return Task::none() };
+        let stood = self.thread(id).map(|th| self.place(th, now));
+        self.store.thread_mut(id).map(change);
+        if deed.is_some_and(Deed::unpins) {
+            self.store.state.unpin(id);
+        }
+        let Some(after) = self.thread(id).map(|th| Filed::of(&self.store.state, th)) else { return Task::none() };
+        // Its row goes to another list, and the pointer stays behind.
+        if self.thread(id).map(|th| self.place(th, now)) != stood {
+            self.hover_thread = None;
+        }
         self.persist();
         let Some(deed) = deed.filter(|_| after != before) else { return Task::none() };
         // What is archived is in no list any more, wherever it was.
         let left = if shown || deed == Deed::Archived { self.leave(id, next, Msg::NewThread(project)) } else { Task::none() };
-        let went = self.active_lead().filter(|_| shown).map(str::to_owned);
-        self.undos.steps.push(Step { thread: id.to_owned(), deed, before, after, went });
+        let went = self.on_screen().filter(|_| shown);
+        Task::batch([left, self.did(Step { thread: id.to_owned(), deed, was: Was::Filed { before, after }, went })])
+    }
+
+    /// Throws away what waits in a thread's composer, and the thread, too, where nothing was sent.
+    pub(crate) fn discard_draft(&mut self, id: &str) -> Task<Msg> {
+        (self.thread_menu, self.hover_thread) = (None, None);
+        let shown = self.in_sight(id);
+        let Some(thrown) = self.throw_draft(id) else { return Task::none() };
+        let left = if self.thread(id).is_none() { self.leave(id, None, Msg::GoHome) } else { Task::none() };
+        let went = self.on_screen().filter(|_| shown);
+        Task::batch([left, self.did(Step { thread: id.to_owned(), deed: Deed::Discarded, was: Was::Thrown(thrown), went })])
+    }
+
+    /// The thread that has the window now. An empty name: the dashboard has it.
+    fn on_screen(&self) -> Option<String> {
+        match self.page {
+            Page::Dashboard => Some(String::new()),
+            Page::Chat => self.active_lead().map(str::to_owned),
+            _ => None,
+        }
+    }
+
+    /// What was just done can be taken back for a while.
+    fn did(&mut self, step: Step) -> Task<Msg> {
+        self.undos.steps.push(step);
         self.undos.round += 1;
         FIRST.store(true, Ordering::Relaxed);
         let round = self.undos.round;
-        Task::batch([left, Task::perform(async { tokio::time::sleep(STAYS).await }, move |()| Msg::Undo(UndoMsg::Over(round)))])
+        Task::perform(async { tokio::time::sleep(STAYS).await }, move |()| Msg::Undo(UndoMsg::Over(round)))
     }
 
     /// What can be taken back at once: the last thing that was done, with those of its kind right
     /// before it. A thread that was filed anew since has no part in it.
     fn undone(&self) -> Option<(Deed, Vec<&Step>)> {
-        let stands = |step: &&Step| self.thread(&step.thread).is_some_and(|th| Filed::of(th) == step.after);
+        let stands = |step: &&Step| match &step.was {
+            Was::Filed { after, .. } => self.thread(&step.thread).is_some_and(|th| after.holds(&self.store.state, th)),
+            Was::Thrown(thrown) => self.takes_draft(&step.thread, thrown),
+        };
         let mut last = self.undos.steps.iter().rev().filter(stands).peekable();
         let deed = last.peek()?.deed;
         Some((deed, last.take_while(|step| step.deed == deed).collect()))
@@ -130,13 +201,18 @@ impl App {
             UndoMsg::Back => {
                 let Some((deed, steps)) = self.undone() else { return Task::none() };
                 // Back on screen, unless the user went on to another one since.
-                let here = self.active_lead().filter(|_| self.page == Page::Chat);
-                let again = steps.iter().find(|step| step.went.is_some() && step.went.as_deref() == here).map(|step| step.thread.clone());
-                let back: Vec<(String, Filed)> = steps.into_iter().map(|step| (step.thread.clone(), step.before.clone())).collect();
-                self.undos.steps.retain(|step| step.deed != deed || back.iter().all(|(id, _)| *id != step.thread));
-                for (id, before) in back {
-                    if let Some(th) = self.store.thread_mut(&id) {
-                        before.put(th);
+                let here = self.on_screen();
+                let again = steps.iter().find(|step| step.went.is_some() && step.went == here).map(|step| step.thread.clone());
+                let mut back: Vec<String> = steps.into_iter().map(|step| step.thread.clone()).collect();
+                let (gone, stay) = std::mem::take(&mut self.undos.steps).into_iter().partition(|step| step.deed == deed && back.contains(&step.thread));
+                self.undos.steps = stay;
+                // The last one first, and each of them once.
+                for step in Vec::into_iter(gone).rev() {
+                    let Some(at) = back.iter().position(|id| *id == step.thread) else { continue };
+                    back.remove(at);
+                    match step.was {
+                        Was::Filed { before, .. } => before.put(&mut self.store.state, &step.thread),
+                        Was::Thrown(thrown) => self.bring_draft(&step.thread, thrown),
                     }
                 }
                 FIRST.store(self.undone().is_some(), Ordering::Relaxed);
@@ -157,7 +233,8 @@ impl App {
         let (deed, steps) = self.undone()?;
         let many = steps.len();
         let words = |words: String, ink: Color| text(words).size(t.s(11.0)).line_height(iced::widget::text::LineHeight::Absolute(t.s(16.0).into())).color(ink).wrapping(uifont::Wrapping::None);
-        let said = format!("{} {many} thread{},", deed.word(), if many == 1 { "" } else { "s" });
+        let what = if deed == Deed::Discarded { "draft" } else { "thread" };
+        let said = format!("{} {many} {what}{},", deed.word(), if many == 1 { "" } else { "s" });
         let back = button(words(format!("{}+Z to undo", crate::keys::COMMAND), t.sidebar_foreground).font(uifont::medium())).padding([0, 3]).on_press(Msg::Undo(UndoMsg::Back)).style(|_, _| button::Style::default());
         let line = row![words(said, t.sidebar_muted), crate::anim::hover(back, t.row_hover, 4.0)].spacing(1).align_y(Alignment::Center);
         let edge = t.sidebar_line;

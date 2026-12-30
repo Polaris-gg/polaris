@@ -203,7 +203,7 @@ impl Store {
         self.left_out.keep_only(if keep_projects { &["projects", "threads"] } else { &[] });
         if keep_projects {
             self.state.projects = old.projects.clone();
-            self.state.threads = old.threads;
+            (self.state.threads, self.state.pins) = (old.threads, old.pins);
             // What was looked at goes with what the sites left behind.
             self.state.projects.iter_mut().for_each(|p| p.pages.clear());
         }
@@ -303,6 +303,7 @@ impl Store {
     pub fn delete_project(&mut self, id: &str) -> Result<()> {
         self.state.projects.retain(|p| p.id != id);
         self.state.threads.retain(|t| t.project_id != id);
+        self.state.drop_lost_pins();
         self.save()
     }
 
@@ -465,6 +466,7 @@ impl Store {
     /// Deletes a thread, with the agents added to it.
     pub fn delete_thread(&mut self, id: &str) -> Result<()> {
         self.state.threads.retain(|t| t.id != id && t.lead.as_deref() != Some(id));
+        self.state.drop_lost_pins();
         self.save()
     }
 }

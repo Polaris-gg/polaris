@@ -254,7 +254,7 @@ impl App {
                     // With the dialog closed you are at something else by now: the project waits in the sidebar.
                     Ok(id) if here => {
                         self.page = Page::Chat;
-                        self.active_thread = self.latest_thread_of(&id).or_else(|| self.store.add_thread(&id, self.provider).ok());
+                        self.active_thread = self.latest_thread_of(&id).or_else(|| self.fresh_thread(&id, None).ok());
                         return self.refresh_git();
                     }
                     Ok(_) => {}
