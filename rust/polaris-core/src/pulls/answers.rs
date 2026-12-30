@@ -33,30 +33,33 @@ pub fn repository(url: &str) -> String {
 
 pub fn parse_list(json: &str, project_id: &str) -> Result<Vec<Pull>> {
     let v: Vec<Value> = serde_json::from_str(json).context("Unexpected answer from gh")?;
-    Ok(v.iter()
-        .map(|p| Pull {
-            project_id: project_id.to_owned(),
-            repository: repository(p["url"].as_str().unwrap_or_default()),
-            number: p["number"].as_u64().unwrap_or(0),
-            title: text(&p["title"]),
-            author: text(&p["author"]["login"]),
-            url: text(&p["url"]),
-            state: text(&p["state"]).to_lowercase(),
-            draft: p["isDraft"].as_bool().unwrap_or(false),
-            head: text(&p["headRefName"]),
-            base: text(&p["baseRefName"]),
-            additions: p["additions"].as_u64().unwrap_or(0),
-            deletions: p["deletions"].as_u64().unwrap_or(0),
-            updated_at: time(&p["updatedAt"]),
-            review: match p["reviewDecision"].as_str() {
-                Some("APPROVED") => "Approved".into(),
-                Some("CHANGES_REQUESTED") => "Changes requested".into(),
-                Some("REVIEW_REQUIRED") => "Review required".into(),
-                _ => String::new(),
-            },
-            checks: rollup(&p["statusCheckRollup"]),
-        })
-        .collect())
+    Ok(v.iter().map(|p| github_pull(p, project_id)).collect())
+}
+
+/// One as gh's lists give it, or GitHub itself.
+pub(crate) fn github_pull(p: &Value, project_id: &str) -> Pull {
+    Pull {
+        project_id: project_id.to_owned(),
+        repository: repository(p["url"].as_str().unwrap_or_default()),
+        number: p["number"].as_u64().unwrap_or(0),
+        title: text(&p["title"]),
+        author: text(&p["author"]["login"]),
+        url: text(&p["url"]),
+        state: text(&p["state"]).to_lowercase(),
+        draft: p["isDraft"].as_bool().unwrap_or(false),
+        head: text(&p["headRefName"]),
+        base: text(&p["baseRefName"]),
+        additions: p["additions"].as_u64().unwrap_or(0),
+        deletions: p["deletions"].as_u64().unwrap_or(0),
+        updated_at: time(&p["updatedAt"]),
+        review: match p["reviewDecision"].as_str() {
+            Some("APPROVED") => "Approved".into(),
+            Some("CHANGES_REQUESTED") => "Changes requested".into(),
+            Some("REVIEW_REQUIRED") => "Review required".into(),
+            _ => String::new(),
+        },
+        checks: rollup(&p["statusCheckRollup"]),
+    }
 }
 
 pub fn parse_detail(json: &str, url: &str, diff: String) -> Result<Detail> {

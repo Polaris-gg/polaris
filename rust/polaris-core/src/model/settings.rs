@@ -362,6 +362,9 @@ pub struct Settings {
     /// Quiet days after which a thread settles by itself; 0 never.
     #[serde(default = "three")]
     pub auto_settle_days: u32,
+    /// A thread settles once its pull request is merged. A closed one always settles it.
+    #[serde(default = "yes")]
+    pub settle_merged: bool,
     /// The composer of a thread folds up while its messages are scrolled.
     #[serde(default = "yes")]
     pub fold_composer: bool,

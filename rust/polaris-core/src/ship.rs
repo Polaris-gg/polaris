@@ -118,6 +118,16 @@ pub fn standing(dir: &Path) -> Standing {
     Standing { branch: Some(branch), remote, repo, copy, target, default, ahead, behind, unmerged }
 }
 
+/// The repository that a new branch of this folder goes to, if its server has pull requests. Blocking.
+pub fn home(dir: &Path) -> Option<(Forge, String)> {
+    let ask = |args: &[&str]| git_sync(dir, args).filter(|s| !s.is_empty());
+    let remotes = ask(&["remote"])?;
+    let known = |name: &str| remotes.lines().any(|r| r == name);
+    let set = ask(&["config", "remote.pushdefault"]).filter(|r| known(r));
+    let remote = set.or_else(|| known("origin").then(|| "origin".to_owned())).or_else(|| remotes.lines().next().map(str::to_owned))?;
+    pulls::forge_repo(&address(dir, &remote)?, &crate::forgejo::known_hosts())
+}
+
 impl Standing {
     /// It is on a server that has pull requests, where one can come from it: the repository and the
     /// branch there.
@@ -634,6 +644,22 @@ mod tests {
         assert_eq!((standing(&app).copy, standing(&app).ahead), (None, 1));
         run(&app, &["switch", "-q", "--detach"]);
         assert_eq!((standing(&app).branch, standing(&app).remote.as_deref()), (None, Some("origin")));
+    }
+
+    #[test]
+    fn new_branches_have_one_home() {
+        let harbor = Harbor::new();
+        let dir = harbor.repo("app");
+        assert_eq!(home(&dir), None);
+        run(&dir, &["remote", "add", "fork", "git@github.com:ann/app.git"]);
+        assert_eq!(home(&dir), Some((Forge::GitHub, "ann/app".into())), "the only one");
+        run(&dir, &["remote", "add", "origin", "https://github.com/harbor/app.git"]);
+        assert_eq!(home(&dir), Some((Forge::GitHub, "harbor/app".into())));
+        run(&dir, &["config", "remote.pushdefault", "fork"]);
+        assert_eq!(home(&dir), Some((Forge::GitHub, "ann/app".into())), "where git pushes");
+        run(&dir, &["config", "remote.pushdefault", "origin"]);
+        run(&dir, &["remote", "set-url", "origin", &harbor.server("server.git")]);
+        assert_eq!(home(&dir), None, "a folder has no pull requests");
     }
 
     #[test]
