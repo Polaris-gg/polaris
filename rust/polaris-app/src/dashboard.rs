@@ -506,7 +506,7 @@ impl App {
         let editing = self.bench.editing;
         let bare = calm && !editing;
         let shown: Vec<_> = self.bench.board.shown().filter(|(kind, _)| !bare || !matches!(kind, Kind::Activity | Kind::Models | Kind::Projects)).collect();
-        let stats = shown.iter().any(|(kind, _)| matches!(kind, Kind::Models | Kind::Projects)).then(|| Stats::compute(self.records(), now)).unwrap_or_default();
+        let stats = if shown.iter().any(|(kind, _)| matches!(kind, Kind::Models | Kind::Projects)) { Stats::compute(self.records(), now) } else { Stats::default() };
         let last = shown.len().saturating_sub(1);
         let cells = shown.iter().enumerate().map(|(n, &(kind, own))| {
             let (columns, rows) = shape(kind, tall, bare);
