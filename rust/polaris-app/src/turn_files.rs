@@ -125,6 +125,10 @@ impl App {
     pub(crate) fn turn_changed(&mut self, changed: Changed) -> Task<Msg> {
         let Changed { thread, sent, shared, files } = changed;
         self.ending.remove(&(thread.clone(), sent));
+        // Its card tells whose the files are in a folder that threads share.
+        if let Some(project) = self.thread(&thread).map(|t| t.project_id.clone()) {
+            self.combined.stale(&project);
+        }
         if let Some(t) = self.store.thread_mut(&thread)
             && let Some(turn) = turn_of(&t.messages, sent)
         {

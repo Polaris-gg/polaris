@@ -25,9 +25,16 @@ const CODE_LINES: usize = 12;
 const EXCERPT_LINES: usize = 15;
 pub(crate) const DETAILS_W: f32 = 380.0;
 
+/// Where a comment is written: for the agent of this thread, about lines of this section.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Field {
+    pub thread: String,
+    pub section: String,
+}
+
 /// A comment that is being written. One at a time in each list of lines.
 pub struct Form {
-    thread: String,
+    field: Field,
     /// What it is about, with nothing said yet: the lines as they were when they were picked.
     about: Quote,
     ends: (Spot, Spot),
@@ -36,12 +43,13 @@ pub struct Form {
 
 #[derive(Debug, Clone)]
 pub enum RemarkMsg {
-    /// In the field of this section.
-    Edit(String, text_editor::Action),
-    Save(String),
-    Cancel(String),
+    Edit(Field, text_editor::Action),
+    Save(Field),
+    Cancel(Field),
     /// The Escape key in it.
-    Escape(String),
+    Escape(Field),
+    /// Takes back the one with this number, of those that wait in the thread's composer.
+    Drop(String, usize),
     /// To the lines of the composer's quote with this number.
     Show(usize),
     /// To a file that was commented on in a message, and a line of it.
@@ -67,12 +75,8 @@ impl Form {
         self.about.lines.as_ref()
     }
 
-    fn section(&self) -> &str {
-        self.at().map_or("", |lines| &lines.section)
-    }
-
     pub fn is_of(&self, thread: &str) -> bool {
-        self.thread == thread
+        self.field.thread == thread
     }
 
     fn blank(&self) -> bool {
@@ -80,9 +84,8 @@ impl Form {
     }
 }
 
-/// The field of a section.
-fn field_id(section: &str) -> iced::widget::Id {
-    iced::widget::Id::from(format!("remark:{section}"))
+fn field_id(field: &Field) -> iced::widget::Id {
+    iced::widget::Id::from(format!("remark:{}:{}", field.thread, field.section))
 }
 
 /// The comments of a section among `quotes`, by the file and the line each stands under.
@@ -106,68 +109,85 @@ pub fn line_of(quote: &Quote) -> Option<usize> {
 }
 
 impl App {
-    fn remark_form(&self, section: &str) -> Option<&Form> {
-        let thread = self.active_thread.as_deref()?;
-        self.remarks.iter().find(|f| f.thread == thread && f.section() == section)
+    fn remark_form(&self, field: &Field) -> Option<&Form> {
+        self.remarks.iter().find(|f| f.field == *field)
     }
 
-    fn remark_form_mut(&mut self, section: &str) -> Option<&mut Form> {
-        let thread = self.active_thread.as_deref()?;
-        self.remarks.iter_mut().find(|f| f.thread == thread && f.section() == section)
-    }
-
-    fn remark_close(&mut self, section: &str) -> Option<Form> {
-        let thread = self.active_thread.as_deref()?;
-        let at = self.remarks.iter().position(|f| f.thread == thread && f.section() == section)?;
+    fn remark_close(&mut self, field: &Field) -> Option<Form> {
+        let at = self.remarks.iter().position(|f| f.field == *field)?;
         Some(self.remarks.remove(at))
+    }
+
+    /// What waits in a thread's composer to go with its next message.
+    pub(crate) fn quotes_in(&self, thread: &str) -> &[Quote] {
+        if self.active_thread.as_deref() == Some(thread) { &self.quotes } else { self.quotes_of.get(thread).map_or(&[], Vec::as_slice) }
+    }
+
+    pub(crate) fn quotes_in_mut(&mut self, thread: &str) -> &mut Vec<Quote> {
+        if self.active_thread.as_deref() == Some(thread) { &mut self.quotes } else { self.quotes_of.entry(thread.to_owned()).or_default() }
     }
 
     /// Lines were picked: a field opens under them. `about`: those lines, with nothing said yet. A
     /// comment with words in it that is somewhere out of sight comes first.
-    pub(crate) fn remark_begin(&mut self, about: Quote, ends: (Spot, Spot)) -> Task<Msg> {
-        let (Some(thread), Some(section)) = (self.active_thread.clone(), about.lines.as_ref().map(|lines| lines.section.clone())) else { return Task::none() };
-        if self.remark_form(&section).is_none_or(Form::blank) {
-            self.remark_close(&section);
-            self.remarks.push(Form { thread, about, ends, words: text_editor::Content::new() });
+    pub(crate) fn remark_begin(&mut self, thread: &str, about: Quote, ends: (Spot, Spot)) -> Task<Msg> {
+        let Some(section) = about.lines.as_ref().map(|lines| lines.section.clone()) else { return Task::none() };
+        let field = Field { thread: thread.to_owned(), section };
+        if self.remark_form(&field).is_none_or(Form::blank) {
+            self.remark_close(&field);
+            self.remarks.push(Form { field: field.clone(), about, ends, words: text_editor::Content::new() });
         }
-        let Some(form) = self.remark_form(&section) else { return Task::none() };
+        let Some(form) = self.remark_form(&field) else { return Task::none() };
         let (path, last) = (form.at().map(|lines| lines.path.clone()).unwrap_or_default(), form.ends.1);
-        Task::batch([self.remark_sight(&section, &path, last, To::Sight), iced::widget::operation::focus(field_id(&section))])
+        Task::batch([self.remark_sight(&field, &path, last, To::Sight), iced::widget::operation::focus(field_id(&field))])
     }
 
     /// Brings what stands under a line into sight, in the list it is in.
-    fn remark_sight(&mut self, section: &str, path: &str, at: Spot, to: To) -> Task<Msg> {
-        if section.starts_with("file:") { self.file_note(path, at, to) } else { self.diff_note(section, path, at, to) }
+    fn remark_sight(&mut self, field: &Field, path: &str, at: Spot, to: To) -> Task<Msg> {
+        match field.section.as_str() {
+            _ if self.page == crate::app::Page::Combined => {
+                self.combined_note(&field.thread, path, at, to);
+                Task::none()
+            }
+            section if section.starts_with("file:") => self.file_note(path, at, to),
+            section => self.diff_note(section, path, at, to),
+        }
     }
 
     pub(crate) fn remark_update(&mut self, msg: RemarkMsg) -> Task<Msg> {
         match msg {
-            RemarkMsg::Edit(section, action) => {
-                if let Some(form) = self.remark_form_mut(&section) {
+            RemarkMsg::Edit(field, action) => {
+                if let Some(form) = self.remarks.iter_mut().find(|f| f.field == field) {
                     form.words.perform(action);
                 }
             }
-            RemarkMsg::Save(section) => {
-                if self.remark_form(&section).is_none_or(Form::blank) {
+            RemarkMsg::Save(field) => {
+                if self.remark_form(&field).is_none_or(Form::blank) {
                     return Task::none();
                 }
-                if let Some(form) = self.remark_close(&section) {
+                if let Some(form) = self.remark_close(&field) {
                     let mut quote = form.about;
                     quote.say(&form.words.text());
-                    if !self.quotes.contains(&quote) {
-                        self.quotes.push(quote);
+                    let waiting = self.quotes_in_mut(&field.thread);
+                    if !waiting.contains(&quote) {
+                        waiting.push(quote);
                     }
                 }
             }
-            RemarkMsg::Cancel(section) => drop(self.remark_close(&section)),
+            RemarkMsg::Cancel(field) => drop(self.remark_close(&field)),
             // It closes what is over the window first, as everywhere.
-            RemarkMsg::Escape(section) if !self.covered() => drop(self.remark_close(&section)),
+            RemarkMsg::Escape(field) if !self.covered() => drop(self.remark_close(&field)),
             RemarkMsg::Escape(_) => {}
+            RemarkMsg::Drop(thread, i) => {
+                let waiting = self.quotes_in_mut(&thread);
+                if i < waiting.len() {
+                    waiting.remove(i);
+                }
+            }
             RemarkMsg::Show(i) => {
-                let Some(quote) = self.quotes.get(i) else { return Task::none() };
+                let (Some(quote), Some(thread)) = (self.quotes.get(i), self.active_thread.clone()) else { return Task::none() };
                 let Some((lines, (_, last))) = quote.lines.as_ref().and_then(|lines| Some((lines, lines.ends(&quote.text)?))) else { return Task::none() };
-                let (section, path) = (lines.section.clone(), lines.path.clone());
-                return self.remark_sight(&section, &path, last, To::Middle);
+                let (field, path) = (Field { thread, section: lines.section.clone() }, lines.path.clone());
+                return self.remark_sight(&field, &path, last, To::Middle);
             }
             RemarkMsg::Open(path, line) => {
                 let Some(file) = self.active_thread.as_deref().and_then(|id| self.thread_dir(id)).map(|dir| dir.join(&path)) else { return Task::none() };
@@ -182,10 +202,10 @@ impl App {
     }
 
     /// What stands between the lines of `files`: the field of the comment being written there, then
-    /// those that wait in the composer. `place`: where a path is among the files.
-    pub(crate) fn remark_notes<'a>(&'a self, t: Tokens, section: &str, files: &[FileDiff], open: &[bool], place: impl Fn(&str) -> Option<usize>) -> Notes<'a> {
+    /// those that wait in the thread's composer. `place`: where a path is among the files.
+    pub(crate) fn remark_notes<'a>(&'a self, t: Tokens, field: &Field, files: &[FileDiff], open: &[bool], place: impl Fn(&str) -> Option<usize>) -> Notes<'a> {
         let mut all = Notes { notes: vec![], picked: None, free: true };
-        if let Some(form) = self.remark_form(section)
+        if let Some(form) = self.remark_form(field)
             && let Some(file) = form.at().and_then(|lines| place(&lines.path))
             && let Some(at) = files.get(file).and_then(|f| remark::nearest(f, form.ends.1))
         {
@@ -194,15 +214,15 @@ impl App {
             // With words in it and in sight it is finished first.
             all.free = form.blank() || open.get(file) != Some(&true);
         }
-        for (file, at, here) in saved(&self.quotes, section, place) {
-            all.notes.push(Note { file, at, face: saved_face(t, here) });
+        for (file, at, here) in saved(self.quotes_in(&field.thread), &field.section, place) {
+            all.notes.push(Note { file, at, face: saved_face(t, &field.thread, here) });
         }
         all
     }
 }
 
 /// The comments under a line, which wait in the composer.
-fn saved_face<'a>(t: Tokens, here: Vec<(usize, &'a Quote)>) -> El<'a> {
+fn saved_face<'a>(t: Tokens, thread: &str, here: Vec<(usize, &'a Quote)>) -> El<'a> {
     let rule = || ui::rule_of(fade(t.border, 0.3));
     let mut list = Column::new().push(rule());
     for (i, quote) in here {
@@ -210,7 +230,7 @@ fn saved_face<'a>(t: Tokens, here: Vec<(usize, &'a Quote)>) -> El<'a> {
         let mark = container(icon("message-circle", t.s(14.0), fade(t.primary_text, 0.7))).padding(Padding { top: t.s(3.0), ..Padding::ZERO });
         let ground = fade(t.primary, 0.045);
         let face = container(row![mark, words].spacing(t.s(10.0))).padding(Padding { top: 10.0, right: t.s(36.0), bottom: 10.0, left: 12.0 }).width(Length::Fill).style(move |_| surface(ground, Color::TRANSPARENT, 0.0));
-        let drop = IconBtn::new("trash-2").small().on(Msg::DropQuote(i)).el(t, "Delete comment", None, Position::Top);
+        let drop = IconBtn::new("trash-2").small().on(Msg::Remark(RemarkMsg::Drop(thread.to_owned(), i))).el(t, "Delete comment", None, Position::Top);
         let drop = container(drop).width(Length::Fill).align_x(Alignment::End).padding(Padding { top: 6.0, right: 8.0, ..Padding::ZERO });
         let line = container(space().width(2)).height(Length::Fill).style(move |_| surface(fade(t.primary, 0.55), Color::TRANSPARENT, 0.0));
         list = list.push(stack![iced::widget::hover(face, drop), line]).push(rule());
@@ -220,15 +240,17 @@ fn saved_face<'a>(t: Tokens, here: Vec<(usize, &'a Quote)>) -> El<'a> {
 
 /// The field for a comment, and its buttons.
 fn form_face<'a>(t: Tokens, form: &'a Form) -> El<'a> {
-    let section = form.section().to_owned();
-    let on = |msg: fn(String) -> RemarkMsg| Msg::Remark(msg(section.clone()));
-    let act = |section: String| move |a| Msg::Remark(RemarkMsg::Edit(section.clone(), a));
+    let on = |msg: fn(Field) -> RemarkMsg| Msg::Remark(msg(form.field.clone()));
+    let act = || {
+        let field = form.field.clone();
+        move |a| Msg::Remark(RemarkMsg::Edit(field.clone(), a))
+    };
     let (save, escape) = (on(RemarkMsg::Save), on(RemarkMsg::Escape));
     let field = text_editor(&form.words)
-        .id(field_id(&section))
+        .id(field_id(&form.field))
         .font(uifont::current())
         .placeholder("Add a comment…")
-        .on_action(act(section.clone()))
+        .on_action(act())
         .height(Length::Shrink)
         .min_height(t.s(66.0))
         .max_height(t.s(256.0))
@@ -247,7 +269,7 @@ fn form_face<'a>(t: Tokens, form: &'a Form) -> El<'a> {
             text_editor::Binding::from_key_press(kp)
         })
         .style(move |_, status| ui::editor_style(t, status));
-    let field = crate::fields::editor(field, &format!("{section}:{:?}", form.ends), &form.words, act(section.clone()));
+    let field = crate::fields::editor(field, &format!("{:?}:{:?}", form.field, form.ends), &form.words, act());
     let hint = if cfg!(target_os = "macos") { "⌘ Enter to add" } else { "Ctrl Enter to add" };
     let foot = row![
         // It gives way to the buttons where the column is narrow.

@@ -1,15 +1,17 @@
 //! How the Diff tab looks (`DiffPanel.tsx`, `DiffPanelShell.tsx`, `DiffFileTree.tsx` in the Electron
 //! app): a bar with what is on show and how, the files with their lines (`diff_view.rs`), and a tree
-//! of them at the right. What it shows is `diff_tab.rs`'s business.
+//! of them at the right. What it shows is `diff_tab.rs`'s business. The page of the combined review
+//! has the same lists, one for each thread (`diff_page/combined.rs`).
 
 use crate::anim::{Show, To};
 use crate::app::*;
 use crate::chat::quiet;
-use crate::diff_tab::{DiffMsg, Scope, Shown, Why, section_of};
-use crate::diff_view::{color_of, diff_view};
+use crate::diff_tab::{DiffMsg, DiffTab, Of, Scope, Shown, Why, combined::CombinedMsg, section_of};
+use crate::diff_view::{DiffView, color_of, diff_view};
 use crate::fit::fit;
 use crate::icons::{self, icon};
 use crate::file_icons::file_icon;
+use crate::remarks::Field;
 use crate::theme::Tokens;
 use crate::ui::{self, IconBtn, Position, fade};
 use crate::uifont::{self, Wrapping, text};
@@ -20,6 +22,8 @@ use polaris_core::changed::{self, count};
 use polaris_core::diff::Kind;
 use polaris_core::model::*;
 use polaris_core::review;
+
+pub mod combined;
 
 /// The field that finds a branch, to put the cursor in it when its list opens.
 pub const BASE_SEARCH_ID: &str = "diff-base-search";
@@ -33,6 +37,10 @@ const HEAD_FROM: f32 = 600.0;
 const TREE_ROWS: usize = 1000;
 const REFS: usize = 200;
 const TURNS: usize = 200;
+
+/// What a list of files is to bring into sight: another number for each time, which of its boxes,
+/// where that is to stand, and whether at once.
+type Sight = (u64, usize, To, bool);
 
 /// The turns of a thread: the number of each, and when it began. The latest first.
 pub(crate) fn turns(messages: &[Message]) -> Vec<(usize, u64)> {
@@ -88,8 +96,6 @@ impl App {
     }
 
     fn diff_bar<'a>(&'a self, t: Tokens, thread: &'a Thread, scope: &Scope, shown: Option<&'a Shown>, room: f32) -> Row<'a, Msg> {
-        let look = self.settings().diff;
-        let on = |msg: DiffMsg| Msg::Diff(msg);
         let picker = |kind: PopupKind, button: El<'a>| crate::anim::probe(button, move |r| Msg::PillAt(kind, r));
 
         let name = ui::btn(scope_name(scope, &thread.messages)).small().trail("chevron-down").on(Msg::OpenPopup(PopupKind::DiffScope)).el(t);
@@ -109,60 +115,77 @@ impl App {
         }
 
         let files = shown.map_or(0, |s| s.files().len());
-        let button = |name: &str, active: bool, msg: DiffMsg, hint: &'static str| IconBtn::new(name).small().active(active).on(on(msg)).el(t, hint, None, Position::Bottom);
-        let mut right = row![].spacing(2).align_y(Alignment::Center);
-        if let Some(s) = shown.filter(|_| files > 0 && room >= t.s(TOTALS_FROM)) {
-            let stat = |sign: char, n: usize, ink: Color| text(format!("{sign}{}", count(n))).size(t.s(11.0)).font(uifont::code_font()).color(ink).wrapping(Wrapping::None);
-            right = right.push(row![stat('+', s.added, t.success), stat('-', s.removed, t.error)].spacing(4)).push(space().width(4));
-        }
-        if matches!(scope, Scope::Changes | Scope::Uncommitted) {
-            right = right.push(if self.diffs.asked {
-                container(icons::spinner("refresh-cw", t.s(14.0), t.muted_foreground, true)).center(t.s(24.0)).into()
-            } else {
-                button("refresh-cw", false, DiffMsg::Refresh, "Refresh diff")
-            });
-        }
+        let refresh = matches!(scope, Scope::Changes | Scope::Uncommitted).then_some((self.diffs.asked, Msg::Diff(DiffMsg::Refresh)));
+        let totals = shown.filter(|_| files > 0 && room >= t.s(TOTALS_FROM)).map(|s| (s.added, s.removed));
+        let mut right = self.look_buttons(t, totals, refresh, (files > 0).then(|| (self.diffs.open.contains(&true), Msg::Diff(DiffMsg::All))));
         if files > 0 {
-            let any = self.diffs.open.contains(&true);
-            right = right.push(if any { button("chevrons-down-up", false, DiffMsg::All, "Collapse all files") } else { button("chevrons-up-down", false, DiffMsg::All, "Expand all files") });
-        }
-        right = right.push(ui::segments(
-            t,
-            [("Stacked diff view".into(), Some("rows-3"), !look.split, Some(on(DiffMsg::Split(false)))), ("Split diff view".into(), Some("columns-2"), look.split, Some(on(DiffMsg::Split(true))))],
-        ));
-        right = right.push(button("text-wrap", !look.straight, DiffMsg::Wrap, if look.straight { "Enable line wrapping" } else { "Disable line wrapping" }));
-        right = right.push(button("pilcrow", !look.blanks, DiffMsg::Space, if look.blanks { "Hide whitespace changes" } else { "Show whitespace changes" }));
-        if files > 0 {
-            right = right.push(button("folder-tree", look.tree, DiffMsg::Tree, if look.tree { "Hide file tree" } else { "Show file tree" }));
+            let look = self.settings().diff;
+            right = right.push(tool(t, "folder-tree", look.tree, Msg::Diff(DiffMsg::Tree), if look.tree { "Hide file tree" } else { "Show file tree" }));
         }
         row![container(left).width(Length::Fill).clip(true), right]
     }
 
+    /// How many lines came and went, and how the lines are shown: at the right over every list of
+    /// changes. `refresh`: whether that is under way, and what does it; `all`: whether any file is
+    /// open, and what opens or closes them all.
+    fn look_buttons<'a>(&self, t: Tokens, totals: Option<(usize, usize)>, refresh: Option<(bool, Msg)>, all: Option<(bool, Msg)>) -> Row<'a, Msg> {
+        let look = self.settings().diff;
+        let mut right = row![].spacing(2).align_y(Alignment::Center);
+        if let Some((added, removed)) = totals {
+            let stat = |sign: char, n: usize, ink: Color| text(format!("{sign}{}", count(n))).size(t.s(11.0)).font(uifont::code_font()).color(ink).wrapping(Wrapping::None);
+            right = right.push(row![stat('+', added, t.success), stat('-', removed, t.error)].spacing(4)).push(space().width(4));
+        }
+        right = match refresh {
+            None => right,
+            Some((true, _)) => right.push(container(icons::spinner("refresh-cw", t.s(14.0), t.muted_foreground, true)).center(t.s(24.0))),
+            Some((false, msg)) => right.push(tool(t, "refresh-cw", false, msg, "Refresh diff")),
+        };
+        if let Some((any, msg)) = all {
+            let (glyph, hint) = if any { ("chevrons-down-up", "Collapse all files") } else { ("chevrons-up-down", "Expand all files") };
+            right = right.push(tool(t, glyph, false, msg, hint));
+        }
+        let on = |split: bool| Some(Msg::Diff(DiffMsg::Split(split)));
+        right = right.push(ui::segments(t, [("Stacked diff view".into(), Some("rows-3"), !look.split, on(false)), ("Split diff view".into(), Some("columns-2"), look.split, on(true))]));
+        right = right.push(tool(t, "text-wrap", !look.straight, Msg::Diff(DiffMsg::Wrap), if look.straight { "Enable line wrapping" } else { "Disable line wrapping" }));
+        right.push(tool(t, "pilcrow", !look.blanks, Msg::Diff(DiffMsg::Space), if look.blanks { "Hide whitespace changes" } else { "Show whitespace changes" }))
+    }
+
     fn diff_list<'a>(&'a self, t: Tokens, shown: &'a Shown, thread: &'a Thread, room: f32, fits: bool) -> El<'a> {
-        let (look, tab) = (self.settings().diff, &self.diffs);
-        let list = key_of(&("diff", &shown.want.thread, &shown.want.scope));
-        let files = shown.files();
-        let notes = self.remark_notes(t, &section_of(&shown.want.scope, &thread.messages).0, files, &tab.open, |path| shown.place(path));
-        let seen = tab.seen.as_ref().and_then(|seen| {
-            let file = shown.place(&seen.path)?;
-            let (at, to) = match seen.note {
-                None => (file, To::Top),
-                // A comment has a place as soon as the lines of its file are here.
-                Some((line, to)) => (files.len() + notes.at(file, line).filter(|_| tab.open.get(file) == Some(&true))?, to),
-            };
-            Some(Show { n: seen.n, at, to, at_once: seen.at_once })
-        });
-        let view = diff_view(t, files, &tab.open, (list, tab.version), |act| Msg::Diff(DiffMsg::Act(act)));
-        let view = view.split(look.split).wrap(!look.straight).reveals(true).notes(notes.notes).picked(notes.picked).remarks(notes.free);
-        let thumb = Color { a: 0.5, ..t.muted_foreground };
-        let list = crate::anim::smooth_scroll_show(view, list, thumb, seen, fits);
-        if !look.tree {
+        let field = Field { thread: thread.id.clone(), section: section_of(&shown.want.scope, &thread.messages).0 };
+        let (view, sight) = self.file_list(t, &Of::Tab, &self.diffs, shown, Some(field));
+        let sight = sight.map(|(n, at, to, at_once)| Show { n, at, within: None, to, at_once });
+        let list = crate::anim::smooth_scroll_show(view, key_of(&("diff", &shown.want.thread, &shown.want.scope)), thumb(t), sight, fits);
+        if !self.settings().diff.tree {
             return list;
         }
         let width = (room * 0.4).clamp(160.0, 256.0);
         let line = container(space().width(1)).height(Length::Fill).style(move |_| surface(fade(t.border, 0.6), Color::TRANSPARENT, 0.0));
         let height = if fits { Length::Shrink } else { Length::Fill };
         row![container(list).width(Length::Fill), row![line, self.diff_tree(t, shown, fits)].width(width)].height(height).into()
+    }
+
+    /// The files of a list with their lines, and what is to come into sight of them. `field`: where
+    /// something can be said about the lines.
+    fn file_list<'a>(&'a self, t: Tokens, of: &Of, tab: &'a DiffTab, shown: &'a Shown, field: Option<Field>) -> (DiffView<'a, Msg>, Option<Sight>) {
+        let (look, files, of) = (self.settings().diff, shown.files(), of.clone());
+        let notes = field.map(|field| self.remark_notes(t, &field, files, &tab.open, |path| shown.place(path)));
+        let sight = tab.seen.as_ref().and_then(|seen| {
+            let file = shown.place(&seen.path)?;
+            let (at, to) = match seen.note {
+                None => (file, To::Top),
+                // A comment has a place as soon as the lines of its file are here.
+                Some((line, to)) => (files.len() + notes.as_ref()?.at(file, line).filter(|_| tab.open.get(file) == Some(&true))?, to),
+            };
+            Some((seen.n, at, to, seen.at_once))
+        });
+        let list = key_of(&("diff", &shown.want.thread, &shown.want.scope));
+        let view = diff_view(t, files, &tab.open, (list, tab.version), move |act| of.msg(DiffMsg::Act(act)));
+        let view = view.split(look.split).wrap(!look.straight).reveals(true);
+        let view = match notes {
+            Some(notes) => view.notes(notes.notes).picked(notes.picked).remarks(notes.free),
+            None => view,
+        };
+        (view, sight)
     }
 
     /// The files in their folders. Every folder is open at first: the list is short, and it is the
@@ -175,28 +198,7 @@ impl App {
             head = head.push(IconBtn::new(glyph).small().on(Msg::Diff(DiffMsg::Folders)).el(t, hint, None, Position::Bottom));
         }
         let head = container(head).center_y(t.s(28.0)).padding(Padding { left: 12.0, right: 8.0, ..Padding::ZERO });
-        let rows = changed::rows(&shown.tree, &|path| !closed.contains(path));
-        let mut list = Column::new();
-        for r in rows.iter().take(TREE_ROWS) {
-            let folder = r.node.inside.is_some();
-            // Its name says what became of the file, its icon what it is.
-            let (mark, ink) = if folder {
-                (icon(if r.open { "chevron-down" } else { "chevron-right" }, t.s(14.0), t.muted_foreground), t.foreground)
-            } else {
-                let kind = shown.place(&r.node.path).map_or(Kind::Changed, |i| shown.files()[i].kind);
-                (file_icon(t, &r.node.name, t.s(16.0)), color_of(kind, t.dark))
-            };
-            let mark = container(mark).center(t.s(16.0));
-            let line = row![space().width(r.depth as f32 * 14.0), mark, space().width(5), fit(r.node.name.clone(), t.s(12.0)).color(ink).width(Length::Fill)].align_y(Alignment::Center);
-            let msg = if folder { DiffMsg::Folder(r.node.path.clone()) } else { DiffMsg::File(r.node.path.clone()) };
-            let on = !folder && self.diffs.picked.as_deref() == Some(r.node.path.as_str());
-            let face = container(line).center_y(t.s(24.0)).padding([0, 6]).width(Length::Fill);
-            list = list.push(quiet(face, Msg::Diff(msg), fade(t.foreground, 0.07), 5.0).selected(on, fade(t.foreground, 0.12), None));
-        }
-        if rows.len() > TREE_ROWS {
-            list = list.push(container(text(format!("{} more", rows.len() - TREE_ROWS)).size(t.s(12.0)).color(t.muted_foreground)).padding([4, 12]));
-        }
-        let list = container(list).padding(Padding { top: 4.0, right: 8.0, bottom: 8.0, left: 8.0 }).width(Length::Fill);
+        let list = container(file_rows(t, &Of::Tab, &self.diffs, shown, 0.0)).padding(Padding { top: 4.0, right: 8.0, bottom: 8.0, left: 8.0 }).width(Length::Fill);
         column![head, crate::panel::scrolled(t, list, key_of(&("diff-tree", &shown.want.thread, &shown.want.scope)), fits)].width(Length::Fill).into()
     }
 
@@ -213,6 +215,8 @@ impl App {
             let label = if subject.is_empty() { hash.clone() } else { subject.clone() };
             list = list.push(ui::item(label).selected(true).on(Msg::ClosePopup).el(t));
         }
+        // On a page of its own, with those of the project's other threads. (This app's own.)
+        list = list.push(ui::item("Several threads…").on(Msg::Combined(CombinedMsg::Open(Some(thread.project_id.clone())))).el(t));
         if turns.len() < 2 {
             return list.into();
         }
@@ -255,6 +259,42 @@ impl App {
         }
         column![search, ui::menu_rule(t), container(smooth_fit(t, list, key_of(&"diff-base"))).max_height(t.s(256.0))].into()
     }
+}
+
+/// A button over a list of changes.
+fn tool<'a>(t: Tokens, name: &str, active: bool, msg: Msg, hint: &'static str) -> El<'a> {
+    IconBtn::new(name).small().active(active).on(msg).el(t, hint, None, Position::Bottom)
+}
+
+/// The bar beside a list.
+fn thumb(t: Tokens) -> Color {
+    Color { a: 0.5, ..t.muted_foreground }
+}
+
+/// The files of a list in their folders, `inset` from the left.
+fn file_rows<'a>(t: Tokens, of: &Of, tab: &'a DiffTab, shown: &'a Shown, inset: f32) -> Column<'a, Msg> {
+    let rows = changed::rows(&shown.tree, &|path| !tab.closed.contains(path));
+    let mut list = Column::new();
+    for r in rows.iter().take(TREE_ROWS) {
+        let folder = r.node.inside.is_some();
+        // Its name says what became of the file, its icon what it is.
+        let (mark, ink) = if folder {
+            (icon(if r.open { "chevron-down" } else { "chevron-right" }, t.s(14.0), t.muted_foreground), t.foreground)
+        } else {
+            let kind = shown.place(&r.node.path).map_or(Kind::Changed, |i| shown.files()[i].kind);
+            (file_icon(t, &r.node.name, t.s(16.0)), color_of(kind, t.dark))
+        };
+        let mark = container(mark).center(t.s(16.0));
+        let line = row![space().width(inset + r.depth as f32 * 14.0), mark, space().width(5), fit(r.node.name.clone(), t.s(12.0)).color(ink).width(Length::Fill)].align_y(Alignment::Center);
+        let msg = if folder { DiffMsg::Folder(r.node.path.clone()) } else { DiffMsg::File(r.node.path.clone()) };
+        let on = !folder && tab.picked.as_deref() == Some(r.node.path.as_str());
+        let face = container(line).center_y(t.s(24.0)).padding([0, 6]).width(Length::Fill);
+        list = list.push(quiet(face, of.msg(msg), fade(t.foreground, 0.07), 5.0).selected(on, fade(t.foreground, 0.12), None));
+    }
+    if rows.len() > TREE_ROWS {
+        list = list.push(container(text(format!("{} more", rows.len() - TREE_ROWS)).size(t.s(12.0)).color(t.muted_foreground)).padding([4, 12]));
+    }
+    list
 }
 
 /// Words in place of a list.

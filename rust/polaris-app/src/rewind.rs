@@ -188,17 +188,14 @@ impl App {
 
     /// Adds to a thread's composer what is not in it yet: words go after those typed there.
     pub(crate) fn fill_composer(&mut self, thread_id: &str, quotes: Vec<Quote>, files: Vec<polaris_core::attachment::Attachment>, words: &str) -> Task<Msg> {
-        let on_screen = self.active_thread.as_deref() == Some(thread_id);
-        let (held_quotes, held_files) = if on_screen {
-            (&mut self.quotes, &mut self.attachments)
-        } else {
-            (self.quotes_of.entry(thread_id.to_owned()).or_default(), self.attachments_of.entry(thread_id.to_owned()).or_default())
-        };
+        let held_quotes = self.quotes_in_mut(thread_id);
         for quote in quotes {
             if !held_quotes.contains(&quote) {
                 held_quotes.push(quote);
             }
         }
+        let on_screen = self.active_thread.as_deref() == Some(thread_id);
+        let held_files = if on_screen { &mut self.attachments } else { self.attachments_of.entry(thread_id.to_owned()).or_default() };
         for file in files {
             if !held_files.iter().any(|f| f.path == file.path) {
                 held_files.push(file);

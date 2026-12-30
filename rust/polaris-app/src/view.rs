@@ -240,11 +240,12 @@ pub fn provider_glyph<'a>(t: Tokens, p: ProviderKind) -> El<'a> {
 
 /// The tools behind the sidebar's Tools button, in the order of their list: the page, its name in
 /// the saved layout, its label and its icon (`polaris/hub/toolsHub.ts`).
-pub const TOOLS: [(Page, &str, &str, &str); 4] = [
+pub const TOOLS: [(Page, &str, &str, &str); 5] = [
     (Page::Skills, "skills", "Skills", "book-open"),
     (Page::Import, "import", "Import", "download"),
     (Page::Usage, "usage", "Usage", "chart-no-axes-column"),
     (Page::PullRequests, "pulls", "Pull requests", "git-pull-request"),
+    (Page::Combined, "combined", "Combined review", "git-compare"),
 ];
 
 /// A tool's entry of [`TOOLS`]; any other page counts as the first tool.
@@ -295,7 +296,7 @@ impl App {
         let page_t = glass.map_or(t, |solid| t.glass(solid));
         let side: El<'_> = match self.page {
             _ if self.sidebar_hidden() => space().into(),
-            Page::Chat | Page::Dashboard | Page::Workspace | Page::Skills | Page::Usage | Page::Import | Page::PullRequests => self.sidebar(page_t),
+            Page::Chat | Page::Dashboard | Page::Workspace | Page::Skills | Page::Usage | Page::Import | Page::PullRequests | Page::Combined => self.sidebar(page_t),
             Page::Settings(s) => self.settings_sidebar(page_t, s),
         };
         let main = match self.page {
@@ -308,6 +309,7 @@ impl App {
             }
             Page::Import => self.with_tool_bar(page_t, space().into(), self.import_page(page_t)),
             Page::PullRequests => self.with_tool_bar(page_t, space().into(), self.pulls_page(page_t)),
+            Page::Combined => self.with_tool_bar(page_t, self.combined_controls(page_t), self.combined_page(page_t)),
             Page::Chat => self.chat_pane(page_t),
             Page::Settings(s) => self.with_bar(page_t, &format!("Settings / {}", s.label()), space().into(), self.settings_page(page_t, s)),
         };
@@ -525,7 +527,7 @@ impl App {
         column![self.bar(t, left.into(), right), body].into()
     }
 
-    /// The list under a tool's name: the four tools, the one in view checked.
+    /// The list under a tool's name: all of them, the one in view checked.
     pub(crate) fn tools_popup<'a>(&self, t: Tokens) -> El<'a> {
         let rows = TOOLS.iter().map(|(page, _, label, glyph)| {
             let row = ui::item(*label).icon(glyph).on(Msg::OpenTool(*page));

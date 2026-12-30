@@ -3,7 +3,8 @@
 //! commit.
 //!
 //! Here: what the tab is to show, and when that is read (`review.rs` does it, off the window's
-//! thread). `diff_page.rs` draws the tab, `diff_view.rs` the files in it.
+//! thread). `diff_page.rs` draws the tab, `diff_view.rs` the files in it. The combined review
+//! (`diff_tab/combined.rs`) has such a list for each thread.
 
 use crate::anim::To;
 use crate::app::*;
@@ -23,6 +24,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+pub mod combined;
 
 /// How many of the lines that were left out come back with one click, at each end of them.
 const MORE: usize = 100;
@@ -79,6 +82,25 @@ pub enum DiffMsg {
     Refresh,
     /// Time has passed: look whether there is something to do.
     Look,
+}
+
+/// One of the lists of changes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Of {
+    /// The Diff tab's.
+    Tab,
+    /// That of a feature in the combined review, by its key.
+    Feature(String),
+}
+
+impl Of {
+    /// What goes on in it.
+    pub fn msg(&self, msg: DiffMsg) -> Msg {
+        match self {
+            Of::Tab => Msg::Diff(msg),
+            Of::Feature(key) => Msg::Combined(combined::CombinedMsg::In(key.clone(), msg)),
+        }
+    }
 }
 
 /// What was picked in a thread. Lasts as long as the app runs.
@@ -410,18 +432,38 @@ impl DiffTab {
         // Nothing of it is on show yet: it is said that it loads if that takes a while.
         let look = if self.shown.as_ref().is_some_and(|s| s.want.scope == want.scope && s.want.thread == want.thread) { Task::none() } else { later(SOON) };
         self.reading = Some(Reading { n, want: want.clone(), began: Instant::now() });
-        let work = async move { tokio::task::spawn_blocking(move || read(&want)).await.unwrap_or_else(|e| Answer::new(Err(Why::Failed(e.to_string())))) };
-        Task::batch([Task::perform(work, move |answer| Msg::Diff(DiffMsg::Read(n, Arc::new(answer)))), look])
+        Task::batch([Task::perform(answer(want), move |answer| Msg::Diff(DiffMsg::Read(n, answer))), look])
+    }
+
+    /// What was read, to show it.
+    fn hold(&mut self, want: Want, answer: Answer, start_open: bool) {
+        let other = match self.shown.as_mut().filter(|s| s.want == want) {
+            Some(shown) => shown.renew(answer),
+            None => {
+                let new = Shown::new(want, answer);
+                // The same changes seen in another way, or a list of its own.
+                if self.shown.replace(new).is_none_or(|old| self.shown.as_ref().is_some_and(|s| (&old.want.thread, &old.want.scope) != (&s.want.thread, &s.want.scope))) {
+                    (self.seen, self.picked) = (None, None);
+                    self.closed.clear();
+                }
+                true
+            }
+        };
+        if other {
+            self.version += 1;
+            self.one = None;
+        }
+        self.arrange(start_open);
     }
 
     /// Reads one open file of which nothing is here yet, or that may be another one now.
-    fn start_one(&mut self) -> Task<Msg> {
-        let Some(shown) = self.shown.as_ref().filter(|_| self.one.is_none()) else { return Task::none() };
+    fn start_one(&mut self) -> Option<Task<DiffMsg>> {
+        let shown = self.shown.as_ref().filter(|_| self.one.is_none())?;
         let files = shown.files();
         let wanted = |i: &usize| self.open.get(*i) == Some(&true) && files.get(*i).is_some_and(|f| f.part == Part::None || shown.again.contains(&f.path));
         // The one that was asked for goes first.
         let asked = self.seen.as_ref().and_then(|seen| shown.place(&seen.path)).filter(wanted);
-        let Some(at) = asked.or_else(|| (0..files.len()).find(wanted)) else { return Task::none() };
+        let at = asked.or_else(|| (0..files.len()).find(wanted))?;
         let (file, dir, since, hide) = (files[at].clone(), shown.want.dir.clone(), shown.answer.since.clone(), shown.want.hide_space);
         self.count += 1;
         let n = self.count;
@@ -430,7 +472,7 @@ impl DiffTab {
             let find = move || review::read(&dir, &since, hide, Some(&file)).ok()?.into_iter().find(|f| f.path == file.path);
             tokio::task::spawn_blocking(find).await.ok().flatten().map(Arc::new)
         };
-        Task::perform(work, move |file| Msg::Diff(DiffMsg::One(n, file)))
+        Some(Task::perform(work, move |file| DiffMsg::One(n, file)))
     }
 
     /// Works out which files are open, and brings the one in sight that waits for that.
@@ -452,12 +494,25 @@ impl DiffTab {
         self.seen = Some(Seen { n: self.count, path, note, at_once });
     }
 
+    /// Opens every file of the list, or closes them all.
+    fn open_all(&mut self, open: bool, start_open: bool) {
+        let Some((thread, scope)) = self.shown.as_ref().map(|s| (s.want.thread.clone(), s.want.scope.clone())) else { return };
+        self.view(&thread).open.insert(scope, Open { all: open, ..Open::default() });
+        self.arrange(start_open);
+    }
+
     /// Opens or closes a file of the list.
     fn set_open(&mut self, path: &str, open: bool, start_open: bool) {
         let Some((thread, scope)) = self.shown.as_ref().map(|s| (s.want.thread.clone(), s.want.scope.clone())) else { return };
         self.view(&thread).open.entry(scope).or_insert_with(|| Open { all: start_open, ..Open::default() }).set(path, open);
         self.arrange(start_open);
     }
+}
+
+/// Reads what is wanted, off the window's thread.
+async fn answer(want: Want) -> Arc<Answer> {
+    let read = tokio::task::spawn_blocking(move || read(&want)).await;
+    Arc::new(read.unwrap_or_else(|e| Answer::new(Err(Why::Failed(e.to_string())))))
 }
 
 fn later(wait: Duration) -> Task<Msg> {
@@ -526,25 +581,41 @@ impl App {
         if tab.reads(&want) {
             return Task::none();
         }
+        let one = |tab: &mut DiffTab| tab.start_one().map_or_else(Task::none, |one| one.map(Msg::Diff));
         let Some(shown) = tab.shown.as_ref().filter(|s| s.want == want) else { return tab.start(want) };
         // Something else was picked and taken back before it was there.
         tab.reading = None;
         if !tab.stale || shown.answer.fixed {
-            return tab.start_one();
+            return one(tab);
         }
         let left = tab.rest.and_then(|rest| rest.checked_duration_since(Instant::now()));
         match left.filter(|left| !left.is_zero()) {
             None => tab.start(want),
-            Some(_) if tab.waiting => tab.start_one(),
+            Some(_) if tab.waiting => one(tab),
             Some(left) => {
                 tab.waiting = true;
-                Task::batch([later(left), tab.start_one()])
+                Task::batch([later(left), one(tab)])
             }
+        }
+    }
+
+    pub fn changes(&self, of: &Of) -> Option<&DiffTab> {
+        match of {
+            Of::Tab => Some(&self.diffs),
+            Of::Feature(key) => self.combined.features.iter().find(|f| f.key == *key).map(|f| &f.list),
+        }
+    }
+
+    fn changes_mut(&mut self, of: &Of) -> Option<&mut DiffTab> {
+        match of {
+            Of::Tab => Some(&mut self.diffs),
+            Of::Feature(key) => self.combined.features.iter_mut().find(|f| f.key == *key).map(|f| &mut f.list),
         }
     }
 
     /// Something may have changed the files of a project.
     pub(crate) fn diff_stale(&mut self, project_id: &str) {
+        self.combined.stale(project_id);
         let shown = self.diffs.shown.as_ref().map(|s| s.want.thread.as_str());
         if shown.and_then(|id| self.thread(id)).is_some_and(|t| t.project_id == project_id) {
             self.diffs.stale = true;
@@ -552,7 +623,6 @@ impl App {
     }
 
     pub(crate) fn diff_update(&mut self, msg: DiffMsg) -> Task<Msg> {
-        let start_open = self.settings().diff.open;
         match msg {
             DiffMsg::Show(scope, file) => return self.show_diff(scope, file.map(|path| (path, None))),
             DiffMsg::Flip => {
@@ -577,38 +647,39 @@ impl App {
             }
             DiffMsg::Query(q) => self.diffs.query = q,
             DiffMsg::Read(n, answer) => {
-                let tab = &mut self.diffs;
+                let (start_open, tab) = (self.settings().diff.open, &mut self.diffs);
                 let Some(reading) = tab.reading.take_if(|r| r.n == n) else { return Task::none() };
                 tab.rest = Some(Instant::now() + REST.max(reading.began.elapsed() * 3));
                 tab.asked = false;
-                let answer = Arc::unwrap_or_clone(answer);
-                let other = match tab.shown.as_mut().filter(|s| s.want == reading.want) {
-                    Some(shown) => shown.renew(answer),
-                    None => {
-                        let new = Shown::new(reading.want, answer);
-                        // The same changes seen in another way, or a list of its own.
-                        if tab.shown.replace(new).is_none_or(|old| tab.shown.as_ref().is_some_and(|s| (&old.want.thread, &old.want.scope) != (&s.want.thread, &s.want.scope))) {
-                            (tab.seen, tab.picked) = (None, None);
-                            tab.closed.clear();
-                        }
-                        true
-                    }
-                };
-                if other {
-                    tab.version += 1;
-                    tab.one = None;
-                }
-                tab.arrange(start_open);
+                tab.hold(reading.want, Arc::unwrap_or_clone(answer), start_open);
             }
+            DiffMsg::Split(split) => self.diff_look(|look| look.split = split),
+            DiffMsg::Wrap => self.diff_look(|look| look.straight = !look.straight),
+            DiffMsg::Space => self.diff_look(|look| look.blanks = !look.blanks),
+            DiffMsg::Tree => self.diff_look(|look| look.tree = !look.tree),
+            DiffMsg::Refresh => (self.diffs.stale, self.diffs.asked, self.diffs.rest) = (true, true, None),
+            DiffMsg::Look => self.diffs.waiting = false,
+            // What goes on in the list itself.
+            msg => return self.list_update(&Of::Tab, msg),
+        }
+        Task::none()
+    }
+
+    /// Something goes on in one of the lists.
+    fn list_update(&mut self, of: &Of, msg: DiffMsg) -> Task<Msg> {
+        let start_open = self.settings().diff.open;
+        if let DiffMsg::Act(act) = msg {
+            return self.list_act(of, act);
+        }
+        let Some(tab) = self.changes_mut(of) else { return Task::none() };
+        match msg {
             DiffMsg::One(n, file) => {
-                let tab = &mut self.diffs;
                 let Some((_, path)) = tab.one.take_if(|(one, _)| *one == n) else { return Task::none() };
                 if tab.shown.as_mut().is_some_and(|s| s.found(&path, file.map(Arc::unwrap_or_clone))) {
                     tab.version += 1;
                 }
             }
             DiffMsg::Text(version, file, hunk, text) => {
-                let tab = &mut self.diffs;
                 if version != tab.version {
                     return Task::none();
                 }
@@ -620,36 +691,28 @@ impl App {
                 } else {
                     // Somebody has changed the file meanwhile.
                     (tab.stale, tab.rest) = (true, None);
+                    self.combined.again(of);
                 }
             }
-            DiffMsg::Act(act) => return self.diff_act(act),
             DiffMsg::All => {
-                let open = !self.diffs.open.contains(&true);
-                if let Some((thread, scope)) = self.diffs.shown.as_ref().map(|s| (s.want.thread.clone(), s.want.scope.clone())) {
-                    self.diffs.view(&thread).open.insert(scope, Open { all: open, ..Open::default() });
-                    self.diffs.arrange(start_open);
-                }
+                let open = !tab.open.contains(&true);
+                tab.open_all(open, start_open);
             }
-            DiffMsg::Split(split) => self.diff_look(|look| look.split = split),
-            DiffMsg::Wrap => self.diff_look(|look| look.straight = !look.straight),
-            DiffMsg::Space => self.diff_look(|look| look.blanks = !look.blanks),
-            DiffMsg::Tree => self.diff_look(|look| look.tree = !look.tree),
             DiffMsg::Folder(path) => {
-                if !self.diffs.closed.remove(&path) {
-                    self.diffs.closed.insert(path);
+                if !tab.closed.remove(&path) {
+                    tab.closed.insert(path);
                 }
             }
             DiffMsg::Folders => {
-                let all = self.diffs.shown.as_ref().map(|s| folders(&s.tree)).unwrap_or_default();
-                self.diffs.closed = if self.diffs.closed.is_empty() { all } else { HashSet::new() };
+                let all = tab.shown.as_ref().map(|s| folders(&s.tree)).unwrap_or_default();
+                tab.closed = if tab.closed.is_empty() { all } else { HashSet::new() };
             }
             DiffMsg::File(path) => {
-                self.diffs.picked = Some(path.clone());
-                self.diffs.seek = Some((path.clone(), None));
-                self.diffs.set_open(&path, true, start_open);
+                tab.picked = Some(path.clone());
+                tab.seek = Some((path.clone(), None));
+                tab.set_open(&path, true, start_open);
             }
-            DiffMsg::Refresh => (self.diffs.stale, self.diffs.asked, self.diffs.rest) = (true, true, None),
-            DiffMsg::Look => self.diffs.waiting = false,
+            _ => {}
         }
         Task::none()
     }
@@ -708,24 +771,27 @@ impl App {
         self.save_soon = true;
     }
 
-    fn diff_act(&mut self, act: Act) -> Task<Msg> {
+    fn list_act(&mut self, of: &Of, act: Act) -> Task<Msg> {
         let start_open = self.settings().diff.open;
-        let Some(shown) = &self.diffs.shown else { return Task::none() };
+        let Some((tab, shown)) = self.changes(of).and_then(|tab| Some((tab, tab.shown.as_ref()?))) else { return Task::none() };
         let path = |file: usize| shown.files().get(file).map(|f| f.path.clone());
         // A file by its name, unless it is gone.
         if let Act::Name(file) = act
             && let Some(path) = path(file).map(|path| shown.want.dir.join(path)).filter(|path| path.is_file())
         {
-            return self.open_file(path, None, true);
+            return match of {
+                Of::Tab => self.open_file(path, None, true),
+                Of::Feature(key) => self.feature_file(&key.clone(), path),
+            };
         }
         match act {
             Act::Toggle { file, .. } | Act::Name(file) => {
-                let Some(path) = path(file) else { return Task::none() };
-                let open = self.diffs.open.get(file) == Some(&true);
-                self.diffs.set_open(&path, !open, start_open);
+                let (Some(path), open) = (path(file), tab.open.get(file) == Some(&true)) else { return Task::none() };
+                let Some(tab) = self.changes_mut(of) else { return Task::none() };
+                tab.set_open(&path, !open, start_open);
                 // Its lines were under its head at the top of the list: the head stays there.
                 if matches!(act, Act::Toggle { stuck: true, .. }) {
-                    self.diffs.show(path, None, true);
+                    tab.show(path, None, true);
                 }
             }
             Act::Menu(file) => {
@@ -735,15 +801,21 @@ impl App {
             }
             Act::Reveal { file, hunk } => {
                 let Some(path) = path(file) else { return Task::none() };
-                let (dir, since, version) = (shown.want.dir.clone(), shown.answer.since.clone(), self.diffs.version);
+                let (dir, since, version) = (shown.want.dir.clone(), shown.answer.since.clone(), tab.version);
                 let text = async move { tokio::task::spawn_blocking(move || review::text(&dir, &since, &path)).await.ok().flatten().map(Arc::from) };
-                return Task::perform(text, move |text| Msg::Diff(DiffMsg::Text(version, file, hunk, text)));
+                let of = of.clone();
+                return Task::perform(text, move |text| of.msg(DiffMsg::Text(version, file, hunk, text)));
             }
             Act::Remark((file, first, last)) => {
-                let Some(messages) = self.thread(&shown.want.thread).map(|t| &t.messages) else { return Task::none() };
-                let (section, title) = section_of(&shown.want.scope, messages);
-                let about = shown.files().get(file).and_then(|f| remark::on_diff(&section, &title, f, first, last, ""));
-                return about.map_or_else(Task::none, |about| self.remark_begin(about, (first, last)));
+                // Whom it is for: the thread on screen, or the one at work on the feature.
+                let agent = match of {
+                    Of::Tab => Some(shown.want.thread.clone()),
+                    Of::Feature(key) => self.combined.agent(key),
+                };
+                let Some(thread) = agent.and_then(|id| self.thread(&id)) else { return Task::none() };
+                let (section, title) = section_of(&shown.want.scope, &thread.messages);
+                let (thread, about) = (thread.id.clone(), shown.files().get(file).and_then(|f| remark::on_diff(&section, &title, f, first, last, "")));
+                return about.map_or_else(Task::none, |about| self.remark_begin(&thread, about, (first, last)));
             }
         }
         Task::none()

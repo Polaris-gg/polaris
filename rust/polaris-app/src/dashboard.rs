@@ -5,6 +5,7 @@
 
 use crate::app::*;
 use crate::chat::quiet;
+use crate::diff_tab::combined::CombinedMsg;
 use crate::fit::fit;
 use crate::icons::icon;
 use crate::sidebar::Status;
@@ -49,6 +50,20 @@ pub fn rank(status: Status) -> u8 {
         Status::Working => 5,
         Status::Waiting => 6,
         Status::Done => 7,
+    }
+}
+
+/// What a state is called, and in which color.
+pub fn in_words(t: Tokens, status: Status) -> (&'static str, Color) {
+    match status {
+        Status::Approval => ("Pending Approval", t.warning_text),
+        Status::Input => ("Awaiting Input", t.attention),
+        Status::PlanReady => ("Plan Ready", t.plan),
+        Status::Working => ("Working", t.info_text),
+        Status::Waiting => ("Waiting", t.muted_foreground),
+        Status::Failed => ("Failed", t.error_text),
+        Status::Limited => ("Limited", t.warning_text),
+        Status::Done => ("Done", t.success_text),
     }
 }
 
@@ -359,16 +374,7 @@ impl App {
     /// One thread of the Threads tile: its title over its project and state, then its age.
     fn dash_thread<'a>(&'a self, t: Tokens, th: &'a Thread, status: Option<Status>, lead: bool) -> El<'a> {
         let pname = self.project(&th.project_id).map_or("Project", |p| p.name.as_str());
-        let told = status.map(|s| match s {
-            Status::Approval => ("Pending Approval", t.warning_text),
-            Status::Input => ("Awaiting Input", t.attention),
-            Status::PlanReady => ("Plan Ready", t.plan),
-            Status::Working => ("Working", t.info_text),
-            Status::Waiting => ("Waiting", t.muted_foreground),
-            Status::Failed => ("Failed", t.error_text),
-            Status::Limited => ("Limited", t.warning_text),
-            Status::Done => ("Done", t.success_text),
-        });
+        let told = status.map(|s| in_words(t, s));
         let mut sub = row![text(pname).size(t.s(12.0)).color(t.muted_foreground).wrapping(Wrapping::None)];
         if let Some((word, ink)) = told {
             sub = sub.push(text(" · ").size(t.s(12.0)).color(t.muted_foreground)).push(text(word).size(t.s(12.0)).color(ink));
@@ -405,7 +411,10 @@ impl App {
             let rows = Column::with_children(recent.iter().map(|th| self.dash_thread(t, th, None, lead)));
             body = body.push(column![list_label(t, "RECENT"), rows]);
         }
-        tile(t, "Threads", None, smooth(t, body, 15, false), height)
+        // What they changed, all in one list. (This app's own.)
+        let changed = active.iter().map(|(th, _)| *th).chain(recent.iter().copied()).any(|th| th.messages.iter().any(|m| matches!(m, Message::Changes { files } if !files.is_empty())));
+        let review = changed.then(|| tile_link(t, "Review changes", Msg::Combined(CombinedMsg::Open(None))));
+        tile(t, "Threads", review, smooth(t, body, 15, false), height)
     }
 
     pub fn dashboard_page(&self, t: Tokens) -> El<'_> {

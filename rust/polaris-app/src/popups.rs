@@ -94,6 +94,12 @@ impl App {
             let menu = self.tools_popup(t);
             return stack![ui::around(Msg::ClosePopup), container(menu).padding(Padding { top: r.y + r.height + 4.0, left: r.x.max(8.0), ..Padding::ZERO })].into();
         }
+        if popup.kind == PopupKind::Combined {
+            // Under its button at the right of the title bar, their right edges in line.
+            let (r, w) = (self.pill_at.get(&popup.kind).copied().unwrap_or_default(), t.s(crate::diff_page::combined::PROJECTS_W));
+            let left = (r.x + r.width - w).max(8.0);
+            return stack![ui::around(Msg::ClosePopup), container(self.combined_projects(t)).padding(Padding { top: r.y + r.height + 4.0, left, ..Padding::ZERO })].into();
+        }
         let Some(thread) = self.active_thread.as_deref().and_then(|id| self.thread(id)) else {
             return space().into();
         };
@@ -130,7 +136,7 @@ impl App {
             PopupKind::Crumb(..) => (self.crumb_popup(t, thread), t.s(crate::file_crumbs::MENU), ui::MENU_PAD),
             PopupKind::Page(id) => (self.page_popup(t, id), t.s(crate::browser_page::MENU_W), ui::MENU_PAD),
             PopupKind::Devices(id) => (self.devices_popup(t, id), t.s(crate::browser_page::DEVICES_W), ui::MENU_PAD),
-            PopupKind::Details | PopupKind::Tools => return space().into(),
+            PopupKind::Details | PopupKind::Tools | PopupKind::Combined => return space().into(),
         };
         let meter = matches!(popup.kind, PopupKind::Usage | PopupKind::Context);
         let radius = if meter { crate::meters::CARD_RADIUS } else { ui::MENU_RADIUS };
@@ -394,7 +400,7 @@ impl App {
                 2.0 * ui::MENU_PAD + 28.0 * rows as f32
             }
             PopupKind::Implement => 2.0 * ui::MENU_PAD + 28.0,
-            PopupKind::DraftProject | PopupKind::Checkout | PopupKind::Branch | PopupKind::Surfaces | PopupKind::Details | PopupKind::Tools | PopupKind::DiffScope | PopupKind::DiffBase | PopupKind::FileEditors(_) | PopupKind::Crumb(..) | PopupKind::Page(_) | PopupKind::Devices(_) => 0.0,
+            PopupKind::DraftProject | PopupKind::Checkout | PopupKind::Branch | PopupKind::Surfaces | PopupKind::Details | PopupKind::Tools | PopupKind::Combined | PopupKind::DiffScope | PopupKind::DiffBase | PopupKind::FileEditors(_) | PopupKind::Crumb(..) | PopupKind::Page(_) | PopupKind::Devices(_) => 0.0,
         }
     }
 }
