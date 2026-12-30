@@ -564,6 +564,7 @@ impl App {
         let field = self.name_field(t, &th.id, false);
         let naming = field.is_some();
         let title = field.unwrap_or_else(|| fit(&th.title, t.s(14.0)).line(t.s(20.0)).font(weight).color(ink).into());
+        let title = crate::thread_icon::before(t, th, title, t.s(14.0), 6.0);
         let head = row![]
             .push(mark)
             .push(project_bot(t, pname, t.s(BOT), mood_for(busy, th.updated_at), busy && !self.settings().calm))
@@ -621,6 +622,7 @@ impl App {
         let ink = if lit { ui::fade(t.sidebar_foreground, 0.9) } else { quiet };
         let ink = if self.names.wanted(&th.id) { ui::fade(ink, 0.55) } else { ink };
         let title = field.unwrap_or_else(|| fit(&th.title, t.s(14.0)).line(t.s(20.0)).color(ink).width(Length::Fill).into());
+        let title = crate::thread_icon::before(t, th, title, t.s(14.0), 6.0);
         let line = row![bot].push(mark).push(title).push(self.pin_mark(t, &th.id)).push(self.terminal_mark(t, &th.id)).push(self.pull_mark(t, th)).push(corner).spacing(10).align_y(Alignment::Center);
         let face = button(container(line).center_y(t.s(36.0)).padding(Padding { left: 10.0, right: if hovered { 4.0 } else { 10.0 }, ..Padding::ZERO }).width(Length::Fill)).padding(0).on_press(Msg::Name(NameMsg::Row(th.id.clone()))).width(Length::Fill).style(|_, _| button::Style::default());
         let line = mouse_area(stack![row_face(t, face, active, beside, picked, drafted)].push(keys.map(|keys| keys_pill(t, keys))))

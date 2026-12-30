@@ -463,6 +463,9 @@ impl App {
         if let Some(r) = self.rewind.as_ref().filter(|_| !capturing) {
             layers = layers.push(self.rewind_overlay(t, r));
         }
+        if let Some(choosing) = self.choosing.as_ref().filter(|_| !capturing) {
+            layers = layers.push(self.icon_overlay(t, choosing));
+        }
         if let Some(closing) = self.terms.asked.as_ref().filter(|_| !capturing) {
             layers = layers.push(self.term_close_overlay(t, closing));
         }

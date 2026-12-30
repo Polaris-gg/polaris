@@ -403,6 +403,8 @@ pub enum Msg {
     Undo(crate::undo::UndoMsg),
     /// The dashboard is arranged, or something is written on it.
     Board(crate::dashboard::BoardMsg),
+    /// A thread gets an icon of its own.
+    Icon(crate::thread_icon::IconMsg),
     Terminal(String),
     CreateWorktree(String),
     Checkpoint(crate::checkpoints::CheckpointMsg),

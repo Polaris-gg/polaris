@@ -690,6 +690,11 @@ pub fn bare_style(t: Tokens, _: text_input::Status) -> text_input::Style {
 
 // ----------------------------------------------------------------------- Dialogs
 
+/// A dialog over the window. A click beside it is `close`.
+pub fn over<'a>(t: Tokens, card: impl Into<El<'a>>, close: Msg) -> El<'a> {
+    iced::widget::stack![behind(close), container(crate::anim::reveal(crate::view::solid(card), t.card, DIALOG_RADIUS).pop()).center(Length::Fill)].into()
+}
+
 /// A dialog: title, an optional line under it, its body, and buttons at the bottom right.
 pub fn dialog<'a>(t: Tokens, width: f32, title: impl Into<Cow<'a, str>>, note: impl Into<Cow<'a, str>>, body: Option<El<'a>>, buttons: Vec<El<'a>>) -> El<'a> {
     let note = note.into();

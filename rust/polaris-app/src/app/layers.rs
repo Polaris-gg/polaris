@@ -17,6 +17,8 @@ pub(super) enum Layer {
     Popup,
     /// "Edit from here?"
     Rewind,
+    /// "Choose thread icon"
+    Icon,
     /// "Close terminal?"
     TermClose,
     /// "Connect Roblox Studio".
@@ -63,7 +65,7 @@ pub(super) enum Layer {
 /// closes.
 pub(super) fn topmost(open: impl Fn(Layer) -> bool) -> Option<Layer> {
     use Layer::*;
-    [Drag, KeywordListen, ScriptListen, Palette, Viewer, Fresh, ModelMenu, Popup, Script, Roblox, TermClose, Rewind, PlanSave, Ship, NewPull, Add, PlanMenu, Filter, PageList, TermMenu, FileMenu, LinkMenu, ThreadMenu, ProjectMenu, KeywordMenu, Comment, Stash, PageAsk, Naming, Picked, Arrange, KeywordField].into_iter().find(|layer| open(*layer))
+    [Drag, KeywordListen, ScriptListen, Palette, Viewer, Fresh, ModelMenu, Popup, Script, Roblox, TermClose, Rewind, Icon, PlanSave, Ship, NewPull, Add, PlanMenu, Filter, PageList, TermMenu, FileMenu, LinkMenu, ThreadMenu, ProjectMenu, KeywordMenu, Comment, Stash, PageAsk, Naming, Picked, Arrange, KeywordField].into_iter().find(|layer| open(*layer))
 }
 
 impl App {
@@ -76,7 +78,7 @@ impl App {
     /// A dialog (new chat, add project, new pull request, palette, saving a plan, going back to
     /// before a prompt) is open.
     pub fn modal_open(&self) -> bool {
-        self.fresh_open || self.add.is_some() || self.new_pull.is_some() || self.palette.is_some() || self.plan_save.is_some() || self.rewind.is_some() || self.terms.asked.is_some() || self.roblox.is_some() || self.scripts.editing.is_some() || self.ship.dialog.is_some()
+        self.fresh_open || self.add.is_some() || self.new_pull.is_some() || self.palette.is_some() || self.plan_save.is_some() || self.rewind.is_some() || self.choosing.is_some() || self.terms.asked.is_some() || self.roblox.is_some() || self.scripts.editing.is_some() || self.ship.dialog.is_some()
     }
 
     /// Whether a layer is open over the window.
@@ -91,6 +93,7 @@ impl App {
             Layer::Popup => self.popup.is_some(),
             Layer::PlanSave => self.plan_save.is_some(),
             Layer::Rewind => self.rewind.is_some(),
+            Layer::Icon => self.choosing.is_some(),
             Layer::TermClose => self.terms.asked.is_some(),
             Layer::Roblox => self.roblox.is_some(),
             Layer::ScriptListen => self.scripts.listening(),
@@ -151,6 +154,7 @@ impl App {
             Layer::PlanSave => Msg::Plan(PlanMsg::SaveClose),
             Layer::Rewind if self.rewind.as_ref().is_some_and(|r| r.busy) => return None,
             Layer::Rewind => Msg::Rewind(crate::rewind::RewindMsg::Close),
+            Layer::Icon => Msg::Icon(crate::thread_icon::IconMsg::Close),
             Layer::TermClose => Msg::Term(TermMsg::Answer(false)),
             Layer::Roblox => Msg::Roblox(crate::roblox_view::RobloxMsg::Close),
             Layer::ScriptListen => Msg::Script(crate::scripts::ScriptMsg::Listen(false)),
@@ -190,6 +194,9 @@ impl App {
         }
         if self.scripts.editing.is_some() {
             return crate::scripts::focus_name();
+        }
+        if self.choosing.is_some() {
+            return crate::thread_icon::focus_search();
         }
         if matches!(self.ship.dialog, Some(crate::shipping::Dialog::Commit(_))) {
             return iced::widget::operation::focus(crate::shipping::MESSAGE);

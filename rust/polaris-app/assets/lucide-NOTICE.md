@@ -1,6 +1,6 @@
 # Lucide
 
-The icons in `src/icons.rs` are generated from `lucide-react` 0.564.0.
+The icons in `lucide.txt` (a name and its drawing in each line) are generated from `lucide-react` 0.564.0.
 
 ```text
 ISC License

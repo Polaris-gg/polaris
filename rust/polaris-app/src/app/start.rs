@@ -219,6 +219,7 @@ impl App {
             recall: None,
             keywords: Default::default(),
             keys: Default::default(),
+            choosing: None,
             bench: Default::default(),
             row_sought: Default::default(),
             leads: Default::default(),

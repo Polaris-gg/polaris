@@ -131,6 +131,7 @@ mod timeline;
 mod turn_files;
 mod turns;
 mod theme;
+mod thread_icon;
 mod thread_menu;
 mod ui;
 mod uifont;

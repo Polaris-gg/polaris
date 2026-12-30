@@ -421,6 +421,7 @@ impl App {
         }
         let title = if th.title.is_empty() { "Untitled" } else { th.title.as_str() };
         let words = column![fit(title, t.s(14.0)).color(t.foreground), sub].width(Length::Fill);
+        let words = crate::thread_icon::before(t, th, words.into(), t.s(16.0), 10.0);
         let age = ago(th.updated_at);
         let age = if age == "now" { age } else { format!("{age} ago") };
         let mut line = iced::widget::Row::new().spacing(12).align_y(Alignment::Center);
