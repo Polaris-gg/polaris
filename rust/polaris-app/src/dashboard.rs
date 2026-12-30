@@ -550,7 +550,7 @@ impl App {
         }
         page = if shown.is_empty() { page.push(container(text("No widgets left. Choose Customize, then add one.").size(t.s(14.0)).color(t.muted_foreground)).center_x(Length::Fill).padding([48, 0])) } else { page.push(grid) };
         let page = page.padding(Padding { top: PAGE_PAD, right: PAGE_PAD, bottom: 48.0, left: PAGE_PAD });
-        smooth_pulled(t, container(container(page).max_width(PAGE)).center_x(Length::Fill), 3, false, self.bench.dragging(), None)
+        smooth_pulled(t, container(container(page).max_width(PAGE)).center_x(Length::Fill), 3, false, self.bench.dragging(), self.bench.sought(self.settings().calm))
     }
 }
 

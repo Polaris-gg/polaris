@@ -56,6 +56,8 @@ pub struct Bench {
     /// What is written in the notes, by the id of their tile.
     notes: HashMap<String, text_editor::Content>,
     adding: Option<Adding>,
+    /// The tile that was added last comes into sight. The number tells one time from the next.
+    sought: (u64, Option<String>),
 }
 
 /// A link that is being added to a tile.
@@ -103,10 +105,15 @@ impl Bench {
         self.held.is_some()
     }
 
+    pub(super) fn sought(&self, still: bool) -> Option<crate::anim::Seek> {
+        let (n, id) = &self.sought;
+        id.as_ref().map(|id| crate::anim::Seek { n: *n, names: vec![tile_name(id)], ring: None, still })
+    }
+
     /// The arranging ends, also with the page.
     pub fn rest(&mut self) {
         if self.busy() || self.dragging() {
-            (self.editing, self.held, self.over, self.adding) = (false, None, None, None);
+            (self.editing, self.held, self.over, self.adding, self.sought.1) = (false, None, None, None, None);
             self.before.clear();
         }
     }
@@ -153,7 +160,11 @@ impl App {
                 }
             }
             BoardMsg::Reset => bench.change(|board| *board = Board::first()),
-            BoardMsg::Add(kind) => bench.change(|board| board.add(kind, now_secs())),
+            BoardMsg::Add(kind) => {
+                let mut added = String::new();
+                bench.change(|board| added = board.add(kind, now_secs()));
+                bench.sought = (bench.sought.0 + 1, Some(added));
+            }
             BoardMsg::Remove(id) => bench.change(|board| board.remove(&id)),
             BoardMsg::Size(id, width) => bench.change(|board| board.tile_mut(&id).map(|tile| tile.set_width(width))),
             BoardMsg::Step(id, later) => bench.change(|board| board.step(&id, later)),
