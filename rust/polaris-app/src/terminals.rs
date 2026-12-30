@@ -618,7 +618,6 @@ impl App {
                 let Some(id) = term_view::focused().filter(|id| self.terms.alone != Some(*id)) else { return Task::none() };
                 let docked = self.terms.places.of(id).is_some_and(|g| g.docked);
                 return self.term_update(match own {
-                    Own::Flip => TermMsg::Flip,
                     Own::New => TermMsg::New(docked),
                     Own::Split | Own::Stack => TermMsg::Split(id, own == Own::Stack),
                     Own::Close => TermMsg::Close(Closing::Terminal(id)),

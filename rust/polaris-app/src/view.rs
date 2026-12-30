@@ -174,9 +174,9 @@ pub fn smooth_fit<'a>(t: Tokens, content: impl Into<El<'a>>, key: u64) -> El<'a>
 }
 
 /// [`smooth`], or [`smooth_fit`], over which something is dragged (`pulls`): near its upper and its
-/// lower edge it moves by itself.
-pub fn smooth_pulled<'a>(t: Tokens, content: impl Into<El<'a>>, key: u64, fit: bool, pulls: bool) -> El<'a> {
-    crate::anim::smooth_scroll_pulled(content, key, Color { a: 0.5, ..t.muted_foreground }, fit, pulls)
+/// lower edge it moves by itself. `seek`: what is to come into sight.
+pub fn smooth_pulled<'a>(t: Tokens, content: impl Into<El<'a>>, key: u64, fit: bool, pulls: bool, seek: Option<crate::anim::Seek>) -> El<'a> {
+    crate::anim::smooth_scroll_pulled(content, key, Color { a: 0.5, ..t.muted_foreground }, fit, pulls, seek)
 }
 
 /// [`smooth_fit`] for a text that is to be read to its end, on `paper`.

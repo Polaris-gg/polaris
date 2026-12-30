@@ -743,7 +743,6 @@ impl App {
             WebMsg::Key(own) => {
                 let Some(id) = page_view::focused().or(self.web_in_view()) else { return Task::none() };
                 return match own {
-                    Own::Flip => self.web_update(WebMsg::Flip),
                     Own::Address => focus(address_id(id)),
                     Own::Reload => self.web_do(id, Deed::Reload),
                     Own::Larger => self.web_do(id, Deed::Larger),

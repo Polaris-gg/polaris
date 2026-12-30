@@ -1,5 +1,5 @@
-//! "Review next": from one thread that waits for the user to the next, by the dashboard's button
-//! or, from anywhere in the window, by its shortcut.
+//! From one thread to another by a key: to the next one that waits for the user ("Review next",
+//! also a button of the dashboard), and to the one above or below in the sidebar.
 
 use crate::app::{App, Msg, Page};
 use crate::dashboard::{needs_you, rank};
@@ -20,6 +20,19 @@ fn after<'a>(waiting: &[&'a str], here: Option<&str>) -> Option<&'a str> {
 }
 
 impl App {
+    /// The thread whose row is above that of the one on screen (`by` is -1), or below it (1)
+    /// (`resolveAdjacentThreadId` in the Electron app). From elsewhere: the last one, or the first.
+    pub(crate) fn thread_beside(&self, by: isize) -> Option<String> {
+        let rows: Vec<&Thread> = self.listing().drafts.into_iter().map(|(th, _)| th).chain(self.thread_rows()).collect();
+        let here = self.active_lead().filter(|_| self.page == Page::Chat).and_then(|id| rows.iter().position(|th| th.id == id));
+        let at = match here {
+            Some(at) => at.checked_add_signed(by)?,
+            None if by < 0 => rows.len().checked_sub(1)?,
+            None => 0,
+        };
+        rows.get(at).map(|th| th.id.clone())
+    }
+
     /// The threads the dashboard lists, the newest first. A new one in which nothing was sent is
     /// none yet.
     pub(crate) fn threads_in_sight(&self) -> Vec<&Thread> {

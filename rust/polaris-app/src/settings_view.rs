@@ -98,7 +98,7 @@ impl App {
             Section::Project => self.s_projects(t),
             Section::General => self.s_general(t),
             Section::Appearance => self.s_appearance(t),
-            Section::Keybindings => self.s_keybindings(t),
+            Section::Keybindings => self.keys_page(t),
             Section::Providers => self.s_providers(t),
             Section::AcpAgents => self.s_acp(t),
             Section::SourceControl => self.source_page(t),
@@ -113,7 +113,7 @@ impl App {
             Section::Licenses => self.licenses_page(t),
         };
         let page = container(body.spacing(32)).padding(Padding { top: 24.0, right: 24.0, bottom: 48.0, left: 24.0 });
-        let seek = self.settings_seek.1.map(|title| crate::anim::Seek { n: self.settings_seek.0, names: on_page(title), ink: t.primary, still: self.settings().calm });
+        let seek = self.settings_seek.1.map(|title| crate::anim::Seek { n: self.settings_seek.0, names: on_page(title), ring: Some(t.primary), still: self.settings().calm });
         smooth_seek(t, container(container(page).max_width(896)).center_x(Length::Fill), key_of(&s.label()), seek)
     }
 
@@ -554,37 +554,6 @@ impl App {
         Column::with_children(threads).push(card(t, Some("Hidden projects"), rows))
     }
 
-    /// Every shortcut with its keys, each key on a cap of its own (`KeybindingsSettings.tsx`).
-    fn s_keybindings(&self, t: Tokens) -> Column<'_, Msg> {
-        let caps = |keys: &[String]| -> El<'_> { iced::widget::Row::with_children(keys.iter().map(|k| key_cap(t, k))).spacing(6).align_y(Alignment::Center).into() };
-        let rows: Vec<El<'_>> = crate::keys::SHORTCUTS.iter().map(|s| setting_row(t, s.what, "", caps(&s.caps()))).collect();
-        let count = text(format!("{} bindings", rows.len())).size(t.s(11.0)).color(t.muted_foreground);
-        let typing = [("Send the message", vec!["Enter"]), ("Start a new line", vec!["Shift", "Enter"]), ("Open a project's or a thread's menu", vec!["Right click"])];
-        let typing: Vec<El<'_>> = typing.into_iter().map(|(what, keys)| setting_row(t, what, "", caps(&keys.into_iter().map(str::to_owned).collect::<Vec<_>>()))).collect();
-        // While a terminal or a page has the keys, only these are the app's.
-        let everywhere = || crate::keys::SHORTCUTS.iter().filter(|s| crate::keys::EVERYWHERE.contains(&s.action)).map(|s| setting_row(t, s.what, "", caps(&s.caps())));
-        let terminal: Vec<El<'_>> = crate::term_keys::OWN.iter().map(|(own, .., what)| setting_row(t, what, "", caps(&crate::term_keys::caps(*own)))).chain(everywhere()).collect();
-        let page: Vec<El<'_>> = crate::page_keys::OWN.iter().map(|(own, .., what)| setting_row(t, what, "", caps(&crate::page_keys::caps(*own)))).chain(everywhere()).collect();
-        let mut all = column![
-            ui::group(t, "Keybindings", Some(count.into()), ui::rows(t, rows)),
-            ui::group(t, "In a terminal", None, ui::rows(t, terminal)),
-            ui::group(t, "In a web page", None, ui::rows(t, page)),
-            ui::group(t, "Typing", None, ui::rows(t, typing)),
-        ];
-        // The shortcuts the user gave their keywords (Settings → General → Keywords).
-        let st = self.settings();
-        let own: Vec<El<'_>> = st
-            .keywords
-            .iter()
-            .filter(|_| st.keywords_on)
-            .filter_map(|k| Some(setting_row(t, &format!("Put in “{}”", crate::chat::clip_chars(&k.text, 48)), "", caps(&k.shortcut.as_ref()?.caps(crate::keys::COMMAND)))))
-            .collect();
-        if !own.is_empty() {
-            all = all.push(ui::group(t, "Keywords", None, ui::rows(t, own)));
-        }
-        all
-    }
-
     fn s_storage(&self, t: Tokens) -> Column<'_, Msg> {
         let dir = polaris_core::store::home_dir();
         let file = dir.join("rust-state.json");
@@ -792,7 +761,8 @@ pub fn search_settings(query: &str) -> Vec<(&'static str, Section)> {
         let hay = format!("{} {}", title.to_lowercase(), section.label().to_lowercase());
         words.iter().all(|w| hay.contains(w.as_str()))
     };
-    let mut found: Vec<(&'static str, Section)> = SEARCHABLE.iter().filter(|x| hit(x)).copied().collect();
+    let shortcuts = crate::keys::SHORTCUTS.iter().filter(|s| !s.bare).map(|s| (s.what, Section::Keybindings));
+    let mut found: Vec<(&'static str, Section)> = SEARCHABLE.iter().copied().chain(shortcuts).filter(hit).collect();
     found.sort_by_key(|(_, s)| Section::ALL.iter().position(|x| x == s));
     found
 }

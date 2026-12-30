@@ -7,11 +7,10 @@ use iced::keyboard::{Key, Modifiers};
 use iced::mouse;
 use polaris_core::browser::{self, Held};
 
-/// The app's own keys while a page has the focus. Every other one is the page's.
+/// The app's own keys while a page has the focus. Every other one is the page's, but for the few
+/// shortcuts that hold everywhere (`keys::EVERYWHERE`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Own {
-    /// Hides the page.
-    Flip,
     Reload,
     Address,
     Larger,
@@ -20,8 +19,7 @@ pub enum Own {
 }
 
 /// Each with its key, held with the command key, whether Shift belongs to it, and what it does.
-pub const OWN: [(Own, &str, bool, &str); 6] = [
-    (Own::Flip, "J", true, "Show or hide the browser"),
+pub const OWN: [(Own, &str, bool, &str); 5] = [
     (Own::Reload, "R", false, "Load the page again"),
     (Own::Address, "L", false, "Go to the address"),
     (Own::Larger, "+", false, "Zoom in"),
@@ -242,13 +240,12 @@ mod tests {
         assert_eq!(own(&key("="), command), Some(Own::Larger));
         assert_eq!(own(&key("+"), command | Modifiers::SHIFT), Some(Own::Larger));
         assert_eq!(own(&key("0"), command), Some(Own::Plain));
-        assert_eq!(own(&key("J"), command | Modifiers::SHIFT), Some(Own::Flip));
         assert_eq!(own(&Key::Named(Named::F5), Modifiers::empty()), Some(Own::Reload));
         // All others are the page's.
-        for (k, held) in [("r", command | Modifiers::SHIFT), ("r", Modifiers::empty()), ("j", command), ("k", command), ("c", command), ("0", command | Modifiers::ALT)] {
+        for (k, held) in [("r", command | Modifiers::SHIFT), ("r", Modifiers::empty()), ("J", command | Modifiers::SHIFT), ("j", command), ("k", command), ("c", command), ("0", command | Modifiers::ALT)] {
             assert_eq!(own(&key(k), held), None, "{k}");
         }
-        assert_eq!((caps(Own::Flip), caps(Own::Larger)), (vec![crate::keys::COMMAND.into(), "Shift".into(), "J".into()], vec![crate::keys::COMMAND.into(), "+".into()]));
+        assert_eq!((caps(Own::Reload), caps(Own::Larger)), (vec![crate::keys::COMMAND.into(), "R".into()], vec![crate::keys::COMMAND.into(), "+".into()]));
     }
 
     #[test]

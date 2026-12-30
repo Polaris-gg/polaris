@@ -94,7 +94,7 @@ impl App {
         self.load_pulls(self.prs.state, self.prs.who)
     }
 
-    fn picked_pull(&self) -> Option<&Pull> {
+    pub(crate) fn picked_pull(&self) -> Option<&Pull> {
         let url = self.prs.pick.as_deref()?;
         [&self.prs.list, &self.prs.open].into_iter().flatten().flat_map(|l| &l.pulls).find(|p| p.url == url)
     }

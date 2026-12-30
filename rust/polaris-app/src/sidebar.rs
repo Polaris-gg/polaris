@@ -409,7 +409,10 @@ impl App {
 
         // The shelves keep to the lower half, so the inbox always has room.
         let room = (self.window.height * 0.5).max(180.0);
-        let (list, shelves) = (smooth_pulled(t, list, 7, false, flight.is_some()), smooth_pulled(t, shelves, 8, true, flight.is_some()));
+        // The thread that was gone to with the keys comes into sight.
+        let (n, sought) = &self.row_sought;
+        let seek = || (self.active_lead() == Some(sought.as_str())).then(|| crate::anim::Seek { n: *n, names: vec![row_name(sought)], ring: None, still: self.settings().calm });
+        let (list, shelves) = (smooth_pulled(t, list, 7, false, flight.is_some(), seek()), smooth_pulled(t, shelves, 8, true, flight.is_some(), seek()));
         let body = column![container(list).height(Length::Fill), container(shelves).max_height(room), bottom];
         sidebar_frame(self, t, head, column![search, body].into())
     }

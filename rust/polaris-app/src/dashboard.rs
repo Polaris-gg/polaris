@@ -363,9 +363,9 @@ impl App {
         }
         body = body.push(start_row(t, "text-align-start", "Start without a project".into(), Msg::NewComputerThread)).push(import);
         if !self.settings().calm
-            && let Some(keys) = crate::keys::SHORTCUTS.iter().find(|s| s.action == crate::keys::Action::NewThread && s.shift)
+            && let Some(keys) = crate::keys::hint_of("chat.newToo").or_else(|| crate::keys::hint(crate::keys::Action::NewThread).map(str::to_owned))
         {
-            let cap = container(text(keys.combo()).size(t.s(11.0)).color(t.foreground)).padding([1, 4]).style(move |_| surface(ui::fade(t.muted, 0.6), ui::fade(t.border, 0.8), 4.0));
+            let cap = container(text(keys).size(t.s(11.0)).color(t.foreground)).padding([1, 4]).style(move |_| surface(ui::fade(t.muted, 0.6), ui::fade(t.border, 0.8), 4.0));
             body = body.push(row![cap, text("starts a thread from anywhere.").size(t.s(12.0)).color(t.muted_foreground)].spacing(4).align_y(Alignment::Center));
         }
         tile(t, "Start", None, body.into(), height)

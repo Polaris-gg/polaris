@@ -194,15 +194,16 @@ fn pull(y: f32, bounds: Rectangle) -> f32 {
 /// How far the text fades there.
 const FADE: f32 = 24.0;
 
-/// A part of the content that has a name (a container's `id`) is to come into sight, with a ring
-/// around it that pulses.
+/// A part of the content that has a name (a container's `id`) is to come into sight.
 #[derive(Clone, Debug)]
 pub struct Seek {
     /// Another number for each request.
     pub n: u64,
     /// The first of these that the content has.
     pub names: Vec<Id>,
-    pub ink: Color,
+    /// It comes into the middle, with a ring of this color around it that pulses. `None`: there is
+    /// no ring, and the list moves no further than it takes.
+    pub ring: Option<Color>,
     /// The ring stands, and the way there is no glide (calm mode).
     pub still: bool,
 }
@@ -426,9 +427,10 @@ pub fn smooth_scroll_fit<'a, M: 'a, T: 'a, R: iced::advanced::Renderer + 'a>(con
     Element::new(SmoothScroll { fit: true, ..SmoothScroll::new(content, key, bar) })
 }
 
-/// [`smooth_scroll`], or [`smooth_scroll_fit`], over which something is dragged (`pulls`).
-pub fn smooth_scroll_pulled<'a, M: 'a, T: 'a, R: iced::advanced::Renderer + 'a>(content: impl Into<Element<'a, M, T, R>>, key: u64, bar: Color, fit: bool, pulls: bool) -> Element<'a, M, T, R> {
-    Element::new(SmoothScroll { fit, pulls, ..SmoothScroll::new(content, key, bar) })
+/// [`smooth_scroll`], or [`smooth_scroll_fit`], over which something is dragged (`pulls`), or in
+/// which something is to be seen.
+pub fn smooth_scroll_pulled<'a, M: 'a, T: 'a, R: iced::advanced::Renderer + 'a>(content: impl Into<Element<'a, M, T, R>>, key: u64, bar: Color, fit: bool, pulls: bool, seek: Option<Seek>) -> Element<'a, M, T, R> {
+    Element::new(SmoothScroll { fit, pulls, seek, ..SmoothScroll::new(content, key, bar) })
 }
 
 /// [`smooth_scroll_fit`] over a text that is to be read to its end: that there is more of it can be
@@ -539,9 +541,10 @@ impl<M, T, R: iced::advanced::Renderer> Widget<M, T, R> for SmoothScroll<'_, M, 
             self.content.as_widget_mut().operate(&mut tree.children[0], Layout::new(&child), renderer, &mut find);
             let st = tree.state.downcast_mut::<ScrollState>();
             if let Some(room) = find.first() {
-                st.ring = Some((room, Instant::now()));
-                let to = room.y + (room.height - st.view_h) / 2.0;
-                if fresh || seek.still { st.jump(to) } else { st.glide_to(to, GO) }
+                st.ring = seek.ring.map(|_| (room, Instant::now()));
+                if let Some(to) = st.way(if seek.ring.is_some() { To::Middle } else { To::Sight }, room) {
+                    if fresh || seek.still { st.jump(to) } else { st.glide_to(to, GO) }
+                }
             }
         }
         layout::Node::with_children(size, vec![child])
@@ -735,11 +738,12 @@ impl<M, T, R: iced::advanced::Renderer> Widget<M, T, R> for SmoothScroll<'_, M, 
             });
         });
         if let Some(seek) = &self.seek
+            && let Some(ink) = seek.ring
             && let Some((room, since)) = st.ring
             && let Some(on) = ring(since.elapsed().as_secs_f32(), seek.still)
         {
             let around = Rectangle { x: bounds.x + room.x, y: bounds.y + room.y - offset, ..room }.expand(2.0 * on);
-            let border = Border { color: Color { a: seek.ink.a * 0.7 * on, ..seek.ink }, width: 2.0 * on, radius: 12.0.into() };
+            let border = Border { color: Color { a: ink.a * 0.7 * on, ..ink }, width: 2.0 * on, radius: 12.0.into() };
             renderer.with_layer(seen, |renderer| renderer.fill_quad(Quad { bounds: around, border, snap: false, ..Default::default() }, Color::TRANSPARENT));
         }
         if let Some(paper) = self.paper {
@@ -2265,7 +2269,7 @@ mod place_tests {
         let mut laid = |key: u64, seek: Option<(u64, &[&'static str])>| {
             let row = |i: usize| iced::widget::container(space().height(10)).id(format!("row {i}")).into();
             let rows: Column<'_, (), iced::Theme, ()> = Column::with_children((0..50).map(row));
-            let seek = seek.map(|(n, names)| Seek { n, names: names.iter().map(|name| Id::new(name)).collect(), ink: Color::BLACK, still: false });
+            let seek = seek.map(|(n, names)| Seek { n, names: names.iter().map(|name| Id::new(name)).collect(), ring: Some(Color::BLACK), still: false });
             let mut page = smooth_scroll_seek(rows, key, Color::BLACK, seek);
             tree.diff(page.as_widget());
             page.as_widget_mut().layout(&mut tree, &(), &layout::Limits::new(Size::ZERO, Size::new(50.0, 100.0)));
