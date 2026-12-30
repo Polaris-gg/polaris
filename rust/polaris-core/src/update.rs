@@ -390,10 +390,17 @@ fn replace(new: &Path, exe: &Path) -> Result<()> {
 }
 
 /// Starts the new program with the same arguments, in the same folder (`polaris .` means that one).
-/// The caller has saved, and then quits.
-pub fn restart(exe: &Path) -> Result<()> {
+/// `env` is what is to be otherwise in its environment, or gone from it. The caller has saved, and
+/// then quits.
+pub fn restart(exe: &Path, env: &[(&str, Option<&str>)]) -> Result<()> {
     crate::instance::release();
     let mut new = crate::platform::cmd(exe);
+    for (name, value) in env {
+        match value {
+            Some(value) => new.env(name, value),
+            None => new.env_remove(name),
+        };
+    }
     if let Ok(here) = std::env::current_dir() {
         new.current_dir(here);
     }

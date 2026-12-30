@@ -60,6 +60,7 @@ mod companion;
 mod cover;
 mod dashboard;
 mod desktop_entry;
+mod driver;
 mod fields;
 mod file_crumbs;
 mod file_icons;
@@ -178,6 +179,7 @@ fn main() -> iced::Result {
     }
     prefer_x11_for_file_drops();
     desktop_entry::ensure();
+    driver::watch();
     app::run()
 }
 

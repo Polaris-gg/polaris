@@ -1423,6 +1423,9 @@ impl App {
         if let Some(e) = unread {
             app.warn_for_good("Could not read the saved state", format!("Polaris started empty and leaves the file as it is. {}. {e:#}", e.root_cause()));
         }
+        if crate::driver::failed() {
+            app.warn_for_good("The graphics driver failed", "Polaris started again without it. It draws on the processor now, which has more to do. Restart Polaris to try the driver again.");
+        }
         if let Some(what) = app.store.left_out() {
             app.warn_for_good("Some of what is saved is left out", format!("This version cannot read it: {what}. It stays in the file for the newer Polaris that wrote it."));
         }
@@ -3446,7 +3449,7 @@ impl App {
                     return Task::none();
                 }
                 // Start over in a fresh window: nothing loaded from the old data stays in memory.
-                return match std::env::current_exe().map_err(anyhow::Error::from).and_then(|exe| polaris_core::update::restart(&exe)) {
+                return match std::env::current_exe().map_err(anyhow::Error::from).and_then(|exe| crate::driver::restart(&exe)) {
                     Ok(()) => {
                         crate::leave::for_certain(std::time::Duration::ZERO);
                         iced::exit()
