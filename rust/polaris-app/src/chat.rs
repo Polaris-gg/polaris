@@ -1521,9 +1521,12 @@ impl App {
         if let Some(work) = self.work_banner(t, thread) {
             strips.push(work);
         }
-        if !running && self.out_of_usage(thread) {
-            strips.push(self.limit_bar(t, thread));
-        } else if let Some(banner) = self.put_away_banner(t, thread).filter(|_| !thread.messages.is_empty()).or_else(|| self.resume_banner(t, thread)) {
+        let limited = !running && self.out_of_usage(thread);
+        if limited {
+            strips.push(self.limit_bar(t, thread, width));
+        }
+        // One that is out of the way until its limit is reset says both.
+        if let Some(banner) = self.put_away_banner(t, thread).filter(|_| !thread.messages.is_empty()).or_else(|| self.resume_banner(t, thread).filter(|_| !limited)) {
             strips.push(banner);
         }
         // Snow lies on whatever is topmost: the first strip, or else the composer itself.
@@ -1899,17 +1902,6 @@ impl App {
             Place::Snoozed => Some(self.banner(t, "clock", t.muted_foreground, "This thread is snoozed".into(), "Send a message to wake".into(), Some(action("Wake", Msg::Wake(lead))))),
             Place::Active => None,
         }
-    }
-
-    /// Over the composer once the thread's usage ran out: when it resets, and Continue.
-    fn limit_bar<'a>(&'a self, t: Tokens, thread: &'a Thread) -> El<'a> {
-        let reset = self.limits_for(thread.provider, thread.model.as_deref()).into_iter().filter(|w| w.used >= 100.0).filter_map(|w| w.resets_at).max().filter(|at| *at > now_secs());
-        let note = match reset {
-            Some(at) => format!("Resets in {}", crate::popups::ago_long(at - now_secs())),
-            None => "Continue once it has reset".to_owned(),
-        };
-        let go = ui::btn("Continue").icon("play").ghost().small().on(Msg::ContinueAfterLimit).el(t);
-        self.banner(t, "gauge", t.warning, "Usage limit reached".into(), note, Some(go))
     }
 }
 

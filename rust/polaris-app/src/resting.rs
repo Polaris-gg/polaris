@@ -176,6 +176,7 @@ impl App {
         self.started.insert(thread_id.to_owned(), Instant::now());
         self.snapshots.remove(thread_id);
         self.companion.start(thread_id);
+        self.under_way(thread_id);
         self.running.insert(thread_id.to_owned(), rest.handle);
         self.record(thread_id, began, key)
     }

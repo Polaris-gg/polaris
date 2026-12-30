@@ -53,6 +53,7 @@ mod peek;
 mod picked;
 mod bot;
 mod browser_page;
+mod by_itself;
 mod browser_tab;
 mod reorder;
 mod resting;
