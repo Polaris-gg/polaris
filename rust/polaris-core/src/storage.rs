@@ -143,7 +143,7 @@ async fn merged(dir: &Path) -> bool {
     let at = dir.to_owned();
     let Ok(standing) = spawn_blocking(move || ship::standing(&at)).await else { return false };
     let Some(repo) = standing.repo.as_ref().filter(|_| !standing.default) else { return false };
-    let own = own_pull::of_branch(dir, "", &standing.target, repo).await;
+    let own = own_pull::of_branch(dir, "", &standing.target, repo, None).await;
     own.is_ok_and(|own| own.is_some_and(|own| own.pull.state == "merged"))
 }
 
@@ -241,7 +241,7 @@ mod tests {
         }
 
         fn tree(&self, name: &str) -> PathBuf {
-            worktree::create(&self.repo, &self.root, name, None).unwrap().path
+            worktree::create(&self.repo, &self.root, "polaris", name, None).unwrap().path
         }
 
         async fn spare(&self, rules: &Rules, known: &Known) -> Vec<String> {

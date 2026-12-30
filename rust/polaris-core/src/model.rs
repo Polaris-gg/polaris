@@ -760,6 +760,8 @@ pub struct Settings {
     /// What Polaris puts away by itself.
     #[serde(default, skip_serializing_if = "crate::storage::Rules::is_default")]
     pub cleanup: crate::storage::Rules,
+    #[serde(default, skip_serializing_if = "crate::source_control::SourceControl::is_default")]
+    pub source_control: crate::source_control::SourceControl,
 }
 
 /// How the Diff tab shows changes. All off at first, as in the Electron app.

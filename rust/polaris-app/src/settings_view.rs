@@ -95,7 +95,7 @@ impl App {
             Section::Keybindings => self.s_keybindings(t),
             Section::Providers => self.s_providers(t),
             Section::AcpAgents => self.s_acp(t),
-            Section::SourceControl => self.s_source_control(t),
+            Section::SourceControl => self.source_page(t),
             Section::Storage => self.s_storage(t),
             Section::Archive => self.s_archive(t),
             Section::Integrations => self.s_integrations(t),
@@ -538,19 +538,6 @@ impl App {
         all
     }
 
-    fn s_source_control(&self, t: Tokens) -> Column<'_, Msg> {
-        column![card(
-            t,
-            None,
-            vec![setting_row(
-                t,
-                "Project panel",
-                "Shows branch and uncommitted changes (from the local git CLI) at the top right of a thread.",
-                sw(t, self.settings().show_right_panel, |_| Msg::Toggle(Flag::RightPanel)),
-            )]
-        )]
-    }
-
     fn s_storage(&self, t: Tokens) -> Column<'_, Msg> {
         let dir = polaris_core::store::home_dir();
         let file = dir.join("rust-state.json");
@@ -680,7 +667,12 @@ const SEARCHABLE: &[(&str, Section)] = &[
     ("Show the project on Discord", Section::Integrations),
     ("Show the thread on Discord", Section::Integrations),
     ("Scheduled tasks", Section::ScheduledTasks),
+    ("Look for new commits", Section::SourceControl),
+    ("Branch prefix", Section::SourceControl),
+    ("Merge pull requests with", Section::SourceControl),
     ("Project panel", Section::SourceControl),
+    ("Writing style", Section::SourceControl),
+    ("Follow pull request templates", Section::SourceControl),
     ("Data folder", Section::Storage),
     ("Import projects and threads", Section::Storage),
     ("Delete worktrees with deleted threads", Section::Storage),

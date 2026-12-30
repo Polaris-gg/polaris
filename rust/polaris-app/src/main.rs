@@ -102,6 +102,7 @@ mod shot;
 mod sidebar;
 mod skills_view;
 mod snapshots;
+mod source_control;
 mod tasks;
 mod term_keys;
 mod term_view;

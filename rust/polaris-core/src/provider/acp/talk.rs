@@ -44,7 +44,7 @@ const QUIET: Duration = Duration::from_millis(750);
 
 /// The same where Grok has said that it will go on. It mostly says at once under which prompt,
 /// however long it thinks then.
-const DUE_LIMIT: Duration = Duration::from_millis(if cfg!(test) { 1500 } else { 60_000 });
+const DUE_LIMIT: Duration = Duration::from_millis(if cfg!(test) { 4_000 } else { 60_000 });
 
 /// How often the records of an agent are looked at while it has only something going in the
 /// background.

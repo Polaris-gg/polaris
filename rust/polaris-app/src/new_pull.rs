@@ -15,8 +15,10 @@ use iced::widget::{Column, button, column, container, row, space, stack, text_ed
 use iced::futures::{SinkExt, future};
 use iced::{Alignment, Background, Border, Color, Length, Shadow, Task, Vector};
 use polaris_core::catalog::ModelInfo;
+use polaris_core::model::ProviderKind;
 use polaris_core::provider::{AgentEvent, TurnRequest};
 use polaris_core::pulls::{Outline, Plan, RepoCheck};
+use polaris_core::writing::{self, What};
 use std::path::PathBuf;
 
 pub struct NewPull {
@@ -218,13 +220,19 @@ impl App {
         let branch = plan.new_branch.clone().unwrap_or_else(|| outline.branch.clone());
         let (base, title, with_uncommitted) = (plan.base, plan.title, plan.commit);
         let req = writing_turn(model, dir.clone(), isolated);
+        let style = self.store.state.settings.source_control.writing.clone();
         np.error = None;
         np.written.clear();
         let stream = iced::stream::channel(64, async move |mut out: iced::futures::channel::mpsc::Sender<Msg>| {
             let o = outline.clone();
-            let b = base.clone();
-            let diff = tokio::task::spawn_blocking(move || polaris_core::pulls::describe_diff(&dir, &o, &b, with_uncommitted)).await.unwrap_or_default();
-            let req = TurnRequest { prompt: polaris_core::pulls::describe_prompt(&outline, &base, &branch, &title, &diff), ..req };
+            let (b, claude) = (base.clone(), req.provider == ProviderKind::Claude);
+            let read = move || {
+                let there = [format!("{}/{b}", o.remote), b.clone()];
+                let template = there.iter().filter(|_| style.templates).find_map(|base| writing::template(&dir, base));
+                (polaris_core::pulls::describe_diff(&dir, &o, &b, with_uncommitted), writing::notes(&dir, &style, What::Description, claude), template)
+            };
+            let (diff, notes, template) = tokio::task::spawn_blocking(read).await.unwrap_or_default();
+            let req = TurnRequest { prompt: polaris_core::pulls::describe_prompt(&outline, &base, &branch, &title, &diff, &notes, template.as_deref()), ..req };
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
             let forward = async {
                 while let Some(ev) = rx.recv().await {

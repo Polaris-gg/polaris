@@ -406,11 +406,12 @@ pub async fn pull(dir: &Path) -> Result<(String, usize)> {
     Ok((copy, new))
 }
 
-/// Asks what is new on the remote that the branch goes to, and on the one it came from. Nothing in
-/// the folder changes. It runs without anybody having asked for it, so it asks nobody for a sign-in.
-pub async fn fetch(dir: &Path) -> Result<()> {
+/// Asks what is new on the remote that the branch goes to, and on the one it came from, and says
+/// whether there was something. Nothing in the folder changes. It runs without anybody having asked
+/// for it, so it asks nobody for a sign-in.
+pub async fn fetch(dir: &Path) -> Result<bool> {
     if crate::sandbox::is_isolated(dir) {
-        return Ok(());
+        return Ok(false);
     }
     let at = dir.to_owned();
     let remotes = tokio::task::spawn_blocking(move || {
@@ -426,10 +427,15 @@ pub async fn fetch(dir: &Path) -> Result<()> {
         git.envs([("GCM_INTERACTIVE", "never"), ("GIT_ASKPASS", ""), ("SSH_ASKPASS_REQUIRE", "never")]);
         Ok(git)
     };
+    let known = || {
+        let at = dir.to_owned();
+        tokio::task::spawn_blocking(move || git_sync(&at, &["for-each-ref", "--format=%(objectname) %(refname)", "refs/remotes"]))
+    };
+    let before = known().await?;
     for (forge, remote) in remotes.await? {
         on_server(git, &forge, &["fetch", "--quiet", &remote], 60).await?;
     }
-    Ok(())
+    Ok(known().await? != before)
 }
 
 /// The checked-out commit: its short name, and the first line of its message.
@@ -448,8 +454,8 @@ pub fn changes_text(dir: &Path, files: &[FileChange]) -> String {
     pulls::cap(crate::git::diff_text(dir, files), pulls::DESCRIBE_DIFF_MAX)
 }
 
-/// What an agent is asked for the message (`buildCommitMessagePrompt`).
-pub fn message_prompt(branch: Option<&str>, files: &[FileChange], diff: &str) -> String {
+/// What an agent is asked for the message (`buildCommitMessagePrompt`). `notes`: those of `writing`.
+pub fn message_prompt(branch: Option<&str>, files: &[FileChange], diff: &str, notes: &str) -> String {
     let list: String = files.iter().map(|f| format!("{} +{} -{}\n", f.path, f.added, f.removed)).collect();
     format!(
         "Write a concise git commit message.\n\n\
@@ -457,7 +463,7 @@ pub fn message_prompt(branch: Option<&str>, files: &[FileChange], diff: &str) ->
          - the first line is imperative, at most 72 characters, and has no trailing period\n\
          - then, only if it helps, an empty line and a few short bullet points\n\
          - name the primary user-visible or developer-visible change\n\
-         Do not edit files or run commands: everything needed is below.\n\n\
+         Do not edit files or run commands: everything needed is below.\n{notes}\n\
          Branch: {}\n\nFiles:\n{list}\nDiff:\n```diff\n{diff}\n```\n",
         branch.unwrap_or("(detached)")
     )
@@ -621,7 +627,7 @@ mod tests {
             run(&mate, &["push", "-q", "--force", to, "main"]);
         }
         let here = run(&app, &["rev-parse", "HEAD"]);
-        wait(fetch(&app)).unwrap();
+        assert!(wait(fetch(&app)).unwrap() && !wait(fetch(&app)).unwrap());
         let theirs = run(&mate, &["rev-parse", "HEAD"]);
         assert_eq!(run(&app, &["rev-parse", "origin/main", "fork/main", "HEAD"]).lines().collect::<Vec<_>>(), [&theirs, &theirs, &here]);
 
@@ -770,7 +776,8 @@ mod tests {
         assert_eq!(clean_message("\"Count the piers\""), "Count the piers");
         assert_eq!(clean_message("  # Wait for the tide...\n\n\nIt comes.\n"), "Wait for the tide...\n\nIt comes.");
         assert_eq!(clean_message(" \n"), "");
-        let asked = message_prompt(None, &plan(&["a.txt"], "").files, "+one");
+        let asked = message_prompt(None, &plan(&["a.txt"], "").files, "+one", "\nAdditional instructions:\nRhyme.\n");
+        assert!(asked.contains("is below.\n\nAdditional instructions:\nRhyme.\n\nBranch: "));
         assert!(asked.contains("(detached)") && asked.contains("a.txt +1 -0\n") && asked.contains("+one"));
     }
 

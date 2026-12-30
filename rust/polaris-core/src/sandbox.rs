@@ -826,7 +826,7 @@ mod tests {
         assert_eq!(left, 0, "no index copies stay behind");
 
         // A worktree, whose git folder is in the project, and a project in a subfolder.
-        let tree = crate::worktree::create(&dir, &root.join("trees"), "Add search", None).unwrap();
+        let tree = crate::worktree::create(&dir, &root.join("trees"), "polaris", "Add search", None).unwrap();
         assert!(is_isolated(&tree.path));
         assert_eq!(crate::worktree::current_branch(&tree.path).as_deref(), Some("polaris/add-search"));
         write(&tree.path, "b.txt", "x\n");

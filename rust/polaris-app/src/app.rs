@@ -694,6 +694,7 @@ pub enum Msg {
     Diff(crate::diff_tab::DiffMsg),
     Combined(CombinedMsg),
     Storage(crate::storage::StorageMsg),
+    Source(crate::source_control::SourceMsg),
     /// Two threads side by side (`split.rs`).
     Split(crate::split::SplitMsg),
     Files(crate::file_tab::FilesMsg),
@@ -1140,6 +1141,7 @@ pub struct App {
     /// Other devices of yours that are let in (`link.rs`).
     pub link: crate::link::Link,
     pub storage: crate::storage::Storage,
+    pub source: crate::source_control::Source,
     pub acp: crate::acp_view::AcpUi,
     /// The state Settings shows Frogurt in.
     pub frog_preview: polaris_frog::State,
@@ -1342,6 +1344,7 @@ impl App {
             limits: HashMap::new(),
             diffs: Default::default(),
             storage: Default::default(),
+            source: Default::default(),
             combined: Default::default(),
             files: Default::default(),
             terms: Default::default(),
@@ -1574,7 +1577,11 @@ impl App {
         }
         let custom = app.settings().custom_font.as_ref().and_then(polaris_core::font::load).map(|b| iced::font::load(b).map(|r| Msg::FontLoaded(r.map_err(|e| format!("{e:?}")))));
         let open = app.load_pulls(Default::default(), Default::default());
-        let signed = if app.page == Page::Settings(Section::Providers) { app.setup_update(crate::providers_view::SetupMsg::Check) } else { Task::none() };
+        let signed = match app.page {
+            Page::Settings(Section::Providers) => app.setup_update(crate::providers_view::SetupMsg::Check),
+            Page::Settings(Section::SourceControl) => app.source_update(crate::source_control::SourceMsg::Look),
+            _ => Task::none(),
+        };
         let usage = Task::batch([app.fetch_usage(), app.fetch_quota(false), app.load_history(), open, signed, app.load_backdrop()]);
         // What a question had put by is the draft again: the answer to it was never given, or
         // the question still waits, and puts it by anew.
@@ -2492,6 +2499,7 @@ impl App {
             Msg::Diff(msg) => return self.diff_update(msg),
             Msg::Combined(msg) => return self.combined_update(msg),
             Msg::Storage(msg) => return self.storage_update(msg),
+            Msg::Source(msg) => return self.source_update(msg),
             Msg::Split(m) => return self.split_update(m),
             Msg::Files(msg) => return self.files_update(msg),
             Msg::TurnPicture(id, began, picture) => {
@@ -2803,6 +2811,9 @@ impl App {
                 self.settings_search.clear();
                 self.page = Page::Settings(s);
                 self.draft = None;
+                if s == Section::SourceControl {
+                    return self.source_update(crate::source_control::SourceMsg::Look);
+                }
                 if s == Section::Providers {
                     return Task::batch([load_providers(), self.setup_update(crate::providers_view::SetupMsg::Check)]);
                 }
@@ -3142,7 +3153,8 @@ impl App {
                 let Some(p) = self.project(&th.project_id).filter(|p| p.remote.is_none()) else { return Task::none() };
                 let base = polaris_core::worktree::current_branch(&p.path);
                 let root = polaris_core::store::home_dir().join("worktrees");
-                match polaris_core::worktree::create(&p.path, &root, &th.title, None) {
+                let prefix = polaris_core::source_control::prefix_of(&self.settings().source_control.prefix);
+                match polaris_core::worktree::create(&p.path, &root, &prefix, &th.title, None) {
                     Ok(w) => {
                         self.say(Tone::Good, "Worktree created", format!("The thread works on {} now.", w.branch));
                         self.store.thread_mut(&id).unwrap().worktree = Some(polaris_core::model::WorktreeRef { path: w.path, branch: w.branch, base });
@@ -3753,7 +3765,7 @@ impl App {
                 let signing_in = if self.setup.tick() { self.setup_update(crate::providers_view::SetupMsg::Check) } else { Task::none() };
                 // Scheduled tasks are checked every 15 s.
                 let tasks = if self.ticks % 3 == 0 { self.run_due_tasks() } else { Task::none() };
-                let tasks = Task::batch([tasks, self.link_missed(), self.pull_beat(), self.storage_tick()]);
+                let tasks = Task::batch([tasks, self.link_missed(), self.pull_beat(), self.fetch_beat(), self.storage_tick()]);
                 // The composer glow and usage button need fresh limits without opening the popup.
                 if self.ticks % 60 == 0 {
                     return Task::batch([tasks, signing_in, self.fetch_usage(), self.fetch_quota(false), self.load_history()]);

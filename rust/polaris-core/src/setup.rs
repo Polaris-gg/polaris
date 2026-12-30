@@ -165,7 +165,7 @@ pub fn parse_auth(p: ProviderKind, out: &str, ok: bool) -> Auth {
     }
 }
 
-async fn output(program: &Path, args: &[&str]) -> Option<(String, bool)> {
+pub(crate) async fn output(program: &Path, args: &[&str]) -> Option<(String, bool)> {
     let mut c = crate::platform::acmd(program);
     c.args(args).env("PATH", crate::sandbox::path_for(program)).stdin(Stdio::null()).kill_on_drop(true);
     let o = tokio::time::timeout(Duration::from_secs(20), c.output()).await.ok()?.ok()?;

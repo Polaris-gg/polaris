@@ -7,13 +7,14 @@ use iced::advanced::{clipboard, mouse, renderer::Headless};
 use iced::futures::{StreamExt, stream::SelectAll};
 use iced::{Event, Point, Task, window};
 use iced_runtime::user_interface::{Cache, UserInterface};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 const FOLDER: &str = "POLARIS_TEST_ALONE";
 
 /// Runs `test`, which is ignored otherwise, in a process of its own.
 pub fn run(test: &str) {
-    run_with(test, |home| home.to_owned());
+    run_with(test, |home| home.into());
 }
 
 /// The same with git on its path, but without what else is there: that can be an agent.
@@ -23,12 +24,16 @@ pub fn run_with_git(test: &str) {
         let git = std::env::split_paths(&std::env::var_os("PATH").unwrap()).map(|dir| dir.join(&name)).find(|git| git.is_file()).expect("git is on the path");
         #[cfg(unix)]
         std::os::unix::fs::symlink(&git, home.join(name)).unwrap();
-        // Git for Windows has a folder of its own, and works only from there.
-        if cfg!(windows) { git.parent().unwrap().to_owned() } else { home.to_owned() }
+        if cfg!(unix) {
+            return home.into();
+        }
+        // Git for Windows works only from its own folder. It needs the shell that came with it.
+        let shell = git.ancestors().map(|dir| dir.join("bin")).find(|dir| dir.join("sh.exe").is_file());
+        std::env::join_paths(git.parent().map(Path::to_owned).into_iter().chain(shell)).unwrap()
     });
 }
 
-fn run_with(test: &str, path: impl Fn(&Path) -> PathBuf) {
+fn run_with(test: &str, path: impl Fn(&Path) -> OsString) {
     let dir = std::env::temp_dir().join(format!("polaris-{}-{}", test.replace("::", "-"), std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("home")).unwrap();

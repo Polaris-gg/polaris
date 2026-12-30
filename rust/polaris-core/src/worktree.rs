@@ -60,17 +60,18 @@ fn project_folder(repo: &Path) -> String {
     format!("{name}-{:06x}", h.finish() & 0xff_ffff)
 }
 
-/// Makes a worktree of `repo` on a new branch `polaris/<name>`, starting from `base` (the current
+/// Makes a worktree of `repo` on a new branch `<prefix>/<name>`, starting from `base` (the current
 /// HEAD when none), under `root`.
-pub fn create(repo: &Path, root: &Path, name: &str, base: Option<&str>) -> Result<Worktree> {
+pub fn create(repo: &Path, root: &Path, prefix: &str, name: &str, base: Option<&str>) -> Result<Worktree> {
     let slug = Some(slug(name)).filter(|s| !s.is_empty()).unwrap_or_else(|| "work".into());
-    let mut branch = format!("polaris/{slug}");
+    let ahead = if prefix.is_empty() { String::new() } else { format!("{prefix}/") };
+    let mut branch = format!("{ahead}{slug}");
     let mut n = 1;
     let parent = root.join(project_folder(repo));
     let mut path = parent.join(&slug);
     while branch_exists(repo, &branch) || path.exists() {
         n += 1;
-        branch = format!("polaris/{slug}-{n}");
+        branch = format!("{ahead}{slug}-{n}");
         path = parent.join(format!("{slug}-{n}"));
     }
     std::fs::create_dir_all(&parent).context("could not make the worktrees folder")?;
@@ -214,7 +215,7 @@ mod tests {
     fn a_worktree_is_its_own_checkout_on_its_own_branch() {
         let repo = repo();
         let root = std::env::temp_dir().join(format!("polaris-wt-root-{}", crate::model::new_id("w")));
-        let wt = create(&repo, &root, "Add search", None).unwrap();
+        let wt = create(&repo, &root, "polaris", "Add search", None).unwrap();
         assert_eq!(wt.branch, "polaris/add-search");
         assert!(wt.path.starts_with(&root) && wt.path.join("a.txt").exists());
         assert_eq!(current_branch(&wt.path).as_deref(), Some("polaris/add-search"));
@@ -227,11 +228,12 @@ mod tests {
         assert!(remove(&repo, &wt.path, false).is_err(), "uncommitted work is protected");
 
         // A second one with the same name gets its own branch and folder.
-        let again = create(&repo, &root, "Add search", None).unwrap();
+        let again = create(&repo, &root, "polaris", "Add search", None).unwrap();
         assert_eq!(again.branch, "polaris/add-search-2");
         assert_ne!(again.path, wt.path);
         let listed = list(&repo);
         assert_eq!(listed.len(), 3);
+        assert_eq!(["", "ann/fix"].map(|prefix| create(&repo, &root, prefix, "Dock", None).unwrap().branch), ["dock", "ann/fix/dock-2"]);
         assert_eq!(listed[0].branch, "main");
         assert!(listed.iter().any(|w| w.branch == "polaris/add-search"));
 
@@ -239,7 +241,7 @@ mod tests {
         remove(&repo, &again.path, false).unwrap();
         assert!(!wt.path.exists());
         assert!(branch_exists(&repo, "polaris/add-search"), "the branch outlives its folder");
-        assert_eq!(list(&repo).len(), 1);
+        assert_eq!(list(&repo).len(), 3);
         fs::remove_dir_all(&repo).unwrap();
         let _ = fs::remove_dir_all(&root);
     }
@@ -248,7 +250,7 @@ mod tests {
     fn one_that_was_put_away_comes_back() {
         let repo = repo();
         let root = std::env::temp_dir().join(format!("polaris-wt-root-{}", crate::model::new_id("b")));
-        let [a, b] = ["a", "b"].map(|name| create(&repo, &root, name, None).unwrap());
+        let [a, b] = ["a", "b"].map(|name| create(&repo, &root, "polaris", name, None).unwrap());
         fs::write(a.path.join("c.txt"), "c").unwrap();
         git(&a.path, &["add", "."]).unwrap();
         git(&a.path, &["-c", "user.email=t@e.com", "-c", "user.name=T", "commit", "-q", "-m", "c"]).unwrap();
@@ -278,13 +280,13 @@ mod tests {
     fn it_counts_commits_and_starts_from_a_base() {
         let repo = repo();
         let root = std::env::temp_dir().join(format!("polaris-wt-root-{}", crate::model::new_id("c")));
-        let wt = create(&repo, &root, "x", Some("main")).unwrap();
+        let wt = create(&repo, &root, "polaris", "x", Some("main")).unwrap();
         assert_eq!(ahead(&wt.path, "main"), 0);
         fs::write(wt.path.join("c.txt"), "c").unwrap();
         git(&wt.path, &["add", "."]).unwrap();
         git(&wt.path, &["-c", "user.email=t@e.com", "-c", "user.name=T", "commit", "-q", "-m", "c"]).unwrap();
         assert_eq!(ahead(&wt.path, "main"), 1);
-        assert!(create(&repo, &root, "y", Some("no-such-branch")).is_err());
+        assert!(create(&repo, &root, "polaris", "y", Some("no-such-branch")).is_err());
         fs::remove_dir_all(&repo).unwrap();
         let _ = fs::remove_dir_all(&root);
     }

@@ -252,7 +252,7 @@ mod tests {
         let long_ago = now_secs() - 9 * 86_400;
         let [quiet, seen] = ["quiet", "seen"].map(|name| {
             let id = app.store.add_thread(&project, ProviderKind::Claude).unwrap();
-            let made = worktree::create(&app.project(&project).unwrap().path, &polaris_core::store::home_dir().join("worktrees"), name, None).unwrap();
+            let made = worktree::create(&app.project(&project).unwrap().path, &polaris_core::store::home_dir().join("worktrees"), "polaris", name, None).unwrap();
             let t = app.store.thread_mut(&id).unwrap();
             (t.updated_at, t.worktree) = (long_ago, Some(WorktreeRef { path: made.path.clone(), branch: made.branch, base: None }));
             (id, made.path)
