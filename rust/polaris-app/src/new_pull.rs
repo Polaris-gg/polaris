@@ -15,8 +15,8 @@ use iced::widget::{Column, button, column, container, row, space, stack, text_ed
 use iced::futures::{SinkExt, future};
 use iced::{Alignment, Background, Border, Color, Length, Shadow, Task, Vector};
 use polaris_core::catalog::ModelInfo;
-use polaris_core::model::ProviderKind;
-use polaris_core::provider::{AgentEvent, TurnRequest};
+use polaris_core::model::{ProviderKind, Thread};
+use polaris_core::provider::{AgentEvent, Once, TurnRequest};
 use polaris_core::pulls::{Outline, Plan, RepoCheck};
 use polaris_core::writing::{self, What};
 use std::path::PathBuf;
@@ -178,6 +178,7 @@ pub(crate) fn writing_turn(model: ModelInfo, project_dir: PathBuf, sandbox: bool
         hold: None,
         seat: None,
         mcp: None,
+        once: Once::Looks,
     }
 }
 
@@ -197,11 +198,15 @@ impl App {
             .collect()
     }
 
-    /// The model from the settings, else the open thread's when it can write, else its agent's
-    /// default, else the first.
+    /// What writes for the open thread.
     pub(crate) fn default_writer(&self) -> Option<String> {
+        self.writer_for(self.active_thread.as_deref().and_then(|id| self.thread(id)))
+    }
+
+    /// The model from the settings, else the thread's when it can write, else its agent's default,
+    /// else the first.
+    pub(crate) fn writer_for(&self, thread: Option<&Thread>) -> Option<String> {
         let choices = self.writer_choices();
-        let thread = self.active_thread.as_deref().and_then(|id| self.thread(id));
         let of_thread = thread.and_then(|t| t.model.clone()).into_iter().chain(thread.map(|t| polaris_core::catalog::default_model(t.provider).id.to_owned()));
         let wanted = self.settings().text_model.clone().into_iter().chain(of_thread);
         wanted.into_iter().find(|w| choices.iter().any(|c| &c.0 == w)).or_else(|| choices.first().map(|c| c.0.clone()))

@@ -61,18 +61,6 @@ fn reason(code: &str) -> &'static str {
     }
 }
 
-/// "3 minutes ago".
-fn ago(at: u64, now: u64) -> String {
-    let past = now.saturating_sub(at);
-    let (n, unit) = match past {
-        0..60 => return "just now".into(),
-        60..3600 => (past / 60, "m"),
-        3600..86_400 => (past / 3600, "h"),
-        _ => (past / 86_400, "d"),
-    };
-    format!("{n}{unit} ago")
-}
-
 fn act(tab: &Tab, deed: Deed) -> Msg {
     Msg::Web(WebMsg::Do(tab.id, deed))
 }
@@ -206,7 +194,7 @@ impl App {
     }
 
     fn recent_row<'a>(&'a self, t: Tokens, tab: &'a Tab, visit: &'a Visit) -> El<'a> {
-        let (label, when) = (browser::label(&visit.url), ago(visit.at, now_secs()));
+        let (label, when) = (browser::label(&visit.url), while_ago(visit.at));
         let (title, note) = if visit.title.is_empty() { (label.to_owned(), when) } else { (visit.title.clone(), format!("{label} \u{b7} {when}")) };
         let row = page_row(t, self.web.sign_of(&visit.url), title, note, Msg::Web(WebMsg::Visit(tab.id, visit.url.clone())));
         let x = quiet(container(icon("x", t.s(14.0), t.muted_foreground)).center(t.s(22.0)), Msg::Web(WebMsg::Forget(tab.project.clone(), visit.url.clone())), t.accent, 4.0);
@@ -550,8 +538,9 @@ mod tests {
 
     #[test]
     fn a_visit_is_a_while_ago() {
-        assert_eq!([0, 59, 60, 7200, 200_000].map(|past| ago(1_000_000 - past, 1_000_000)), ["just now", "just now", "1m ago", "2h ago", "2d ago"]);
-        assert_eq!(ago(5, 1), "just now", "the clock was set back");
+        let now = now_secs();
+        assert_eq!([0, 30, 90, 7300, 200_000].map(|past| while_ago(now - past)), ["just now", "just now", "1m ago", "2h ago", "2d ago"]);
+        assert_eq!(while_ago(now + 60), "just now", "the clock was set back");
     }
 
     #[test]

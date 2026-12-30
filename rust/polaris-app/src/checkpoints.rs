@@ -3,6 +3,7 @@
 
 use crate::app::*;
 use crate::notes::Tone;
+use crate::thread_menu::MenuPage;
 use iced::Task;
 use polaris_core::checkpoint as cp;
 
@@ -10,8 +11,6 @@ use polaris_core::checkpoint as cp;
 pub enum CheckpointMsg {
     Save(String),
     Saved(Result<(), String>),
-    /// Asks once more, in the menu.
-    Ask,
     Restore(String),
     /// The files are as they were, there was no checkpoint, or it could not be done.
     Restored(String, Result<bool, String>),
@@ -29,11 +28,6 @@ async fn aside<T: Send + 'static>(work: impl FnOnce() -> anyhow::Result<T> + Sen
 impl App {
     pub(crate) fn checkpoint_update(&mut self, msg: CheckpointMsg) -> Task<Msg> {
         match msg {
-            CheckpointMsg::Ask => {
-                if let Some(menu) = &mut self.thread_menu {
-                    menu.restoring = true;
-                }
-            }
             CheckpointMsg::Save(id) => {
                 self.thread_menu = None;
                 let Some(dir) = self.quiet_dir(&id) else { return Task::none() };
@@ -44,7 +38,8 @@ impl App {
                 Err(why) => self.failed("Could not save a checkpoint", why),
             },
             CheckpointMsg::Restore(id) => {
-                if !self.thread_menu.take().is_some_and(|menu| menu.restoring && menu.thread_id == id) {
+                // The menu asked once more.
+                if !self.thread_menu.take().is_some_and(|menu| menu.page == MenuPage::Restore && menu.thread_id == id) {
                     return Task::none();
                 }
                 let Some(dir) = self.quiet_dir(&id) else { return Task::none() };
@@ -84,6 +79,7 @@ impl App {
 mod tests {
     use super::*;
     use crate::app::Page;
+    use crate::thread_menu::MenuMsg;
     use polaris_core::model::{Message, ProviderKind, Queued};
     use polaris_core::queue::Mode;
     use std::path::Path;
@@ -122,11 +118,11 @@ mod tests {
         // Restoring takes a second click, and says so where there is nothing to go back to.
         let restore = async |app: &mut App| {
             let before = app.notes.latest();
-            drop(app.update(Msg::OpenThreadMenu(id.clone())));
+            drop(app.update(Msg::ThreadMenu(MenuMsg::Open(id.clone(), MenuPage::Checkpoint))));
             drop(app.update(Msg::Checkpoint(CheckpointMsg::Restore(id.clone()))));
             assert!(!app.scripts.holds(&id), "it was not asked for twice");
-            drop(app.update(Msg::OpenThreadMenu(id.clone())));
-            drop(app.update(Msg::Checkpoint(CheckpointMsg::Ask)));
+            drop(app.update(Msg::ThreadMenu(MenuMsg::Open(id.clone(), MenuPage::Checkpoint))));
+            drop(app.update(Msg::ThreadMenu(MenuMsg::Page(MenuPage::Restore))));
             let task = app.update(Msg::Checkpoint(CheckpointMsg::Restore(id.clone())));
             assert!(app.scripts.holds(&id));
             crate::alone::see_through(app, task).await;

@@ -475,7 +475,7 @@ impl App {
 
     /// A thread that devices see.
     fn link_thread(&self, id: &str) -> Option<&Thread> {
-        self.thread(id).filter(|t| self.project(&t.project_id).is_some_and(|p| !p.hidden))
+        self.thread(id).filter(|t| self.in_a_list(t))
     }
 
     /// Does what a device asks for. That it may, the host has checked.
@@ -617,8 +617,7 @@ impl App {
 
     fn link_overview(&self) -> wire::Overview {
         let projects: Vec<_> = self.store.state.projects.iter().filter(|p| !p.hidden).map(|p| wire::Project { id: p.id.clone(), name: p.name.clone() }).collect();
-        let shown: HashSet<&str> = projects.iter().map(|p| p.id.as_str()).collect();
-        let mut threads: Vec<&Thread> = self.store.state.threads.iter().filter(|t| !t.messages.is_empty() && shown.contains(t.project_id.as_str())).collect();
+        let mut threads: Vec<&Thread> = self.store.state.threads.iter().filter(|t| !t.messages.is_empty() && self.in_a_list(t)).collect();
         threads.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
         let threads = threads.into_iter().take(THREADS).map(|t| self.link_info(t)).collect();
         wire::Overview { projects, threads }

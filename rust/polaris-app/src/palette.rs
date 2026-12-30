@@ -9,7 +9,9 @@ use crate::finder::{Finder, FinderMsg};
 use crate::fit::fit;
 use crate::icons::icon;
 use crate::keys::{Action, hint};
+use crate::naming::NameMsg;
 use crate::theme::Tokens;
+use crate::thread_menu::MenuMsg;
 use crate::ui::{self, fade};
 use crate::uifont::{self, text};
 use crate::view::*;
@@ -245,7 +247,7 @@ impl App {
         if let Some(at) = thread.messages[..end].iter().rposition(|m| matches!(m, Message::Assistant { .. })) {
             rows.push(c("git-fork", "Fork thread", &["branch off", "copy", "duplicate"], Msg::ForkFrom(thread.id.clone(), at)).note("Go on from the last reply in a thread of its own"));
         }
-        let snoozes = self.snoozes();
+        let snoozes = self.snoozes(typed.trim_start_matches("snooze").trim_start_matches(" thread").trim_start());
         let lead = self.store.state.lead_of(&thread.id);
         match self.thread(lead).filter(|th| !th.messages.is_empty()).map(|th| self.place(th, polaris_core::model::now_secs())) {
             Some(Place::Snoozed) => rows.push(c("alarm-clock-off", "Wake thread", &["snooze", "un-snooze"], Msg::Wake(lead.to_owned()))),
@@ -255,11 +257,21 @@ impl App {
                 }
                 let settled = place == Place::Settled;
                 let (icon, label) = if settled { ("undo-2", "Un-settle thread") } else { ("check", "Settle thread") };
-                rows.push(c(icon, label, &["done", "archive", "finish", "put away"], Msg::Settle(lead.to_owned(), !settled)));
+                rows.push(c(icon, label, &["done", "finish", "put away"], Msg::Settle(lead.to_owned(), !settled)));
             }
             None => {}
         }
         rows.push(Command { more: true, ..c("sparkles", "Switch model…", &["agent", "provider", "change", "pick"], Msg::Palette(PaletteMsg::List(View::Model))) });
+        // The rest of its menu is there for who looks for it.
+        if !typed.is_empty() && self.thread(lead).is_some_and(|th| !th.messages.is_empty()) {
+            rows.push(c("pencil", "Rename thread", &["title", "name", "call"], Msg::Name(NameMsg::Begin { thread: lead.to_owned(), over_chat: true })));
+            if !self.names.wanted(lead) {
+                rows.push(c("refresh-cw", "Regenerate title", &["rename", "name", "generate"], Msg::Name(NameMsg::Ask(lead.to_owned()))));
+            }
+            if !self.store.state.crew(lead).iter().any(|agent| self.running.contains_key(&agent.id)) {
+                rows.push(c("archive", "Archive thread", &["hide", "put away", "remove"], Msg::ThreadMenu(MenuMsg::Archive(lead.to_owned(), true))));
+            }
+        }
         if !typed.is_empty() {
             rows.extend(snoozes.into_iter().map(|row| Command { label: format!("Snooze thread: {}", row.label), ..row }));
             // Only those that are named: "model" alone is none of them.
@@ -269,15 +281,21 @@ impl App {
         rows
     }
 
-    /// Until when it can be out of the way: not while it waits for the user.
-    fn snoozes(&self) -> Vec<Command> {
+    /// Until when it can be out of the way: not while it waits for the user. `typed` can say a time
+    /// of its own.
+    fn snoozes(&self, typed: &str) -> Vec<Command> {
         let Some(thread) = self.thread_here().filter(|th| !self.store.state.crew(&th.id).iter().any(|agent| self.waits_for(&agent.id).is_some())) else { return vec![] };
         let (now, lead) = (polaris_core::model::now_secs(), self.store.state.lead_of(&thread.id));
         if self.thread(lead).is_none_or(|th| th.messages.is_empty() || self.place(th, now) == Place::Snoozed) {
             return vec![];
         }
         let row = |p: settle::Preset| Command { when: Some(settle::when_label(p.until, now, self.utc_offset)), ..Command::new("clock", p.label, &["later"], Msg::Snooze(lead.to_owned(), p.until)) };
-        settle::presets(now, self.utc_offset).into_iter().map(row).collect()
+        let presets = settle::presets(now, self.utc_offset);
+        let own = settle::until(typed, now, self.utc_offset).filter(|until| presets.iter().all(|p| p.until != *until)).map(|until| {
+            let when = settle::when_label(until, now, self.utc_offset);
+            Command::new("clock", format!("Until {when}"), &[typed], Msg::Snooze(lead.to_owned(), until))
+        });
+        presets.into_iter().map(row).chain(own).collect()
     }
 
     /// The models it can go on with, the starred ones first, as in the picker under the message.
@@ -334,9 +352,7 @@ impl App {
         let rows = crate::settings_view::SEARCHABLE.iter().filter(|(title, _)| pages.iter().all(|s| s.label() != *title));
         let rows = rows.map(|(title, s)| c("settings", title, &["settings", s.label()], Msg::GoSetting(title, *s)).note(s.label()));
         let settings = pages.iter().map(|s| c("settings", s.label(), &["settings"], Msg::GoSection(*s))).chain(rows);
-        let mut threads: Vec<_> = self.store.state.threads.iter().filter(|th| th.lead.is_none() && self.project(&th.project_id).is_some_and(|p| !p.hidden)).collect();
-        threads.sort_by_key(|th| std::cmp::Reverse(th.updated_at));
-        let recent = threads.into_iter().map(|th| {
+        let recent = self.threads_in_sight().into_iter().map(|th| {
             let project = self.project(&th.project_id).map_or("", |p| p.name.as_str());
             let here = self.active_thread.as_deref() == Some(th.id.as_str());
             let note = if here { format!("{project} · Current thread") } else { project.to_owned() };
@@ -356,7 +372,7 @@ impl App {
         let list = |label, rows| found(vec![Group { label, rows, searched: false }], &p.query);
         match p.view {
             View::NewThreadIn => return found(self.new_thread_in(), &p.query),
-            View::Snooze => return list("Snooze thread", self.snoozes()),
+            View::Snooze => return list("Snooze thread", self.snoozes(&typed(&p.query).0)),
             View::Model => return list("Models", self.models()),
             _ => {}
         }
@@ -468,7 +484,8 @@ impl App {
         let sub = p.view.picks();
         let hint = match p.view {
             View::Root => "Search commands, projects, threads, and messages…".into(),
-            View::NewThreadIn | View::Snooze | View::Model => "Search…".into(),
+            View::Snooze => "Search, or type a time: 90m, 14:30, fri 9:00".into(),
+            View::NewThreadIn | View::Model => "Search…".into(),
             View::Files | View::Text => self.finder_hint(p),
         };
         let field = crate::fields::input(&hint, &p.query, |q| Msg::Palette(PaletteMsg::Query(q)), |i| {
@@ -646,6 +663,14 @@ mod tests {
         // What the lists hold is found without opening them.
         assert_eq!(rows(&mut app, View::Root, "snooze tomorrow"), ["Snooze thread: Tomorrow"]);
         assert_eq!(rows(&mut app, View::Snooze, "tom"), ["Tomorrow"]);
+        // Any other time is typed.
+        let own = |found: Vec<String>, start: &str| assert!(found.len() == 1 && found[0].starts_with(start), "{found:?}");
+        own(rows(&mut app, View::Snooze, "90m"), "Until ");
+        own(rows(&mut app, View::Root, "snooze 90m"), "Snooze thread: Until ");
+        // The rest of its menu shows once it is looked for.
+        for (words, label) in [("rename", "Rename thread"), ("regenerate", "Regenerate title"), ("archive", "Archive thread")] {
+            assert_eq!(rows(&mut app, View::Root, words)[0], label);
+        }
         let opus = catalog::MODELS[0].name;
         for words in ["switch to opus", "opus", "claude opus", "switch opus"] {
             assert_eq!(rows(&mut app, View::Root, words), [format!("Switch to {opus}")], "{words}");
@@ -658,10 +683,14 @@ mod tests {
         pick(&mut app, View::Root, "snooze tomorrow");
         let snoozed = app.thread(&id).unwrap().snoozed_until.expect("it is out of the way");
         assert!(snoozed > polaris_core::model::now_secs());
+        // It made room for the next one.
+        assert_ne!(app.active_thread.as_deref(), Some(id.as_str()));
+        drop(app.update(Msg::SelectThread(id.clone())));
         assert_eq!(rows(&mut app, View::Root, ""), ["Fork thread", "Wake thread", "Switch model…"]);
         pick(&mut app, View::Root, "wake thread");
         assert_eq!(app.thread(&id).unwrap().snoozed_until, None);
         pick(&mut app, View::Root, "settle");
+        drop(app.update(Msg::SelectThread(id.clone())));
         assert_eq!((app.thread(&id).unwrap().settled, rows(&mut app, View::Root, "settle")), (Some(true), vec!["Un-settle thread".to_owned()]));
 
         // The fork has all that was said, and is on screen.

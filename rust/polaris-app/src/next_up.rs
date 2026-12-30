@@ -22,7 +22,7 @@ fn after<'a>(waiting: &[&'a str], here: Option<&str>) -> Option<&'a str> {
 impl App {
     /// The threads the dashboard lists, the newest first.
     pub(crate) fn threads_in_sight(&self) -> Vec<&Thread> {
-        let mut all: Vec<&Thread> = self.store.state.threads.iter().filter(|th| th.lead.is_none() && self.project(&th.project_id).is_some_and(|p| !p.hidden)).collect();
+        let mut all: Vec<&Thread> = self.store.state.threads.iter().filter(|th| self.listed(th)).collect();
         all.sort_by_key(|th| std::cmp::Reverse(th.updated_at));
         all
     }

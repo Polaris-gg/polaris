@@ -212,7 +212,7 @@ impl Store {
         let mut failed = vec![];
         for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            let ours = matches!(name.as_str(), "attachments" | "fonts" | "model-prices.json" | "commands.json" | "source" | "worktrees" | "snapshots" | "star.preferences" | "link" | "browser" | "sounds" | "notifications.png")
+            let ours = matches!(name.as_str(), "attachments" | "fonts" | "model-prices.json" | "commands.json" | "source" | "worktrees" | "snapshots" | "star.preferences" | "link" | "browser" | "sounds" | "notifications.png" | "aside")
                 || name.starts_with("banner-")
                 || name.starts_with("background.")
                 || name.ends_with(".json.tmp");
@@ -334,7 +334,7 @@ impl Store {
 
     pub fn add_thread(&mut self, project_id: &str, provider: ProviderKind) -> Result<String> {
         let id = new_id("thread");
-        self.state.threads.push(Thread::new(id.clone(), project_id.to_owned(), provider, "New thread".into(), now_secs()));
+        self.state.threads.push(Thread::new(id.clone(), project_id.to_owned(), provider, NEW_THREAD.into(), now_secs()));
         self.save()?;
         Ok(id)
     }

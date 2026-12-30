@@ -4,6 +4,7 @@ use crate::app::*;
 use crate::diff_tab::DiffMsg;
 use crate::icons::icon;
 use crate::theme::Tokens;
+use crate::thread_menu::{MenuMsg, MenuPage};
 use crate::view::*;
 use iced::widget::{Column, button, column, container, row, space, text_input};
 use crate::ui;
@@ -175,6 +176,7 @@ impl App {
                     setting_row(t, "Diff layout", "Show diffs stacked or side by side. The toggle in the diff toolbar changes this too.", one_of(t, ["Stacked", "Split"], st.diff.split, DiffMsg::Split)),
                     toggle("Show skills in slash menu", "Also include skills in the / command menu. Skills always appear when you type $.", st.slash_skills, Flag::SlashSkills),
                     self.text_model_row(t),
+                    toggle("Write thread titles", "A small model finds a title for each new thread. Otherwise the first words of its message are the title.", st.write_titles, Flag::WriteTitles),
                 ]
             ),
             self.keywords_card(t),
@@ -192,7 +194,14 @@ impl App {
                     toggle("Open last thread on launch", "Otherwise the app opens on the dashboard.", st.open_last_thread, Flag::OpenLastThread),
                 ]
             ),
-            card(t, Some("Confirmations"), vec![toggle("Confirm before deleting a project", "Ask before removing a project and its threads.", st.confirm_delete, Flag::ConfirmDelete)]),
+            card(
+                t,
+                Some("Confirmations"),
+                vec![
+                    toggle("Confirm before deleting a thread", "Ask before a thread and its conversation are deleted for good.", st.confirm_delete_thread, Flag::ConfirmDeleteThread),
+                    toggle("Confirm before deleting a project", "Ask before removing a project and its threads.", st.confirm_delete, Flag::ConfirmDelete),
+                ]
+            ),
             card(t, Some("About"), vec![setting_row(t, "Polaris Rust", concat!("Version ", env!("CARGO_PKG_VERSION")), space().into())]),
             card(
                 t,
@@ -213,7 +222,7 @@ impl App {
         let set = self.settings().text_model.clone().unwrap_or_default();
         let picked = models.iter().find(|c| c.0 == set).or(models.first()).cloned();
         let pick = ghost_pick(t, models, picked, |c: crate::tasks::Choice| Msg::SetTextModel(c.0)).width(t.s(220.0));
-        setting_row(t, "Text generation model", "Writes commit messages and descriptions of pull requests. Automatic takes one of the open thread's agent.", pick.into())
+        setting_row(t, "Text generation model", "Writes commit messages, descriptions of pull requests and titles of threads. Automatic takes one of the thread's agent.", pick.into())
     }
 
     /// "Legacy features" (`LegacyFeaturesSection`), the last part of the page: it stays folded
@@ -512,6 +521,25 @@ impl App {
 
     fn s_archive(&self, t: Tokens) -> Column<'_, Msg> {
         let mut rows = vec![];
+        let mut threads = vec![];
+        for p in &self.store.state.projects {
+            let mut away: Vec<_> = self.store.state.threads.iter().filter(|th| th.project_id == p.id && th.lead.is_none()).filter_map(|th| Some((th.archived?, th))).collect();
+            away.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
+            let row = |(at, th): (u64, &'_ Thread)| {
+                let (id, sure) = (th.id.clone(), self.settings().confirm_delete_thread);
+                let delete = if sure { Msg::ThreadMenu(MenuMsg::Open(id.clone(), MenuPage::Delete)) } else { Msg::DeleteThread(id.clone()) };
+                let ctl = row![small_button(t, "Unarchive", Msg::ThreadMenu(MenuMsg::Archive(id, false)), false), small_button(t, "Delete", delete, true)].spacing(8);
+                let begun = th.messages.iter().find_map(|m| if let Message::User { at, .. } = m { *at } else { None });
+                let begun = begun.map_or(String::new(), |at| format!(" · Begun {}", while_ago(at)));
+                setting_row(t, &th.title, &format!("Archived {}{begun}", while_ago(at)), ctl.into())
+            };
+            if !away.is_empty() {
+                threads.push(card(t, Some(&p.name), away.into_iter().map(row).collect()));
+            }
+        }
+        if threads.is_empty() {
+            threads.push(card(t, Some("Archived threads"), vec![setting_row(t, "No archived threads", "Threads you archive from their menu show up here.", space().into())]));
+        }
         for p in self.store.state.projects.iter().filter(|p| p.hidden) {
             let ctl = row![
                 small_button(t, "Show", Msg::SetHidden(p.id.clone(), false), false),
@@ -523,7 +551,7 @@ impl App {
         if rows.is_empty() {
             rows.push(setting_row(t, "Nothing hidden", "Projects you hide from the sidebar show up here.", space().into()));
         }
-        column![card(t, Some("Hidden projects"), rows)]
+        Column::with_children(threads).push(card(t, Some("Hidden projects"), rows))
     }
 
     /// Every shortcut with its keys, each key on a cap of its own (`KeybindingsSettings.tsx`).
@@ -648,8 +676,10 @@ pub const SEARCHABLE: &[(&str, Section)] = &[
     ("Diff layout", Section::General),
     ("Show skills in slash menu", Section::General),
     ("Text generation model", Section::General),
+    ("Write thread titles", Section::General),
     ("Settle quiet threads", Section::General),
     ("Open last thread on launch", Section::General),
+    ("Confirm before deleting a thread", Section::General),
     ("Confirm before deleting a project", Section::General),
     ("Version", Section::General),
     ("Diagnostics", Section::General),
@@ -710,6 +740,7 @@ pub const SEARCHABLE: &[(&str, Section)] = &[
     ("Relay", Section::Connections),
     ("Notifications on your phone", Section::Connections),
     ("SSH hosts", Section::Connections),
+    ("Archived threads", Section::Archive),
     ("Hidden projects", Section::Archive),
     ("Check for updates", Section::Updates),
 ];

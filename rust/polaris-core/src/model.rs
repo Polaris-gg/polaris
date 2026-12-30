@@ -182,6 +182,9 @@ pub struct FileChange {
     pub removed: usize,
 }
 
+/// What a thread is called until something is asked in it.
+pub const NEW_THREAD: &str = "New thread";
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Thread {
     pub id: String,
@@ -221,6 +224,12 @@ pub struct Thread {
     pub snoozed_until: Option<u64>,
     #[serde(default)]
     pub snoozed_at: Option<u64>,
+    /// It does not settle by itself, however long it is quiet.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stays: bool,
+    /// When the user put it into the archive. No list has it then but that one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived: Option<u64>,
     /// What was typed in the composer and not sent yet.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub draft: String,
@@ -496,7 +505,7 @@ pub struct WorktreeRef {
 impl Thread {
     /// An empty thread.
     pub fn new(id: String, project_id: String, provider: ProviderKind, title: String, updated_at: u64) -> Thread {
-        Thread { id, project_id, provider, title, session_id: None, model: None, effort: None, fast: false, access: Default::default(), messages: vec![], updated_at, seed: None, base: None, settled: None, snoozed_until: None, snoozed_at: None, draft: String::new(), lead: None, worktree: None, seen: None, unread: false, fork: None, queued: vec![], queue_held: false, subagents: vec![], plans: vec![], plan_mode: false, planning: None, answered: vec![], open_questions: vec![], put_by: String::new(), handoffs: vec![], parts: vec![], marks: vec![], back: None, background: vec![], context: None }
+        Thread { id, project_id, provider, title, session_id: None, model: None, effort: None, fast: false, access: Default::default(), messages: vec![], updated_at, seed: None, base: None, settled: None, snoozed_until: None, snoozed_at: None, stays: false, archived: None, draft: String::new(), lead: None, worktree: None, seen: None, unread: false, fork: None, queued: vec![], queue_held: false, subagents: vec![], plans: vec![], plan_mode: false, planning: None, answered: vec![], open_questions: vec![], put_by: String::new(), handoffs: vec![], parts: vec![], marks: vec![], back: None, background: vec![], context: None }
     }
 
     /// The plan that the tool call under `id` proposed.
@@ -567,7 +576,7 @@ impl Thread {
 
     /// New activity from the user brings the thread back to the inbox.
     pub fn revive(&mut self) {
-        (self.settled, self.snoozed_until, self.snoozed_at) = (None, None, None);
+        (self.settled, self.snoozed_until, self.snoozed_at, self.archived) = (None, None, None, None);
     }
 }
 
@@ -583,6 +592,8 @@ pub struct Settings {
     pub default_provider: ProviderKind,
     #[serde(default = "yes")]
     pub confirm_delete: bool,
+    #[serde(default = "yes")]
+    pub confirm_delete_thread: bool,
     #[serde(default = "yes")]
     pub open_last_thread: bool,
     /// The panel docked at the chat's right: closed until it is asked for, as in the Electron app.
@@ -753,8 +764,11 @@ pub struct Settings {
     /// The composer's list after `/` has the skills too. After `$` they always are.
     #[serde(default = "yes")]
     pub slash_skills: bool,
-    /// The model that writes commit messages and descriptions of pull requests. Nothing: one of the
-    /// open thread's agent.
+    /// A small model finds the titles of new threads. Off: the first words of the prompt are it.
+    #[serde(default = "yes")]
+    pub write_titles: bool,
+    /// The model that writes commit messages, descriptions of pull requests and titles of threads.
+    /// Nothing: one of the thread's agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text_model: Option<String>,
     /// What Polaris puts away by itself.

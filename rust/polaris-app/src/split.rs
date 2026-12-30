@@ -92,7 +92,7 @@ pub enum SplitMsg {
 /// A pop-up whose button stands in a pane: with two of them there are two of it.
 fn in_pane(kind: PopupKind) -> bool {
     use PopupKind::*;
-    matches!(kind, DraftProject | Access | Usage | Context | Model | Tune | Checkout | Branch | Approval | Implement | Details)
+    matches!(kind, DraftProject | Access | Usage | Context | Model | Tune | Checkout | Branch | Approval | Implement | Details | Thread)
 }
 
 /// How wide the first of two panes is in `room`; a line of 1 px and the other one follow.
@@ -321,7 +321,7 @@ impl App {
 
     /// Puts them back at the start.
     pub(crate) fn split_restore(&mut self, saved: &SplitView) {
-        let lives = |id: &String| self.thread(id).is_some_and(|th| th.lead.is_none() && self.project(&th.project_id).is_some_and(|p| !p.hidden));
+        let lives = |id: &String| self.thread(id).is_some_and(|th| self.listed(th));
         if saved.thread != saved.beside && lives(&saved.thread) && lives(&saved.beside) {
             self.active_thread = Some(saved.thread.clone());
             self.beside = Some(Beside::new(saved.beside.clone(), saved.left));

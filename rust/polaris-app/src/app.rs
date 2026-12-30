@@ -10,6 +10,8 @@ use crate::browser_tab::WebMsg;
 use crate::diff_tab::combined::CombinedMsg;
 use crate::resting::Place;
 use crate::terminals::TermMsg;
+use crate::undo::Deed;
+use crate::thread_menu::{MenuMsg, MenuPage, ThreadMenu};
 use polaris_core::platform::Pick;
 use polaris_core::background::{self, Work};
 use polaris_core::catalog::{self, Access};
@@ -243,20 +245,13 @@ pub struct ModelMenu {
     pub naming: Option<String>,
 }
 
-#[derive(Clone, Debug)]
-pub struct ThreadMenu {
-    pub thread_id: String,
-    pub at: Point,
-    /// The snooze choices are open.
-    pub snoozing: bool,
-    pub restoring: bool,
-}
-
 #[derive(Clone, Copy, Debug)]
 pub enum Flag {
     IsolateNew,
     SidebarArtwork,
     ConfirmDelete,
+    ConfirmDeleteThread,
+    WriteTitles,
     OpenLastThread,
     RightPanel,
     Details,
@@ -302,6 +297,8 @@ pub enum PopupKind {
     Approval,
     /// The thread details, over the chat where they have no room beside it.
     Details,
+    /// What can be done with the thread on screen, under its title.
+    Thread,
     /// The tools a tool's page can switch to (the arrow beside its name in the title bar).
     Tools,
     /// The projects whose threads can be reviewed together.
@@ -528,12 +525,12 @@ pub enum Msg {
     DeleteThread(String),
     Hover(String),
     Unhover(String),
-    OpenThreadMenu(String),
+    ThreadMenu(MenuMsg),
+    Name(crate::naming::NameMsg),
+    Undo(crate::undo::UndoMsg),
     Terminal(String),
     CreateWorktree(String),
     Checkpoint(crate::checkpoints::CheckpointMsg),
-    ThreadSnoozeList,
-    CloseThreadMenu,
     Settle(String, bool),
     Snooze(String, u64),
     Wake(String),
@@ -556,8 +553,6 @@ pub enum Msg {
     FilterMenu(bool),
     /// Lists one project's threads only; `None` lists all.
     FilterProject(Option<String>),
-    /// A thread's menu, opened at its snooze choices.
-    SnoozeMenu(String),
     SetTheme(String),
     SetScheme(Scheme),
     SystemTheme(iced::theme::Mode),
@@ -975,7 +970,7 @@ pub struct App {
     /// The answers in the making to an agent's questions, by thread.
     pub questions: HashMap<String, QuestionState>,
     /// The same for questions that something else is asked before, by thread and request.
-    questions_aside: HashMap<(String, String), polaris_core::questions::Draft>,
+    pub(crate) questions_aside: HashMap<(String, String), polaris_core::questions::Draft>,
     /// The menu of a plan's card, and the dialog that saves a plan into the workspace.
     pub plan_menu: Option<PlanMenu>,
     pub plan_save: Option<PlanSave>,
@@ -1009,6 +1004,8 @@ pub struct App {
     pub(crate) scene: u32,
     pub menu: Option<ProjectMenu>,
     pub thread_menu: Option<ThreadMenu>,
+    pub(crate) names: crate::naming::Names,
+    pub(crate) undos: crate::undo::Undos,
     /// The sidebar row under the pointer (it grows a Settle button).
     pub hover_thread: Option<String>,
     pub show_settled: bool,
@@ -1282,6 +1279,8 @@ impl App {
             scene: 0,
             menu: None,
             thread_menu: None,
+            names: Default::default(),
+            undos: Default::default(),
             draft: None,
             prs: Default::default(),
             panel: Default::default(),
@@ -1506,7 +1505,7 @@ impl App {
                     old.settled = Some(true);
                 }
                 app.show_settled = true;
-                app.thread_menu = app.store.state.threads.iter().max_by_key(|t| t.updated_at).map(|t| ThreadMenu { thread_id: t.id.clone(), at: Point::new(140.0, 120.0), restoring: false, snoozing: true });
+                app.thread_menu = app.store.state.threads.iter().max_by_key(|t| t.updated_at).map(|t| ThreadMenu::new(t.id.clone(), Point::new(140.0, 120.0), MenuPage::Snooze));
                 app.page = Page::Chat;
             }
             Ok(page @ ("cost" | "tokens")) => {
@@ -1576,7 +1575,7 @@ impl App {
                 .state
                 .threads
                 .iter()
-                .filter(|t| app.project(&t.project_id).is_some_and(|p| !p.hidden))
+                .filter(|t| app.in_a_list(t))
                 .max_by_key(|t| t.updated_at)
                 .map(|t| t.id.clone());
         }
@@ -1778,7 +1777,7 @@ impl App {
             .state
             .threads
             .iter()
-            .filter(|t| t.project_id == project_id)
+            .filter(|t| t.project_id == project_id && self.in_a_list(t))
             .max_by_key(|t| t.updated_at)
             .map(|t| t.id.clone())
     }
@@ -1942,6 +1941,7 @@ impl App {
             crate::minimap::shown(&lists);
         }
         self.gone_sync();
+        self.names_sync();
         // "Edit from here?" asks about a prompt of the thread on screen: it goes when that does.
         if self.rewind.as_ref().is_some_and(|r| !r.busy && (self.page != Page::Chat || self.active_thread.as_deref() != Some(r.thread_id.as_str()))) {
             self.rewind = None;
@@ -2046,20 +2046,21 @@ impl App {
             Layer::Comment => self.comment.is_some(),
             Layer::Stash => self.stash_menu.is_some(),
             Layer::PageAsk => self.web.asks_for_keys(),
+            Layer::Naming => self.names.changing(),
             Layer::KeywordField => self.keywords.adding.is_some() && self.settings().keywords_on && self.page == Page::Chat,
         }
     }
 
-    /// Whether a dialog or a menu is over the page (the field of the keyword strip and what a web
-    /// page asks are part of the page).
+    /// Whether a dialog or a menu is over the page (the fields of the keyword strip and of a
+    /// thread's title, and what a web page asks, are part of the page).
     pub fn covered(&self) -> bool {
-        topmost(|layer| !matches!(layer, Layer::KeywordField | Layer::PageAsk) && self.layer_open(layer)).is_some()
+        topmost(|layer| !matches!(layer, Layer::KeywordField | Layer::Naming | Layer::PageAsk) && self.layer_open(layer)).is_some()
     }
 
     /// The same of what takes the keys: a pop-up does not that only comes with the pointer.
     pub(crate) fn keys_taken(&self) -> bool {
         let takes = |layer| match layer {
-            Layer::KeywordField => false,
+            Layer::KeywordField | Layer::Naming => false,
             Layer::Popup => self.popup_held(),
             layer => self.layer_open(layer),
         };
@@ -2093,7 +2094,7 @@ impl App {
             Layer::Add => Msg::CloseAdd,
             Layer::Filter => Msg::FilterMenu(false),
             Layer::ThreadMenu if self.panel.tab_menu.is_some() => Msg::Panel(crate::panel::PanelMsg::CloseTabMenu),
-            Layer::ThreadMenu => Msg::CloseThreadMenu,
+            Layer::ThreadMenu => Msg::ThreadMenu(MenuMsg::Close),
             Layer::FileMenu => Msg::File(crate::file_menu::FileMsg::Close),
             Layer::LinkMenu => Msg::WebLink(crate::web_links::WebLinkMsg::Close),
             Layer::TermMenu => Msg::Term(TermMsg::CloseMenu),
@@ -2103,6 +2104,7 @@ impl App {
             Layer::KeywordMenu => Msg::Keyword(crate::keywords::KeywordMsg::CloseMenu),
             Layer::Comment => Msg::Quote(crate::citations::QuoteMsg::Cancel),
             Layer::Stash => Msg::Stash(crate::stash::StashMsg::Close),
+            Layer::Naming => Msg::Name(crate::naming::NameMsg::Drop),
             Layer::KeywordField => Msg::Keyword(crate::keywords::KeywordMsg::Adding(None)),
         })
     }
@@ -2879,6 +2881,8 @@ impl App {
                 let s = &mut self.store.state.settings;
                 match flag {
                     Flag::ConfirmDelete => s.confirm_delete = !s.confirm_delete,
+                    Flag::ConfirmDeleteThread => s.confirm_delete_thread = !s.confirm_delete_thread,
+                    Flag::WriteTitles => s.write_titles = !s.write_titles,
                     Flag::OpenLastThread => s.open_last_thread = !s.open_last_thread,
                     Flag::RightPanel => s.show_right_panel = !s.show_right_panel,
                     Flag::Details => s.show_details = !s.show_details,
@@ -3161,16 +3165,9 @@ impl App {
                     self.hover_thread = None;
                 }
             }
-            Msg::OpenThreadMenu(thread_id) => {
-                self.menu = None;
-                self.utc_offset = polaris_core::settle::local_offset();
-                self.thread_menu = Some(ThreadMenu { thread_id, at: self.cursor, restoring: false, snoozing: false });
-            }
-            Msg::ThreadSnoozeList => {
-                if let Some(m) = &mut self.thread_menu {
-                    m.snoozing = !m.snoozing;
-                }
-            }
+            Msg::ThreadMenu(msg) => return self.menu_update(msg),
+            Msg::Name(msg) => return self.name_update(msg),
+            Msg::Undo(msg) => return self.undo_update(msg),
             Msg::Terminal(id) => {
                 self.thread_menu = None;
                 if let Some(dir) = self.thread_dir(&id) {
@@ -3185,7 +3182,6 @@ impl App {
                 return self.new_worktree(&id);
             }
             Msg::Checkpoint(m) => return self.checkpoint_update(m),
-            Msg::CloseThreadMenu => self.thread_menu = None,
             Msg::Settle(id, settled) => {
                 if settled {
                     // Questions that nobody waits for an answer to are done with, too, and so is
@@ -3195,16 +3191,18 @@ impl App {
                         self.end_rest(&one);
                     }
                 }
-                self.file_thread(&id, |t| {
+                return self.file(&id, settled.then_some(Deed::Settled), |t| {
                     t.revive();
                     t.settled = Some(settled);
                 });
             }
-            Msg::Snooze(id, until) => self.file_thread(&id, |t| {
-                t.revive();
-                (t.snoozed_at, t.snoozed_until) = (Some(now_secs().max(t.updated_at)), Some(until));
-            }),
-            Msg::Wake(id) => self.file_thread(&id, |t| (t.snoozed_at, t.snoozed_until) = (None, None)),
+            Msg::Snooze(id, until) => {
+                return self.file(&id, Some(Deed::Snoozed), |t| {
+                    t.revive();
+                    (t.snoozed_at, t.snoozed_until) = (Some(now_secs().max(t.updated_at)), Some(until));
+                });
+            }
+            Msg::Wake(id) => return self.file(&id, None, |t| (t.snoozed_at, t.snoozed_until) = (None, None)),
             Msg::ProjectMenuFromThread(project_id) => {
                 let at = self.thread_menu.take().map(|m| m.at).unwrap_or(self.cursor);
                 self.menu = Some(ProjectMenu { project_id, at, mode: Menu::Main });
@@ -3222,11 +3220,6 @@ impl App {
             Msg::FilterProject(id) => {
                 self.project_filter = id;
                 self.filter_open = false;
-            }
-            Msg::SnoozeMenu(thread_id) => {
-                self.menu = None;
-                self.utc_offset = polaris_core::settle::local_offset();
-                self.thread_menu = Some(ThreadMenu { thread_id, at: self.cursor, restoring: false, snoozing: true });
             }
             Msg::SetTheme(id) => {
                 self.store.state.settings.theme = id;
@@ -3301,6 +3294,10 @@ impl App {
                     && let Some(action) = crate::keys::action_for(&combo.key, combo.shift, combo.alt)
                 {
                     return self.update_inner(Msg::Shortcut(action));
+                }
+                // What was just done to a thread goes back, also before what was typed earlier.
+                if free && !self.covered() && crate::undo::comes_first() && crate::undo::is_key(&combo) {
+                    return self.undo_update(crate::undo::UndoMsg::Back);
                 }
                 // A keyword's own shortcut, unless a field took the key for itself or a
                 // dialog or a menu is over the chat.
@@ -3507,45 +3504,7 @@ impl App {
                 }
                 return self.refresh_git();
             }
-            Msg::DeleteThread(id) => {
-                self.thread_menu = None;
-                // A thread goes with the agents added to it; an added agent goes alone.
-                let gone: Vec<String> = if self.thread(&id).is_some_and(|t| t.lead.is_some()) {
-                    vec![id.clone()]
-                } else {
-                    self.store.state.crew(&id).iter().map(|t| t.id.clone()).collect()
-                };
-                let lead = self.store.state.lead_of(&id).to_owned();
-                self.forget_checkpoints(&gone);
-                for g in &gone {
-                    if let Some(h) = self.running.remove(g) {
-                        h.abort();
-                    }
-                    self.end_rest(g);
-                    self.md.remove(g);
-                    self.diffs.forget(g);
-                    self.combined.stale_all();
-                    self.remarks.retain(|f| !f.is_of(g));
-                    self.streams.forget(g);
-                    self.plan_md.remove(g);
-                    self.todos.remove(g);
-                    self.tests.remove(g);
-                    self.crew_tab.retain(|_, tab| tab != g);
-                    self.asks.remove(g);
-                    self.questions.remove(g);
-                    self.questions_aside.retain(|(thread, _), _| thread != g);
-                    self.answered.retain(|(thread, _)| thread != g);
-                    self.answer_tx.remove(g);
-                    self.steer_tx.remove(g);
-                }
-                if self.active_thread.as_ref().is_some_and(|a| gone.contains(a)) {
-                    // Closing one agent's tab shows the thread's lead.
-                    self.active_thread = (lead != id).then_some(lead);
-                }
-                let r = self.store.delete_thread(&id);
-                self.report(r);
-                self.storage_soon();
-            }
+            Msg::DeleteThread(id) => return self.delete_thread(&id),
             Msg::Stop => {
                 if let Some(id) = self.active_thread.clone() {
                     return self.stop_turn(&id).unwrap_or_else(Task::none);
@@ -3838,16 +3797,6 @@ impl App {
     }
 
     /// Changes where a thread sits in the sidebar, and saves.
-    fn file_thread(&mut self, id: &str, change: impl FnOnce(&mut Thread)) {
-        self.thread_menu = None;
-        self.hover_thread = None;
-        if let Some(t) = self.store.thread_mut(id) {
-            change(t);
-        }
-        let r = self.store.save();
-        self.report(r);
-    }
-
     /// Polaris's projects folder, where new projects go.
     pub fn projects_root(&self) -> PathBuf {
         polaris_core::clone::projects_root(&self.settings().projects_in)
@@ -4108,6 +4057,7 @@ impl App {
             }
         };
         if let Some(t) = self.store.thread_mut(&id) {
+            t.title = polaris_core::plan::thread_title(&plan.markdown);
             (t.model, t.effort, t.fast, t.worktree) = (src.model.clone(), src.effort.clone(), src.fast, src.worktree.clone());
         }
         let before = self.notes.latest();
@@ -4118,9 +4068,6 @@ impl App {
             let _ = self.store.delete_thread(&id);
             self.failed("Could not start implementation thread", why);
             return Task::none();
-        }
-        if let Some(t) = self.store.thread_mut(&id) {
-            t.title = polaris_core::plan::thread_title(&plan.markdown);
         }
         if let Some(t) = self.store.thread_mut(&src.id) {
             t.carried_out(&plan.id);
@@ -4161,7 +4108,7 @@ impl App {
 
     /// Questions whose agent does not wait for the answer are over, answered or not: those of
     /// the request `id`, or all of the thread.
-    fn close_questions(&mut self, thread_id: &str, id: Option<&str>) {
+    pub(crate) fn close_questions(&mut self, thread_id: &str, id: Option<&str>) {
         let over = |ask: &str| id.is_none_or(|id| id == ask);
         let Some(t) = self.store.thread_mut(thread_id).filter(|t| t.open_questions.iter().any(|q| over(&q.id))) else { return };
         t.open_questions.retain(|q| !over(&q.id));
@@ -4684,6 +4631,7 @@ impl App {
         };
         self.keep_files_place(&thread_id);
         self.keep_prompt(&thread_id, prompt, attachments, sent, steer);
+        let named = self.name_soon(&thread_id);
 
         // What the agent asks before it acts is answered through here. An agent that was
         // stopped for a steer starts again: what it asked is gone with it.
@@ -4724,6 +4672,7 @@ impl App {
             hold,
             seat,
             mcp,
+            once: provider::Once::No,
         };
         let lost = lost.is_some() && !sent_as.alone;
         self.live.insert(thread_id.clone(), Live { thinking: true, tool: None, since: now_secs(), thought: None, model: thread.model.clone(), who: Who::of(&thread), setup, place, next: next_tx, lost });
@@ -4750,7 +4699,7 @@ impl App {
         let (task, handle) = Task::run(stream, |m| m).abortable();
         self.companion.start(&thread_id);
         self.running.insert(thread_id, handle);
-        Task::batch([task, follow, recorded])
+        Task::batch([task, follow, recorded, named])
     }
 
     /// The list of steps over the composer is the running turn's own: the last turn's goes out of
@@ -4781,8 +4730,10 @@ impl App {
     fn keep_prompt(&mut self, thread_id: &str, prompt: String, attachments: Vec<polaris_core::attachment::Attachment>, at: u64, steer: bool) {
         self.markdown_for(thread_id);
         if let Some(t) = self.store.thread_mut(thread_id) {
-            if t.messages.is_empty() {
-                t.title = if prompt.is_empty() { attachments.first().map(|a| a.name.clone()).unwrap_or_default() } else { provider_title(&polaris_core::context::headline(&prompt)) };
+            // One that was given a title before its first prompt keeps it. That of an added agent
+            // is its lead's until then.
+            if t.messages.is_empty() && (t.title == NEW_THREAD || t.lead.is_some()) {
+                t.title = crate::naming::begun_with(&prompt, &attachments);
             }
             t.revive();
             t.messages.push(Message::User { text: prompt, attachments, at: Some(at), steer });
@@ -5473,16 +5424,6 @@ pub fn is_limit_error(text: &str) -> bool {
 }
 
 /// First line of the prompt, shortened, as the thread title.
-fn provider_title(prompt: &str) -> String {
-    let line = prompt.lines().next().unwrap_or("New thread");
-    let mut s: String = line.chars().take(48).collect();
-    if line.chars().count() > 48 {
-        s.push('…');
-    }
-    s
-}
-
-
 /// Asks where a plan goes and writes it there: the file's name, or nothing when the dialog was
 /// closed. Where the system has no dialog it goes to the downloads folder, under a free name.
 async fn download_plan(name: String, words: String) -> Result<Option<String>, String> {
@@ -5624,6 +5565,8 @@ enum Layer {
     Stash,
     /// What a web page asks, while the keys are its own.
     PageAsk,
+    /// The field in the place of a thread's title.
+    Naming,
     /// Under everything: the keyword strip's own field.
     KeywordField,
 }
@@ -5632,7 +5575,7 @@ enum Layer {
 /// closes.
 fn topmost(open: impl Fn(Layer) -> bool) -> Option<Layer> {
     use Layer::*;
-    [Drag, KeywordListen, ScriptListen, Palette, Viewer, Fresh, ModelMenu, Popup, Script, Roblox, TermClose, Rewind, PlanSave, Ship, NewPull, Add, PlanMenu, Filter, PageList, TermMenu, FileMenu, LinkMenu, ThreadMenu, ProjectMenu, KeywordMenu, Comment, Stash, PageAsk, KeywordField].into_iter().find(|layer| open(*layer))
+    [Drag, KeywordListen, ScriptListen, Palette, Viewer, Fresh, ModelMenu, Popup, Script, Roblox, TermClose, Rewind, PlanSave, Ship, NewPull, Add, PlanMenu, Filter, PageList, TermMenu, FileMenu, LinkMenu, ThreadMenu, ProjectMenu, KeywordMenu, Comment, Stash, PageAsk, Naming, KeywordField].into_iter().find(|layer| open(*layer))
 }
 
 #[cfg(test)]
@@ -5680,6 +5623,9 @@ mod frost_tests {
         assert_eq!(topmost(|l| matches!(l, Layer::Stash | Layer::KeywordField)), Some(Layer::Stash));
         assert_eq!(topmost(|l| matches!(l, Layer::Comment | Layer::KeywordField)), Some(Layer::Comment));
         assert_eq!(topmost(|l| matches!(l, Layer::FileMenu | Layer::KeywordField)), Some(Layer::FileMenu));
+        // So is the field in the place of a thread's title.
+        assert_eq!(topmost(|l| matches!(l, Layer::Naming | Layer::ThreadMenu)), Some(Layer::ThreadMenu));
+        assert_eq!(topmost(|l| l == Layer::Naming), Some(Layer::Naming));
         // What a web page asks is part of it: any menu goes first.
         assert_eq!(topmost(|l| matches!(l, Layer::PageAsk | Layer::ThreadMenu)), Some(Layer::ThreadMenu));
         assert_eq!(topmost(|l| matches!(l, Layer::PageAsk | Layer::PageList)), Some(Layer::PageList));

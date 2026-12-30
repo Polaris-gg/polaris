@@ -15,14 +15,14 @@ use crate::ui::{self, Position, fade};
 use crate::uifont::{self, Wrapping, text};
 use crate::view::*;
 use iced::futures::channel::mpsc::Sender;
-use iced::futures::{SinkExt, future};
+use iced::futures::SinkExt;
 use iced::widget::{Column, button, column, container, row, space, stack, text_editor};
 use iced::{Alignment, Border, Color, Length, Padding, Task};
 use polaris_core::catalog;
 use polaris_core::git::GitInfo;
 use polaris_core::model::{FileChange, Project, ProviderKind, now_secs};
 use polaris_core::own_pull::{self, Next, OwnPull};
-use polaris_core::provider::{AgentEvent, TurnRequest};
+use polaris_core::provider::{TurnRequest, once};
 use polaris_core::pulls::{Action, Checks, Method};
 use polaris_core::ship::{self, Offer, Plan, Sheet, Standing, Step};
 use polaris_core::writing::{self, What, Writing};
@@ -271,24 +271,10 @@ async fn written(dir: &Path, sheet: &Sheet, plan: &Plan, turn: TurnRequest, styl
     let read = move || (ship::changes_text(&folder, &files), writing::notes(&folder, &style, What::Message, claude));
     let (diff, notes) = tokio::task::spawn_blocking(read).await.unwrap_or_default();
     let turn = TurnRequest { prompt: ship::message_prompt(sheet.standing.branch.as_deref(), &plan.files, &diff, &notes), ..turn };
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let listen = async {
-        let (mut said, mut wrong) = (String::new(), None);
-        while let Some(event) = rx.recv().await {
-            match event {
-                AgentEvent::Text(words) => said.push_str(&words),
-                AgentEvent::Error(why) => wrong = Some(why),
-                _ => {}
-            }
-        }
-        (said, wrong)
-    };
-    // Dropped at its end, the turn takes its agent with it.
-    let Ok((_, (said, wrong))) = tokio::time::timeout(WRITING, future::join(polaris_core::provider::run_turn(turn, tx), listen)).await else { return Err("The agent took too long. Write one yourself, or try again.".into()) };
-    match (wrong, ship::clean_message(&said)) {
-        (Some(why), _) => Err(why),
-        (None, words) if words.is_empty() => Err("The agent wrote nothing. Write one yourself, or try again.".into()),
-        (None, words) => Ok(words),
+    let Some(said) = once::answer(turn, WRITING).await else { return Err("The agent took too long. Write one yourself, or try again.".into()) };
+    match ship::clean_message(&said?) {
+        words if words.is_empty() => Err("The agent wrote nothing. Write one yourself, or try again.".into()),
+        words => Ok(words),
     }
 }
 

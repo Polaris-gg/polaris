@@ -107,7 +107,7 @@ fn upcoming(at: u64, now: u64, offset: i64) -> String {
         0 => time,
         1 => format!("tomorrow at {time}"),
         _ => {
-            let (_, month, d) = crate::activity::civil(day(at));
+            let (_, month, d) = polaris_core::calendar::civil(day(at));
             format!("{month}/{d} {time}")
         }
     }
