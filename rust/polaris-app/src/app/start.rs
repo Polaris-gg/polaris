@@ -267,6 +267,7 @@ impl App {
             wipe_keep: true,
             wipe_armed: false,
             git: HashMap::new(),
+            homes: HashMap::new(),
             providers: vec![],
             agents_asked: Instant::now(),
             bwrap: polaris_core::sandbox::bwrap_available(),

@@ -51,11 +51,16 @@ pub fn current_branch(repo: &Path) -> Option<String> {
     git(repo, &["rev-parse", "--abbrev-ref", "HEAD"]).ok().filter(|b| b != "HEAD")
 }
 
-/// The branch that a worktree is on, read from git's own files, for asking git about many of them
-/// starts as many programs. `None` for a commit without a branch, or a folder that is no worktree.
+/// The branch that a folder is on, read from git's own files, for asking git about many of them starts
+/// as many programs. `None` for a commit without a branch, or outside of any repository.
 pub fn on_branch(path: &Path) -> Option<String> {
-    let link = std::fs::read_to_string(path.join(".git")).ok()?;
-    let head = std::fs::read_to_string(path.join(link.strip_prefix("gitdir:")?.trim()).join("HEAD")).ok()?;
+    let mut git = path.ancestors().map(|dir| dir.join(".git")).find(|git| git.exists())?;
+    if git.is_file() {
+        // A worktree's, which leads to its part of the repository.
+        let link = std::fs::read_to_string(&git).ok()?;
+        git = git.parent()?.join(link.strip_prefix("gitdir:")?.trim());
+    }
+    let head = std::fs::read_to_string(git.join("HEAD")).ok()?;
     match head.trim().strip_prefix("ref: refs/heads/")? {
         // Git's newer way to keep its branches has them elsewhere.
         ".invalid" => current_branch(path),
@@ -255,7 +260,7 @@ mod tests {
         assert!(wt.path.starts_with(&root) && wt.path.join("a.txt").exists());
         assert_eq!(current_branch(&wt.path).as_deref(), Some("polaris/add-search"));
         assert_eq!(current_branch(&repo).as_deref(), Some("main"), "the main checkout stays put");
-        assert_eq!((on_branch(&wt.path).as_deref(), on_branch(&repo), on_branch(&root)), (Some("polaris/add-search"), None, None), "without asking git");
+        assert_eq!((on_branch(&wt.path).as_deref(), on_branch(&repo.join("src")).as_deref(), on_branch(&root)), (Some("polaris/add-search"), Some("main"), None), "without asking git");
 
         // Work in the worktree does not show in the main folder.
         fs::write(wt.path.join("b.txt"), "new\n").unwrap();

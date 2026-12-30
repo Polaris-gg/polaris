@@ -591,11 +591,7 @@ impl App {
 
     pub(crate) fn panel_refresh(&self, id: &str) -> Task<Msg> {
         let Some(p) = self.project(id) else { return Task::none() };
-        let (pid, dir) = (p.id.clone(), self.checkout_path(p).clone());
-        Task::batch([
-            self.panel_load(p),
-            Task::perform(async move { tokio::task::spawn_blocking(move || polaris_core::git::info(&dir)).await.ok().flatten() }, move |g| Msg::GitLoaded(pid.clone(), g)),
-        ])
+        Task::batch([self.panel_load(p), self.read_git(p)])
     }
 
     /// Agents working in a project now (any thread).

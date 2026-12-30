@@ -674,7 +674,7 @@ impl App {
 
     /// The branch a thread works on: its worktree's, or the one its project's folder is on.
     pub(crate) fn branch_of(&self, th: &Thread) -> Option<String> {
-        th.worktree.as_ref().map(|w| w.branch.clone()).or_else(|| self.git.get(&th.project_id).and_then(|g| g.branch.clone()))
+        th.worktree.as_ref().map(|w| w.branch.clone()).or_else(|| self.homes.get(&th.project_id).cloned().flatten())
     }
 
     /// The folder button's list: every project, or one (the web's project filter).

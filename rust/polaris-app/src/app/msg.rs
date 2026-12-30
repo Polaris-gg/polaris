@@ -548,7 +548,8 @@ pub enum Msg {
     ToggleLegacy,
     Scale(f32),
     Toggle(Flag),
-    GitLoaded(String, Option<GitInfo>),
+    /// Also the branch of the project's own folder.
+    GitLoaded(String, Option<(GitInfo, Option<String>)>),
     ProvidersLoaded(ProviderInfo),
     WindowResized(iced::Size),
     Search(String),

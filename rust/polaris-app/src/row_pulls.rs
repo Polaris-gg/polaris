@@ -58,7 +58,7 @@ async fn read(dir: PathBuf, project_id: String, trees: Vec<(PathBuf, String)>) -
         let repo = ship::home(&at)?;
         // An agent can have gone on to another branch. One that was put away is on its own.
         let on = |(tree, branch): (PathBuf, String)| {
-            let branch = if tree.is_dir() { worktree::on_branch(&tree)? } else { branch };
+            let branch = if tree.join(".git").exists() { worktree::on_branch(&tree)? } else { branch };
             Some((tree, branch))
         };
         Some((repo, trees.into_iter().filter_map(on).collect::<Vec<_>>()))
@@ -226,6 +226,13 @@ mod tests {
         app.work.insert(ids["serves"].clone(), vec![Work { id: "1".into(), kind: Kind::Command, about: "Dev server".into(), call: None }]);
         drop(app.start_turn(ids["runs"].clone(), "And the tides".into(), vec![]));
         assert!(app.running.contains_key(&ids["runs"]));
+
+        // One without a worktree is on the branch of the project's folder, whatever the open one is on.
+        let plain = app.store.add_thread(&project, ProviderKind::Claude).unwrap();
+        let open = polaris_core::git::GitInfo { branch: Some("feature/open".into()), ..Default::default() };
+        drop(app.update(Msg::GitLoaded(project.clone(), Some((open, Some("main".into()))))));
+        assert_eq!([&plain, &ids["open"]].map(|id| app.branch_of(app.thread(id).unwrap()).unwrap()), ["main", "feature/open"]);
+        assert!(app.mark_of(app.thread(&plain).unwrap()).is_none());
 
         // The project is asked about once, then not again before something happens in it.
         drop(app.update(Msg::Tick));
