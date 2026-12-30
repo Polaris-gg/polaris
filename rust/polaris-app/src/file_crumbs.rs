@@ -12,7 +12,7 @@ use crate::theme::Tokens;
 use crate::ui::{self, Position, fade};
 use crate::uifont;
 use crate::view::{El, key_of, smooth_fit};
-use iced::widget::{Column, Row, container, keyed_column, scrollable, space};
+use iced::widget::{Column, Row, container, scrollable, space};
 use iced::{Alignment, Length, Task};
 use polaris_core::files::{Entry, list_dir};
 use polaris_core::model::Thread;
@@ -206,7 +206,7 @@ impl App {
             // At the left there is always room for it.
             (key_of(&entry.path), ui::tip(t, item.el(t), path, None, Position::Left))
         });
-        let mut rows = keyed_column(rows);
+        let mut rows = crate::keyed::keyed(rows);
         if entries.len() > MOST {
             rows = rows.push(0, ui::item(format!("{} more not shown", entries.len() - MOST)).el(t));
         }

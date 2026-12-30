@@ -219,4 +219,110 @@ fn discard<'a>(t: Tokens, id: &str, size: f32) -> El<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::undo::UndoMsg;
+    use polaris_core::model::{Message, ProviderKind};
+    use std::sync::Arc;
+
+    #[test]
+    fn a_draft_says_its_first_line_or_how_much_there_is() {
+        assert_eq!(preview("\n  Count the piers \nof the harbor", 2).as_deref(), Some("Count the piers"));
+        assert_eq!(preview(" \n", 1).as_deref(), Some("1 attachment"));
+        assert_eq!(preview("", 2).as_deref(), Some("2 attachments"));
+        assert_eq!(preview("", 0), None);
+    }
+
+    #[test]
+    fn what_was_not_sent_waits_in_the_sidebar() {
+        crate::alone::run("drafts::tests::in_the_app");
+    }
+
+    #[ignore = "what_was_not_sent_waits_in_the_sidebar runs it, as a process of its own"]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn in_the_app() {
+        let Some(dir) = crate::alone::folder() else { return };
+        let work = dir.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let (mut app, _) = App::new();
+        let app = &mut app;
+        let project = app.store.add_project(&work).unwrap();
+        fn tell(app: &mut App, msg: Msg) {
+            drop(app.update(msg));
+        }
+        let write = |app: &mut App, words: &str| tell(app, Msg::Editor(text_editor::Action::Edit(text_editor::Edit::Paste(Arc::new(words.to_owned())))));
+        let select = |app: &mut App, id: &str| tell(app, Msg::SelectThread(id.to_owned()));
+        let discard = |app: &mut App, id: &str| tell(app, Msg::ThreadMenu(MenuMsg::Discard(id.to_owned())));
+        let new = |app: &mut App| {
+            tell(app, Msg::NewThread(project.clone()));
+            app.active_thread.clone().unwrap()
+        };
+        let rows = |app: &App| app.listing().drafts.into_iter().map(|(_, says)| says).collect::<Vec<_>>();
+        let words = |app: &App| app.editor.text().trim_end().to_owned();
+        let pens = |app: &App| app.store.state.threads.iter().filter(|th| !th.messages.is_empty() && app.draft_mark(app.tokens(), th).is_some()).count();
+
+        // An empty one is taken up again, and is in no list.
+        let one = new(app);
+        assert_eq!(new(app), one);
+        write(app, "the piers\nof the harbor");
+        assert_eq!((rows(app), app.threads_in_sight().len()), (vec![], 0), "it was never left");
+        let two = new(app);
+        assert_ne!(one, two);
+        assert_eq!((rows(app), words(app).as_str()), (vec!["the piers".to_owned()], ""));
+        // The row of the open one stays as it was found until it is left again.
+        select(app, &one);
+        write(app, "Count ");
+        assert_eq!((rows(app), words(app).as_str()), (vec!["the piers".to_owned()], "Count the piers\nof the harbor"));
+        assert_eq!(new(app), two);
+        assert_eq!(rows(app), ["Count the piers"]);
+        app.attachments.push(Attachment { path: dir.join("pier.png"), name: "pier.png".into(), mime: "image/png".into(), bytes: 3 });
+        tell(app, Msg::GoHome);
+        app.store.thread_mut(&two).unwrap().updated_at += 5;
+        assert_eq!(rows(app), ["1 attachment", "Count the piers"], "the newest first");
+        app.search = "count".into();
+        assert_eq!(rows(app), ["Count the piers"], "a search looks through them");
+        app.search.clear();
+
+        // Thrown away and taken back, first one that is not on screen, then the open one.
+        app.window = iced::Size::new(1366.0, 768.0);
+        let mut hand = crate::alone::Hand::new().await;
+        hand.look(app);
+        discard(app, &one);
+        hand.look(app);
+        assert_eq!((rows(app), app.thread(&one).is_none()), (vec!["1 attachment".to_owned()], true));
+        tell(app, Msg::Undo(UndoMsg::Back));
+        hand.look(app);
+        assert_eq!((rows(app).len(), app.page == Page::Dashboard), (2, true));
+        select(app, &two);
+        assert_eq!(app.attachments.len(), 1);
+        discard(app, &two);
+        assert!(app.page == Page::Dashboard && app.attachments.is_empty() && app.thread(&two).is_none());
+        tell(app, Msg::Undo(UndoMsg::Back));
+        assert_eq!((app.page == Page::Chat, app.active_thread.as_deref(), app.attachments.len()), (true, Some(two.as_str()), 1));
+
+        // The next message of a thread in which something was said.
+        let old = app.store.add_thread(&project, ProviderKind::Claude).unwrap();
+        app.store.thread_mut(&old).unwrap().messages.push(Message::User { text: "hi".into(), attachments: vec![], at: None, steer: false });
+        select(app, &old);
+        write(app, "and then?");
+        assert_eq!(pens(app), 0, "its composer is in sight");
+        tell(app, Msg::GoHome);
+        assert_eq!((pens(app), rows(app).len(), app.threads_in_sight().len()), (1, 2, 1));
+        discard(app, &old);
+        assert_eq!((pens(app), words(app).as_str(), app.thread(&old).is_some()), (0, "", true));
+        tell(app, Msg::Undo(UndoMsg::Back));
+        assert_eq!((pens(app), words(app).as_str()), (1, "and then?"));
+        // Something else is in its composer: what was thrown away is gone.
+        select(app, &one);
+        discard(app, &old);
+        select(app, &old);
+        write(app, "or not");
+        tell(app, Msg::Undo(UndoMsg::Back));
+        assert_eq!(words(app), "or not");
+
+        // Empty ones are gone at the next start; files are not kept from one to the next.
+        let three = new(app);
+        app.store.save().unwrap();
+        let (again, _) = App::new();
+        assert_eq!([&one, &two, &old, &three].map(|id| again.thread(id).is_some()), [true, false, true, false]);
+        assert_eq!((rows(&again), again.active_thread.as_deref()), (vec!["Count the piers".to_owned()], Some(old.as_str())));
+    }
 }

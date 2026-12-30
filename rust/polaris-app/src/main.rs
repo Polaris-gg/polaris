@@ -29,6 +29,7 @@ mod diagrams;
 mod diff_page;
 mod diff_tab;
 mod diff_view;
+mod keyed;
 mod keys;
 mod keywords;
 mod leave;

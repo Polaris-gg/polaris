@@ -4,13 +4,14 @@
 use crate::app::*;
 use crate::fit::fit;
 use crate::icons::icon;
+use crate::keyed::keyed;
 use crate::naming::NameMsg;
 use crate::theme::Tokens;
 use crate::thread_menu::{MenuMsg, MenuPage};
 use crate::ui::{self, IconBtn, Position};
 use crate::uifont::{self, text};
 use crate::view::*;
-use iced::widget::{Column, button, column, container, keyed_column, mouse_area, row, space, stack, text_input};
+use iced::widget::{Column, button, column, container, mouse_area, row, space, stack, text_input};
 use iced::{Alignment, Background, Color, Length, Padding, Point};
 use polaris_core::model::*;
 use polaris_core::settle::{self, Place};
@@ -240,7 +241,7 @@ impl App {
         // Cards are 2 px apart from each other and 1 px from what follows, as the web's list. The
         // rows go by their thread: one that moves takes along what the pointer lit.
         let key = |th: &Thread| key_of(&("row", &th.id));
-        let rows = || keyed_column(Vec::<(u64, El<'_>)>::new()).spacing(1).padding(Padding { top: 0.0, right: 8.0, bottom: 8.0, left: 8.0 });
+        let rows = || keyed([]).spacing(1.0).padding(Padding { top: 0.0, right: 8.0, bottom: 8.0, left: 8.0 });
         let mut list = rows();
         if self.path_open {
             list = list.push(1, crate::fields::input("Project folder path, then Enter", &self.path_input, Msg::PathInput, |i| {
@@ -701,6 +702,82 @@ pub fn sidebar_frame<'a>(app: &App, t: Tokens, head: El<'a>, body: El<'a>) -> El
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::undo::UndoMsg;
+
+    #[test]
+    fn pinned_threads_stay_on_top() {
+        crate::alone::run("sidebar::tests::pins_in_the_app");
+    }
+
+    #[ignore = "pinned_threads_stay_on_top runs it, as a process of its own"]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pins_in_the_app() {
+        let Some(dir) = crate::alone::folder() else { return };
+        let work = dir.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let (mut app, _) = App::new();
+        let app = &mut app;
+        app.store.state.settings.auto_settle_days = 3;
+        let project = app.store.add_project(&work).unwrap();
+        let now = now_secs();
+        // The first one is old enough to be put away.
+        let ids = [("old", 5 * 86_400), ("b", 20), ("c", 10)].map(|(title, ago)| {
+            let id = app.store.add_thread(&project, ProviderKind::Claude).unwrap();
+            let th = app.store.thread_mut(&id).unwrap();
+            (th.title, th.updated_at) = (title.into(), now - ago);
+            th.messages.push(Message::User { text: "hi".into(), attachments: vec![], at: None, steer: false });
+            id
+        });
+        let [old, b, c] = ids.each_ref().map(String::as_str);
+        fn tell(app: &mut App, msg: Msg) {
+            drop(app.update(msg));
+        }
+        let pin = |app: &mut App, id: &str, on: bool| tell(app, Msg::ThreadMenu(MenuMsg::Pin(id.to_owned(), on)));
+        // Pinned, inbox, working, snoozed and settled ones, by their titles.
+        let seen = |app: &App| {
+            let all = app.listing();
+            [all.pinned, all.inbox, all.working, all.snoozed, all.settled].map(|list| list.iter().map(|th| th.title.as_str()).collect::<Vec<_>>().join(" ")).join("|")
+        };
+
+        assert_eq!(seen(app), "|c b|||old");
+        pin(app, b, true);
+        pin(app, old, true);
+        assert_eq!(seen(app), "old b|c|||", "the last one on top, and age puts none of them away");
+        // Put away it has no pin. Taken back it has its old place.
+        tell(app, Msg::Settle(b.to_owned(), true));
+        assert_eq!(seen(app), "old|c|||b");
+        tell(app, Msg::Undo(UndoMsg::Back));
+        assert_eq!(seen(app), "old b|c|||");
+        pin(app, old, false);
+        assert_eq!(seen(app), "b|c|||old");
+        tell(app, Msg::Undo(UndoMsg::Back));
+        assert_eq!(seen(app), "old b|c|||");
+        // A snooze keeps the pin, and pinning ends the snooze.
+        tell(app, Msg::Snooze(old.to_owned(), now + 3600));
+        assert_eq!(seen(app), "b|c||old|");
+        pin(app, old, true);
+        assert_eq!(seen(app), "old b|c|||");
+        assert_eq!(app.next_card(c).as_deref(), Some(old), "after the last one comes the first");
+
+        // One whose snooze is over is where it was, and says so until that was seen.
+        let woke = |app: &App| settle::woke(app.thread(b).unwrap(), now_secs());
+        let th = app.store.thread_mut(b).unwrap();
+        (th.snoozed_at, th.snoozed_until) = (Some(now - 10), Some(now - 1));
+        tell(app, Msg::SelectThread(b.to_owned()));
+        assert_eq!((seen(app).as_str(), woke(app)), ("old b|c|||", true));
+        tell(app, Msg::Wake(b.to_owned()));
+        assert_eq!((seen(app).as_str(), woke(app)), ("old b|c|||", false));
+
+        tell(app, Msg::ThreadMenu(MenuMsg::Archive(b.to_owned(), true)));
+        tell(app, Msg::DeleteThread(old.to_owned()));
+        assert_eq!((seen(app).as_str(), app.store.state.pins.len()), ("|c|||", 0));
+        // It stays there while it works, too.
+        pin(app, c, true);
+        drop(app.start_turn(c.to_owned(), "go on".into(), vec![]));
+        assert_eq!(seen(app), "c||||");
+        pin(app, c, false);
+        assert_eq!(seen(app), "||c||");
+    }
 
     fn thread(messages: Vec<Message>) -> Thread {
         let mut t = Thread::new("t".into(), "p".into(), ProviderKind::Claude, "Title".into(), 0);
