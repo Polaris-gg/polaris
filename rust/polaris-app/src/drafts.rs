@@ -296,18 +296,32 @@ mod tests {
         assert_eq!(app.editor.text().trim_end(), "");
         let th = app.thread(&two).unwrap();
         assert_eq!((app.unsent(th), th.model.as_deref(), th.effort.as_deref()), (true, Some("claude-opus-5-6"), Some("high")));
+        // What went is no draft any more.
+        assert!(app.thread(&one).unwrap().draft.is_empty() && app.begun(&one).is_none());
         // A toast leads back to it.
         let note = app.notes.list.last().unwrap();
         assert_eq!(note.what, crate::notes::What::Begun { thread: one.clone() });
         let open = Msg::Note(crate::notes::NoteMsg::Open(note.id));
         let task = app.update(open);
         crate::alone::see_through(&mut app, task).await;
-        assert_eq!((here(&app), app.notes.list.len()), (one.clone(), 0));
+        assert_eq!((here(&app), app.notes.list.len(), app.editor.text().trim_end()), (one.clone(), 0, ""));
 
         // One that was there before needs none: here the message waits for the turn that runs.
         write(&mut app, "And the bridges");
         tell(&mut app, Msg::SendAway);
-        assert_eq!((here(&app), app.notes.list.len(), app.thread(&one).unwrap().queued.len()), (two, 0, 1), "the empty one is taken up again");
+        assert_eq!((here(&app), app.notes.list.len(), app.thread(&one).unwrap().queued.len()), (two.clone(), 0, 1), "the empty one is taken up again");
+
+        // Files stay with the thread they wait in, also when keys go from one to the next.
+        let file = |name: &str| vec![Attachment { path: dir.join(name), name: name.into(), mime: "text/plain".into(), bytes: 1 }];
+        let has = |app: &App| app.attachments.iter().map(|a| a.name.clone()).collect::<Vec<_>>();
+        app.attachments = file("two");
+        tell(&mut app, Msg::SelectThread(one.clone()));
+        app.attachments = file("one");
+        tell(&mut app, Msg::SelectThread(two.clone()));
+        crate::alone::keys(&mut app, "Ctrl+1", false);
+        assert_eq!((here(&app), has(&app)), (one, vec!["one".to_owned()]));
+        tell(&mut app, Msg::SelectThread(two));
+        assert_eq!(has(&app), ["two"]);
     }
 
     #[ignore = "what_was_not_sent_waits_in_the_sidebar runs it, as a process of its own"]

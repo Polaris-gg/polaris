@@ -968,6 +968,8 @@ pub struct App {
     pub(crate) attachments_of: HashMap<String, Vec<polaris_core::attachment::Attachment>>,
     /// What was in the composer of each thread on screen when it was opened (`drafts.rs`).
     pub(crate) opened_drafts: Vec<(String, Option<String>)>,
+    /// What was typed went out with this message: there is no draft of it to keep.
+    typed_went: bool,
     /// Replies quoted in the composer, and comments on lines: they go with the next prompt
     /// (`context::with_quotes`).
     pub quotes: Vec<Quote>,
@@ -1285,6 +1287,7 @@ impl App {
             attachments: vec![],
             attachments_of: HashMap::new(),
             opened_drafts: vec![],
+            typed_went: false,
             quotes: vec![],
             comment: None,
             remarks: vec![],
@@ -1993,12 +1996,12 @@ impl App {
         if matches!(msg, Msg::Term(TermMsg::News(_, polaris_core::terminal::News::Fresh)) | Msg::Web(WebMsg::News(_, None))) {
             return Task::none();
         }
-        if matches!(msg, Msg::CursorMoved(_) | Msg::Editor(_) | Msg::DocEditor(_) | Msg::Send | Msg::SendOther | Msg::SendAway) {
+        if matches!(msg, Msg::CursorMoved(_) | Msg::Editor(_) | Msg::DocEditor(_) | Msg::Send | Msg::SendOther | Msg::SendAway | Msg::Combo(..)) {
             self.companion.control(crate::companion::Control::Activity);
             self.link.notices.touch();
         }
         let was = self.modal_open();
-        let stepping = matches!(msg, Msg::NavBack | Msg::NavForward);
+        let stepping = matches!(msg, Msg::NavBack | Msg::NavForward | Msg::Shortcut(crate::keys::Action::Back | crate::keys::Action::Forward));
         let (page_before, thread_before, text_before) = (self.page, self.active_thread.clone(), self.editor.text());
         let sight_before = self.sight();
         let task = self.update_inner(msg);
@@ -2347,6 +2350,7 @@ impl App {
     /// composer (a pull request review, a fresh chat) keeps what it filled in.
     fn swap_draft(&mut self, before: Option<String>, text_before: String) {
         let text_now = self.editor.text();
+        let went = std::mem::take(&mut self.typed_went);
         if self.active_thread == before {
             if text_now != text_before
                 && let Some(t) = before.as_deref().and_then(|id| self.store.thread_mut(id))
@@ -2356,10 +2360,11 @@ impl App {
             }
             return;
         }
-        let filled = text_now != text_before;
+        let left = if went { String::new() } else { text_before };
+        let filled = text_now != left;
         if let Some(old) = before {
             if let Some(t) = self.store.thread_mut(&old) {
-                t.draft = draft_of(&text_before);
+                t.draft = draft_of(&left);
             }
             let held = std::mem::take(&mut self.attachments);
             if !held.is_empty() {
@@ -3373,8 +3378,9 @@ impl App {
                 self.popup = None;
             }
             Msg::Shortcut(action) => {
+                // (Not by way of `update`: what that does after a message is done once for this one.)
                 if let Some(msg) = self.shortcut(action) {
-                    return self.update(msg);
+                    return self.update_inner(msg);
                 }
             }
             Msg::Combo(combo, free) => {
@@ -3713,7 +3719,7 @@ impl App {
                 );
             }
             Msg::Pasted(Ok(polaris_core::attachment::Pasted::Nothing)) => return iced::clipboard::read().map(Msg::PasteText),
-            Msg::Pasted(Ok(polaris_core::attachment::Pasted::Text(s))) => return self.update(Msg::PasteText(Some(s))),
+            Msg::Pasted(Ok(polaris_core::attachment::Pasted::Text(s))) => return self.update_inner(Msg::PasteText(Some(s))),
             Msg::Pasted(Ok(polaris_core::attachment::Pasted::Files(found))) => self.attachments.extend(found),
             Msg::Pasted(Err(e)) => self.failed("Could not attach what was pasted", e),
             Msg::PasteText(text) => {
@@ -4010,6 +4016,7 @@ impl App {
         // The box clears only once the message is in the thread: a send that fails keeps it.
         if sent != Sent::Not {
             self.editor = text_editor::Content::new();
+            self.typed_went = true;
             self.attachments.clear();
             self.quotes.clear();
             self.queue_open |= sent == Sent::Waits;

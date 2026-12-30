@@ -61,9 +61,8 @@ const THINK_KEY: usize = 1_000_000;
 const TOOL_KEY: usize = 4_000_000;
 
 /// Where the chat's column goes in a main area `room` wide: (left, width). It gets no wider than
-/// `most`, and stays centered
-/// while the details card fits beside it, then moves left as far as it must, then narrows
-/// (`chatCanvasLayout.ts`).
+/// `most`, and stays centered while the details card fits beside it, then moves left as far as it
+/// must, then narrows (`chatCanvasLayout.ts`).
 fn lane_frame(room: f32, details: bool, most: f32) -> (f32, f32) {
     let right = if details { room - DETAILS - DETAILS_GAP - DETAILS_CLEARANCE } else { room - PAD };
     let width = most.min(right - PAD).max(0.0);
