@@ -266,6 +266,21 @@ pub fn file_manager(os: &str) -> &'static str {
     }
 }
 
+/// The system by its name and version, or nothing where it does not say. Blocking.
+pub fn system_name() -> String {
+    let said = |program: &str, args: &[&str]| {
+        let out = cmd(program).args(args).stdin(std::process::Stdio::null()).output().ok()?;
+        Some(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    };
+    let name = match std::env::consts::OS {
+        // `Microsoft Windows [Version 10.0.26100.1742]`
+        "windows" => said("cmd", &["/c", "ver"]).map(|name| name.replace(['[', ']'], "")),
+        "macos" => said("sw_vers", &["-productVersion"]).map(|version| format!("macOS {version}")),
+        _ => std::fs::read_to_string("/etc/os-release").ok().and_then(|about| Some(about.lines().find_map(|line| line.strip_prefix("PRETTY_NAME="))?.trim_matches('"').to_owned())),
+    };
+    name.unwrap_or_default()
+}
+
 /// Opens a folder or file with whatever the system uses for it, without
 /// waiting: the first opener that exists is started.
 pub fn open_path(path: &Path) {
@@ -799,15 +814,15 @@ fn began(process: u32) -> Option<u64> {
 }
 
 #[cfg(windows)]
-struct Process {
-    id: u32,
-    parent: u32,
-    name: String,
+pub(crate) struct Process {
+    pub(crate) id: u32,
+    pub(crate) parent: u32,
+    pub(crate) name: String,
 }
 
 /// Every process there is.
 #[cfg(windows)]
-fn processes() -> Vec<Process> {
+pub(crate) fn processes() -> Vec<Process> {
     /// `PROCESSENTRY32W`.
     #[repr(C)]
     struct Entry {

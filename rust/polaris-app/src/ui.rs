@@ -540,23 +540,35 @@ pub fn rows<'a>(t: Tokens, rows: impl IntoIterator<Item = El<'a>>) -> El<'a> {
     card(t, container(list).padding(1))
 }
 
+/// The names under which the search of the settings finds a row and a part of a page (`anim::Seek`).
+pub fn row_id(title: &str) -> iced::widget::Id {
+    format!("setting:{title}").into()
+}
+
+pub fn group_id(title: &str) -> iced::widget::Id {
+    format!("settings:{title}").into()
+}
+
 /// A settings row: what it is, what it does, and its control at the right.
 pub fn setting<'a>(t: Tokens, title: impl Into<Cow<'a, str>>, note: impl Into<Cow<'a, str>>, control: impl Into<El<'a>>) -> El<'a> {
-    let note = note.into();
-    let mut words = column![container(text(title.into()).size(t.s(14.0)).font(uifont::medium()).color(t.foreground)).center_y(t.s(20.0))].spacing(4).width(Length::Fill);
+    let (title, note) = (title.into(), note.into());
+    let id = row_id(&title);
+    let mut words = column![container(text(title).size(t.s(14.0)).font(uifont::medium()).color(t.foreground)).center_y(t.s(20.0))].spacing(4).width(Length::Fill);
     if !note.is_empty() {
         words = words.push(container(text(note).size(t.s(12.0)).line_height(1.5).color(fade(t.muted_foreground, 0.8))).max_width(t.s(576.0)));
     }
-    container(row![words, control.into()].spacing(32).align_y(Alignment::Center)).padding([12, 16]).width(Length::Fill).into()
+    container(row![words, control.into()].spacing(32).align_y(Alignment::Center)).padding([12, 16]).width(Length::Fill).id(id).into()
 }
 
 /// A part of a settings page: its name, something at the right, and what belongs to it.
 pub fn group<'a>(t: Tokens, title: impl Into<Cow<'a, str>>, side: Option<El<'a>>, body: impl Into<El<'a>>) -> El<'a> {
+    let title = title.into();
+    let id = group_id(&title);
     let mut head = row![fit(title, t.s(14.0)).color(fade(t.foreground, 0.7)).width(Length::Fill)].spacing(6).align_y(Alignment::Center).height(t.s(CONTROL));
     if let Some(side) = side {
         head = head.push(side);
     }
-    column![container(head).padding(Padding { left: 16.0, right: 16.0, ..Padding::ZERO }), body.into()].spacing(10).width(Length::Fill).into()
+    column![container(head).padding(Padding { left: 16.0, right: 16.0, ..Padding::ZERO }).id(id), body.into()].spacing(10).width(Length::Fill).into()
 }
 
 /// What a page or list shows while it has nothing.

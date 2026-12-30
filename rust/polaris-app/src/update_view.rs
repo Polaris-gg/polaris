@@ -264,7 +264,7 @@ impl App {
                 vec![setting_row(
                     t,
                     "From the GitHub repository",
-                    "Checking only fetches with git. Updating builds the latest main, with the pull requests you picked merged in, with cargo (Rust 1.85 or later). Your threads and settings stay as they are.",
+                    "Checking only fetches with git. Updating builds the latest main, with the pull requests you picked merged in, with cargo (Rust 1.95 or later). Your threads and settings stay as they are.",
                     space().into()
                 )]
             )

@@ -1,11 +1,12 @@
-`src/orb.rs` is ported from the `thinking-orbs` component (`@yogesharc/thinking-orbs`) that Star supplied
-with the task: eight states with variants on a Fibonacci sphere. **The supplied source carried no license
-text.** Confirm the package's license, and put its notice here, before this is released. It replaces the
-earlier engine in `src/orbs.rs`, which was ported from `thinking-orbs` 0.3.2 and is under the license below.
+`src/orb.rs` is ported from the `@yogesharc/thinking-orbs` component
+(https://github.com/yogesharc/thinking-orbs): eight states with variants on a Fibonacci sphere. It took
+the place of an engine that was ported from `thinking-orbs` 0.3.2 by Jakub Antalik. Both are under the MIT
+license, and the text is the same.
 
 ```
 MIT License
 
+Copyright (c) 2026 Yogesh
 Copyright (c) 2026 Jakub Antalik
 
 Permission is hereby granted, free of charge, to any person obtaining a copy

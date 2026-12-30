@@ -70,6 +70,8 @@ pub enum DiffMsg {
     /// Open every file, or close them all.
     All,
     Split(bool),
+    /// Whether files start open.
+    StartOpen(bool),
     Wrap,
     Space,
     Tree,
@@ -654,6 +656,7 @@ impl App {
                 tab.hold(reading.want, Arc::unwrap_or_clone(answer), start_open);
             }
             DiffMsg::Split(split) => self.diff_look(|look| look.split = split),
+            DiffMsg::StartOpen(open) => self.diff_look(|look| look.open = open),
             DiffMsg::Wrap => self.diff_look(|look| look.straight = !look.straight),
             DiffMsg::Space => self.diff_look(|look| look.blanks = !look.blanks),
             DiffMsg::Tree => self.diff_look(|look| look.tree = !look.tree),

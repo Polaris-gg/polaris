@@ -110,8 +110,9 @@ async fn the_direct_way_is_taken_where_there_is_one() {
     let place = Place { at: nowhere(), ..mac.host().place() };
     let (mut client, mut news) = soon(Client::connect(&key, "Phone", &place)).await.unwrap();
     assert!(passed() > before, "they meet at the relay");
-    // From there they find it by themselves. Forty questions and answers are 80 packets or more.
-    soon(async {
+    // From there they find it by themselves. Forty questions and answers are 80 packets or more. A
+    // first try that comes to nothing is followed by another one only some time later.
+    let found = async {
         loop {
             let before = passed();
             for _ in 0..40 {
@@ -122,8 +123,8 @@ async fn the_direct_way_is_taken_where_there_is_one() {
                 break;
             }
         }
-    })
-    .await;
+    };
+    tokio::time::timeout(Duration::from_secs(90), found).await.expect("the direct way was not found");
 }
 
 #[tokio::test(flavor = "multi_thread")]

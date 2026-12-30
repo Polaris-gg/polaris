@@ -46,6 +46,7 @@ pub mod platform;
 #[cfg(target_os = "linux")]
 pub mod portal;
 pub mod ports;
+pub mod processes;
 pub mod provider;
 pub mod pulls;
 pub mod plan;
