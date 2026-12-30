@@ -1425,6 +1425,9 @@ impl App {
         if let Some(e) = unread {
             app.warn_for_good("Could not read the saved state", format!("Polaris started empty and leaves the file as it is. {}. {e:#}", e.root_cause()));
         }
+        if let Some(what) = app.store.left_out() {
+            app.warn_for_good("Some of what is saved is left out", format!("This version cannot read it: {what}. It stays in the file for the newer Polaris that wrote it."));
+        }
         // `polaris /path/to/repo` opens that folder as a project.
         if let Some(id) = std::env::args().nth(1).and_then(|arg| app.thread_in(&PathBuf::from(arg))) {
             app.page = Page::Chat;

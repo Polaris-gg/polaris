@@ -108,7 +108,8 @@ impl App {
         if self.storage.due == 0 {
             self.storage.due = now + FIRST;
         }
-        if rules.is_default() || self.storage.busy || now < self.storage.due {
+        // A thread that this version cannot read may have a worktree, too.
+        if rules.is_default() || self.storage.busy || now < self.storage.due || self.store.left_out().is_some() {
             return Task::none();
         }
         (self.storage.due, self.storage.busy) = (now + EVERY, true);

@@ -1,3 +1,4 @@
+use crate::left_out::{self, LeftOut};
 use crate::lineage::{Handoff, Who};
 use crate::model::*;
 use anyhow::{Context, Result};
@@ -53,6 +54,7 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 pub struct Store {
     path: PathBuf,
     pub state: State,
+    left_out: LeftOut,
 }
 
 impl Store {
@@ -61,15 +63,20 @@ impl Store {
     }
 
     pub fn open(path: PathBuf) -> Result<Self> {
-        let state = match std::fs::read_to_string(&path) {
-            Ok(text) => serde_json::from_str(&text)
-                .with_context(|| format!("{} is not valid state", path.display()))?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => State::default(),
+        let (state, left_out) = match std::fs::read_to_string(&path) {
+            Ok(text) => left_out::read(&text).with_context(|| format!("{} is not valid state", path.display()))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
             Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
         };
-        let store = Self { path, state };
+        let store = Self { path, state, left_out };
         store.note_isolation();
         Ok(store)
+    }
+
+    /// What the file holds that this version cannot read, in words. It is not in `state`, and stays
+    /// in the file.
+    pub fn left_out(&self) -> Option<String> {
+        self.left_out.in_words()
     }
 
     /// Tells [`crate::sandbox`] which folders on this computer agents work isolated in.
@@ -93,7 +100,8 @@ impl Store {
             private_dir(dir)?;
         }
         let tmp = self.path.with_extension("json.tmp");
-        write_private(&tmp, &serde_json::to_vec_pretty(&self.state)?)?;
+        let all = if self.left_out.is_empty() { serde_json::to_vec_pretty(&self.state) } else { self.left_out.with(&self.state).and_then(|all| serde_json::to_vec_pretty(&all)) };
+        write_private(&tmp, &all?)?;
         std::fs::rename(&tmp, &self.path)?;
         Ok(())
     }
@@ -192,6 +200,7 @@ impl Store {
     /// touched, and git forgets the removed worktrees (`git worktree prune`).
     pub fn wipe(&mut self, keep_projects: bool) -> Result<()> {
         let old = std::mem::take(&mut self.state);
+        self.left_out.keep_only(if keep_projects { &["projects", "threads"] } else { &[] });
         if keep_projects {
             self.state.projects = old.projects.clone();
             self.state.threads = old.threads;

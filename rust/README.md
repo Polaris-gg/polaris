@@ -81,7 +81,7 @@ cargo test                                    # on Windows, POLARIS_TEST_SH=1 ad
 cargo run -p polaris-core --example turn -- claude /path/to/repo 1 "your prompt"   # drive a provider without the UI
 ```
 
-State is one JSON file, `$POLARIS_HOME/rust-state.json` (default `~/.polaris`).
+State is one JSON file, `$POLARIS_HOME/rust-state.json` (default `~/.polaris`). What a newer Polaris wrote there that this one cannot read, such as the threads of an agent it does not know, is left out, and Polaris says so at its start. It stays in the file (`polaris-core/src/left_out.rs`).
 
 ## Layout
 
