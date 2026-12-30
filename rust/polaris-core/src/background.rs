@@ -175,7 +175,7 @@ fn said(reports: &[Report]) -> (String, bool) {
 }
 
 /// The name of the step that the line is kept as.
-const NAME: &str = "Background";
+pub(crate) const NAME: &str = "Background";
 /// What its id begins with: a tool of an agent may have that name too. The kind of the work and
 /// the time follow.
 const ID: &str = "polaris-wake-";

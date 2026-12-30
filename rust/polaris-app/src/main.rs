@@ -67,6 +67,7 @@ mod file_table;
 mod finder;
 mod fit;
 mod fx;
+mod gone;
 mod grid;
 mod headed;
 mod headless;

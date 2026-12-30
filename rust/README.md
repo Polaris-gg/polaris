@@ -448,6 +448,16 @@ Not ported yet: the system's own notification with a click that opens the thread
 
 What waits for you is an agent that asks for leave, has questions, or handed in a plan. They come in that order, and the thread that moved last first, as the dashboard lists them. Pressed again, it goes on to the one after the thread on screen, and from the last back to the first. In a thread with several agents it opens the tab of the one that waits. When nothing does, or nothing but the thread on screen, a toast says so. An open dialog stays: the key does nothing under it.
 
+## While you were gone
+
+A thread that went on out of sight opens with a card on the composer's top edge, a feature of this app alone (`gone.rs` in both crates). Its head says how many turns ended and how long they worked, and three lines follow:
+
+- **What changed**: the files, with their lines added and removed. A click opens the diff, of the turn if only one changed files, else of the whole branch. Without changed files it counts what was done.
+- **What failed**: the last failed step and how many there were, or how the turn itself failed. A command that went well later no longer counts; `npm test` and `cd app && npm test -- sync` are the same command here. Neither does one that says nothing but "Exit code 1": that is how `grep` and `diff` say no.
+- **What it needs from you**: leave for a command, an answer (also to a question at the end of a reply), your word on a plan, or that you go on after a usage limit, an error or with a held queue.
+
+The card is worked out from the thread's messages; no model is asked. A plain reply makes none, and neither does work you watched: the thread remembers how many of its messages you have seen (`seen` in the saved state). It goes when you write, when you have done what the thread needed, when you leave the thread, and with its ✕.
+
 ## Composer lists and copying
 
 Shift+Enter on a list line (`- `, `* `, `+ `, `- [ ] `, `1. `) starts the next item with the same indent and marker (numbers count up); on an empty item it removes the marker and ends the list (`composer_lists.rs`). Every reply has a **Copy** button for its Markdown text, and every code block in a reply has its own **Copy** button (a custom `markdown::Viewer` in `view.rs`); the button shows "Copied" for the last thing copied.

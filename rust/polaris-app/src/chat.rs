@@ -1437,6 +1437,10 @@ impl App {
         // What sits on the composer's top edge: the messages queued behind the running turn,
         // then what the agent waits for, or else its list of steps; then what it left running;
         // then the usage limit, or that the thread is put away.
+        // What came of it while the user was gone stands over all of that.
+        if let Some(gone) = self.gone_banner(t, thread) {
+            strips.push(gone);
+        }
         if let Some(setup) = self.setup_banner(t, thread) {
             strips.push(setup);
         }

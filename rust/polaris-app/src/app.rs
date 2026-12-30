@@ -540,6 +540,8 @@ pub enum Msg {
     NavBack,
     /// Opens the next thread that waits for the user.
     ReviewNext,
+    /// Puts away what a thread tells of the time the user was gone.
+    GoneClose(String),
     NavForward,
     /// The sidebar's filter menu, open or closed.
     FilterMenu(bool),
@@ -1163,6 +1165,8 @@ pub struct App {
     pub fresh_open: bool,
     /// Per thread with several agents: the agent tab seen last, opened again from the sidebar.
     pub crew_tab: HashMap<String, String>,
+    /// What to tell of the threads on screen that were opened with news (`gone.rs`), by thread.
+    pub(crate) gone: HashMap<String, crate::gone::Card>,
     /// The chat's "Add agent" choices are showing.
     pub adding_agent: bool,
     /// Installed font families for the picker, read when Appearance opens.
@@ -1359,6 +1363,7 @@ impl App {
             importing: false,
             fresh_open: false,
             crew_tab: HashMap::new(),
+            gone: HashMap::new(),
             adding_agent: false,
             font_families: vec![],
             live: HashMap::new(),
@@ -1859,9 +1864,13 @@ impl App {
         let stepping = matches!(msg, Msg::NavBack | Msg::NavForward);
         let (page_before, thread_before, text_before) = (self.page, self.active_thread.clone(), self.editor.text());
         let task = self.update_inner(msg);
+        if page_before == Page::Chat && (self.page != Page::Chat || self.active_thread != thread_before) {
+            thread_before.iter().for_each(|left| self.seen_so_far(left));
+        }
         if self.page == Page::Chat && (page_before != Page::Chat || self.active_thread != thread_before) {
             self.mark_read();
         }
+        self.gone_sync();
         // "Edit from here?" asks about a prompt of the thread on screen: it goes when that does.
         if self.rewind.as_ref().is_some_and(|r| !r.busy && (self.page != Page::Chat || self.active_thread.as_deref() != Some(r.thread_id.as_str()))) {
             self.rewind = None;
@@ -2121,6 +2130,7 @@ impl App {
     /// The thread on screen has been seen: what its agents finished is no news anymore.
     fn mark_read(&mut self) {
         let Some(lead) = self.active_lead().map(str::to_owned) else { return };
+        self.catch_up(&lead);
         for th in self.store.state.threads.iter_mut().filter(|th| th.unread && (th.id == lead || th.lead.as_deref() == Some(lead.as_str()))) {
             th.unread = false;
             self.save_soon = true;
@@ -2323,6 +2333,7 @@ impl App {
                 return Task::batch([front, open]);
             }
             Msg::ReviewNext => return self.review_next(),
+            Msg::GoneClose(id) => drop(self.gone.remove(&id)),
             Msg::GoHome => {
                 self.page = Page::Dashboard;
                 self.hour = local_hour();
@@ -4867,6 +4878,9 @@ impl App {
         }
         if let (Some(turn), Some(t)) = (turn, self.store.thread_mut(thread_id)) {
             takeover::turn_over(t, &turn.who, failed);
+        }
+        if seen {
+            self.seen_so_far(thread_id);
         }
         self.persist();
     }

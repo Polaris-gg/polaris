@@ -30,6 +30,7 @@ pub mod forgejo;
 pub mod clone;
 pub mod clone_many;
 pub mod git;
+pub mod gone;
 pub mod history;
 pub mod import;
 pub mod keywords;
