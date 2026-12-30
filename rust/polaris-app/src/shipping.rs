@@ -20,7 +20,7 @@ use iced::widget::{Column, button, column, container, row, space, stack, text_ed
 use iced::{Alignment, Border, Color, Length, Padding, Task};
 use polaris_core::catalog;
 use polaris_core::git::GitInfo;
-use polaris_core::model::{FileChange, Project, ProviderKind, now_secs};
+use polaris_core::model::{FileChange, Project, ProviderKind, Thread, now_secs};
 use polaris_core::own_pull::{self, Next, OwnPull};
 use polaris_core::provider::{TurnRequest, once};
 use polaris_core::pulls::{Action, Checks, Method};
@@ -308,6 +308,15 @@ impl App {
             Page::Chat => self.found_pull(self.project(&self.active_project_id()?)?)?.own.as_ref().map(|own| own.pull.number),
             _ => None,
         }
+    }
+
+    /// What names a thread on screen elsewhere (`thread.copyReference`): the address of its pull
+    /// request, else the session that its agent keeps. What copying it is called, the words, and
+    /// what is said then.
+    pub(crate) fn reference(&self, thread: &Thread) -> Option<(&'static str, String, &'static str)> {
+        let pull = self.project(&thread.project_id).and_then(|p| self.found_pull(p)?.own.as_ref());
+        let session = || Some(("Copy session ID", thread.session_id.clone()?, "Session ID copied"));
+        pull.map(|own| ("Copy PR link", own.pull.url.clone(), "PR link copied")).or_else(session)
     }
 
     /// Looks up the pull request of the branch in a project's folder, unless that was done less than

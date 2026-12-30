@@ -209,8 +209,7 @@ pub(crate) fn parse_offset(s: &str) -> Option<i64> {
 /// "9:00 AM", with the weekday when it is not today, and with the date when that would not be clear.
 pub fn when_label(until: u64, now: u64, offset: i64) -> String {
     let (u, n) = (until.saturating_add_signed(offset), now.saturating_add_signed(offset));
-    let (h, m) = (u % DAY / HOUR, u % HOUR / 60);
-    let time = format!("{}:{m:02} {}", if h % 12 == 0 { 12 } else { h % 12 }, if h < 12 { "AM" } else { "PM" });
+    let time = crate::clock::time(u);
     const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
     let (year, month, day) = calendar::civil(u / DAY);
     let date = format!("{} {day}", calendar::MONTHS[month as usize - 1]);

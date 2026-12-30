@@ -60,12 +60,13 @@ const THINK_KEY: usize = 1_000_000;
 /// turn's fold: `timeline::TURN_KEY`).
 const TOOL_KEY: usize = 4_000_000;
 
-/// Where the chat's column goes in a main area `room` wide: (left, width). It stays centered
+/// Where the chat's column goes in a main area `room` wide: (left, width). It gets no wider than
+/// `most`, and stays centered
 /// while the details card fits beside it, then moves left as far as it must, then narrows
 /// (`chatCanvasLayout.ts`).
-fn lane_frame(room: f32, details: bool) -> (f32, f32) {
+fn lane_frame(room: f32, details: bool, most: f32) -> (f32, f32) {
     let right = if details { room - DETAILS - DETAILS_GAP - DETAILS_CLEARANCE } else { room - PAD };
-    let width = LANE.min(right - PAD).max(0.0);
+    let width = most.min(right - PAD).max(0.0);
     let left = ((room - width) / 2.0).min(right - width).max(PAD);
     (left, width)
 }
@@ -187,11 +188,21 @@ fn press_mini<'a>(t: Tokens, name: &str, hint: &'a str, on: bool, msg: Msg) -> E
     ui::tip(t, face, hint, None, Position::Top)
 }
 
-/// A time of day as the timeline shows it: "5:50 PM".
+/// What Enter does in the composer. `held`: with Ctrl or ⌘, which send the other way while a turn
+/// runs (`alternateModifier`). `breaks`: alone it begins a new line, and it takes those to send at
+/// all. `first`: nothing was sent in the thread yet.
+fn on_enter(held: bool, breaks: bool, first: bool) -> Msg {
+    match (held, breaks) {
+        (false, true) => Msg::NewLine,
+        (true, false) if first => Msg::SendAway,
+        (true, false) => Msg::SendOther,
+        (false, false) | (true, true) => Msg::Send,
+    }
+}
+
+/// A time of day as the timeline shows it: "5:50 PM", or as the settings have it.
 pub(crate) fn clock(at: u64, offset: i64) -> String {
-    let local = at.saturating_add_signed(offset);
-    let (h, m) = (local % 86_400 / 3600, local % 3600 / 60);
-    format!("{}:{m:02} {}", if h % 12 == 0 { 12 } else { h % 12 }, if h < 12 { "AM" } else { "PM" })
+    polaris_core::clock::time(at.saturating_add_signed(offset))
 }
 
 /// When a message was sent, as its footer shows it.
@@ -460,7 +471,7 @@ impl App {
     /// padding).
     fn lane(&self, with_project: bool) -> (f32, f32, f32) {
         let room = self.chat_room();
-        let (left, width) = lane_frame(room, self.details_shown(with_project));
+        let (left, width) = lane_frame(room, self.details_shown(with_project), self.settings().chat_width.most());
         // Our main area starts 1 px further right than the Electron one.
         let (left, whole) = if self.split_shown() { (left, room) } else { ((left - 1.0).max(0.0), self.chat_width()) };
         (left, width, (whole - left - width).max(0.0))
@@ -1246,6 +1257,10 @@ impl App {
         let stashed = self.stash_walks();
         // Build or Plan (`ComposerFooterModeControls`), where plan mode is offered.
         let plans = self.plan_offered(thread);
+        // Enter alone may begin a new line. A thread that begins with Ctrl+Enter goes on beside
+        // the next one.
+        let (breaks, first) = (self.settings().send_key.breaks(typed.line_count()), self.unsent(thread));
+        let picking = self.popup.as_ref().is_some_and(|p| p.kind == PopupKind::Model);
         // The up arrow in an empty composer brings back the thread's prompts, and the down arrow
         // walks forward again (`polaris_core::recall`). Not while the agent waits for an answer,
         // and not into a composer that holds a file, an image or a quote: the old prompt would
@@ -1310,7 +1325,11 @@ impl App {
                 // A shortcut must not also type its character (Alt+1, say) or begin a new line: the
                 // window's own listener does what it is for.
                 if let Some(keys) = keys::combo(&kp.key, kp.modifiers, kp.text.as_deref())
-                    && (keyword_keys.contains(&keys) || keys::action(&keys).is_some_and(|action| action != Action::SteerQueued || steers))
+                    && (keyword_keys.contains(&keys) || keys::action(&keys).is_some_and(|action| match action {
+                        Action::SteerQueued => steers,
+                        Action::RailUp | Action::RailDown => picking,
+                        _ => true,
+                    }))
                 {
                     return None;
                 }
@@ -1336,8 +1355,7 @@ impl App {
                     return Some(text_editor::Binding::Custom(Msg::Plan(PlanMsg::ToggleMode)));
                 }
                 if matches!(kp.key, Key::Named(Named::Enter)) && !kp.modifiers.shift() && matches!(kp.status, text_editor::Status::Focused { .. }) {
-                    // Ctrl or ⌘ sends the other way while a turn runs (`alternateModifier`).
-                    return Some(text_editor::Binding::Custom(if kp.modifiers.command() { Msg::SendOther } else { Msg::Send }));
+                    return Some(text_editor::Binding::Custom(on_enter(kp.modifiers.command(), breaks, first)));
                 }
                 if matches!(kp.key, Key::Named(Named::Enter)) && kp.modifiers.shift() && matches!(kp.status, text_editor::Status::Focused { .. }) {
                     return Some(text_editor::Binding::Custom(Msg::NewLine));
@@ -1404,11 +1422,16 @@ impl App {
             Some(_) => {
                 let (this, that) = if queues { ("queue", "steer") } else { ("steer", "queue") };
                 let key = if cfg!(target_os = "macos") { "⌘" } else { "Ctrl" };
-                format!("Click to {this}, {key}-click or {key}+Enter to {that}")
+                if breaks { format!("Click to {this}, {key}-click to {that}") } else { format!("Click to {this}, {key}-click or {key}+Enter to {that}") }
             }
             None => what.label().to_owned(),
         };
-        let send = ui::tip(t, crate::send::button(t, what, ready, self.settings().calm), says, (what != crate::send::Primary::Stop && crate::send::other(what).is_none()).then_some("Enter"), Position::Top);
+        let enter = match (breaks, cfg!(target_os = "macos")) {
+            (false, _) => "Enter",
+            (true, true) => "⌘+Enter",
+            (true, false) => "Ctrl+Enter",
+        };
+        let send = ui::tip(t, crate::send::button(t, what, ready, self.settings().calm), says, (what != crate::send::Primary::Stop && crate::send::other(what).is_none()).then_some(enter), Position::Top);
         let mut right = Row::new().spacing(8).align_y(Alignment::Center);
         if self.settings().snapshots {
             right = right.push(IconBtn::new("camera").on(Msg::Snap(crate::snapshots::SnapMsg::Take(polaris_core::snapshot::Mode::Region))).el(t, "Take a snapshot", None, Position::Top));
@@ -2785,15 +2808,19 @@ mod tests {
     #[test]
     fn the_column_keeps_clear_of_the_details_card() {
         // The Electron window at 1366 px: a main area of 1104.
-        assert_eq!(lane_frame(1104.0, true), (44.0, 736.0));
-        assert_eq!(lane_frame(1104.0, false), (184.0, 736.0));
+        assert_eq!(lane_frame(1104.0, true, LANE), (44.0, 736.0));
+        assert_eq!(lane_frame(1104.0, false, LANE), (184.0, 736.0));
         // Wide enough for both: centered.
-        assert_eq!(lane_frame(1500.0, true), (382.0, 736.0));
+        assert_eq!(lane_frame(1500.0, true, LANE), (382.0, 736.0));
         // Beside the right panel at 1366 px the chat has 564: the column takes all but 20 px a side.
-        assert_eq!(lane_frame(564.0, false), (20.0, 524.0));
+        assert_eq!(lane_frame(564.0, false, LANE), (20.0, 524.0));
         // Too narrow: the column gives way, never the 20 px at its left.
-        assert_eq!(lane_frame(1000.0, true), (20.0, 656.0));
-        assert_eq!(lane_frame(30.0, false).1, 0.0);
+        assert_eq!(lane_frame(1000.0, true, LANE), (20.0, 656.0));
+        assert_eq!(lane_frame(30.0, false, LANE).1, 0.0);
+        // As wide as the settings let it be, up to the window's edges or the details card.
+        let [wide, full] = [ChatWidth::Wide, ChatWidth::Full].map(ChatWidth::most);
+        assert_eq!((ChatWidth::default().most(), lane_frame(1500.0, false, wide)), (LANE, (174.0, 1152.0)));
+        assert_eq!((lane_frame(1500.0, false, full), lane_frame(1500.0, true, full)), ((20.0, 1460.0), (20.0, 1156.0)));
     }
 
     #[test]
@@ -2846,6 +2873,9 @@ mod tests {
         // 5 December 2026, 17:50 UTC.
         let at = 20_792 * 86_400 + 17 * 3600 + 50 * 60;
         assert_eq!(clock(at, 0), "5:50 PM");
+        // Which keys send is up to the settings; Ctrl+Enter begins a thread beside the next one.
+        assert!(matches!([on_enter(false, false, true), on_enter(true, false, false), on_enter(true, false, true)], [Msg::Send, Msg::SendOther, Msg::SendAway]));
+        assert!(matches!([on_enter(false, true, true), on_enter(true, true, false), on_enter(true, true, true)], [Msg::NewLine, Msg::Send, Msg::Send]));
         assert_eq!(clock(at, 3600), "6:50 PM");
         assert_eq!(clock(at, -18 * 3600), "11:50 PM", "the day before, west of Greenwich");
         assert_eq!([clock(20_792 * 86_400, 0), clock(20_792 * 86_400 + 12 * 3600 + 5 * 60, 0)], ["12:00 AM", "12:05 PM"]);

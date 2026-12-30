@@ -25,6 +25,11 @@ pub const NICKNAME_ID: &str = "model-nickname";
 const MODEL_W: f32 = 362.0;
 const MODEL_SEARCH_H: f32 = 43.0;
 const MODEL_LIST_H: f32 = 303.0;
+/// The agents beside the picker's list, from the top.
+const RAILS: [ProviderKind; 8] = {
+    use ProviderKind::*;
+    [OpenCode, Codex, Claude, Antigravity, Cursor, Grok, Pi, Acp]
+};
 /// Between a pop-up and the button that opened it.
 const GAP: f32 = 6.0;
 
@@ -280,6 +285,13 @@ impl App {
         all
     }
 
+    /// The picker's list above the one in view, or below it, round the ends.
+    pub(crate) fn rail_beside(&self, by: isize) -> Rail {
+        let all: Vec<Rail> = std::iter::once(Rail::Starred).chain(RAILS.map(Rail::Of)).collect();
+        let at = all.iter().position(|r| *r == self.rail).unwrap_or(0);
+        all[(at as isize + by).rem_euclid(all.len() as isize) as usize]
+    }
+
     /// The nth of them that can be picked.
     pub(crate) fn nth_model(&self, n: usize) -> Option<&'static str> {
         self.models_listed().into_iter().filter(|m| self.provider_available(m.provider)).nth(n).map(|m| m.id)
@@ -304,13 +316,12 @@ impl App {
             });
             row![space().width(4), ui::tip(t, b, hint, None, Position::Left), space().width(1), bar].align_y(Alignment::Center).into()
         };
-        use ProviderKind::*;
         let mut rail = column![
             rail_btn(crate::icons::icon_filled("star", t.s(20.0), t.foreground).into(), Rail::Starred, "Favorites".to_owned()),
             container(ui::rule_of(hair)).padding([0, 4]),
         ]
         .spacing(4);
-        for p in [OpenCode, Codex, Claude, Antigravity, Cursor, Grok, Pi, Acp] {
+        for p in RAILS {
             let hint = if self.provider_available(p) { p.label().to_owned() } else { format!("{}: not set up", p.label()) };
             rail = rail.push(rail_btn(crate::icons::provider_logo(crate::pages::logo_id(p), t.s(20.0), t), Rail::Of(p), hint));
         }

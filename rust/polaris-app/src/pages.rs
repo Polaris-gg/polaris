@@ -22,6 +22,27 @@ pub enum UsageTab {
     Limits,
 }
 
+impl UsageTab {
+    /// The view that a letter stands for on the page (`usage.cost` and the like).
+    pub fn of(letter: &str) -> Option<UsageTab> {
+        match letter {
+            "c" | "C" => Some(UsageTab::Cost),
+            "t" | "T" => Some(UsageTab::Tokens),
+            "l" | "L" => Some(UsageTab::Limits),
+            _ => None,
+        }
+    }
+}
+
+/// How many days the usage is looked back on, and what that is called.
+const SPANS: [(u32, &str); 5] = [(1, "Past 24h"), (7, "7 days"), (30, "30 days"), (90, "90 days"), (365, "1 year")];
+
+/// The days that these keys stand for on the page: Ctrl+Shift+1 to 5 (`usage.period.day` and on).
+pub fn span(keys: &polaris_core::keywords::Combo) -> Option<u32> {
+    let nth = keys.key.parse::<usize>().ok().filter(|_| keys.command && keys.shift && !keys.alt)?;
+    SPANS.get(nth.checked_sub(1)?).map(|(days, _)| *days)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ImportTab {
     Sessions,
@@ -187,7 +208,7 @@ impl App {
         let limits = self.usage_tab == UsageTab::Limits;
         let metric = ui::segments(t, [(UsageTab::Cost, "Cost"), (UsageTab::Tokens, "Tokens"), (UsageTab::Limits, "Limits")].map(|(v, l)| (l.into(), None, v == self.usage_tab, Some(Msg::UsageTab(v)))));
         // The period does not apply to Limits: it keeps its place, switched off.
-        let period = ui::segments(t, [(1, "Past 24h"), (7, "7 days"), (30, "30 days"), (90, "90 days"), (365, "1 year")].map(|(d, l)| (l.into(), None, d == self.usage_days, (!limits).then_some(Msg::UsageDays(d)))));
+        let period = ui::segments(t, SPANS.map(|(d, l)| (l.into(), None, d == self.usage_days, (!limits).then_some(Msg::UsageDays(d)))));
         let busy = self.usage_loading || self.quota_pending > 0;
         let hint = if busy {
             "Refreshing…"
@@ -560,5 +581,19 @@ impl App {
         .spacing(8);
         let _ = icon;
         column![intro, list, actions].spacing(14).into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_pages_of_the_usage_have_keys() {
+        use polaris_core::keywords::Combo;
+        assert_eq!(["c", "T", "l", "x"].map(UsageTab::of), [Some(UsageTab::Cost), Some(UsageTab::Tokens), Some(UsageTab::Limits), None]);
+        let days = |key: &str, shift: bool| span(&Combo::of(key, true, false, shift));
+        assert_eq!(["1", "2", "3", "4", "5", "6", "0", "a"].map(|key| days(key, true)), [Some(1), Some(7), Some(30), Some(90), Some(365), None, None, None]);
+        assert_eq!(days("1", false), None);
     }
 }

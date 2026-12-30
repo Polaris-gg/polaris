@@ -52,13 +52,7 @@ pub fn piece_label(days: u32, piece: u64) -> String {
     if days > 1 {
         return day_label(piece);
     }
-    let hour = match piece % 24 {
-        0 => "12 AM".to_owned(),
-        h @ 1..=11 => format!("{h} AM"),
-        12 => "12 PM".to_owned(),
-        h => format!("{} PM", h - 12),
-    };
-    format!("{}, {hour}", day_label(piece / 24))
+    format!("{}, {}", day_label(piece / 24), polaris_core::clock::hour(piece))
 }
 
 /// A scale whose top is a readable 1, 2 or 5 × 10ⁿ step at or above the peak, with its lines.

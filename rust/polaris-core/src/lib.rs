@@ -30,6 +30,7 @@ pub mod find_said;
 pub mod find_text;
 pub mod font;
 pub mod forgejo;
+pub mod clock;
 pub mod clone;
 pub mod clone_many;
 pub mod git;

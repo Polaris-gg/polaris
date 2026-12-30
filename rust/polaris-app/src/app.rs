@@ -785,8 +785,12 @@ pub enum Msg {
     Quote(crate::citations::QuoteMsg),
     /// Comments on lines of a file or a diff (`remarks.rs`).
     Remark(crate::remarks::RemarkMsg),
+    /// Copies the first, and says the second.
+    CopySaying(String, &'static str),
     /// Sends the other way while a turn runs: steers where sending queues, queues where it steers.
     SendOther,
+    /// Sends it and opens a new thread: the agent works while the next thing is written.
+    SendAway,
     /// Sends one way, whatever the setting says (the scripted sends of a screenshot run).
     SendAs(polaris_core::queue::Mode),
     Queue(QueueMsg),
@@ -797,6 +801,9 @@ pub enum Msg {
     /// Folds and unfolds the agent's list of steps over the composer.
     ToggleTasks,
     SetFollowUp(polaris_core::model::FollowUp),
+    SetSendKey(polaris_core::model::SendKey),
+    SetChatWidth(polaris_core::model::ChatWidth),
+    SetHours(polaris_core::clock::Hours),
     SetResponseStreaming(polaris_core::streaming::Mode),
     /// Time to look at the replies being written (`streamed.rs`).
     Streaming,
@@ -1455,6 +1462,10 @@ impl App {
         };
         app.refresh_matugen();
         app.refresh_keyword_offers();
+        // Tests say times one way on every computer.
+        if cfg!(not(test)) {
+            app.settings().hours.set();
+        }
         crate::uifont::set(ui_family(app.settings()).as_deref());
         crate::uifont::set_code(app.settings().code_font_family.as_deref());
         // Before the first glyph is drawn: the glyph cache keeps whatever it rasterized first.
@@ -1869,6 +1880,11 @@ impl App {
             }
             A::CopyPull => self.pull_in_sight().map(Msg::CopyPull),
             A::Appearance => Some(Msg::NextScheme),
+            A::Themes => Some(Msg::Palette(crate::palette::PaletteMsg::List(crate::palette::View::Themes))),
+            A::CopyThread => self.reference(self.thread(thread.as_deref()?)?).map(|(_, words, said)| Msg::CopySaying(words, said)),
+            A::SendAway => thread.filter(|_| !self.covered()).map(|_| Msg::SendAway),
+            // Only the open picker hears these: elsewhere they are the text field's.
+            A::RailUp | A::RailDown => self.popup.as_ref().filter(|p| p.kind == PopupKind::Model).map(|_| Msg::SetRail(self.rail_beside(if action == A::RailUp { -1 } else { 1 }))),
             A::Settle => {
                 let lead = self.store.state.lead_of(thread.as_deref()?).to_owned();
                 let settled = self.thread(&lead).is_some_and(|t| self.place(t, now_secs()) == polaris_core::settle::Place::Settled);
@@ -1977,7 +1993,7 @@ impl App {
         if matches!(msg, Msg::Term(TermMsg::News(_, polaris_core::terminal::News::Fresh)) | Msg::Web(WebMsg::News(_, None))) {
             return Task::none();
         }
-        if matches!(msg, Msg::CursorMoved(_) | Msg::Editor(_) | Msg::DocEditor(_) | Msg::Send | Msg::SendOther) {
+        if matches!(msg, Msg::CursorMoved(_) | Msg::Editor(_) | Msg::DocEditor(_) | Msg::Send | Msg::SendOther | Msg::SendAway) {
             self.companion.control(crate::companion::Control::Activity);
             self.link.notices.touch();
         }
@@ -2480,16 +2496,17 @@ impl App {
                 return self.update_inner(Msg::SelectThread(id));
             }
             Msg::NextScheme => {
-                let st = self.settings();
-                let (next, name) = if st.follow_system {
-                    (Scheme::Light, "Light")
-                } else if st.dark {
-                    (Scheme::System, "System")
-                } else {
-                    (Scheme::Dark, "Dark")
+                let (next, name) = match self.scheme() {
+                    Scheme::System => (Scheme::Light, "Light"),
+                    Scheme::Light => (Scheme::Dark, "Dark"),
+                    Scheme::Dark => (Scheme::System, "System"),
                 };
                 self.say_on("appearance", crate::notes::Tone::Info, format!("Appearance: {name}"), "");
                 return self.update_inner(Msg::SetScheme(next));
+            }
+            Msg::CopySaying(words, said) => {
+                self.say_on("copied", crate::notes::Tone::Good, said, "");
+                return self.copy(words);
             }
             Msg::CopyPull(number) => {
                 self.say_on("copied", crate::notes::Tone::Good, format!("#{number} copied"), "");
@@ -2697,6 +2714,10 @@ impl App {
                 }
                 if txt == "/" && matches!(self.page, Page::Settings(_)) && !self.modal_open() {
                     return iced::widget::operation::focus(crate::settings_view::SEARCH_ID);
+                }
+                // On the page of the usage a letter goes to each of its views.
+                if let Some(tab) = crate::pages::UsageTab::of(&txt).filter(|_| self.page == Page::Usage && !self.covered()) {
+                    return self.update_inner(Msg::UsageTab(tab));
                 }
                 // With an agent's question in sight, a digit picks that option of it.
                 if let Some(pick) = self.question_digit(&txt) {
@@ -3369,6 +3390,10 @@ impl App {
                 if self.scripts.listening() {
                     return self.script_update(crate::scripts::ScriptMsg::Pressed(combo));
                 }
+                // The page of the usage has its spans by number.
+                if let Some(days) = crate::pages::span(&combo).filter(|_| self.page == Page::Usage && self.usage_tab != crate::pages::UsageTab::Limits && !self.covered()) {
+                    return self.update_inner(Msg::UsageDays(days));
+                }
                 // A field may have typed what is pressed with Alt alone.
                 if (combo.command || free)
                     && let Some(action) = crate::keys::action(&combo)
@@ -3495,6 +3520,19 @@ impl App {
                 let r = self.store.save();
                 self.report(r);
             }
+            Msg::SetSendKey(key) => {
+                self.store.state.settings.send_key = key;
+                self.persist();
+            }
+            Msg::SetChatWidth(width) => {
+                self.store.state.settings.chat_width = width;
+                self.persist();
+            }
+            Msg::SetHours(hours) => {
+                self.store.state.settings.hours = hours;
+                hours.set();
+                self.persist();
+            }
             Msg::SetResponseStreaming(mode) => {
                 self.store.state.settings.response_streaming = mode;
                 let r = self.store.save();
@@ -3595,6 +3633,7 @@ impl App {
             Msg::Send => return self.send(polaris_core::queue::mode(self.settings().follow_up, false)),
             Msg::SendOther => return self.send(polaris_core::queue::mode(self.settings().follow_up, true)),
             Msg::SendAs(mode) => return self.send(mode),
+            Msg::SendAway => return self.send_away(),
             Msg::Queue(msg) => return self.queue_update(msg),
             Msg::Question(msg) => return self.question_update(msg),
             Msg::Plan(msg) => return self.plan_update(msg),
@@ -3937,23 +3976,35 @@ impl App {
         Some(th.worktree.as_ref().map_or_else(|| project.path.clone(), |w| w.path.clone()))
     }
 
+    /// Light, dark, or as the system has it.
+    pub(crate) fn scheme(&self) -> Scheme {
+        let st = self.settings();
+        if st.follow_system { Scheme::System } else if st.dark { Scheme::Dark } else { Scheme::Light }
+    }
+
     /// The composer's button, or Enter. `mode`: what that does while a turn runs.
     fn send(&mut self, mode: polaris_core::queue::Mode) -> Task<Msg> {
-        let Some(thread_id) = self.active_thread.clone() else { return Task::none() };
+        self.send_typed(mode).0
+    }
+
+    /// The same, and whether what was typed is in the thread now.
+    pub(crate) fn send_typed(&mut self, mode: polaris_core::queue::Mode) -> (Task<Msg>, Sent) {
+        let not = |task| (task, Sent::Not);
+        let Some(thread_id) = self.active_thread.clone() else { return not(Task::none()) };
         // "Edit from here?" is waiting for its answer: nothing goes out from under it.
         if self.rewind.is_some() {
-            return Task::none();
+            return not(Task::none());
         }
         let message = Queued { text: self.editor.text().trim().to_owned(), quotes: self.quotes.clone(), attachments: self.attachments.clone() };
         // A queued message is being rewritten in the composer: sending saves it.
         if self.queue_edit.as_ref().is_some_and(|e| e.thread_id == thread_id) {
             let nothing = message == Queued::default();
-            return if nothing { Task::none() } else { self.queue_end_edit(true) };
+            return not(if nothing { Task::none() } else { self.queue_end_edit(true) });
         }
         // An agent's questions wait: what is typed is the answer to the one on show, and
         // sending goes on to the next.
         if self.question_of(&thread_id).is_some() {
-            return self.question_update(QuestionMsg::Advance);
+            return not(self.question_update(QuestionMsg::Advance));
         }
         let (task, sent) = self.send_in(&thread_id, &message, mode);
         // The box clears only once the message is in the thread: a send that fails keeps it.
@@ -3963,7 +4014,7 @@ impl App {
             self.quotes.clear();
             self.queue_open |= sent == Sent::Waits;
         }
-        task
+        (task, sent)
     }
 
     /// Sends a message in a thread, by the rules of the composer: from there, or from another

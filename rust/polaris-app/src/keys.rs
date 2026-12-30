@@ -55,8 +55,17 @@ pub enum Action {
     EditQueued,
     /// Copies the number of the pull request in sight.
     CopyPull,
+    /// Copies what names the thread elsewhere: its pull request's address, or its agent's session.
+    CopyThread,
     /// Light, dark, or as the system has it.
     Appearance,
+    /// The list of the themes.
+    Themes,
+    /// Sends the message and opens a new thread.
+    SendAway,
+    /// The agent above the one whose models the picker shows, or below it.
+    RailUp,
+    RailDown,
     /// The nth thread of the sidebar, and while the model picker is open the nth model it lists
     /// (0 is the first).
     Nth(usize),
@@ -125,6 +134,8 @@ pub const SHORTCUTS: &[Shortcut] = &[
     shift("composer.workspace", "x", Action::Checkout, "Choose where a new thread works"),
     shift("composer.branch", "g", Action::Branch, "Choose the branch of a new thread"),
     shift("modelPicker.toggle", "m", Action::ModelPicker, "Choose the model"),
+    shift("modelPicker.previousProvider", "Up", Action::RailUp, "In the model picker, go to the agent above"),
+    shift("modelPicker.nextProvider", "Down", Action::RailDown, "In the model picker, go to the agent below"),
     shift("composer.effort", "e", Action::Effort, "Choose the reasoning level"),
     shift("composer.mode", "a", Action::Access, "Choose what the agent may do"),
     on("terminal.toggle", "j", Action::Terminal, "Show or hide the terminals"),
@@ -133,13 +144,16 @@ pub const SHORTCUTS: &[Shortcut] = &[
     on("rightPanel.close", "w", Action::CloseRightPanel, "Close the right panel"),
     on("diff.toggle", "d", Action::Diff, "Show or hide the changes"),
     on("editor.openFavorite", "o", Action::OpenIn, "Open the project in your editor"),
+    alt("composer.sendAndNewThread", "Enter", Action::SendAway, "Send the message and open a new thread"),
     on("composer.stash", "s", Action::Stash, "Stash the prompt, or bring a stashed one back"),
     shift("thread.steerQueuedMessage", "Enter", Action::SteerQueued, "Send the first queued message now, as a steer"),
     Shortcut { bare: true, ..alt("thread.editQueuedMessage", "Up", Action::EditQueued, "Edit the last queued message") },
     shift("thread.settle", "s", Action::Settle, "Settle the thread, or bring it back"),
     shift("thread.pin", "p", Action::Pin, "Pin the thread, or take its pin off"),
     shift("pullRequest.copyNumber", "k", Action::CopyPull, "Copy the pull request's number"),
+    shift("thread.copyReference", "c", Action::CopyThread, "Copy the pull request's address, or the session's ID"),
     on("usage.open", "u", Action::Usage, "Open Usage"),
+    alt("theme.select", "a", Action::Themes, "Change the theme"),
     Shortcut { alt: true, ..shift("appearance.cycle", "a", Action::Appearance, "Switch between light, dark and the system's look") },
 ];
 

@@ -435,6 +435,76 @@ impl std::fmt::Display for FollowUp {
     }
 }
 
+/// Which keys send what is typed in the composer (the Electron app's `sendShortcut`). Shift+Enter
+/// begins a new line with each of them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SendKey {
+    #[default]
+    Enter,
+    /// Enter sends one line. In a message of several it begins the next, and Ctrl+Enter sends.
+    ModEnterMultiline,
+    /// Enter begins a new line, Ctrl+Enter sends.
+    ModEnter,
+}
+
+impl SendKey {
+    pub const ALL: [SendKey; 3] = [SendKey::Enter, SendKey::ModEnterMultiline, SendKey::ModEnter];
+
+    /// Enter alone begins a new line in a message that has so many.
+    pub fn breaks(self, lines: usize) -> bool {
+        match self {
+            SendKey::Enter => false,
+            SendKey::ModEnterMultiline => lines > 1,
+            SendKey::ModEnter => true,
+        }
+    }
+}
+
+impl std::fmt::Display for SendKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let key = if cfg!(target_os = "macos") { "⌘" } else { "Ctrl" };
+        match self {
+            SendKey::Enter => f.write_str("Enter"),
+            SendKey::ModEnterMultiline => write!(f, "{key} + Enter for multiline prompts"),
+            SendKey::ModEnter => write!(f, "{key} + Enter always"),
+        }
+    }
+}
+
+/// How wide the chat's column may get in a wide window (the Electron app's `chatWidth`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChatWidth {
+    #[default]
+    Comfortable,
+    Wide,
+    Full,
+}
+
+impl ChatWidth {
+    pub const ALL: [ChatWidth; 3] = [ChatWidth::Comfortable, ChatWidth::Wide, ChatWidth::Full];
+
+    /// The most it gets, in pixels.
+    pub fn most(self) -> f32 {
+        match self {
+            ChatWidth::Comfortable => 736.0,
+            ChatWidth::Wide => 1152.0,
+            ChatWidth::Full => f32::INFINITY,
+        }
+    }
+}
+
+impl std::fmt::Display for ChatWidth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            ChatWidth::Comfortable => "Comfortable",
+            ChatWidth::Wide => "Wide",
+            ChatWidth::Full => "Full",
+        })
+    }
+}
+
 /// Where the windows go that agents open while they test an app ([`crate::screen`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -708,6 +778,14 @@ pub struct Settings {
     /// Quiet days after which a thread settles by itself; 0 never.
     #[serde(default = "three")]
     pub auto_settle_days: u32,
+    /// Which keys send a message.
+    #[serde(default)]
+    pub send_key: SendKey,
+    #[serde(default)]
+    pub chat_width: ChatWidth,
+    /// How the time of day is said.
+    #[serde(default)]
+    pub hours: crate::clock::Hours,
     /// A thread that ran into its agent's usage limit goes on by itself once that is reset.
     #[serde(default)]
     pub auto_resume: bool,
@@ -1190,6 +1268,15 @@ pub fn new_uuid() -> String {
 #[cfg(test)]
 mod layout_tests {
     use super::*;
+
+    #[test]
+    fn enter_sends_or_begins_a_new_line() {
+        let breaks = |key: SendKey| [1, 2].map(|lines| key.breaks(lines));
+        assert_eq!(SendKey::ALL.map(breaks), [[false, false], [false, true], [true, true]]);
+        // By the names that the Electron app has for them.
+        let kept = |key: SendKey| serde_json::to_string(&key).unwrap();
+        assert_eq!(SendKey::ALL.map(kept), [r#""enter""#, r#""mod-enter-multiline""#, r#""mod-enter""#]);
+    }
 
     #[test]
     fn a_uuid_is_one_and_never_the_same() {

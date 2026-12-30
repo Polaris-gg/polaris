@@ -210,7 +210,11 @@ In the code: a row made with `ui::setting` and a part of a page made with `ui::g
 - **What can be a shortcut**: a character, Enter, Tab, Space, an arrow, Home, Page Up and the like together with Ctrl (⌘ on a Mac) or Alt, with or without Shift, or a function key alone. Held down, it counts once.
 - **Keys that do something already** are refused, and the page says what. Another shortcut can give them up (_Use it here_); a text field (copy, paste, undo, moving the caret), a [keyword](#keywords) and an action of a [project](#project-actions) keep theirs.
 - **By number**: Ctrl+1 to Ctrl+9 open the first nine threads of the sidebar, whose rows show the keys while you hold Ctrl. While the model picker is open they pick from its list. Ctrl+Shift+[ and Ctrl+Shift+] go to the thread above or below.
-- **For a new thread**: Ctrl+Shift+X chooses where it works and Ctrl+Shift+G its branch. Ctrl+Shift+P pins the thread on screen, Ctrl+Shift+K copies the number of the pull request in sight, and Ctrl+Alt+Shift+A goes from light to dark to the system's look.
+- **In the model picker**: Ctrl+Shift+↑ and Ctrl+Shift+↓ go from agent to agent.
+- **For a new thread**: Ctrl+Shift+X chooses where it works and Ctrl+Shift+G its branch. Ctrl+Alt+Enter [sends the message and opens the next](#sending-steering-and-stopping).
+- **For the one on screen**: Ctrl+Shift+P pins it, Ctrl+Shift+K copies the number of the pull request in sight, and Ctrl+Shift+C its address, or else the ID of the agent's session.
+- **For the look**: Ctrl+Alt+A lists the themes, and Ctrl+Alt+Shift+A goes from light to dark to the system's look.
+- **On the page Usage** C, T and L open Cost, Tokens and Limits, and Ctrl+Shift+1 to 5 choose the span. These two stay as they are.
 - **In a terminal or a web page** only the shortcuts listed there hold, because the rest of the keys are theirs.
 
 What you changed is kept in the settings, under the names that the Electron app has for these commands. When a new version comes with a shortcut whose keys you gave to something else, yours stay, and the new one has none until you choose. Left out of what the Electron app has: conditions ("when"), more than one combination for a command, and the file `keybindings.json`.
@@ -327,6 +331,8 @@ Tested in the real window with two such devices on one Windows computer: the cod
 ## Look
 
 Modeled on the Electron app and checked against a screenshot of it (dark): one rounded window with the sidebar (#0c0c0c) and the page (#121212) split by a hairline, a green glow with faint blueprint art over the sidebar header, borderless thread cards (selected = soft fill), the header bot, a centered "What should we build in …?" with the composer for new threads, the composer card (#171717, model · effort · access separated by hairlines, a gray "Isolated" button) with the checkout / ref strip under it, the project panel docked on the right (see below) and the footer icons (Settings, Home, Workspace, Tools, refresh). `icons.rs` has Lucide icons as inline SVGs (ISC, `assets/lucide-NOTICE.md`). Settings has the Electron app's sections; what a section leaves out is said above or below.
+
+**Chat width** (Settings → Appearance → Interface) says how wide the chat's column may get: 736 px (Comfortable, at first), 1152 px (Wide), or all there is (Full). **Time format** (Settings → General) says times with twelve or twenty-four hours, or as this computer's clock has them (`polaris-core/src/clock.rs`). Ctrl+K changes the theme, light and dark, and Calm mode.
 
 ### Matugen wallpaper colors
 
@@ -586,6 +592,10 @@ The text shows whole as soon as the agent is done with it: Claude Code and Codex
 ## Sending, steering and stopping
 
 The composer's round button (`send.rs`, after the Electron app's `ComposerPrimaryActions.tsx`) sends, queues, steers or stops. With nothing running it **sends**, as Enter does. While a turn runs and something is typed it **queues** the message behind that turn or **steers** the turn with it, as Enter does then, by the "Follow-up behavior" setting (see "Queued messages" below); steering tells the agent now, in the middle of its work. While a turn runs and nothing is typed it **stops** the turn. Its size, place, colours, arrow, its growth under the pointer and the light under its lower edge are the Electron app's. Over that it wears a small night sky of its own: a lit body, a few stars, and two sparkles on its rim (the shape of `assets/sparkle.svg`, in the theme's warning colour) that twinkle while there is something to send. Send has the theme's action colour, Steer its attention colour deepened until white reads on it, Stop its error colour. Calm mode keeps the stars still.
+
+**Which keys send** is up to Settings → General → **Send shortcut**: Enter (at first), Ctrl+Enter once a message has several lines, or Ctrl+Enter always. Where Enter does not send it begins a new line, as Shift+Enter always does.
+
+**In the background**: Ctrl+Alt+Enter sends the message and opens a new thread of the project for the next one, with the same agent, model and access. In a thread in which nothing was sent yet Ctrl+Enter does so too, and a toast leads back to it. (`App::send_away`; the Electron app's `composer.sendBackground` and `composer.sendAndNewThread`.)
 
 A steered message is part of the turn it steered (`steer` on a user message in the state file, written only when set: a build from before reads it as a plain prompt). The turn keeps its clock, its one "Worked for" line and its list of changed files, and the message says "Steer" above its bubble, as in the Electron app.
 
