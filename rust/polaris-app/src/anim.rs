@@ -869,22 +869,23 @@ impl<M: Clone + 'static, T, R: iced::advanced::Renderer> Widget<M, T, R> for Hov
         let st = tree.state.downcast_mut::<HoverState>();
         let bounds = layout.bounds();
         st.bounds = bounds;
-        match event {
-            Event::Mouse(mouse::Event::CursorMoved { .. } | mouse::Event::CursorLeft | mouse::Event::WheelScrolled { .. })
-            | Event::Window(iced::window::Event::Unfocused) => {
-                let over = cursor.position().is_some_and(|p| bounds.contains(p) && viewport.contains(p));
-                if over != st.over {
-                    st.over = over;
-                    st.hover.set(if over { 1.0 } else { 0.0 }, if over { HOVER_IN } else { HOVER_OUT });
-                    shell.request_redraw();
-                }
+        let moved = matches!(
+            event,
+            Event::Mouse(mouse::Event::CursorMoved { .. } | mouse::Event::CursorLeft | mouse::Event::WheelScrolled { .. }) | Event::Window(iced::window::Event::Unfocused)
+        );
+        let drawn = is_redraw(event);
+        // What lies under a resting pointer changes, too, when things around it come and go. In a
+        // menu only the mouse that moves takes the highlight from the keyboard.
+        if moved || drawn && !st.row {
+            let over = cursor.position().is_some_and(|p| bounds.contains(p) && viewport.contains(p));
+            if over != st.over {
+                st.over = over;
+                st.hover.set(if over { 1.0 } else { 0.0 }, if over { HOVER_IN } else { HOVER_OUT });
+                shell.request_redraw();
             }
-            e if is_redraw(e) => {
-                if st.hover.running() || st.active.running() {
-                    shell.request_redraw();
-                }
-            }
-            _ => {}
+        }
+        if drawn && (st.hover.running() || st.active.running()) {
+            shell.request_redraw();
         }
     }
     fn mouse_interaction(&self, tree: &Tree, layout: Layout<'_>, cursor: mouse::Cursor, viewport: &Rectangle, renderer: &R) -> mouse::Interaction {
@@ -2147,6 +2148,39 @@ mod menu_tests {
         assert!((corner.x - 300.0).abs() < 1e-3 && (corner.y - 500.0).abs() < 1e-3, "{corner:?}");
         let far = Point::new(b.x + b.width, b.y) * grow;
         assert!((far.x - 496.0).abs() < 1e-3 && (far.y - 402.0).abs() < 1e-3, "2 % in from the far corner: {far:?}");
+    }
+}
+
+#[cfg(test)]
+mod hover_tests {
+    use super::*;
+    use iced::widget::space;
+
+    /// Has a face of 100 x 20 px at `y` hear of `event` with the pointer resting at (50, 10), and
+    /// says whether it is lit.
+    fn lit(face: &mut Hover<'_, (), (), ()>, tree: &mut Tree, y: f32, event: Event) -> bool {
+        let all = Rectangle { x: 0.0, y: 0.0, width: 200.0, height: 200.0 };
+        let node = face.layout(tree, &(), &layout::Limits::new(Size::ZERO, all.size())).move_to(iced::Point::new(0.0, y));
+        let cursor = mouse::Cursor::Available(iced::Point::new(50.0, 10.0));
+        face.update(tree, &event, Layout::new(&node), cursor, &(), &mut iced::advanced::clipboard::Null, &mut Shell::new(&mut vec![]), &all);
+        tree.state.downcast_ref::<HoverState>().over
+    }
+
+    #[test]
+    fn a_face_that_moves_is_lit_by_where_it_is() {
+        let face = || hover::<(), (), ()>(space().width(100).height(20), Color::WHITE, 0.0);
+        let (moved, drawn) = (|| Event::Mouse(mouse::Event::CursorMoved { position: iced::Point::new(50.0, 10.0) }), || Event::Window(iced::window::Event::RedrawRequested(Instant::now())));
+        let mut card = face();
+        let mut tree = Tree::new(&card as &dyn Widget<(), (), ()>);
+        assert!(lit(&mut card, &mut tree, 0.0, moved()));
+        // Another row came above it, and the mouse stays where it is.
+        assert!(!lit(&mut card, &mut tree, 40.0, drawn()));
+        assert!(lit(&mut card, &mut tree, 0.0, drawn()));
+        // A menu's row waits for the mouse.
+        let mut row = face().runs(());
+        let mut tree = Tree::new(&row as &dyn Widget<(), (), ()>);
+        assert!(!lit(&mut row, &mut tree, 0.0, drawn()));
+        assert!(lit(&mut row, &mut tree, 0.0, moved()));
     }
 }
 

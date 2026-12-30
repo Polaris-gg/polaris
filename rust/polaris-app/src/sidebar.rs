@@ -198,6 +198,21 @@ impl App {
         all
     }
 
+    /// The thread's row is not in the list, but on one of the shelves at the sidebar's foot.
+    pub(crate) fn on_a_shelf(&self, th: &Thread) -> bool {
+        let works = || !self.store.state.is_pinned(&th.id) && self.busy(th);
+        self.search.trim().is_empty() && (self.place(th, now_secs()) != Place::Active || works())
+    }
+
+    /// A row that goes to a shelf, or comes from one, leaves the pointer behind. Runs after every
+    /// message.
+    pub(crate) fn hover_sync(&mut self) {
+        let shelf = self.hover_thread.as_deref().and_then(|id| self.thread(id)).map(|th| self.on_a_shelf(th));
+        if shelf != Some(self.hover_shelf) {
+            self.hover_thread = None;
+        }
+    }
+
     /// The thread after this one, and round the end, among those that are neither snoozed nor
     /// settled (`planForwardNavigation` in `Sidebar.tsx`).
     pub(crate) fn next_card(&self, lead: &str) -> Option<String> {
@@ -758,6 +773,18 @@ mod tests {
         pin(app, old, true);
         assert_eq!(seen(app), "old b|c|||");
         assert_eq!(app.next_card(c).as_deref(), Some(old), "after the last one comes the first");
+
+        // The pointer stays behind when a row goes to a shelf, and with one that moves in the list.
+        let lit = |app: &App| app.hover_thread.is_some();
+        tell(app, Msg::Hover(c.to_owned()));
+        pin(app, c, true);
+        assert!(lit(app));
+        tell(app, Msg::Settle(c.to_owned(), true));
+        assert!(!lit(app));
+        tell(app, Msg::Hover(c.to_owned()));
+        assert!(lit(app));
+        tell(app, Msg::Settle(c.to_owned(), false));
+        assert_eq!((seen(app).as_str(), lit(app)), ("old b|c|||", false));
 
         // One whose snooze is over is where it was, and says so until that was seen.
         let woke = |app: &App| settle::woke(app.thread(b).unwrap(), now_secs());

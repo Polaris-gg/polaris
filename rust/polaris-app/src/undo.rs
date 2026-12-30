@@ -136,18 +136,12 @@ impl App {
         self.thread_menu = None;
         let shown = self.in_sight(id) && deed.is_none_or(Deed::leaves);
         let next = self.next_card(id);
-        let now = polaris_core::model::now_secs();
         let Some((project, before)) = self.thread(id).map(|th| (th.project_id.clone(), Filed::of(&self.store.state, th))) else { return Task::none() };
-        let stood = self.thread(id).map(|th| self.place(th, now));
         self.store.thread_mut(id).map(change);
         if deed.is_some_and(Deed::unpins) {
             self.store.state.unpin(id);
         }
         let Some(after) = self.thread(id).map(|th| Filed::of(&self.store.state, th)) else { return Task::none() };
-        // Its row goes to another list, and the pointer stays behind.
-        if self.thread(id).map(|th| self.place(th, now)) != stood {
-            self.hover_thread = None;
-        }
         self.persist();
         let Some(deed) = deed.filter(|_| after != before) else { return Task::none() };
         // What is archived is in no list any more, wherever it was.
@@ -158,7 +152,7 @@ impl App {
 
     /// Throws away what waits in a thread's composer, and the thread, too, where nothing was sent.
     pub(crate) fn discard_draft(&mut self, id: &str) -> Task<Msg> {
-        (self.thread_menu, self.hover_thread) = (None, None);
+        self.thread_menu = None;
         let shown = self.in_sight(id);
         let Some(thrown) = self.throw_draft(id) else { return Task::none() };
         let left = if self.thread(id).is_none() { self.leave(id, None, Msg::GoHome) } else { Task::none() };

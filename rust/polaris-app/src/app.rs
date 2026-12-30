@@ -1010,6 +1010,8 @@ pub struct App {
     pub(crate) undos: crate::undo::Undos,
     /// The sidebar row under the pointer (it grows a Settle button).
     pub hover_thread: Option<String>,
+    /// Its row stands on a shelf at the sidebar's foot.
+    pub(crate) hover_shelf: bool,
     pub show_settled: bool,
     pub show_snoozed: bool,
     /// The pages and threads opened, for the back and forward arrows.
@@ -1317,6 +1319,7 @@ impl App {
             skill_filter: String::new(),
             skill_source: false,
             hover_thread: None,
+            hover_shelf: false,
             show_settled: false,
             show_snoozed: false,
             nav: Default::default(),
@@ -1986,6 +1989,7 @@ impl App {
         self.swap_draft(thread_before, text_before);
         self.split_words();
         self.drafts_opened(&sight_before);
+        self.hover_sync();
         if retyped {
             self.question_typed();
         }
@@ -3165,7 +3169,10 @@ impl App {
             }
             Msg::LinkClicked(uri) => return self.open_link(uri, crate::keys::command_held()),
             Msg::WindowResized(size) => self.window = size,
-            Msg::Hover(id) => self.hover_thread = Some(id),
+            Msg::Hover(id) => {
+                self.hover_shelf = self.thread(&id).is_some_and(|th| self.on_a_shelf(th));
+                self.hover_thread = Some(id);
+            }
             Msg::Unhover(id) => {
                 if self.hover_thread.as_deref() == Some(id.as_str()) {
                     self.hover_thread = None;
