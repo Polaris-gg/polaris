@@ -538,6 +538,8 @@ pub enum Msg {
     ToggleSidebar,
     /// To the page or thread shown before this one, and back again.
     NavBack,
+    /// Opens the next thread that waits for the user.
+    ReviewNext,
     NavForward,
     /// The sidebar's filter menu, open or closed.
     FilterMenu(bool),
@@ -1725,6 +1727,7 @@ impl App {
             A::Sidebar => Some(Msg::ToggleSidebar),
             A::Back => Some(Msg::NavBack),
             A::Forward => Some(Msg::NavForward),
+            A::ReviewNext => Some(Msg::ReviewNext),
             A::Palette => Some(Msg::Palette(crate::palette::PaletteMsg::Toggle)),
             A::GoToFile => Some(Msg::Palette(crate::palette::PaletteMsg::Find(crate::palette::View::Files))),
             A::FindText => Some(Msg::Palette(crate::palette::PaletteMsg::Find(crate::palette::View::Text))),
@@ -2319,6 +2322,7 @@ impl App {
                 let open = folder.and_then(|dir| self.thread_in(&dir)).map_or(Task::none(), |id| Task::done(Msg::SelectThread(id)));
                 return Task::batch([front, open]);
             }
+            Msg::ReviewNext => return self.review_next(),
             Msg::GoHome => {
                 self.page = Page::Dashboard;
                 self.hour = local_hour();
@@ -5420,11 +5424,13 @@ pub(crate) fn hear_keys(ev: event::Event, status: event::Status, _window: iced::
     match ev {
         // A terminal with the focus owns all keys but a few.
         event::Event::Keyboard(iced::keyboard::Event::KeyPressed { key, modifiers, repeat, .. }) if crate::term_view::focused().is_some() => {
-            crate::term_keys::own(&key, modifiers).filter(|_| !repeat).map(|own| Msg::Term(TermMsg::Key(own)))
+            let own = || crate::term_keys::own(&key, modifiers).map(|own| Msg::Term(TermMsg::Key(own)));
+            crate::keys::everywhere(&key, modifiers).map(Msg::Shortcut).or_else(own).filter(|_| !repeat)
         }
         // So does a web page.
         event::Event::Keyboard(iced::keyboard::Event::KeyPressed { key, modifiers, repeat, .. }) if crate::page_view::focused().is_some() => {
-            crate::page_keys::own(&key, modifiers).filter(|_| !repeat).map(|own| Msg::Web(WebMsg::Key(own)))
+            let own = || crate::page_keys::own(&key, modifiers).map(|own| Msg::Web(WebMsg::Key(own)));
+            crate::keys::everywhere(&key, modifiers).map(Msg::Shortcut).or_else(own).filter(|_| !repeat)
         }
         event::Event::Keyboard(iced::keyboard::Event::KeyPressed { key, modifiers, text, repeat, .. }) => match key.as_ref() {
             // A key held down goes on as a shortcut of the app, not as a keyword's: a

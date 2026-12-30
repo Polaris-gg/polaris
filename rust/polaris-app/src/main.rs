@@ -82,6 +82,7 @@ mod minimap;
 mod named;
 mod nav;
 mod new_pull;
+mod next_up;
 mod open_in;
 mod popups;
 mod providers_view;

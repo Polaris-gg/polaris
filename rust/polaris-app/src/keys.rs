@@ -11,6 +11,8 @@ pub enum Action {
     Sidebar,
     Back,
     Forward,
+    /// The next thread that waits for the user.
+    ReviewNext,
     Palette,
     /// Finds a file of the project by its name.
     GoToFile,
@@ -76,6 +78,7 @@ pub const SHORTCUTS: &[Shortcut] = &[
     on("b", Action::Sidebar, "Show or hide the sidebar"),
     on("[", Action::Back, "Go back"),
     on("]", Action::Forward, "Go forward"),
+    shift("r", Action::ReviewNext, "Open the next thread that needs you"),
     on("n", Action::NewThread, "New thread"),
     shift("o", Action::NewThread, "New thread"),
     shift("n", Action::NewThreadHere, "New thread in this project"),
@@ -214,6 +217,15 @@ pub fn action_for(key: &str, shift: bool, alt: bool) -> Option<Action> {
     SHORTCUTS.iter().find(|s| !s.bare && s.key.eq_ignore_ascii_case(key) && s.shift == shift && s.alt == alt).map(|s| s.action)
 }
 
+/// The shortcuts that hold everywhere: also while a terminal or a web page has the keys.
+pub const EVERYWHERE: [Action; 1] = [Action::ReviewNext];
+
+/// The action of such a shortcut.
+pub fn everywhere(key: &iced::keyboard::Key, held: iced::keyboard::Modifiers) -> Option<Action> {
+    let iced::keyboard::Key::Character(c) = key else { return None };
+    action_for(c, held.shift(), held.alt()).filter(|action| held.command() && EVERYWHERE.contains(action))
+}
+
 static HINTS: LazyLock<HashMap<Action, String>> = LazyLock::new(|| {
     let mut hints = HashMap::new();
     for s in SHORTCUTS {
@@ -256,6 +268,25 @@ mod tests {
         // Shift makes it another key: Ctrl+Shift+[ is not Back.
         assert_eq!(action_for("[", true, false), None);
         assert_eq!(action_for("m", false, false), None);
+    }
+
+    #[test]
+    fn some_hold_while_a_terminal_or_a_page_has_the_keys() {
+        use iced::keyboard::{Key, Modifiers, key::Named};
+        let k = |c: &str| Key::Character(c.into());
+        assert_eq!(everywhere(&k("R"), Modifiers::COMMAND | Modifiers::SHIFT), Some(Action::ReviewNext));
+        // Searching the history of a shell, and loading a page again.
+        assert_eq!(everywhere(&k("r"), Modifiers::COMMAND), None);
+        assert_eq!(everywhere(&k("R"), Modifiers::SHIFT), None, "that types it");
+        assert_eq!(everywhere(&k("R"), Modifiers::COMMAND | Modifiers::SHIFT | Modifiers::ALT), None);
+        assert_eq!(everywhere(&k("k"), Modifiers::COMMAND), None, "the others are theirs");
+        assert_eq!(everywhere(&Key::Named(Named::Enter), Modifiers::COMMAND | Modifiers::SHIFT), None);
+        // They have no use of their own for it.
+        for action in EVERYWHERE {
+            let s = SHORTCUTS.iter().find(|s| s.action == action).unwrap();
+            assert!(crate::term_keys::OWN.iter().all(|(_, key, shift, _)| !(key.eq_ignore_ascii_case(s.key) && *shift == s.shift)));
+            assert!(crate::page_keys::OWN.iter().all(|(_, key, shift, _)| !(key.eq_ignore_ascii_case(s.key) && *shift == s.shift)));
+        }
     }
 
     #[test]

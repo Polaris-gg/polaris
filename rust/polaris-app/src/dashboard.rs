@@ -12,6 +12,7 @@ use crate::theme::Tokens;
 use crate::ui;
 use crate::uifont::{self, Wrapping, text};
 use crate::view::*;
+use iced::widget::tooltip::Position;
 use iced::widget::{Column, column, container, row, space};
 use iced::{Alignment, Color, Length, Padding};
 use polaris_core::model::*;
@@ -29,7 +30,17 @@ pub fn greeting_for(hour: u32) -> &'static str {
 /// The threads the dashboard lists (`dashboardThreads.ts`): up to `active` of those with something
 /// to tell, what went wrong first, then up to `recent` of the others. Give them newest first.
 pub fn pick_threads<T: Copy>(threads: &[(T, Option<Status>)], active: usize, recent: usize) -> (Vec<(T, Status)>, Vec<T>) {
-    let rank = |s: Status| match s {
+    let mut told: Vec<(usize, T, Status)> = threads.iter().enumerate().filter_map(|(i, (th, s))| s.map(|s| (i, *th, s))).collect();
+    told.sort_by_key(|(i, _, s)| (rank(*s), *i));
+    told.truncate(active);
+    let shown: Vec<usize> = told.iter().map(|x| x.0).collect();
+    let rest = threads.iter().enumerate().filter(|(i, _)| !shown.contains(i)).map(|(_, (th, _))| *th).take(recent).collect();
+    (told.into_iter().map(|(_, th, s)| (th, s)).collect(), rest)
+}
+
+/// The place of a state in that list: 0 comes first.
+pub fn rank(status: Status) -> u8 {
+    match status {
         Status::Approval => 0,
         Status::Input => 1,
         Status::PlanReady => 2,
@@ -38,13 +49,7 @@ pub fn pick_threads<T: Copy>(threads: &[(T, Option<Status>)], active: usize, rec
         Status::Working => 5,
         Status::Waiting => 6,
         Status::Done => 7,
-    };
-    let mut told: Vec<(usize, T, Status)> = threads.iter().enumerate().filter_map(|(i, (th, s))| s.map(|s| (i, *th, s))).collect();
-    told.sort_by_key(|(i, _, s)| (rank(*s), *i));
-    told.truncate(active);
-    let shown: Vec<usize> = told.iter().map(|x| x.0).collect();
-    let rest = threads.iter().enumerate().filter(|(i, _)| !shown.contains(i)).map(|(_, (th, _))| *th).take(recent).collect();
-    (told.into_iter().map(|(_, th, s)| (th, s)).collect(), rest)
+    }
 }
 
 /// A state that waits for the user (`NEEDS_YOU` in `DashboardGreeting.tsx`).
@@ -405,9 +410,7 @@ impl App {
 
     pub fn dashboard_page(&self, t: Tokens) -> El<'_> {
         // Threads: what has something to tell, then the most recent.
-        let mut all: Vec<&Thread> = self.store.state.threads.iter().filter(|th| th.lead.is_none() && self.project(&th.project_id).is_some_and(|p| !p.hidden)).collect();
-        all.sort_by_key(|th| std::cmp::Reverse(th.updated_at));
-        let told: Vec<(&Thread, Option<Status>)> = all.iter().map(|th| (*th, self.status_told(th))).collect();
+        let told: Vec<(&Thread, Option<Status>)> = self.threads_in_sight().into_iter().map(|th| (th, self.told(th))).collect();
         let (active, recent) = pick_threads(&told, 5, 6);
         let tall = active.len() + recent.len() >= THREADS_TALL_FROM;
 
@@ -422,10 +425,11 @@ impl App {
         ]
         .spacing(14)
         .align_y(Alignment::Center);
-        // "Review next" opens the thread that wants the user most: the list is ranked, so it is
-        // the first that waits (`nextForReview`). The button is the Electron app's `sm`, 28 px.
-        if let Some((next, _)) = active.iter().find(|(_, s)| needs_you(*s)) {
-            greeting = greeting.push(space::horizontal()).push(ui::btn("Review next").primary().on(Msg::SelectThread(next.id.clone())).el(t));
+        // "Review next" opens the thread that wants the user most (`nextForReview`). The button is
+        // the Electron app's `sm`, 28 px; the shortcut is ours.
+        if needs > 0 {
+            let keys = crate::keys::hint(crate::keys::Action::ReviewNext);
+            greeting = greeting.push(space::horizontal()).push(ui::tip(t, ui::btn("Review next").primary().on(Msg::ReviewNext).el(t), "Open the next thread that needs you", keys, Position::Bottom));
         }
 
         let now = now_secs();

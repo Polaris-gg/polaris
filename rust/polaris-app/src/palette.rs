@@ -210,8 +210,11 @@ impl App {
         if several {
             actions.push(Command { more: true, ..c("square-pen", "New thread in…", &["project", "pick", "choose", "select"], Msg::Palette(PaletteMsg::NewThreadIn)).keys(Action::NewThread) });
         }
+        actions.push(c("monitor", "New computer thread", &["no project", "without project", "none", "chat"], Msg::NewComputerThread).keys(Action::NewComputerThread));
+        if self.waits() {
+            actions.push(c("shield-question-mark", "Review next", &["thread", "needs you", "waiting", "approval", "question", "plan", "attention"], Msg::ReviewNext).keys(Action::ReviewNext));
+        }
         actions.extend([
-            c("monitor", "New computer thread", &["no project", "without project", "none", "chat"], Msg::NewComputerThread).keys(Action::NewComputerThread),
             c("file-search", "Go to file", &["open file", "file picker", "find file", "quick open"], Msg::Palette(PaletteMsg::Find(View::Files))).keys(Action::GoToFile),
             c("text-search", "Search project contents", &["search project", "find in files", "grep", "content search", "text search"], Msg::Palette(PaletteMsg::Find(View::Text))).keys(Action::FindText),
             c("folder-plus", "Add project", &["folder", "clone", "repository", "repositories", "organization", "import"], Msg::OpenAdd),
