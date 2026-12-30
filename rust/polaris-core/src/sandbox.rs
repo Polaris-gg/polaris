@@ -762,7 +762,7 @@ mod tests {
         // As the project itself, and as a repository in the project's folder.
         for project in [&dir, &root] {
             set_isolated(project, true);
-            assert_eq!(crate::pulls::repos_in(project), [dir.clone()]);
+            assert_eq!(crate::pulls::repos_in(project), std::slice::from_ref(&dir));
             crate::git::info(&dir).unwrap();
             crate::git::changes(&dir);
             crate::checkpoint::capture(&dir, "refs/polaris/checkpoints/t/turn/0").unwrap();

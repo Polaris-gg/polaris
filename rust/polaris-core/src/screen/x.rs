@@ -94,7 +94,7 @@ impl Client {
         c.atoms = (c.atom("WM_PROTOCOLS")?, c.atom("WM_DELETE_WINDOW")?, c.atom("_NET_WM_NAME")?);
         let map = c.ask(101, 0, &[&[first_key, last_key - first_key + 1, 0, 0]])?.context("no keys")?;
         c.per_key = (map[1] as usize).max(1);
-        c.keys = map[32..].chunks_exact(4).map(|k| u32_at(k, 0)).collect();
+        c.keys = map[32..].as_chunks::<4>().0.iter().map(|k| u32_at(k, 0)).collect();
         Ok(c)
     }
 
@@ -170,7 +170,7 @@ impl Client {
 
     fn close(&mut self, window: u32) -> Result<()> {
         let (protocols, delete, _) = self.atoms;
-        if self.property(window, protocols)?.chunks_exact(4).any(|a| u32_at(a, 0) == delete) {
+        if self.property(window, protocols)?.as_chunks::<4>().0.iter().any(|a| u32_at(a, 0) == delete) {
             let mut event = vec![33, 32, 0, 0];
             event.extend([window, protocols, delete, 0, 0, 0, 0].map(u32::to_ne_bytes).concat());
             return self.send(25, 0, &[&window.to_ne_bytes(), &0u32.to_ne_bytes(), &event]);
@@ -310,7 +310,7 @@ impl Client {
         all.drain(..32);
         all.truncate((WIDTH * HEIGHT * 4) as usize);
         // Blue, green, red and nothing, in the server's byte order (this computer's).
-        for p in all.chunks_exact_mut(4) {
+        for p in all.as_chunks_mut::<4>().0 {
             let v = u32::from_ne_bytes([p[0], p[1], p[2], p[3]]);
             p.copy_from_slice(&[(v >> 16) as u8, (v >> 8) as u8, v as u8, 255]);
         }
@@ -371,7 +371,7 @@ impl Client {
 
     fn children(&mut self) -> Result<Vec<u32>> {
         let Some(tree) = self.ask(15, 0, &[&self.root.to_ne_bytes()])? else { bail!("no root window") };
-        Ok(tree[32..].chunks_exact(4).take(u16_at(&tree, 16) as usize).map(|c| u32_at(c, 0)).collect())
+        Ok(tree[32..].as_chunks::<4>().0.iter().take(u16_at(&tree, 16) as usize).map(|c| u32_at(c, 0)).collect())
     }
 }
 
