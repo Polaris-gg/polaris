@@ -168,10 +168,12 @@ pub enum Section {
     Connections,
     Archive,
     Updates,
+    Diagnostics,
+    Licenses,
 }
 
 impl Section {
-    /// Same order and labels as the web app's settings sidebar.
+    /// Same order and labels as the web app's settings sidebar. The last two are opened from General.
     pub const ALL: [Section; 14] = [
         Section::General,
         Section::Appearance,
@@ -205,6 +207,8 @@ impl Section {
             Section::Connections => "Connections",
             Section::Archive => "Archive",
             Section::Updates => "Updates",
+            Section::Diagnostics => "Diagnostics",
+            Section::Licenses => "Open-source licenses",
         }
     }
 }
@@ -695,6 +699,8 @@ pub enum Msg {
     Combined(CombinedMsg),
     Storage(crate::storage::StorageMsg),
     Source(crate::source_control::SourceMsg),
+    Diag(crate::diagnostics::DiagMsg),
+    License(crate::licenses::LicenseMsg),
     /// Two threads side by side (`split.rs`).
     Split(crate::split::SplitMsg),
     Files(crate::file_tab::FilesMsg),
@@ -1077,6 +1083,8 @@ pub struct App {
     pub search: String,
     /// What the settings sidebar is searching for.
     pub settings_search: String,
+    /// Which setting its page is shown at, by its name in the search. The number is another one for each.
+    pub settings_seek: (u64, Option<&'static str>),
     /// "Legacy features" on the General page is folded open.
     pub legacy_open: bool,
     /// The tool the Tools button opens.
@@ -1142,6 +1150,8 @@ pub struct App {
     pub link: crate::link::Link,
     pub storage: crate::storage::Storage,
     pub source: crate::source_control::Source,
+    pub diagnostics: crate::diagnostics::Diagnostics,
+    pub licenses: crate::licenses::Licenses,
     pub acp: crate::acp_view::AcpUi,
     /// The state Settings shows Frogurt in.
     pub frog_preview: polaris_frog::State,
@@ -1345,6 +1355,8 @@ impl App {
             diffs: Default::default(),
             storage: Default::default(),
             source: Default::default(),
+            diagnostics: Default::default(),
+            licenses: Default::default(),
             combined: Default::default(),
             files: Default::default(),
             terms: Default::default(),
@@ -1357,6 +1369,7 @@ impl App {
             hour: local_hour(),
             search: String::new(),
             settings_search: String::new(),
+            settings_seek: (0, None),
             legacy_open: false,
             last_tool: Page::Skills,
             path_open: false,
@@ -1445,6 +1458,8 @@ impl App {
             Ok("archive") => app.page = Page::Settings(Section::Archive),
             Ok("updates") => app.page = Page::Settings(Section::Updates),
             Ok("source") => app.page = Page::Settings(Section::SourceControl),
+            Ok("diagnostics") => app.page = Page::Settings(Section::Diagnostics),
+            Ok("licenses") => app.page = Page::Settings(Section::Licenses),
             Ok("acp") => app.page = Page::Settings(Section::AcpAgents),
             Ok("project") => app.page = Page::Settings(Section::Project),
             Ok("filter") => {
@@ -1580,6 +1595,7 @@ impl App {
         let signed = match app.page {
             Page::Settings(Section::Providers) => app.setup_update(crate::providers_view::SetupMsg::Check),
             Page::Settings(Section::SourceControl) => app.source_update(crate::source_control::SourceMsg::Look),
+            Page::Settings(Section::Diagnostics) => app.diag_update(crate::diagnostics::DiagMsg::Look),
             _ => Task::none(),
         };
         let usage = Task::batch([app.fetch_usage(), app.fetch_quota(false), app.load_history(), open, signed, app.load_backdrop()]);
@@ -2500,6 +2516,8 @@ impl App {
             Msg::Combined(msg) => return self.combined_update(msg),
             Msg::Storage(msg) => return self.storage_update(msg),
             Msg::Source(msg) => return self.source_update(msg),
+            Msg::Diag(msg) => return self.diag_update(msg),
+            Msg::License(msg) => self.license_update(msg),
             Msg::Split(m) => return self.split_update(m),
             Msg::Files(msg) => return self.files_update(msg),
             Msg::TurnPicture(id, began, picture) => {
@@ -2803,16 +2821,22 @@ impl App {
                 if crate::settings_view::LEGACY.contains(&title) {
                     self.legacy_open = true;
                 }
-                return self.update_inner(Msg::GoSection(section));
+                let task = self.update_inner(Msg::GoSection(section));
+                self.settings_seek = (self.settings_seek.0 + 1, Some(title));
+                return task;
             }
             Msg::ToggleLegacy => self.legacy_open = !self.legacy_open,
             Msg::GoSection(s) => {
                 self.popup = None;
                 self.settings_search.clear();
+                self.settings_seek.1 = None;
                 self.page = Page::Settings(s);
                 self.draft = None;
                 if s == Section::SourceControl {
                     return self.source_update(crate::source_control::SourceMsg::Look);
+                }
+                if s == Section::Diagnostics {
+                    return self.diag_update(crate::diagnostics::DiagMsg::Look);
                 }
                 if s == Section::Providers {
                     return Task::batch([load_providers(), self.setup_update(crate::providers_view::SetupMsg::Check)]);

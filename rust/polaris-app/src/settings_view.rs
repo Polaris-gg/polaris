@@ -1,6 +1,7 @@
 //! Settings: a nav sidebar (same sections as the web app) and section cards.
 
 use crate::app::*;
+use crate::diff_tab::DiffMsg;
 use crate::icons::icon;
 use crate::theme::Tokens;
 use crate::view::*;
@@ -26,6 +27,8 @@ fn section_icon(s: Section) -> &'static str {
         Section::Connections => "link-2",
         Section::Archive => "archive",
         Section::Updates => "download",
+        Section::Diagnostics => "activity",
+        Section::Licenses => "scroll-text",
     }
 }
 
@@ -61,6 +64,8 @@ impl App {
 
         let mut nav = Column::new().spacing(4);
         if query.is_empty() {
+            // What is opened from a page is a part of it.
+            let current = if Section::ALL.contains(&current) { current } else { Section::General };
             for s in Section::ALL {
                 nav = nav.push(crate::sidebar::side_row(t, section_icon(s), s.label(), s == current, Msg::GoSection(s)));
             }
@@ -103,9 +108,12 @@ impl App {
             Section::SnapShots => self.s_snapshots(t),
             Section::Connections => self.s_connections(t),
             Section::Updates => self.s_updates(t),
+            Section::Diagnostics => self.diagnostics_page(t),
+            Section::Licenses => self.licenses_page(t),
         };
         let page = container(body.spacing(32)).padding(Padding { top: 24.0, right: 24.0, bottom: 48.0, left: 24.0 });
-        smooth(t, container(container(page).max_width(896)).center_x(Length::Fill), key_of(&s.label()), false)
+        let seek = self.settings_seek.1.map(|title| crate::anim::Seek { n: self.settings_seek.0, names: on_page(title), ink: t.primary, still: self.settings().calm });
+        smooth_seek(t, container(container(page).max_width(896)).center_x(Length::Fill), key_of(&s.label()), seek)
     }
 
     // -- sections -----------------------------------------------------------
@@ -162,6 +170,9 @@ impl App {
                         ghost_pick(t, polaris_core::notify::Mode::ALL.to_vec(), Some(st.notification_mode), Msg::SetNotificationMode).into(),
                     ),
                     toggle("In-app notifications", "Show a toast when another thread finishes, fails, or needs input or approval while this app has focus.", st.in_app_notifications, Flag::InAppNotifications),
+                    setting_row(t, "Hide whitespace changes", "Set whether the Diff tab leaves out changes of nothing but blanks.", sw(t, !st.diff.blanks, |_| Msg::Diff(DiffMsg::Space))),
+                    setting_row(t, "Default diff file state", "Start with files expanded or collapsed when opening diffs.", one_of(t, ["Collapsed", "Expanded"], st.diff.open, DiffMsg::StartOpen)),
+                    setting_row(t, "Diff layout", "Show diffs stacked or side by side. The toggle in the diff toolbar changes this too.", one_of(t, ["Stacked", "Split"], st.diff.split, DiffMsg::Split)),
                     toggle("Show skills in slash menu", "Also include skills in the / command menu. Skills always appear when you type $.", st.slash_skills, Flag::SlashSkills),
                     self.text_model_row(t),
                 ]
@@ -183,6 +194,14 @@ impl App {
             ),
             card(t, Some("Confirmations"), vec![toggle("Confirm before deleting a project", "Ask before removing a project and its threads.", st.confirm_delete, Flag::ConfirmDelete)]),
             card(t, Some("About"), vec![setting_row(t, "Polaris Rust", concat!("Version ", env!("CARGO_PKG_VERSION")), space().into())]),
+            card(
+                t,
+                Some("Diagnostics"),
+                vec![
+                    setting_row(t, "Diagnostics", "See what Polaris runs at the moment and what it takes, and copy what a report of a fault should say.", small_button(t, "View diagnostics", Msg::GoSection(Section::Diagnostics), false)),
+                    setting_row(t, "Open-source licenses", "Notices for the libraries, pictures and fonts in Polaris.", small_button(t, "View licenses", Msg::GoSection(Section::Licenses), false)),
+                ]
+            ),
             self.legacy_section(t),
         ]
     }
@@ -612,7 +631,7 @@ pub(crate) fn key_cap<'a>(t: Tokens, key: &str) -> El<'a> {
 pub const SEARCH_ID: &str = "settings-search";
 
 /// What the search knows: each setting's name and the section it is in.
-const SEARCHABLE: &[(&str, Section)] = &[
+pub const SEARCHABLE: &[(&str, Section)] = &[
     ("Agent for new threads", Section::General),
     ("Isolate new projects", Section::General),
     ("Follow-up behavior", Section::General),
@@ -624,12 +643,17 @@ const SEARCHABLE: &[(&str, Section)] = &[
     ("Keyword shortcuts", Section::General),
     ("Thread notifications", Section::General),
     ("In-app notifications", Section::General),
+    ("Hide whitespace changes", Section::General),
+    ("Default diff file state", Section::General),
+    ("Diff layout", Section::General),
     ("Show skills in slash menu", Section::General),
     ("Text generation model", Section::General),
     ("Settle quiet threads", Section::General),
     ("Open last thread on launch", Section::General),
     ("Confirm before deleting a project", Section::General),
     ("Version", Section::General),
+    ("Diagnostics", Section::General),
+    ("Open-source licenses", Section::General),
     (LEGACY[0], Section::General),
     (LEGACY[1], Section::General),
     ("Calm mode", Section::Appearance),
@@ -684,10 +708,44 @@ const SEARCHABLE: &[(&str, Section)] = &[
     ("Your devices", Section::Connections),
     ("Pair a device", Section::Connections),
     ("Relay", Section::Connections),
+    ("Notifications on your phone", Section::Connections),
     ("SSH hosts", Section::Connections),
     ("Hidden projects", Section::Archive),
     ("Check for updates", Section::Updates),
 ];
+
+/// What the pages call those that have another name there, and what stands for one that shows only
+/// while something else is on.
+const PLACES: &[(&str, &[&str])] = &[
+    ("Agent for new threads", &["Agent"]),
+    ("Offer words I type often", &["Keywords"]),
+    ("Keyword shortcuts", &["Keywords"]),
+    ("Version", &["Polaris Rust"]),
+    ("Custom themes", &["Your themes"]),
+    ("Transparent window", &["Transparent mode"]),
+    ("Background picture", &["Picture"]),
+    ("Sidebar banner", &["Banner"]),
+    ("Orbs", &["Activity orb"]),
+    ("Isolated projects", &["Projects"]),
+    ("Keyboard shortcuts", &["Keybindings"]),
+    ("Capture shortcut", &["Shortcut", "SnapShots"]),
+    ("ACP agents", &["Your ACP agents"]),
+    ("Agent registry", &["Registry"]),
+    ("Discord Rich Presence", &["Rich Presence"]),
+    ("Show the project on Discord", &["Show the project"]),
+    ("Show the thread on Discord", &["Show the thread too"]),
+    ("Import projects and threads", &["Import"]),
+    ("Pair a device", &["Let paired devices connect"]),
+    ("Relay", &["Let paired devices connect"]),
+    ("Notifications on your phone", &["Notifications", "Let paired devices connect"]),
+    ("Check for updates", &["Updates"]),
+];
+
+/// The names under which its page can have what the search calls `title`, the best first.
+fn on_page(title: &str) -> Vec<iced::widget::Id> {
+    let others = PLACES.iter().find(|(name, _)| *name == title).map_or(&[][..], |(_, names)| names);
+    std::iter::once(title).chain(others.iter().copied()).flat_map(|name| [ui::row_id(name), ui::group_id(name)]).collect()
+}
 
 /// The settings under "Legacy features" on the General page: found by the search, that part
 /// of the page folds open.
@@ -711,6 +769,12 @@ pub fn search_settings(query: &str) -> Vec<(&'static str, Section)> {
 pub fn small_button<'a>(t: Tokens, label: &str, msg: Msg, danger: bool) -> El<'a> {
     let face = crate::ui::btn(label.to_owned()).small().on(msg);
     if danger { face.ink(t.error_text).el(t) } else { face.el(t) }
+}
+
+/// A drop-down for one of two things: `on` hears whether it is the second.
+fn one_of<'a>(t: Tokens, names: [&'static str; 2], second: bool, on: fn(bool) -> DiffMsg) -> El<'a> {
+    let picked = names[usize::from(second)];
+    ghost_pick(t, names, Some(picked), move |name| Msg::Diff(on(name == names[1]))).into()
 }
 
 /// A small button that copies `words`, and says so while they are the last thing copied.
@@ -779,6 +843,50 @@ mod tests {
         assert_eq!(search_settings("plan"), vec![("Plan mode (legacy)", Section::General)]);
         assert_eq!(search_settings("legacy general"), vec![("Plan mode (legacy)", Section::General), ("Context window indicator (legacy)", Section::General)]);
         assert!(LEGACY.iter().all(|name| SEARCHABLE.iter().any(|(title, _)| title == name)));
+    }
+
+    #[test]
+    fn the_search_leads_to_the_setting() {
+        crate::alone::run("settings_view::tests::in_the_app");
+    }
+
+    #[ignore = "the_search_leads_to_the_setting runs it, as a process of its own"]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn in_the_app() {
+        if crate::alone::folder().is_none() {
+            return;
+        }
+        let (mut app, _) = App::new();
+        app.window = iced::Size::new(1366.0, 768.0);
+        let mut hand = crate::alone::Hand::new().await;
+        // These say what their whole page is about.
+        let whole = ["Agents and sign-in", "Install or update an agent", "Scheduled tasks"];
+        for (title, section) in SEARCHABLE {
+            drop(app.update(Msg::GoSetting(title, *section)));
+            assert_eq!(hand.find(&app, &on_page(title)).is_some(), !whole.contains(title), "{title}");
+        }
+
+        // The page is shown with the row in the middle, where its switch can be pressed.
+        let mut press = async |app: &mut App, title: &'static str| {
+            drop(app.update(Msg::GoSetting(title, Section::General)));
+            hand.look(app);
+            // From another part of the same page the way there is a glide.
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            hand.look(app);
+            let row = hand.find(app, &on_page(title)).unwrap();
+            let switch = iced::Point::new(row.x + row.width - 30.0, (BAR + app.window.height) / 2.0);
+            hand.press(app, switch);
+            hand.release(app, switch);
+        };
+        drop(app.update(Msg::GoHome));
+        let before = app.settings().clone();
+        press(&mut app, "Open last thread on launch").await;
+        assert_ne!(app.settings().open_last_thread, before.open_last_thread);
+        press(&mut app, "In-app notifications").await;
+        assert_ne!(app.settings().in_app_notifications, before.in_app_notifications);
+        // Opened by its name in the sidebar, the page starts at its top.
+        drop(app.update(Msg::GoSection(Section::General)));
+        assert_eq!(app.settings_seek.1, None);
     }
 
     #[test]

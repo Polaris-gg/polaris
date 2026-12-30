@@ -89,6 +89,16 @@ impl Hand {
         said.into_iter().for_each(|msg| drop(app.update(msg)));
     }
 
+    /// Where the window has the first of these containers. In a list that scrolls, it is told as
+    /// if the list stood at its top.
+    pub fn find(&mut self, app: &App, names: &[iced::widget::Id]) -> Option<iced::Rectangle> {
+        let mut ui = UserInterface::build(app.view(), app.window, std::mem::take(&mut self.cache), &mut self.renderer);
+        let mut find = crate::anim::Find::of(names);
+        ui.operate(&self.renderer, &mut find);
+        self.cache = ui.into_cache();
+        find.first()
+    }
+
     /// The window is shown, and the app learns where its buttons are.
     pub fn look(&mut self, app: &mut App) {
         self.does(app, Point::ORIGIN, Event::Window(window::Event::RedrawRequested(std::time::Instant::now())));

@@ -329,7 +329,11 @@ impl App {
             let msg = self.latest_thread_of(&p.id).map_or_else(|| Msg::NewThread(p.id.clone()), Msg::SelectThread);
             c("folder", &p.name, &[&place, "project"], msg).note(place)
         });
-        let settings = Section::ALL.map(|s| c("settings", s.label(), &["settings"], Msg::GoSection(s)));
+        // The pages, then each setting on them.
+        let pages: Vec<Section> = Section::ALL.into_iter().chain([Section::Diagnostics, Section::Licenses]).collect();
+        let rows = crate::settings_view::SEARCHABLE.iter().filter(|(title, _)| pages.iter().all(|s| s.label() != *title));
+        let rows = rows.map(|(title, s)| c("settings", title, &["settings", s.label()], Msg::GoSetting(title, *s)).note(s.label()));
+        let settings = pages.iter().map(|s| c("settings", s.label(), &["settings"], Msg::GoSection(*s))).chain(rows);
         let mut threads: Vec<_> = self.store.state.threads.iter().filter(|th| th.lead.is_none() && self.project(&th.project_id).is_some_and(|p| !p.hidden)).collect();
         threads.sort_by_key(|th| std::cmp::Reverse(th.updated_at));
         let recent = threads.into_iter().map(|th| {
@@ -342,7 +346,7 @@ impl App {
             Group { label: "Actions", rows: actions, searched: false },
             Group { label: HERE, rows: self.this_thread(typed), searched: false },
             Group { label: "Projects", rows: projects.collect(), searched: true },
-            Group { label: "Settings", rows: settings.into(), searched: true },
+            Group { label: "Settings", rows: settings.collect(), searched: true },
             Group { label: "Threads", rows: recent.collect(), searched: true },
         ]
     }

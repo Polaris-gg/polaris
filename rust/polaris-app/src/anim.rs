@@ -18,6 +18,7 @@ use iced::advanced::layout::{self, Layout};
 use iced::advanced::renderer::{self, Quad};
 use iced::advanced::widget::{Operation, Tree, tree};
 use iced::advanced::{Clipboard, Shell, Widget, overlay};
+use iced::widget::Id;
 use iced::{Border, Color, Element, Event, Length, Point, Rectangle, Size, Vector, keyboard, mouse};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -168,10 +169,63 @@ pub struct SmoothScroll<'a, M, T, R> {
     /// What it stands on. The bar stays while there is more than fits, and the text fades into
     /// this where more of it follows.
     paper: Option<Color>,
+    seek: Option<Seek>,
 }
 
 /// How far the text fades there.
 const FADE: f32 = 24.0;
+
+/// A part of the content that has a name (a container's `id`) is to come into sight, with a ring
+/// around it that pulses.
+#[derive(Clone, Debug)]
+pub struct Seek {
+    /// Another number for each request.
+    pub n: u64,
+    /// The first of these that the content has.
+    pub names: Vec<Id>,
+    pub ink: Color,
+    /// The ring stands, and the way there is no glide (calm mode).
+    pub still: bool,
+}
+
+/// One pulse of the ring in the Electron app (`settings-search-target-pulse`), and how many there
+/// are.
+const PULSE: f32 = 0.65;
+const PULSES: f32 = 2.0;
+
+/// How strong the ring is after `secs`. `None`: it is over.
+fn ring(secs: f32, still: bool) -> Option<f32> {
+    let turn = secs / PULSE;
+    (turn < PULSES).then(|| if still { 1.0 } else { 0.5 - 0.5 * (turn * std::f32::consts::TAU).cos() })
+}
+
+/// Where in the content the containers with these names are.
+pub(crate) struct Find<'a> {
+    pub names: &'a [Id],
+    pub found: Vec<Option<Rectangle>>,
+}
+
+impl Operation for Find<'_> {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+        operate(self);
+    }
+
+    fn container(&mut self, id: Option<&Id>, bounds: Rectangle) {
+        if let Some(at) = id.and_then(|id| self.names.iter().position(|name| name == id)) {
+            self.found[at].get_or_insert(bounds);
+        }
+    }
+}
+
+impl<'a> Find<'a> {
+    pub(crate) fn of(names: &'a [Id]) -> Self {
+        Self { names, found: vec![None; names.len()] }
+    }
+
+    pub(crate) fn first(self) -> Option<Rectangle> {
+        self.found.into_iter().flatten().next()
+    }
+}
 
 /// One of the boxes that the content lays out is to come into sight.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -226,6 +280,9 @@ struct ScrollState {
     /// The last request to bring a box into sight that was answered.
     asked: u64,
     keeps: bool,
+    /// The last [`Seek`] that was answered, and what it found, with the time the ring began.
+    sought: u64,
+    ring: Option<(Rectangle, Instant)>,
 }
 
 impl Default for ScrollState {
@@ -243,6 +300,8 @@ impl Default for ScrollState {
             top: 0.0,
             asked: 0,
             keeps: false,
+            sought: 0,
+            ring: None,
         }
     }
 }
@@ -332,37 +391,42 @@ pub fn smooth_scroll<'a, M: 'a, T: 'a, R: iced::advanced::Renderer + 'a>(
     bottom: bool,
     bar: Color,
 ) -> Element<'a, M, T, R> {
-    Element::new(SmoothScroll { content: content.into(), key, bottom, bar, fit: false, show: None, keeps: false, paper: None })
+    Element::new(SmoothScroll { content: content.into(), key, bottom, bar, fit: false, show: None, keeps: false, paper: None, seek: None })
+}
+
+/// [`smooth_scroll`] over a page that is shown at a part of it.
+pub fn smooth_scroll_seek<'a, M: 'a, T: 'a, R: iced::advanced::Renderer + 'a>(content: impl Into<Element<'a, M, T, R>>, key: u64, bar: Color, seek: Option<Seek>) -> Element<'a, M, T, R> {
+    Element::new(SmoothScroll { content: content.into(), key, bottom: false, bar, fit: false, show: None, keeps: false, paper: None, seek })
 }
 
 /// [`smooth_scroll`] that is only as tall as its content and scrolls once it runs out of room.
 pub fn smooth_scroll_fit<'a, M: 'a, T: 'a, R: iced::advanced::Renderer + 'a>(content: impl Into<Element<'a, M, T, R>>, key: u64, bar: Color) -> Element<'a, M, T, R> {
-    Element::new(SmoothScroll { content: content.into(), key, bottom: false, bar, fit: true, show: None, keeps: false, paper: None })
+    Element::new(SmoothScroll { content: content.into(), key, bottom: false, bar, fit: true, show: None, keeps: false, paper: None, seek: None })
 }
 
 /// [`smooth_scroll_fit`] over a text that is to be read to its end: that there is more of it can be
 /// seen without a try. `paper`: the color it stands on.
 pub fn smooth_scroll_whole<'a, M: 'a, T: 'a, R: iced::advanced::Renderer + 'a>(content: impl Into<Element<'a, M, T, R>>, key: u64, bar: Color, paper: Color) -> Element<'a, M, T, R> {
-    Element::new(SmoothScroll { content: content.into(), key, bottom: false, bar, fit: true, show: None, keeps: false, paper: Some(paper) })
+    Element::new(SmoothScroll { content: content.into(), key, bottom: false, bar, fit: true, show: None, keeps: false, paper: Some(paper), seek: None })
 }
 
 /// [`smooth_scroll`] over boxes laid out by `content` itself (`stacked.rs`): a new number in
 /// `show` glides to the box at that place.
 pub fn smooth_scroll_to<'a, M: 'a, T: 'a, R: iced::advanced::Renderer + 'a>(content: impl Into<Element<'a, M, T, R>>, key: u64, bar: Color, show: (u64, usize)) -> Element<'a, M, T, R> {
-    Element::new(SmoothScroll { content: content.into(), key, bottom: false, bar, fit: false, show: Some(Show::sight(show)), keeps: false, paper: None })
+    Element::new(SmoothScroll { content: content.into(), key, bottom: false, bar, fit: false, show: Some(Show::sight(show)), keeps: false, paper: None, seek: None })
 }
 
 /// [`smooth_scroll`] over a list that is laid out as several boxes, which goes to one of them. It
 /// starts there when it comes into sight, and is where it was when it does so once more. `fit`: it
 /// is only as tall as its content.
 pub fn smooth_scroll_show<'a, M: 'a, T: 'a, R: iced::advanced::Renderer + 'a>(content: impl Into<Element<'a, M, T, R>>, key: u64, bar: Color, show: Option<Show>, fit: bool) -> Element<'a, M, T, R> {
-    Element::new(SmoothScroll { content: content.into(), key, bottom: false, bar, fit, show, keeps: true, paper: None })
+    Element::new(SmoothScroll { content: content.into(), key, bottom: false, bar, fit, show, keeps: true, paper: None, seek: None })
 }
 
 /// [`smooth_scroll_fit`] over a list of rows: a new number in `show` brings the row at that place
 /// into sight.
 pub fn smooth_scroll_fit_to<'a, M: 'a, T: 'a, R: iced::advanced::Renderer + 'a>(content: impl Into<Element<'a, M, T, R>>, key: u64, bar: Color, show: (u64, usize)) -> Element<'a, M, T, R> {
-    Element::new(SmoothScroll { content: content.into(), key, bottom: false, bar, fit: true, show: Some(Show::sight(show)), keeps: false, paper: None })
+    Element::new(SmoothScroll { content: content.into(), key, bottom: false, bar, fit: true, show: Some(Show::sight(show)), keeps: false, paper: None, seek: None })
 }
 
 fn shift(cursor: mouse::Cursor, bounds: Rectangle, offset: f32) -> mouse::Cursor {
@@ -404,7 +468,8 @@ impl<M, T, R: iced::advanced::Renderer> Widget<M, T, R> for SmoothScroll<'_, M, 
         st.content_h = child.size().height;
         st.view_h = size.height;
         let new_max = st.max();
-        if !st.init || st.key != self.key {
+        let fresh = !st.init || st.key != self.key;
+        if fresh {
             st.leave();
             st.init = true;
             (st.key, st.keeps) = (self.key, self.keeps);
@@ -433,6 +498,20 @@ impl<M, T, R: iced::advanced::Renderer> Widget<M, T, R> for SmoothScroll<'_, M, 
             st.asked = show.n;
             if let Some(to) = show.find(&child).and_then(|room| st.way(show.to, room)) {
                 if show.at_once { st.jump(to) } else { st.glide_to(to, 0.2) }
+            }
+        }
+        if fresh {
+            st.ring = None;
+        }
+        if let Some(seek) = self.seek.as_ref().filter(|seek| seek.n != st.sought) {
+            st.sought = seek.n;
+            let mut find = Find::of(&seek.names);
+            self.content.as_widget_mut().operate(&mut tree.children[0], Layout::new(&child), renderer, &mut find);
+            let st = tree.state.downcast_mut::<ScrollState>();
+            if let Some(room) = find.first() {
+                st.ring = Some((room, Instant::now()));
+                let to = room.y + (room.height - st.view_h) / 2.0;
+                if fresh || seek.still { st.jump(to) } else { st.glide_to(to, GO) }
             }
         }
         layout::Node::with_children(size, vec![child])
@@ -555,7 +634,9 @@ impl<M, T, R: iced::advanced::Renderer> Widget<M, T, R> for SmoothScroll<'_, M, 
                 shell.request_redraw();
             }
             e if is_redraw(e) => {
-                if st.glide.running() {
+                let still = self.seek.as_ref().is_some_and(|seek| seek.still);
+                st.ring = st.ring.filter(|(_, since)| ring(since.elapsed().as_secs_f32(), still).is_some());
+                if st.glide.running() || st.ring.is_some() {
                     shell.request_redraw();
                 } else if st.last_scroll.is_some_and(|s| s.elapsed() < Duration::from_millis(1500)) || st.drag.is_some() {
                     // The scrollbar fades out; a slower redraw is enough for that.
@@ -611,6 +692,14 @@ impl<M, T, R: iced::advanced::Renderer> Widget<M, T, R> for SmoothScroll<'_, M, 
                 crate::winter::scrolled(offset, || self.content.as_widget().draw(&tree.children[0], renderer, theme, style, child, shift(cursor, bounds, offset), &child_viewport));
             });
         });
+        if let Some(seek) = &self.seek
+            && let Some((room, since)) = st.ring
+            && let Some(on) = ring(since.elapsed().as_secs_f32(), seek.still)
+        {
+            let around = Rectangle { x: bounds.x + room.x, y: bounds.y + room.y - offset, ..room }.expand(2.0 * on);
+            let border = Border { color: Color { a: seek.ink.a * 0.7 * on, ..seek.ink }, width: 2.0 * on, radius: 12.0.into() };
+            renderer.with_layer(seen, |renderer| renderer.fill_quad(Quad { bounds: around, border, snap: false, ..Default::default() }, Color::TRANSPARENT));
+        }
         if let Some(paper) = self.paper {
             // The nearer the end, the less it fades.
             let depth = |hidden: f32| (hidden / FADE).clamp(0.0, 1.0);
@@ -2091,6 +2180,35 @@ mod place_tests {
         };
         let show = |n: u64, at: usize, within: Option<usize>| Show { n, at, within, to: To::Top, at_once: true };
         assert_eq!([laid(show(1, 1, None)), laid(show(2, 1, Some(4))), laid(show(3, 0, Some(4)))], [200.0, 240.0, 40.0]);
+    }
+
+    #[test]
+    fn a_page_is_shown_at_the_part_that_was_asked_for() {
+        let mut tree = Tree::empty();
+        // Where it is heading, and what the ring is around.
+        let mut laid = |key: u64, seek: Option<(u64, &[&'static str])>| {
+            let row = |i: usize| iced::widget::container(space().height(10)).id(format!("row {i}")).into();
+            let rows: Column<'_, (), iced::Theme, ()> = Column::with_children((0..50).map(row));
+            let seek = seek.map(|(n, names)| Seek { n, names: names.iter().map(|name| Id::new(name)).collect(), ink: Color::BLACK, still: false });
+            let mut page = smooth_scroll_seek(rows, key, Color::BLACK, seek);
+            tree.diff(page.as_widget());
+            page.as_widget_mut().layout(&mut tree, &(), &layout::Limits::new(Size::ZERO, Size::new(50.0, 100.0)));
+            let st = tree.state.downcast_ref::<ScrollState>();
+            (st.target, st.glide.running(), st.ring.map(|(at, _)| at.y))
+        };
+        assert_eq!(laid(1, Some((1, &["row 20"]))), (155.0, false, Some(200.0)), "it starts there, with the row in the middle");
+        assert_eq!(laid(1, Some((2, &["no such row", "row 40"]))), (355.0, true, Some(400.0)), "it glides to another one");
+        assert_eq!(laid(1, Some((2, &["no such row", "row 40"]))).0, 355.0);
+        assert_eq!(laid(2, None), (0.0, false, None), "another page starts at its top");
+        assert_eq!(laid(2, Some((3, &["no such row"]))), (0.0, false, None));
+        assert_eq!(laid(2, Some((4, &["row 49"]))), (400.0, true, Some(490.0)), "no further than its end");
+    }
+
+    #[test]
+    fn the_ring_pulses_twice() {
+        let on = |secs: f32| ring(secs, false).map(|on| (on * 100.0).round());
+        assert_eq!([0.0, 0.1625, 0.325, 0.65, 0.975, 1.31].map(on), [Some(0.0), Some(50.0), Some(100.0), Some(0.0), Some(100.0), None]);
+        assert_eq!([0.0, 0.65, 1.31].map(|secs| ring(secs, true)), [Some(1.0), Some(1.0), None], "in calm mode it stands");
     }
 
     #[test]

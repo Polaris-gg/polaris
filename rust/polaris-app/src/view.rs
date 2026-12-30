@@ -163,6 +163,11 @@ pub fn smooth<'a>(t: Tokens, content: impl Into<El<'a>>, key: u64, bottom: bool)
     crate::anim::smooth_scroll(content, key, bottom, Color { a: 0.5, ..t.muted_foreground })
 }
 
+/// [`smooth`] over a page that is shown at a part of it.
+pub fn smooth_seek<'a>(t: Tokens, content: impl Into<El<'a>>, key: u64, seek: Option<crate::anim::Seek>) -> El<'a> {
+    crate::anim::smooth_scroll_seek(content, key, Color { a: 0.5, ..t.muted_foreground }, seek)
+}
+
 /// [`smooth`] that is only as tall as its content and scrolls once it runs out of room.
 pub fn smooth_fit<'a>(t: Tokens, content: impl Into<El<'a>>, key: u64) -> El<'a> {
     crate::anim::smooth_scroll_fit(content, key, Color { a: 0.5, ..t.muted_foreground })
