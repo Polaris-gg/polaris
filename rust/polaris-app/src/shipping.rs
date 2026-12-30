@@ -8,7 +8,7 @@ use crate::fit::fit;
 use crate::icons::{icon, spinner};
 use crate::new_pull::{NewPullMsg, plural, writing_turn};
 use crate::notes::Tone;
-use crate::pulls_view::{PrMsg, check_icon, state_icon};
+use crate::pulls_view::{PrMsg, check_icon, state_face, state_icon};
 use crate::tasks::Choice;
 use crate::theme::Tokens;
 use crate::ui::{self, Position, fade};
@@ -443,6 +443,7 @@ impl App {
                     _ => {}
                 }
                 if let Some((id, _)) = name {
+                    self.row_pulls.stale(&id);
                     return self.panel_refresh(&id);
                 }
             }
@@ -575,6 +576,7 @@ impl App {
 
     fn step_ended(&mut self, project_id: &str, dir: PathBuf, end: Result<(String, String), Trouble>) -> Task<Msg> {
         self.ship.works.remove(&dir);
+        self.row_pulls.stale(project_id);
         let mut then = Task::none();
         match end {
             Ok((title, note)) => {
@@ -756,7 +758,7 @@ impl App {
     pub(crate) fn own_pull_row<'a>(&'a self, t: Tokens, p: &'a Project) -> Option<(El<'a>, bool)> {
         let found = self.found_pull(p)?;
         let own = found.own.as_ref()?;
-        let open = || Msg::Pr(PrMsg::Open(own.pull.url.clone()));
+        let open = || Msg::Pr(PrMsg::Show(Box::new(own.pull.clone())));
         let name = press(t, row![container(state_icon(t, &own.pull, 16.0)).center_x(t.s(16.0)), label(t, pull_name(own), 1.0)], Some(open()));
         let mut all = row![ui::tip_of(t, name, pull_tip(t, own), 320.0, Position::Bottom)].align_y(Alignment::Center);
         if own.is_open() && !own.pull.draft && !own.conflicts && let Some(mark) = check_icon(t, own.verdict(), 14.0) {
@@ -811,12 +813,7 @@ fn pull_tip<'a>(t: Tokens, own: &'a OwnPull) -> El<'a> {
     let words = |s: String, ink: Color| -> El<'a> { text(s).size(size).color(ink).into() };
     let entry = |lead: El<'a>, about: El<'a>| row![container(lead).center_x(t.s(14.0)), about].spacing(8).align_y(Alignment::Center);
     let title = text(pull.title.as_str()).size(size).font(uifont::medium()).color(t.foreground);
-    let state = match (pull.state.as_str(), pull.draft) {
-        ("merged", _) => "Merged",
-        ("closed", _) => "Closed",
-        (_, true) => "Draft",
-        _ => "Open",
-    };
+    let (_, _, state) = state_face(t, pull);
     let mut all = column![
         row![title, text(format!("#{}", pull.number)).size(size).color(t.muted_foreground)].spacing(6),
         entry(state_icon(t, pull, 12.0), words(state.into(), ink)),

@@ -63,7 +63,7 @@ impl App {
     }
 
     /// The agent of a thread whose composer holds something that was not sent.
-    fn begun(&self, lead: &str) -> Option<&Thread> {
+    pub(crate) fn begun(&self, lead: &str) -> Option<&Thread> {
         self.store.state.crew(lead).into_iter().find(|agent| self.draft_says(agent).is_some())
     }
 

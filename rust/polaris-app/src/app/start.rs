@@ -244,6 +244,7 @@ impl App {
             diffs: Default::default(),
             storage: Default::default(),
             source: Default::default(),
+            row_pulls: Default::default(),
             diagnostics: Default::default(),
             licenses: Default::default(),
             combined: Default::default(),

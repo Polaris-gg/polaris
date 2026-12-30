@@ -362,6 +362,9 @@ impl App {
         if let Some(dir) = self.thread_dir(thread_id) {
             self.ship.stale(&dir);
         }
+        if let Some(project) = self.thread(thread_id).map(|th| th.project_id.clone()) {
+            self.row_pulls.stale(&project);
+        }
         self.stream_end(thread_id);
         self.task_turn_ended(thread_id);
         // A turn that ends out of sight is news in the sidebar until its thread is opened.

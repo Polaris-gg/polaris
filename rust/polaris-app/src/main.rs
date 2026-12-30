@@ -110,6 +110,7 @@ mod remarks;
 mod rewind;
 mod said;
 mod roblox_view;
+mod row_pulls;
 mod scripts;
 mod select;
 mod send;

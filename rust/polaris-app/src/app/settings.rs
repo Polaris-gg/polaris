@@ -52,6 +52,7 @@ impl App {
                     Flag::ConfirmDelete => s.confirm_delete = !s.confirm_delete,
                     Flag::ConfirmDeleteThread => s.confirm_delete_thread = !s.confirm_delete_thread,
                     Flag::WriteTitles => s.write_titles = !s.write_titles,
+                    Flag::SettleMerged => s.settle_merged = !s.settle_merged,
                     Flag::ConfirmUnpin => s.confirm_unpin = !s.confirm_unpin,
                     Flag::ConfirmArchive => s.confirm_archive = !s.confirm_archive,
                     Flag::WorktreeFromRemote => s.worktree_from_remote = !s.worktree_from_remote,

@@ -33,7 +33,7 @@ impl Listed for Mark {
 }
 
 /// How many branches one question names.
-const AT_ONCE: usize = 30;
+const AT_ONCE: usize = 20;
 
 /// The pull requests that these branches, pushed to `repo`, belong to: of each the open one, else
 /// the one with the latest change. A branch without one is left out.

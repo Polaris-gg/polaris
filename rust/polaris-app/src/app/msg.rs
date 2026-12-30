@@ -117,6 +117,7 @@ pub enum Flag {
     ConfirmUnpin,
     ConfirmArchive,
     WriteTitles,
+    SettleMerged,
     WorktreeFromRemote,
     WordWrap,
     AutoResume,
@@ -575,6 +576,8 @@ pub enum Msg {
     Combined(CombinedMsg),
     Storage(crate::storage::StorageMsg),
     Source(crate::source_control::SourceMsg),
+    /// The pull requests of these worktrees of a project.
+    RowPulls(String, Vec<PathBuf>, Result<crate::row_pulls::Marks, String>),
     Diag(crate::diagnostics::DiagMsg),
     License(crate::licenses::LicenseMsg),
     /// Two threads side by side (`split.rs`).
