@@ -29,6 +29,8 @@ pub struct Standing {
     pub behind: usize,
     /// Commits that the default branch lacks.
     pub unmerged: usize,
+    /// There is no commit yet. Only looked at without a remote.
+    pub empty: bool,
 }
 
 /// Does two things at once. Each question to git starts a program, which takes a while on Windows.
@@ -115,7 +117,8 @@ pub fn standing(dir: &Path) -> Standing {
         }
     };
     let repo = url.and_then(|url| pulls::forge_repo(&url, &crate::forgejo::known_hosts()));
-    Standing { branch: Some(branch), remote, repo, copy, target, default, ahead, behind, unmerged }
+    let empty = remote.is_none() && head(dir).is_empty();
+    Standing { branch: Some(branch), remote, repo, copy, target, default, ahead, behind, unmerged, empty }
 }
 
 /// The repository that a new branch of this folder goes to, if its server has pull requests. Blocking.
@@ -158,6 +161,8 @@ pub enum Step {
     Pull,
     /// Make a pull request. Its dialog commits and pushes what is not there yet.
     Propose,
+    /// Make a repository on a server for one that has no remote.
+    Publish,
 }
 
 /// A step by its name, and why it cannot be taken now.
@@ -181,7 +186,11 @@ pub fn next(s: &Standing, changes: bool, proposed: bool) -> Offer {
         return not(Step::Commit, "Commit", "Create and check out a branch before pushing or opening a pull request.");
     }
     if s.remote.is_none() {
-        return if changes { go(Step::Commit, "Commit") } else { not(Step::Commit, "Commit", CLEAN) };
+        return match (changes, s.empty) {
+            (true, _) => go(Step::Commit, "Commit"),
+            (false, true) => not(Step::Commit, "Commit", CLEAN),
+            (false, false) => go(Step::Publish, "Publish repository"),
+        };
     }
     if s.behind > 0 {
         // The remote would refuse a push.
@@ -212,10 +221,12 @@ pub fn next(s: &Standing, changes: bool, proposed: bool) -> Offer {
 pub fn steps(s: &Standing, changes: bool, open: bool) -> Vec<Offer> {
     let when = |step, label, no: &[(bool, &'static str)]| Offer { step, label, no: no.iter().find(|(is, _)| *is).map(|(_, why)| *why) };
     let mut all = vec![when(Step::Commit, "Commit", &[(!changes, CLEAN)])];
+    let loose = s.branch.is_none();
     if s.remote.is_none() {
+        let no = [(loose, "Detached HEAD: check out a branch before publishing."), (s.empty, "Commit something before publishing.")];
+        all.push(when(Step::Publish, "Publish repository", &no));
         return all;
     }
-    let loose = s.branch.is_none();
     let ahead = s.ahead > 0;
     all.push(when(
         Step::Push,
@@ -799,6 +810,8 @@ mod tests {
         assert_eq!(said(&on(true, 0, 0, 2), true, true), ("Commit & push", true), "it has its pull request already");
         assert_eq!(said(&main(0), true, false), ("Commit & push", true));
         assert_eq!(said(&Standing { remote: None, ..main(0) }, true, false), ("Commit", true));
+        assert_eq!(said(&Standing { remote: None, ..main(0) }, false, false), ("Publish repository", true));
+        assert_eq!(said(&Standing { remote: None, empty: true, ..main(0) }, false, false), ("Commit", false), "there is nothing to publish");
         // Commits that are only here.
         assert_eq!(said(&on(false, 1, 0, 1), false, false), ("Push & create PR", true));
         assert_eq!(said(&on(true, 1, 0, 3), false, true), ("Push", true));
@@ -826,7 +839,9 @@ mod tests {
         assert!(of(&behind, false, false)[1].1.unwrap().contains("behind") && of(&behind, false, false)[3].1.unwrap().contains("behind"));
         let loose = Standing { branch: None, copy: None, ..level.clone() };
         assert!(of(&loose, true, false)[0].1.is_none() && of(&loose, true, false)[1..].iter().all(|(_, no)| no.unwrap().starts_with("Detached HEAD")));
-        assert_eq!(of(&Standing { remote: None, copy: None, ..level }, true, false), [("Commit", None)], "nothing to push to");
+        let own = Standing { remote: None, copy: None, ..level };
+        assert_eq!(of(&own, true, false), [("Commit", None), ("Publish repository", None)], "nothing to push to");
+        assert!(of(&Standing { empty: true, ..own }, true, false)[1].1.unwrap().contains("Commit something"));
     }
 
     #[test]
