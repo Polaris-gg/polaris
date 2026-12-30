@@ -478,13 +478,23 @@ impl App {
         let now = std::time::Instant::now();
         let flash = self.quota_low.flashing(now).filter(|_| here);
         let glow = crate::shot::forced_glow().or_else(|| {
-            fx::pick(fx::Scene { calm: st.calm, beam: st.composer_beam, idle_beam: st.idle_beam, flashing: flash.is_some(), running, typing: ready, tier: fx::tier_for(Some(thread.level())) })
+            // What the running turn was asked, or else what is being written.
+            let keyword = st.composer_beam && (running || ready) && {
+                let asked = thread.messages.iter().rev().filter(|_| running).find_map(|m| match m {
+                    Message::User { text, .. } => Some(text.as_str()),
+                    _ => None,
+                });
+                let words = asked.map_or_else(|| std::borrow::Cow::Owned(typed.text()), std::borrow::Cow::Borrowed);
+                fx::keyword(thread.provider, thread.level(), &words)
+            };
+            fx::pick(fx::Scene { calm: st.calm, beam: st.composer_beam, idle_beam: st.idle_beam, flashing: flash.is_some(), running, typing: ready, tier: fx::tier_for(Some(thread.level())), keyword })
         });
         // A flash forced for a screenshot is shown at the moment the beams' clock is stopped at.
         let since = flash.unwrap_or_else(|| now.checked_sub(std::time::Duration::from_secs_f32(crate::shot::beam_at().unwrap_or(0.0))).unwrap_or(now));
         let look = glow.and_then(|g| fx::glow_look(g, t.dark, t.error, since));
-        // Always mounted, so a beam fades in and out instead of popping.
-        card = stack![card, crate::beam::beam(look, COMPOSER_RADIUS)].into();
+        let heat = glow.and_then(|g| if let fx::Glow::Keyword(heat) = g { Some(heat) } else { None });
+        // Always mounted, so a beam fades in and out instead of popping, and fire does.
+        card = stack![card, crate::beam::beam(look, COMPOSER_RADIUS), crate::flames::flames(heat, t.dark, COMPOSER_RADIUS)].into();
         // The list a typed `@`, `/` or `$` opens stands on this card's top edge.
         card = crate::anim::probe(card, Msg::ComposerAt);
 

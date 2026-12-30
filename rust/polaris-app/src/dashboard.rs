@@ -279,17 +279,19 @@ impl App {
             for (id, n) in models.iter().take(3) {
                 let provider = self.records().iter().find(|r| &r.model == id).map(|r| r.provider).unwrap_or(ProviderKind::Claude);
                 chips = chips.push(
-                    container(text(format!("{} ×{n}", model_label(provider, id))).size(t.s(11.0)).color(t.muted_foreground))
+                    container(text(format!("{} ×{n}", model_label(provider, id))).size(t.s(11.0)).color(t.muted_foreground).wrapping(Wrapping::None))
                         .padding([2, 8])
                         .style(move |_| surface(t.accent, Color::TRANSPARENT, 99.0)),
                 );
             }
+            // As many as fit: the others are on a second line, which does not show.
+            let chips = container(chips.wrap().vertical_spacing(4)).width(Length::FillPortion(5)).height(t.s(11.0) * 1.3 + 4.0).clip(true);
             col = col.push(
                 container(
                     row![
                         project_bot(t, p, t.s(18.0), crate::bot::Mood::Idle, false),
                         text(p.name.clone()).size(t.s(13.0)).width(Length::FillPortion(3)).wrapping(Wrapping::None),
-                        container(chips).width(Length::FillPortion(5)).clip(true),
+                        chips,
                         text(if *cost > 0.0 { polaris_core::discord::fmt_cost(*cost) } else { "–".into() }).size(t.s(12.0)).color(t.muted_foreground),
                     ]
                     .spacing(10)

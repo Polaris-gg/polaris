@@ -241,6 +241,9 @@ pub fn orbie<'a>(t: Tokens, size: f32, mood: Mood, live: bool) -> El<'a> {
 /// color (`projectIdentity.ts`) from its name.
 pub fn project_bot<'a, 'b>(t: Tokens, project: impl Into<Option<&'b Project>>, size: f32, mood: Mood, live: bool) -> El<'a> {
     let project = project.into();
+    if let Some(picture) = project.and_then(|p| crate::own_icons::picture::of(p, size, 1.0)) {
+        return picture;
+    }
     match project.and_then(|p| p.icon.as_ref()) {
         Some(icon) => crate::own_icons::own(t, icon, size),
         None => tinted_bot(t, project.map_or("?", |p| &p.name), size, mood, live, None),
@@ -269,6 +272,9 @@ pub(crate) fn effort_tone(t: Tokens, effort: Option<&str>) -> Option<Tone> {
 /// A project's bot gray and thinned out: for threads that are put away.
 pub fn faded_bot<'a, 'b>(t: Tokens, project: impl Into<Option<&'b Project>>, size: f32) -> El<'a> {
     let project = project.into();
+    if let Some(picture) = project.and_then(|p| crate::own_icons::picture::of(p, size, 0.5)) {
+        return picture;
+    }
     if let Some(icon) = project.and_then(|p| p.icon.as_ref()) {
         return crate::own_icons::faded(t, icon, size);
     }
@@ -681,7 +687,7 @@ impl App {
                     rows.insert(3, it("box", "Roblox Studio setup", Msg::Roblox(crate::roblox_view::RobloxMsg::Open(id.clone()))).el(t));
                     lines += 1.0;
                 }
-                if p.icon.is_some() {
+                if p.icon.is_some() || p.picture.is_some() {
                     rows.insert(3, it("circle-off", "Remove icon", Msg::Icon(IconMsg::Remove(Of::Project(id.clone())))).el(t));
                     lines += 1.0;
                 }

@@ -1,7 +1,7 @@
 //! An icon of one's own for a thread or a project (`polaris/threadIcons/` and
 //! `ProjectIconPickerDialog.tsx` in the Electron app): one of Lucide's, an emoji, or one or two
 //! letters. A thread's stands before its title in the sidebar and on the dashboard, a project's
-//! wherever its star would be.
+//! wherever its star would be. A project can also have a picture (`own_icons/picture.rs`).
 
 use crate::app::*;
 use crate::chat::quiet;
@@ -15,6 +15,9 @@ use iced::{Alignment, Color, Length, Task};
 use polaris_core::model::Thread;
 use polaris_core::own_icon::{self, Hue, OwnIcon};
 use std::borrow::Cow;
+use std::path::PathBuf;
+
+pub mod picture;
 
 /// The search field, which has the keyboard when the dialog opens.
 const SEARCH: &str = "own-icon-search";
@@ -27,6 +30,13 @@ pub enum Mode {
     Icons,
     Emoji,
     Letters,
+    Picture,
+}
+
+/// What is picked: an icon, or a picture's file.
+enum Own {
+    Icon(OwnIcon),
+    Picture(PathBuf),
 }
 
 /// What has an icon.
@@ -47,6 +57,11 @@ pub enum IconMsg {
     Emoji(&'static str),
     Paste(String),
     Letters(String),
+    /// Asks for a picture's file.
+    Pick,
+    Picked(Option<PathBuf>),
+    /// Pictures were read.
+    Read,
     Save,
     Remove(Of),
 }
@@ -61,13 +76,15 @@ pub struct Choosing {
     emoji: String,
     pasted: String,
     letters: String,
+    picture: Option<PathBuf>,
 }
 
 impl Choosing {
     /// `name`: of the thread or project, which suggests a color and letters.
-    fn new(of: Of, name: &str, now: Option<&OwnIcon>) -> Choosing {
+    fn new(of: Of, name: &str, now: Option<&OwnIcon>, picture: Option<PathBuf>) -> Choosing {
         let (color, letters) = own_icon::suggested(name);
-        let mut choosing = Choosing { of, mode: Mode::Icons, name: "folder-code".into(), color, query: String::new(), emoji: EMOJIS[0].into(), pasted: String::new(), letters };
+        let mode = if picture.is_some() { Mode::Picture } else { Mode::Icons };
+        let mut choosing = Choosing { of, mode, name: "folder-code".into(), color, query: String::new(), emoji: EMOJIS[0].into(), pasted: String::new(), letters, picture };
         match now.cloned() {
             None => {}
             Some(OwnIcon::Lucide { name, color }) => (choosing.name, choosing.color) = (name, color),
@@ -77,6 +94,14 @@ impl Choosing {
         choosing
     }
 
+    /// `None`: nothing that can be saved.
+    fn own(&self) -> Option<Own> {
+        match self.mode {
+            Mode::Picture => self.picture.clone().filter(|at| picture::is_there(at) == Some(true)).map(Own::Picture),
+            _ => self.icon().map(Own::Icon),
+        }
+    }
+
     /// `None`: what is typed cannot be one.
     fn icon(&self) -> Option<OwnIcon> {
         let color = self.color;
@@ -84,6 +109,7 @@ impl Choosing {
             Mode::Icons => Some(OwnIcon::Lucide { name: self.name.clone(), color }),
             Mode::Emoji => Some(OwnIcon::Emoji { emoji: self.emoji.clone() }),
             Mode::Letters => own_icon::letters(&self.letters).map(|text| OwnIcon::Monogram { text, color }),
+            Mode::Picture => None,
         }
     }
 }
@@ -141,26 +167,39 @@ fn drawn<'a>(own: &OwnIcon, size: f32, ink: impl Fn(Hue) -> Color) -> El<'a> {
 }
 
 impl App {
-    fn set_icon(&mut self, of: &Of, icon: Option<OwnIcon>) {
-        let place = match of {
-            Of::Thread(id) => self.store.thread_mut(id).map(|th| &mut th.icon),
-            Of::Project(id) => self.store.project_mut(id).map(|p| &mut p.icon),
+    fn set_icon(&mut self, of: &Of, own: Option<Own>) {
+        let (icon, picture) = match own {
+            None => (None, None),
+            Some(Own::Icon(icon)) => (Some(icon), None),
+            Some(Own::Picture(at)) => (None, Some(at)),
         };
-        if let Some(place) = place {
-            *place = icon;
-            self.persist();
+        match of {
+            Of::Thread(id) => {
+                let Some(th) = self.store.thread_mut(id) else { return };
+                th.icon = icon;
+            }
+            Of::Project(id) => {
+                let Some(p) = self.store.project_mut(id) else { return };
+                p.icon = icon;
+                p.picture = picture.and_then(|at| picture::kept(&p.path, &at));
+            }
         }
+        self.persist();
     }
 
     pub(crate) fn icon_update(&mut self, msg: IconMsg) -> Task<Msg> {
+        // Only the window is to be drawn again.
+        if matches!(msg, IconMsg::Read) {
+            return Task::none();
+        }
         (self.thread_menu, self.menu) = (None, None);
         match msg {
             IconMsg::Open(of) => {
                 let now = match &of {
-                    Of::Thread(id) => self.thread(id).map(|th| (&th.title, &th.icon)),
-                    Of::Project(id) => self.project(id).map(|p| (&p.name, &p.icon)),
+                    Of::Thread(id) => self.thread(id).map(|th| (&th.title, &th.icon, None)),
+                    Of::Project(id) => self.project(id).map(|p| (&p.name, &p.icon, picture::place(p))),
                 };
-                self.choosing = now.map(|(name, icon)| Choosing::new(of.clone(), name, icon.as_ref()));
+                self.choosing = now.map(|(name, icon, picture)| Choosing::new(of.clone(), name, icon.as_ref(), picture));
                 return Task::none();
             }
             IconMsg::Remove(of) => {
@@ -183,24 +222,32 @@ impl App {
                 choosing.pasted = typed;
             }
             IconMsg::Letters(letters) => choosing.letters = letters,
-            IconMsg::Save => {
-                if let Some(icon) = choosing.icon() {
-                    let of = choosing.of.clone();
-                    self.choosing = None;
-                    self.set_icon(&of, Some(icon));
+            IconMsg::Pick => return picture::ask(),
+            IconMsg::Picked(picked) => {
+                if let Some(at) = picked {
+                    choosing.picture = Some(at.clone());
+                    return picture::read_all(vec![at]);
                 }
             }
-            IconMsg::Close | IconMsg::Open(_) | IconMsg::Remove(_) => self.choosing = None,
+            IconMsg::Save => {
+                if let Some(own) = choosing.own() {
+                    let of = choosing.of.clone();
+                    self.choosing = None;
+                    self.set_icon(&of, Some(own));
+                }
+            }
+            IconMsg::Close | IconMsg::Open(_) | IconMsg::Remove(_) | IconMsg::Read => self.choosing = None,
         }
         Task::none()
     }
 
     pub(crate) fn icon_overlay<'a>(&self, t: Tokens, c: &'a Choosing) -> El<'a> {
         let say = |msg: IconMsg| Msg::Icon(msg);
-        let modes = [("Icons", Mode::Icons), ("Emoji", Mode::Emoji), ("Monogram", Mode::Letters)];
+        let modes = [("Icons", Mode::Icons), ("Emoji", Mode::Emoji), ("Monogram", Mode::Letters), ("Picture", Mode::Picture)];
+        let modes = modes.into_iter().filter(|(_, mode)| *mode != Mode::Picture || matches!(c.of, Of::Project(_)));
         let mut body = column![ui::segments(t, modes.map(|(label, mode)| (Cow::from(label), None, c.mode == mode, Some(say(IconMsg::Mode(mode))))))].spacing(14);
         let label = |words: &'static str| text(words).size(t.s(12.0)).font(uifont::medium()).color(t.muted_foreground);
-        if c.mode != Mode::Emoji {
+        if matches!(c.mode, Mode::Icons | Mode::Letters) {
             let dots = Hue::ALL.map(|hue| {
                 let [_, dot, _] = shades(hue);
                 let dot = container(space()).center(t.s(16.0)).style(move |_| surface(dot, Color::TRANSPARENT, 99.0));
@@ -235,10 +282,22 @@ impl App {
                 let words = column![label("Letters"), letters, text("One or two letters or numbers.").size(t.s(12.0)).color(t.muted_foreground)].spacing(6);
                 body.push(row![own(t, &shown, t.s(48.0)), words].spacing(16).align_y(Alignment::Center))
             }
+            Mode::Picture => {
+                let face = c.picture.as_deref().and_then(|at| picture::drawn(at, t.s(48.0), 1.0));
+                let face = face.unwrap_or_else(|| container(icon("image", t.s(22.0), t.muted_foreground)).center(t.s(48.0)).style(move |_| surface(t.accent, Color::TRANSPARENT, 10.0)).into());
+                let says = match &c.picture {
+                    None => "PNG, JPEG, WebP, GIF, ICO or SVG. The file stays where it is.".to_owned(),
+                    Some(at) if picture::is_there(at) == Some(false) => "There is no picture in this file that can be shown.".to_owned(),
+                    Some(at) => at.display().to_string(),
+                };
+                let says = text(says).size(t.s(12.0)).color(t.muted_foreground).wrapping(uifont::Wrapping::WordOrGlyph);
+                let words = column![ui::btn("Choose a picture…").on(say(IconMsg::Pick)).el(t), says].spacing(8);
+                body.push(row![face, words].spacing(16).align_y(Alignment::Center))
+            }
         };
         let buttons = vec![
             ui::btn("Cancel").on(say(IconMsg::Close)).el(t),
-            ui::btn("Save icon").primary().on_maybe(c.icon().map(|_| say(IconMsg::Save))).el(t),
+            ui::btn("Save icon").primary().on_maybe(c.own().map(|_| say(IconMsg::Save))).el(t),
         ];
         let (title, note) = match &c.of {
             Of::Thread(_) => ("Choose thread icon", "Shown before the thread's title in the sidebar and on the dashboard."),
@@ -331,7 +390,37 @@ mod tests {
         again.store.save().unwrap();
         let (mut later, _) = App::new();
         assert_eq!(of(&later), of(&again), "after a restart");
-        tell(&mut later, IconMsg::Remove(Of::Project(project.clone())));
-        assert_eq!(of(&later), None);
+
+        // Or a picture, which stays where it is.
+        let folder = later.project(&project).unwrap().path.clone();
+        std::fs::create_dir(folder.join("art")).unwrap();
+        std::fs::write(folder.join("art/mark.svg"), r##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="#0a0"/></svg>"##).unwrap();
+        std::fs::write(folder.join("art/words.png"), "words").unwrap();
+        tell(&mut later, IconMsg::Open(Of::Project(project.clone())));
+        tell(&mut later, IconMsg::Mode(Mode::Picture));
+        tell(&mut later, IconMsg::Save);
+        assert!(later.choosing.is_some(), "none was picked");
+        for (name, saved) in [("art/words.png", false), ("art/mark.svg", true)] {
+            let read = later.update(Msg::Icon(IconMsg::Picked(Some(folder.join("art").join(&name[4..])))));
+            crate::alone::see_through(&mut later, read).await;
+            tell(&mut later, IconMsg::Save);
+            assert_eq!(later.choosing.is_none(), saved, "{name}");
+        }
+        let p = later.project(&project).unwrap();
+        assert_eq!((p.picture.as_deref(), &p.icon), (Some("art/mark.svg"), &None), "in place of the icon");
+        assert!(picture::of(p, 16.0, 1.0).is_some());
+        later.store.save().unwrap();
+        let (mut last, _) = App::new();
+        let read = last.read_pictures();
+        crate::alone::see_through(&mut last, read).await;
+        assert_eq!(last.project(&project).unwrap().picture.as_deref(), Some("art/mark.svg"), "after a restart");
+        tell(&mut last, IconMsg::Open(Of::Project(project.clone())));
+        assert_eq!(last.choosing.as_ref().unwrap().mode, Mode::Picture);
+        // An icon takes its place.
+        tell(&mut last, IconMsg::Mode(Mode::Letters));
+        tell(&mut last, IconMsg::Save);
+        assert!(last.project(&project).unwrap().picture.is_none() && of(&last).is_some());
+        tell(&mut last, IconMsg::Remove(Of::Project(project.clone())));
+        assert_eq!(of(&last), None);
     }
 }

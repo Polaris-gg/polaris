@@ -23,6 +23,8 @@ const FRAME: Duration = Duration::from_millis(16);
 /// A shot is therefore drawn this often, with a pause before each time but the first.
 const PASSES: usize = 3;
 const PAUSE: Duration = Duration::from_millis(150);
+/// It is drawn more often while a shader is still being made, for so long at the most.
+const LATEST: Duration = Duration::from_secs(12);
 
 pub fn wanted() -> bool {
     std::env::var_os("POLARIS_SHOT").is_some() && std::env::var_os("POLARIS_SHOT_NO_WINDOW").is_some()
@@ -164,8 +166,12 @@ pub fn run<P: Program + 'static>(program: P) -> iced::Result {
                     }
                     Action::Window(asked::Action::Screenshot(_, channel)) => {
                         let mut shot = picture(&program, &state, id, &mut ui, &mut renderer, size);
-                        for _ in 1..PASSES {
+                        let (began, mut left) = (Instant::now(), PASSES - 1);
+                        while left > 0 {
                             std::thread::sleep(PAUSE);
+                            if !crate::later::at_work() || began.elapsed() > LATEST {
+                                left -= 1;
+                            }
                             shot = picture(&program, &state, id, &mut ui, &mut renderer, size);
                         }
                         let _ = channel.send(shot);

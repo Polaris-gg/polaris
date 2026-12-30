@@ -84,6 +84,7 @@ mod file_tab;
 mod file_table;
 mod finder;
 mod fit;
+mod flames;
 mod fx;
 mod gone;
 mod grid;
