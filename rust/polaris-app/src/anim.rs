@@ -108,8 +108,8 @@ const WHEEL_STEP: f32 = 110.0;
 const WHEEL_GLIDE: f32 = 0.2;
 const BAR_W: f32 = 6.0;
 
-/// Where the chat's list (the one that starts at the bottom) is: `minimap.rs` reads it, and tells
-/// it where to go.
+/// Where a chat's list (one that starts at the bottom) is: `minimap.rs` reads it, and tells it
+/// where to go.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Track {
     pub key: u64,
@@ -127,7 +127,27 @@ thread_local! {
     /// Where the lists that keep their place were when they went out of sight, by their keys: how
     /// far they were scrolled, and the last request that was answered.
     static PLACES: std::cell::RefCell<HashMap<u64, (f32, u64)>> = std::cell::RefCell::default();
-    pub static TRACK: std::cell::Cell<Track> = const { std::cell::Cell::new(Track { key: 0, top: 0.0, offset: 0.0, view: 0.0, to: 0.0, goal: None }) };
+    /// The chats on screen, by the keys of their lists.
+    static TRACKS: std::cell::RefCell<HashMap<u64, Track>> = std::cell::RefCell::default();
+}
+
+/// Where the chat's list `key` is. Of one that was not drawn yet nothing is known: another key.
+pub fn track(key: u64) -> Track {
+    TRACKS.with_borrow(|tracks| tracks.get(&key).copied().unwrap_or_default())
+}
+
+/// Has the chat's list `key` go there: a place in it that is to be at its top.
+pub fn go(key: u64, to: f32) {
+    TRACKS.with_borrow_mut(|tracks| {
+        if let Some(track) = tracks.get_mut(&key) {
+            track.goal = Some(to);
+        }
+    });
+}
+
+/// These chats are on screen now: the others are nowhere.
+pub fn tracked(keys: &[u64]) {
+    TRACKS.with_borrow_mut(|tracks| tracks.retain(|key, _| keys.contains(key)));
 }
 
 /// How long the list takes to a message picked on the map.
@@ -503,12 +523,12 @@ impl<M, T, R: iced::advanced::Renderer> Widget<M, T, R> for SmoothScroll<'_, M, 
         }
         let st = tree.state.downcast_mut::<ScrollState>();
         if self.bottom && is_redraw(event) {
-            let track = TRACK.get();
-            if let Some(to) = track.goal.filter(|_| track.key == self.key) {
+            if let Some(to) = track(self.key).goal {
                 st.glide_to(to, GO);
                 st.last_scroll = Some(Instant::now());
             }
-            TRACK.set(Track { key: self.key, top: bounds.y, offset: st.offset(), view: st.view_h, to: st.target, goal: None });
+            let now = Track { key: self.key, top: bounds.y, offset: st.offset(), view: st.view_h, to: st.target, goal: None };
+            TRACKS.with_borrow_mut(|tracks| tracks.insert(self.key, now));
         }
         match event {
             Event::Mouse(mouse::Event::WheelScrolled { delta }) if cursor.is_over(bounds) && !shell.is_event_captured() => {

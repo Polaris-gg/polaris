@@ -24,6 +24,8 @@ pub enum Action {
     CloseRightPanel,
     Diff,
     Usage,
+    /// The other of two threads side by side.
+    OtherSide,
     /// Asks for the project when there are several.
     NewThread,
     /// In the project in use, without asking.
@@ -79,6 +81,7 @@ pub const SHORTCUTS: &[Shortcut] = &[
     on("[", Action::Back, "Go back"),
     on("]", Action::Forward, "Go forward"),
     shift("r", Action::ReviewNext, "Open the next thread that needs you"),
+    shift("b", Action::OtherSide, "Go to the other of two threads side by side"),
     on("n", Action::NewThread, "New thread"),
     shift("o", Action::NewThread, "New thread"),
     shift("n", Action::NewThreadHere, "New thread in this project"),
@@ -218,7 +221,7 @@ pub fn action_for(key: &str, shift: bool, alt: bool) -> Option<Action> {
 }
 
 /// The shortcuts that hold everywhere: also while a terminal or a web page has the keys.
-pub const EVERYWHERE: [Action; 1] = [Action::ReviewNext];
+pub const EVERYWHERE: [Action; 2] = [Action::ReviewNext, Action::OtherSide];
 
 /// The action of such a shortcut.
 pub fn everywhere(key: &iced::keyboard::Key, held: iced::keyboard::Modifiers) -> Option<Action> {

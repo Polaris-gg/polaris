@@ -1049,6 +1049,20 @@ pub struct Layout {
     /// opens it again.
     #[serde(default)]
     pub tool: String,
+    /// Two threads side by side.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split: Option<SplitView>,
+}
+
+/// Two threads side by side, each by its first agent.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SplitView {
+    /// The one with the focus.
+    pub thread: String,
+    /// The other one, and whether it stands at the left.
+    pub beside: String,
+    #[serde(default)]
+    pub left: bool,
 }
 
 /// A file that is open in the right panel.

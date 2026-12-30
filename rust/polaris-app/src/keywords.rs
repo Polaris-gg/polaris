@@ -243,8 +243,8 @@ impl App {
     }
 
     /// The strip between the composer's text and its buttons: the user's keywords, the words
-    /// offered, and "+". `None` while keywords are off.
-    pub fn keyword_strip<'a>(&'a self, t: Tokens) -> Option<El<'a>> {
+    /// offered, and "+", or the field for a new one if it is `here`. `None` while keywords are off.
+    pub fn keyword_strip<'a>(&'a self, t: Tokens, here: bool) -> Option<El<'a>> {
         let st = self.settings();
         if !st.keywords_on {
             return None;
@@ -284,7 +284,8 @@ impl App {
             let chip = container(row![name, keep, space().width(2)].align_y(Alignment::Center)).style(move |_| surface(Color::TRANSPARENT, fade(line, 0.8), 6.0));
             chips.push(mouse_area(chip).on_right_press(send(KeywordMsg::Menu(Chip::Offered(word.clone())))).into());
         }
-        match &self.keywords.adding {
+        let adding = self.keywords.adding.as_ref().filter(|_| here);
+        match adding {
             Some(typed) => {
                 let field = crate::fields::input("New keyword", typed, move |s| Msg::Keyword(KeywordMsg::Adding(Some(s))), |i| {
                     i.id(FIELD_ID).font(uifont::current()).on_submit(Msg::Keyword(KeywordMsg::AddSubmit)).size(t.s(12.0)).padding([2, 8]).width(t.s(190.0)).style(move |_, s| input_style(t, s))
@@ -303,7 +304,7 @@ impl App {
                 chips.push(if empty { add } else { ui::tip(t, add, "Add a keyword", None, Position::Top) });
             }
         }
-        if let Some(trouble) = self.keywords.trouble.filter(|_| self.keywords.adding.is_some()) {
+        if let Some(trouble) = self.keywords.trouble.filter(|_| adding.is_some()) {
             chips.push(text(trouble).size(t.s(12.0)).color(t.error_text).wrapping(Wrapping::None).into());
         }
         Some(Row::with_children(chips).spacing(6).align_y(Alignment::Center).wrap().vertical_spacing(6).into())

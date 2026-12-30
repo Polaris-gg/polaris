@@ -182,7 +182,9 @@ impl App {
     /// when it is shown.
     pub(crate) fn catch_up(&mut self, lead: &str) {
         let crew: Vec<String> = self.store.state.crew(lead).iter().map(|th| th.id.clone()).collect();
-        self.gone.retain(|id, _| crew.contains(id));
+        // Another thread beside this one keeps its own.
+        let (state, sight) = (&self.store.state, self.sight());
+        self.gone.retain(|id, _| sight.iter().any(|shown| state.lead_of(shown) == state.lead_of(id)));
         for id in crew {
             if let Some(card) = self.thread(&id).and_then(|th| self.card_of(th)) {
                 self.gone.insert(id, card);

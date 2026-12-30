@@ -5,11 +5,13 @@
 //! its end can keep that and lose its middle (the Electron app's `MiddleTruncate`). Two lines
 //! side by side can give way together ([`pair`]).
 
+use crate::app::Msg;
+use crate::view::El;
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::text::{self, Hit, LineHeight, Paragraph as _, Shaping, Wrapping, paragraph::Plain};
 use iced::advanced::widget::{Operation, Tree, tree};
-use iced::advanced::{Renderer as _, Widget, renderer};
-use iced::{Color, Element, Font, Length, Pixels, Point, Rectangle, Size, mouse};
+use iced::advanced::{Clipboard, Renderer as _, Shell, Widget, overlay, renderer};
+use iced::{Color, Element, Event, Font, Length, Pixels, Point, Rectangle, Size, Vector, mouse};
 use std::borrow::Cow;
 
 type Line = Plain<<iced::Renderer as text::Renderer>::Paragraph>;
@@ -245,6 +247,77 @@ impl<M> Widget<M, iced::Theme, iced::Renderer> for Pair<'_> {
 impl<'a, M: 'a> From<Pair<'a>> for Element<'a, M> {
     fn from(pair: Pair<'a>) -> Self {
         Element::new(pair)
+    }
+}
+
+/// A row, centered, in which the child `which` gives way: the others keep their widths and it has
+/// what they leave, as far as it needs that (`min-w-0 shrink` beside `shrink-0`).
+pub fn giving<'a>(all: Vec<El<'a>>, which: usize, gap: f32) -> El<'a> {
+    Element::new(Giving { all, which, gap })
+}
+
+struct Giving<'a> {
+    all: Vec<El<'a>>,
+    which: usize,
+    gap: f32,
+}
+
+impl Widget<Msg, iced::Theme, iced::Renderer> for Giving<'_> {
+    fn children(&self) -> Vec<Tree> {
+        self.all.iter().map(Tree::new).collect()
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(&self.all);
+    }
+
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Shrink, Length::Shrink)
+    }
+
+    fn layout(&mut self, tree: &mut Tree, renderer: &iced::Renderer, limits: &layout::Limits) -> layout::Node {
+        let (n, which, gap) = (self.all.len(), self.which, self.gap);
+        let mut room = limits.max().width - gap * n.saturating_sub(1) as f32;
+        let mut nodes = vec![layout::Node::default(); n];
+        for i in (0..n).filter(|i| *i != which).chain([which]) {
+            let own = layout::Limits::new(Size::ZERO, Size::new(room.max(0.0), limits.max().height));
+            nodes[i] = self.all[i].as_widget_mut().layout(&mut tree.children[i], renderer, &own);
+            room -= nodes[i].size().width;
+        }
+        let height = nodes.iter().map(|node| node.size().height).fold(0.0, f32::max);
+        let mut x = 0.0;
+        for node in &mut nodes {
+            let size = node.size();
+            node.move_to_mut(Point::new(x, (height - size.height) / 2.0));
+            x += size.width + gap;
+        }
+        layout::Node::with_children(Size::new(x - gap, height), nodes)
+    }
+
+    fn operate(&mut self, tree: &mut Tree, layout: Layout<'_>, renderer: &iced::Renderer, operation: &mut dyn Operation) {
+        for ((child, state), layout) in self.all.iter_mut().zip(&mut tree.children).zip(layout.children()) {
+            child.as_widget_mut().operate(state, layout, renderer, operation);
+        }
+    }
+
+    fn update(&mut self, tree: &mut Tree, event: &Event, layout: Layout<'_>, cursor: mouse::Cursor, renderer: &iced::Renderer, clipboard: &mut dyn Clipboard, shell: &mut Shell<'_, Msg>, viewport: &Rectangle) {
+        for ((child, state), layout) in self.all.iter_mut().zip(&mut tree.children).zip(layout.children()) {
+            child.as_widget_mut().update(state, event, layout, cursor, renderer, clipboard, shell, viewport);
+        }
+    }
+
+    fn mouse_interaction(&self, tree: &Tree, layout: Layout<'_>, cursor: mouse::Cursor, viewport: &Rectangle, renderer: &iced::Renderer) -> mouse::Interaction {
+        self.all.iter().zip(&tree.children).zip(layout.children()).map(|((child, state), layout)| child.as_widget().mouse_interaction(state, layout, cursor, viewport, renderer)).max().unwrap_or_default()
+    }
+
+    fn draw(&self, tree: &Tree, renderer: &mut iced::Renderer, theme: &iced::Theme, style: &renderer::Style, layout: Layout<'_>, cursor: mouse::Cursor, viewport: &Rectangle) {
+        for ((child, state), layout) in self.all.iter().zip(&tree.children).zip(layout.children()) {
+            child.as_widget().draw(state, renderer, theme, style, layout, cursor, viewport);
+        }
+    }
+
+    fn overlay<'b>(&'b mut self, tree: &'b mut Tree, layout: Layout<'b>, renderer: &iced::Renderer, viewport: &Rectangle, translation: Vector) -> Option<overlay::Element<'b, Msg, iced::Theme, iced::Renderer>> {
+        overlay::from_children(&mut self.all, tree, layout, renderer, viewport, translation)
     }
 }
 

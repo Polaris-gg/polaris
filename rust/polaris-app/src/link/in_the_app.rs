@@ -284,9 +284,9 @@ async fn alone() {
     // The limit that cut a turn short is what it ended on, also when the turn took a while.
     let t = desk.app.store.thread_mut(&three).unwrap();
     t.messages.extend([Message::Error { text: "Usage limit reached: it resets at 18:00.".into() }, Message::Worked { secs: 3, stopped: false }]);
-    assert!(desk.app.out_of_usage());
+    assert!(desk.app.out_of_usage(desk.app.thread(&three).unwrap()));
     desk.app.store.thread_mut(&three).unwrap().messages.push(Message::User { text: "Go on.".into(), attachments: vec![], at: None, steer: false });
-    assert!(!desk.app.out_of_usage());
+    assert!(!desk.app.out_of_usage(desk.app.thread(&three).unwrap()));
 
     // What is said to Codex goes into the turn that runs. Nothing is stopped for it: what it is
     // writing it finishes where it began, and what it waits for it still waits for.

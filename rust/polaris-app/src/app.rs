@@ -693,6 +693,8 @@ pub enum Msg {
     /// The panel's Diff tab (`diff_tab.rs`).
     Diff(crate::diff_tab::DiffMsg),
     Combined(CombinedMsg),
+    /// Two threads side by side (`split.rs`).
+    Split(crate::split::SplitMsg),
     Files(crate::file_tab::FilesMsg),
     /// What was not committed as a turn began, where its folder could not be recorded (`turn_files.rs`).
     TurnPicture(String, u64, crate::turn_files::Picture),
@@ -992,6 +994,11 @@ pub struct App {
     /// Empty threads turned into computer threads, and the project each came from.
     pub computer_from: HashMap<String, String>,
     pub drop_hover: bool,
+    /// The thread beside the one with the focus (`split.rs`), and the one that is dragged there.
+    pub(crate) beside: Option<crate::split::Beside>,
+    pub(crate) dragged: Option<String>,
+    /// Counts how often the chat came in anew, with none of the threads that were on screen.
+    pub(crate) scene: u32,
     pub menu: Option<ProjectMenu>,
     pub thread_menu: Option<ThreadMenu>,
     /// The sidebar row under the pointer (it grows a Settle button).
@@ -1254,6 +1261,9 @@ impl App {
             save_soon: false,
             computer_from: HashMap::new(),
             drop_hover: false,
+            beside: None,
+            dragged: None,
+            scene: 0,
             menu: None,
             thread_menu: None,
             draft: None,
@@ -1524,6 +1534,12 @@ impl App {
             }
             _ => {}
         }
+        if app.active_thread.is_none()
+            && app.store.state.settings.open_last_thread
+            && let Some(split) = &layout.split
+        {
+            app.split_restore(split);
+        }
         if app.active_thread.is_none() && app.store.state.settings.open_last_thread {
             app.active_thread = app
                 .store
@@ -1576,7 +1592,8 @@ impl App {
         let scale = iced::window::latest().and_then(iced::window::scale_factor).map(|s| { crate::bot::set_scale(s); Msg::Nothing });
         let boot = Task::batch([all_git, scale, size, probe, load_providers(), crate::open_in::look(), usage, iced::system::theme().map(Msg::SystemTheme), started_again()].into_iter().chain(custom).chain(import).chain(crate::shot::boot()));
         let boot = Task::batch([boot, app.link_boot()]);
-        app.mark_read();
+        app.split_words();
+        app.sight().iter().for_each(|id| app.mark_read(id));
         app.note_place();
         (app, boot)
     }
@@ -1606,9 +1623,8 @@ impl App {
         }
     }
 
-    /// The open thread ran out of usage: its limit is at 0 %, or its last turn ended on a limit error.
-    pub fn out_of_usage(&self) -> bool {
-        let Some(t) = self.active_thread.as_deref().and_then(|id| self.thread(id)) else { return false };
+    /// A thread ran out of usage: its limit is at 0 %, or its last turn ended on a limit error.
+    pub fn out_of_usage(&self, t: &Thread) -> bool {
         let hit = matches!(t.ended_on(), Some(Message::Error { text }) if is_limit_error(text));
         hit || self.usage_left_for(t.provider, t.model.as_deref()).is_some_and(|l| l <= 0.0)
     }
@@ -1748,6 +1764,7 @@ impl App {
             A::GoToFile => Some(Msg::Palette(crate::palette::PaletteMsg::Find(crate::palette::View::Files))),
             A::FindText => Some(Msg::Palette(crate::palette::PaletteMsg::Find(crate::palette::View::Text))),
             A::Usage => Some(Msg::GoUsage),
+            A::OtherSide => self.beside_lead().map(|_| Msg::Split(crate::split::SplitMsg::Other)),
             A::NewThread => Some(self.new_thread_msg(false)),
             A::NewThreadHere => Some(self.new_thread_msg(true)),
             A::NewComputerThread => Some(Msg::NewComputerThread),
@@ -1874,12 +1891,20 @@ impl App {
         let was = self.modal_open();
         let stepping = matches!(msg, Msg::NavBack | Msg::NavForward);
         let (page_before, thread_before, text_before) = (self.page, self.active_thread.clone(), self.editor.text());
+        let sight_before = self.sight();
         let task = self.update_inner(msg);
-        if page_before == Page::Chat && (self.page != Page::Chat || self.active_thread != thread_before) {
-            thread_before.iter().for_each(|left| self.seen_so_far(left));
-        }
-        if self.page == Page::Chat && (page_before != Page::Chat || self.active_thread != thread_before) {
-            self.mark_read();
+        let task = Task::batch([task, self.split_sync(thread_before.as_deref())]);
+        let sight = self.sight();
+        if sight != sight_before {
+            sight_before.iter().filter(|id| !sight.contains(id)).for_each(|left| self.seen_so_far(left));
+            sight.iter().filter(|id| !sight_before.contains(id)).for_each(|opened| self.mark_read(opened));
+            // The page fades in when it shows something else, not when a thread comes or goes
+            // beside one that stays.
+            self.scene += u32::from(!sight.iter().any(|id| sight_before.contains(id)));
+            let lists: Vec<u64> = sight.iter().map(crate::view::key_of).collect();
+            crate::select::shown(&lists);
+            crate::anim::tracked(&lists);
+            crate::minimap::shown(&lists);
         }
         self.gone_sync();
         // "Edit from here?" asks about a prompt of the thread on screen: it goes when that does.
@@ -1903,7 +1928,6 @@ impl App {
         // neither does a picture shown large.
         if self.page != page_before || self.active_thread != thread_before {
             (self.cite, self.viewer, self.comment) = (None, None, None);
-            crate::select::shown(self.active_thread.as_ref().filter(|_| self.page == Page::Chat).map(crate::view::key_of));
         }
         // A queued message is rewritten in its own thread's composer: elsewhere what was typed
         // stays behind as that thread's draft, and the message as it was.
@@ -1920,6 +1944,7 @@ impl App {
         let retyped = !self.questions.is_empty() && self.editor.text() != text_before;
         let moved_on = self.page != page_before || self.active_thread != thread_before || self.editor.text() != text_before;
         self.swap_draft(thread_before, text_before);
+        self.split_words();
         if retyped {
             self.question_typed();
         }
@@ -1957,6 +1982,7 @@ impl App {
     /// Whether a layer is open over the window.
     fn layer_open(&self, layer: Layer) -> bool {
         match layer {
+            Layer::Drag => self.dragged.is_some(),
             Layer::KeywordListen => self.keywords.listening.is_some(),
             Layer::Palette => self.palette.is_some(),
             Layer::Viewer => self.viewer.is_some(),
@@ -2010,6 +2036,7 @@ impl App {
     fn escape(&self) -> Option<Msg> {
         let open = |layer| self.layer_open(layer);
         Some(match topmost(open)? {
+            Layer::Drag => Msg::Split(crate::split::SplitMsg::Cancel),
             Layer::KeywordListen => Msg::Keyword(crate::keywords::KeywordMsg::Listen(None)),
             Layer::Palette => Msg::Palette(crate::palette::PaletteMsg::Escape),
             Layer::Viewer => Msg::Viewer(crate::viewer::ViewerMsg::Close),
@@ -2084,6 +2111,7 @@ impl App {
             }
             .into(),
             tool: crate::view::tool_of(self.last_tool).1.to_owned(),
+            split: self.split_saved(),
         }
     }
 
@@ -2138,9 +2166,9 @@ impl App {
         }
     }
 
-    /// The thread on screen has been seen: what its agents finished is no news anymore.
-    fn mark_read(&mut self) {
-        let Some(lead) = self.active_lead().map(str::to_owned) else { return };
+    /// A thread on screen has been seen: what its agents finished is no news anymore.
+    fn mark_read(&mut self, thread_id: &str) {
+        let lead = self.store.state.lead_of(thread_id).to_owned();
         self.catch_up(&lead);
         for th in self.store.state.threads.iter_mut().filter(|th| th.unread && (th.id == lead || th.lead.as_deref() == Some(lead.as_str()))) {
             th.unread = false;
@@ -2232,7 +2260,11 @@ impl App {
             self.quotes = self.quotes_of.remove(&new).unwrap_or_default();
             if !filled {
                 let draft = self.thread(&new).map(|t| t.draft.clone()).unwrap_or_default();
-                self.editor = text_editor::Content::with_text(&draft);
+                match self.beside.as_mut().and_then(|beside| beside.words_if(&draft)) {
+                    // The one that had the focus shows its own in return.
+                    Some(words) => std::mem::swap(&mut self.editor, words),
+                    None => self.editor = text_editor::Content::with_text(&draft),
+                }
             } else if let Some(t) = self.store.thread_mut(&new) {
                 t.draft = draft_of(&text_now);
             }
@@ -2264,12 +2296,9 @@ impl App {
                 self.open_in.picking = false;
                 self.adding_agent = false;
                 // A thread with several agents opens on the tab seen last.
-                let id = match self.crew_tab.get(&id) {
-                    Some(tab) if self.thread(tab).is_some_and(|t| t.lead.as_deref() == Some(id.as_str())) => tab.clone(),
-                    _ => id,
-                };
+                let id = self.tab_of(&id);
                 self.markdown_for(&id);
-                if self.active_thread.as_ref() != Some(&id) {
+                if self.active_thread.as_ref() != Some(&id) && !self.sight().contains(&id) {
                     self.tasks_open = None;
                 }
                 self.active_thread = Some(id);
@@ -2459,6 +2488,7 @@ impl App {
             }
             Msg::Diff(msg) => return self.diff_update(msg),
             Msg::Combined(msg) => return self.combined_update(msg),
+            Msg::Split(m) => return self.split_update(m),
             Msg::Files(msg) => return self.files_update(msg),
             Msg::TurnPicture(id, began, picture) => {
                 if self.running.contains_key(&id) && self.thread(&id).and_then(|t| crate::turn_files::last_sent(&t.messages)) == Some(began) {
@@ -4000,7 +4030,7 @@ impl App {
     /// The plan the composer of the thread on show answers: none while something is attached
     /// (that goes as a message of its own) or a queued message is rewritten.
     pub fn plan_follow_up<'a>(&self, thread: &'a Thread) -> Option<&'a polaris_core::model::Plan> {
-        if !self.attachments.is_empty() || self.queue_edit.as_ref().is_some_and(|e| e.thread_id == thread.id) {
+        if !self.files_of(thread).is_empty() || self.queue_edit.as_ref().is_some_and(|e| e.thread_id == thread.id) {
             return None;
         }
         self.plan_waiting(thread)
@@ -4009,7 +4039,7 @@ impl App {
     /// What the composer offers in place of its round button while a plan waits.
     pub fn plan_answer(&self, thread: &Thread) -> Option<crate::send::PlanAnswer> {
         self.plan_follow_up(thread)?;
-        crate::send::plan_answer(!self.editor.text().trim().is_empty(), thread.queue_waits())
+        crate::send::plan_answer(!self.words_of(thread).text().trim().is_empty(), thread.queue_waits())
     }
 
     /// Answers the plan that waits in a thread (`onSubmitPlanFollowUp`). Words go to the agent,
@@ -4859,7 +4889,7 @@ impl App {
         self.task_turn_ended(thread_id);
         // A turn that ends out of sight is news in the sidebar until its thread is opened.
         let lead = self.store.state.lead_of(thread_id).to_owned();
-        let seen = self.page == Page::Chat && self.active_lead() == Some(lead.as_str());
+        let seen = self.in_sight(&lead);
         if !seen && let Some(t) = self.store.thread_mut(thread_id) {
             t.unread = true;
         }
@@ -5522,6 +5552,8 @@ pub(crate) fn hear_rest(ev: event::Event, status: event::Status, _window: iced::
 /// What can be open over the window and closed with Escape.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Layer {
+    /// A thread on its way from the sidebar to one side of the chat.
+    Drag,
     /// Settings is listening for a keyword's shortcut: Escape is its "never mind".
     KeywordListen,
     Palette,
@@ -5572,7 +5604,7 @@ enum Layer {
 /// closes.
 fn topmost(open: impl Fn(Layer) -> bool) -> Option<Layer> {
     use Layer::*;
-    [KeywordListen, ScriptListen, Palette, Viewer, Fresh, ModelMenu, Popup, Script, Roblox, TermClose, Rewind, PlanSave, Ship, NewPull, Add, PlanMenu, Filter, PageList, TermMenu, FileMenu, LinkMenu, ThreadMenu, ProjectMenu, KeywordMenu, Comment, Stash, PageAsk, KeywordField].into_iter().find(|layer| open(*layer))
+    [Drag, KeywordListen, ScriptListen, Palette, Viewer, Fresh, ModelMenu, Popup, Script, Roblox, TermClose, Rewind, PlanSave, Ship, NewPull, Add, PlanMenu, Filter, PageList, TermMenu, FileMenu, LinkMenu, ThreadMenu, ProjectMenu, KeywordMenu, Comment, Stash, PageAsk, KeywordField].into_iter().find(|layer| open(*layer))
 }
 
 #[cfg(test)]
@@ -5607,11 +5639,14 @@ mod frost_tests {
         // A plan's menu is under the dialogs, and the dialog that saves a plan over them.
         assert_eq!(topmost(|l| matches!(l, Layer::PlanMenu | Layer::ThreadMenu)), Some(Layer::PlanMenu));
         assert_eq!(topmost(|l| matches!(l, Layer::PlanSave | Layer::Add | Layer::PlanMenu)), Some(Layer::PlanSave));
-        // While Settings listens for a shortcut, Escape ends that before anything else.
-        assert_eq!(topmost(|_| true), Some(Layer::KeywordListen));
+        // A thread on its way beside another one is let go of before anything else.
+        assert_eq!(topmost(|_| true), Some(Layer::Drag));
+        // While Settings listens for a shortcut, Escape ends that next.
+        let open = |but: &'static [Layer]| topmost(move |l| !but.contains(&l));
+        assert_eq!(open(&[Layer::Drag]), Some(Layer::KeywordListen));
         // So does the dialog of a project's action, which stays open after that.
-        assert_eq!(topmost(|l| l != Layer::KeywordListen), Some(Layer::ScriptListen));
-        assert_eq!(topmost(|l| !matches!(l, Layer::KeywordListen | Layer::ScriptListen)), Some(Layer::Palette));
+        assert_eq!(open(&[Layer::Drag, Layer::KeywordListen]), Some(Layer::ScriptListen));
+        assert_eq!(open(&[Layer::Drag, Layer::KeywordListen, Layer::ScriptListen]), Some(Layer::Palette));
         assert_eq!(topmost(|l| matches!(l, Layer::Script | Layer::ThreadMenu)), Some(Layer::Script));
         assert_eq!(topmost(|l| matches!(l, Layer::Viewer | Layer::Popup)), Some(Layer::Viewer));
         assert_eq!(topmost(|l| matches!(l, Layer::Stash | Layer::KeywordField)), Some(Layer::Stash));

@@ -224,7 +224,7 @@ impl App {
     /// Which state the frog is in for a thread: thinking or working while a turn runs, done once it
     /// has finished, and startled when the last thing it hit was a usage limit.
     pub fn frog_state(&self, thread: &polaris_core::model::Thread, running: bool) -> State {
-        state_of(thread.messages.last(), running, self.out_of_usage())
+        state_of(thread.messages.last(), running, self.out_of_usage(thread))
     }
 
     /// Whether the GPU path has been seen working. Before the first look, trust it.

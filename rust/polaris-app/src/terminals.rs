@@ -26,6 +26,7 @@ use crate::view::*;
 use iced::widget::operation::focus;
 use iced::widget::{Column, Row, column, container, mouse_area, row, space, stack};
 use iced::{Alignment, Border, Color, Length, Padding, Point, Shadow, Size, Task, Vector, mouse};
+use polaris_core::model::Thread;
 use polaris_core::scripts::moves;
 use polaris_core::terminal::{News, Palette, Program, Target, Terminal};
 use std::collections::HashMap;
@@ -376,9 +377,9 @@ impl App {
         self.active_lead().filter(|_| self.page == Page::Chat)
     }
 
-    /// The drawer of the thread on screen is open.
-    pub fn drawer_open(&self) -> bool {
-        self.term_thread().is_some_and(|thread| self.terms.places.shown(thread).is_some())
+    /// The drawer of a thread is open, under its chat.
+    pub fn drawer_open(&self, lead: &str) -> bool {
+        self.page == Page::Chat && self.terms.places.shown(lead).is_some()
     }
 
     fn drawer_height(&self) -> f32 {
@@ -386,8 +387,8 @@ impl App {
     }
 
     /// So much of the chat's height the drawer takes.
-    pub(crate) fn drawer_room(&self) -> f32 {
-        if self.drawer_open() { self.drawer_height() } else { 0.0 }
+    pub(crate) fn drawer_room(&self, lead: &str) -> f32 {
+        if self.drawer_open(lead) { self.drawer_height() } else { 0.0 }
     }
 
     /// The room a terminal has where it is now.
@@ -451,10 +452,10 @@ impl App {
         Some(self.script_place(p).dir().to_owned())
     }
 
-    /// Whether a click runs the commands in the replies on screen. An isolated agent's are for
-    /// where it is: the terminals are outside.
-    pub(crate) fn term_takes(&self) -> bool {
-        self.term_dir().is_some() && self.active_project_id().and_then(|id| self.project(&id)).is_some_and(|p| !p.isolated)
+    /// Whether a click runs the commands in a thread's replies. An isolated agent's are for where
+    /// it is: the terminals are outside. So are those of an agent on another machine.
+    pub(crate) fn term_takes(&self, thread: &Thread) -> bool {
+        self.page == Page::Chat && self.project(&thread.project_id).is_some_and(|p| p.remote.is_none() && !p.isolated)
     }
 
     /// Runs a command in the drawer (`runProjectScript`). One of a reply goes into the terminal in
@@ -570,7 +571,7 @@ impl App {
         match msg {
             TermMsg::Flip => {
                 let Some(thread) = self.term_thread().map(str::to_owned) else { return Task::none() };
-                let open = !self.drawer_open() || self.panel_alone();
+                let open = !self.drawer_open(&thread) || self.panel_alone();
                 let there = self.terms.places.open(&thread, open);
                 self.panel.maximized &= !open;
                 return match there {
@@ -678,7 +679,7 @@ impl App {
     }
 
     /// The panel has the whole main area, and the chat with its drawer is out of sight.
-    fn panel_alone(&self) -> bool {
+    pub(crate) fn panel_alone(&self) -> bool {
         self.panel.maximized && self.settings().show_right_panel
     }
 
@@ -692,9 +693,10 @@ impl App {
         let mut tasks: Vec<Task<Msg>> = gone.into_iter().map(|id| self.term_end(id)).collect();
         let thread = self.term_thread();
         let panel = if thread.is_some() && self.settings().show_right_panel { self.panel.shown() } else { vec![] };
-        let drawer = thread.filter(|_| !self.panel_alone()).and_then(|thread| self.terms.places.shown(thread)).map(|g| g.id);
+        let sight = if self.panel_alone() { vec![] } else { self.sight() };
+        let drawers: Vec<u32> = sight.iter().filter_map(|id| self.terms.places.shown(self.store.state.lead_of(id))).map(|g| g.id).collect();
         for group in &self.terms.places.groups {
-            let seen = if group.docked { panel.contains(&Surface::Terminal(group.id)) } else { drawer == Some(group.id) };
+            let seen = if group.docked { panel.contains(&Surface::Terminal(group.id)) } else { drawers.contains(&group.id) };
             for shell in group.panes.iter().filter_map(|pane| self.terms.shells.get(&pane.id)) {
                 shell.seen.store(seen, Ordering::Relaxed);
             }
@@ -722,10 +724,9 @@ impl App {
 
     // ------------------------------------------------------------------ the looks
 
-    /// The drawer of the thread on screen, if it is open.
-    pub(crate) fn drawer<'a>(&'a self, t: Tokens) -> Option<El<'a>> {
-        let thread = self.term_thread()?;
-        let group = self.terms.places.shown(thread)?;
+    /// The drawer of a thread on screen, if it is open.
+    pub(crate) fn drawer<'a>(&'a self, t: Tokens, lead: &str) -> Option<El<'a>> {
+        let group = self.terms.places.shown(lead)?;
         let mates: Vec<&Group> = self.terms.places.in_drawer(&group.thread).collect();
         let body = column![ui::rule_of(fade(t.border, 0.8)), self.term_group(t, group, mates)];
         let grip = mouse_area(container(space()).width(Length::Fill).height(GRIP)).on_press(Msg::Term(TermMsg::Hold)).interaction(mouse::Interaction::ResizingVertically);

@@ -52,7 +52,8 @@ impl App {
     /// in its colour, with what it is doing; a click shows that agent's timeline and composer.
     pub fn crew_strip<'a>(&'a self, t: Tokens, thread: &'a Thread) -> Option<El<'a>> {
         let crew = self.store.state.crew(&thread.id);
-        if crew.len() < 2 && !self.adding_agent {
+        let adding = self.adding_agent && self.has_focus(thread);
+        if crew.len() < 2 && !adding {
             return None;
         }
         let mut tabs = Row::new().spacing(4).align_y(Alignment::End);
@@ -85,13 +86,13 @@ impl App {
             let ink = if on { lane } else { Color { a: 0.35, ..lane } };
             tabs = tabs.push(column![tab, container(space().height(2)).width(Length::Fill).style(move |_| surface(ink, Color::TRANSPARENT, 1.0))].spacing(3).width(Length::Shrink));
         }
-        let plus = button(row![icon(if self.adding_agent { "x" } else { "plus" }, t.s(13.0), t.muted_foreground), text("Agent").size(t.s(12.0)).color(t.muted_foreground)].spacing(4).align_y(Alignment::Center))
+        let plus = button(row![icon(if adding { "x" } else { "plus" }, t.s(13.0), t.muted_foreground), text("Agent").size(t.s(12.0)).color(t.muted_foreground)].spacing(4).align_y(Alignment::Center))
             .on_press(Msg::ToggleAddAgent)
             .padding([5, 9])
             .flat(None, t.accent, t.muted_foreground, 8.0);
         tabs = tabs.push(column![plus, space().height(5)]);
         let mut col = column![container(tabs).width(Length::Fill)].spacing(8);
-        if self.adding_agent {
+        if adding {
             col = col.push(
                 row![text("Add to this thread:").size(t.s(12.0)).color(t.muted_foreground), self.add_agent_row(t, thread)].spacing(10).align_y(Alignment::Center).wrap(),
             );

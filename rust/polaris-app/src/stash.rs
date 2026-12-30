@@ -196,11 +196,12 @@ impl App {
         self.fill_composer(&thread_id, entry.quotes, files, &entry.text)
     }
 
-    /// The tab at the right end of the composer's top edge. `feet`: the pet stands on it.
-    pub fn stash_tab<'a>(&'a self, t: Tokens, feet: bool) -> El<'a> {
+    /// The tab at the right end of the composer's top edge. `feet`: the pet stands on it. `here`:
+    /// the list opens over this composer.
+    pub fn stash_tab<'a>(&'a self, t: Tokens, feet: bool, here: bool) -> El<'a> {
         let (size, muted) = (t.s(12.0), t.muted_foreground);
         let pulsing = self.stash_pulse.is_some();
-        let ink = if pulsing || self.stash_menu.is_some() { t.foreground } else { muted };
+        let ink = if pulsing || (here && self.stash_menu.is_some()) { t.foreground } else { muted };
         let count = text(self.store.state.stash.len().to_string()).size(size).font(uifont::medium()).color(if pulsing { t.primary } else { muted });
         let line = row![
             container(icon("bookmark", size, muted)).center_x(t.s(24.0)),

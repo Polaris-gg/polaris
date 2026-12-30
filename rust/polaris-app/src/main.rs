@@ -48,6 +48,7 @@ mod browser_tab;
 mod reorder;
 mod resting;
 mod shipping;
+mod split;
 mod stacked;
 mod streamed;
 mod star;
