@@ -321,7 +321,7 @@ impl App {
 
     /// Puts them back at the start.
     pub(crate) fn split_restore(&mut self, saved: &SplitView) {
-        let lives = |id: &String| self.thread(id).is_some_and(|th| th.lead.is_none() && self.project(&th.project_id).is_some_and(|p| !p.hidden));
+        let lives = |id: &String| self.thread(id).is_some_and(|th| self.listed(th));
         if saved.thread != saved.beside && lives(&saved.thread) && lives(&saved.beside) {
             self.active_thread = Some(saved.thread.clone());
             self.beside = Some(Beside::new(saved.beside.clone(), saved.left));

@@ -10,6 +10,8 @@ const READ: usize = 8_000;
 const OPENING: usize = 2_000;
 /// The longest title, in characters. An answer much longer than this is not one.
 const LONGEST: usize = 60;
+/// So many characters of a prompt stand in for its title.
+const FIRST_WORDS: usize = 48;
 
 const RULES: &str = "\
 - Three to eight words, fewer than 40 characters: a short noun phrase, or an action and its object.
@@ -20,6 +22,22 @@ const RULES: &str = "\
 - No quotes, no label before it, no full stop after it.
 
 Answer with the title alone, on one line.";
+
+/// The beginning of a prompt's first line, for a title until there is a better one.
+pub fn first_words(prompt: &str) -> String {
+    let line = prompt.lines().next().unwrap_or(crate::model::NEW_THREAD);
+    let mut words: String = line.chars().take(FIRST_WORDS).collect();
+    if line.chars().count() > FIRST_WORDS {
+        words.push('…');
+    }
+    words
+}
+
+/// The prompt is a title as it is: nobody has to be asked for one. So is a command.
+pub fn says_all(prompt: &str) -> bool {
+    let prompt = prompt.trim();
+    prompt.starts_with('/') || (prompt.lines().count() == 1 && prompt.chars().count() <= 32 && prompt.split_whitespace().count() <= 4)
+}
 
 /// Asks for the title of a thread that begins with this prompt. `files` came with it.
 pub fn first(prompt: &str, files: &[String]) -> String {
@@ -131,6 +149,14 @@ mod tests {
         assert_eq!(read(""), None);
         assert_eq!(read("\"\""), None);
         assert_eq!(read(&"I cannot give a title because ".repeat(6)), None, "a whole reply is none");
+    }
+
+    #[test]
+    fn the_first_words_stand_in_for_a_title() {
+        assert_eq!(first_words("Fix the lights\nand the piers"), "Fix the lights");
+        assert_eq!(first_words(&"é".repeat(60)), format!("{}…", "é".repeat(48)));
+        assert!(says_all("Fix the harbor lights") && says_all("hi") && says_all("/review the lights of all the piers"));
+        assert!(!says_all("Fix the lights of the harbor") && !says_all("Fix\nthis") && !says_all("https://github.com/harbor/lights/issues/12"));
     }
 
     #[test]

@@ -182,6 +182,9 @@ pub struct FileChange {
     pub removed: usize,
 }
 
+/// What a thread is called until something is asked in it.
+pub const NEW_THREAD: &str = "New thread";
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Thread {
     pub id: String,
@@ -573,7 +576,7 @@ impl Thread {
 
     /// New activity from the user brings the thread back to the inbox.
     pub fn revive(&mut self) {
-        (self.settled, self.snoozed_until, self.snoozed_at) = (None, None, None);
+        (self.settled, self.snoozed_until, self.snoozed_at, self.archived) = (None, None, None, None);
     }
 }
 
@@ -589,6 +592,8 @@ pub struct Settings {
     pub default_provider: ProviderKind,
     #[serde(default = "yes")]
     pub confirm_delete: bool,
+    #[serde(default = "yes")]
+    pub confirm_delete_thread: bool,
     #[serde(default = "yes")]
     pub open_last_thread: bool,
     /// The panel docked at the chat's right: closed until it is asked for, as in the Electron app.
@@ -759,8 +764,11 @@ pub struct Settings {
     /// The composer's list after `/` has the skills too. After `$` they always are.
     #[serde(default = "yes")]
     pub slash_skills: bool,
-    /// The model that writes commit messages and descriptions of pull requests. Nothing: one of the
-    /// open thread's agent.
+    /// A small model finds the titles of new threads. Off: the first words of the prompt are it.
+    #[serde(default = "yes")]
+    pub write_titles: bool,
+    /// The model that writes commit messages, descriptions of pull requests and titles of threads.
+    /// Nothing: one of the thread's agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text_model: Option<String>,
     /// What Polaris puts away by itself.

@@ -20,6 +20,7 @@ use crate::select::Sep;
 use crate::split::SplitMsg;
 use crate::terminals::TermMsg;
 use crate::theme::Tokens;
+use crate::thread_menu::MenuMsg;
 use crate::ui::{self, IconBtn, Position, fade};
 use crate::uifont::{self, Wrapping, text};
 use crate::view::*;
@@ -491,7 +492,8 @@ impl App {
         let mood = mood_for(running, thread.updated_at);
         let live = tinted_bot(t, pname, t.s(30.0), mood, !calm, effort_tone(t, Some(thread.level())));
         // An added agent shows the title of the thread it joined.
-        let title = self.thread(self.store.state.lead_of(&thread.id)).map_or(thread.title.as_str(), |l| l.title.as_str());
+        let lead = self.store.state.lead_of(&thread.id);
+        let title = self.thread(lead).map_or(thread.title.as_str(), |l| l.title.as_str());
         let draft = thread.messages.is_empty() && self.store.state.movable_draft(&thread.id);
         let size = t.s(14.0);
         let crumb = |face: El<'a>, msg: Msg, hint: String| -> El<'a> { ui::tip(t, quiet(container(face).center_y(t.s(24.0)).padding([0, 4]), msg, t.accent, 6.0), hint, None, Position::Bottom) };
@@ -506,11 +508,14 @@ impl App {
         let slash = text("/").size(size).color(t.muted_foreground);
         let thread_crumb: El<'a> = if draft {
             container(fit("New thread", size).font(uifont::medium()).color(t.foreground)).padding([0, 4]).into()
+        } else if let Some(field) = self.name_field(t, lead, true) {
+            container(field).max_width(t.s(320.0)).into()
         } else {
             // The chevron only shows under the pointer; its place is kept.
-            let words = row![fit(title, size).font(uifont::medium()).color(t.foreground), space().width(t.s(18.0))].align_y(Alignment::Center);
+            let ink = if self.names.wanted(lead) { ui::fade(t.foreground, 0.55) } else { t.foreground };
+            let words = row![fit(title, size).font(uifont::medium()).color(ink), space().width(t.s(18.0))].align_y(Alignment::Center);
             let chevron = container(icon("chevron-down", t.s(14.0), t.muted_foreground)).width(Length::Fill).height(Length::Fill).align_x(Alignment::End).align_y(Alignment::Center);
-            crumb(iced::widget::hover(words, chevron), Msg::OpenThreadMenu(thread.id.clone()), "Thread actions".to_owned())
+            crumb(iced::widget::hover(words, chevron), Msg::ThreadMenu(MenuMsg::OverChat(thread.id.clone())), "Thread actions".to_owned())
         };
         // 12 px between the crumbs; the buttons' own 4 px sides are part of it.
         row![live, space().width(4), project_crumb, space().width(4), slash, space().width(4), thread_crumb].align_y(Alignment::Center).into()

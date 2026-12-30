@@ -217,6 +217,14 @@ pub fn ago(ts: u64) -> String {
     }
 }
 
+/// The same in words: "just now", "5m ago".
+pub fn while_ago(ts: u64) -> String {
+    match ago(ts).as_str() {
+        "now" => "just now".to_owned(),
+        age => format!("{age} ago"),
+    }
+}
+
 /// Small square avatar with the project's initial and a color from its name.
 pub fn avatar<'a>(t: Tokens, name: &str, size: f32) -> El<'a> {
     let hue = name.bytes().fold(7u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32)) % 360;

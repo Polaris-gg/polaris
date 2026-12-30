@@ -22,6 +22,9 @@ pub enum Place {
 /// Where a thread belongs. `auto_days` is the quiet time after which it
 /// settles by itself (0 = never), unless it is one that stays.
 pub fn place(t: &Thread, now: u64, auto_days: u32, running: bool) -> Place {
+    if t.archived.is_some() {
+        return Place::Settled;
+    }
     // A turn that finished after the snooze raises the thread's hand.
     let woken = t.snoozed_at.is_some_and(|at| t.updated_at > at);
     if t.snoozed_until.is_some_and(|until| until > now) && !woken {

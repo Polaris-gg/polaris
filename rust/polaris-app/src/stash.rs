@@ -277,11 +277,7 @@ fn stash_row<'a>(t: Tokens, e: &'a Stashed, lit: bool) -> El<'a> {
         line = line.push(row![icon("file", size, muted), text(files.len().to_string()).size(size).color(muted)].spacing(4).align_y(Alignment::Center));
     }
     let id = || e.id.clone();
-    let age = match ago(e.at).as_str() {
-        "now" => "just now".to_owned(),
-        age => format!("{age} ago"),
-    };
-    line = line.push(container(text(age).size(size).color(muted).wrapping(Wrapping::None)).padding(Padding { left: 4.0, ..Padding::ZERO }));
+    line = line.push(container(text(while_ago(e.at)).size(size).color(muted).wrapping(Wrapping::None)).padding(Padding { left: 4.0, ..Padding::ZERO }));
     line = line.push(ui::icon_btn_small(t, "x", "Delete stashed prompt", Msg::Stash(StashMsg::Drop(Some(id())))));
     let bg = if lit { t.accent } else { Color::TRANSPARENT };
     let face = container(line).center_y(t.s(26.0)).width(Length::Fill).style(move |_| container::Style { background: Some(Background::Color(bg)), border: Border { radius: 4.0.into(), ..Default::default() }, ..Default::default() });

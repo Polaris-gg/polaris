@@ -2,10 +2,10 @@
 //! the Working, Snoozed and Settled shelves over the footer.
 
 use crate::app::*;
-use crate::checkpoints::CheckpointMsg;
 use crate::fit::fit;
 use crate::icons::icon;
 use crate::theme::Tokens;
+use crate::thread_menu::{MenuMsg, MenuPage};
 use crate::ui::{self, IconBtn, Position};
 use crate::uifont::{self, text};
 use crate::view::*;
@@ -177,7 +177,7 @@ impl App {
             .threads
             .iter()
             // Agents added to a thread show as its tabs, not as threads of their own.
-            .filter(|th| th.lead.is_none() && self.project(&th.project_id).is_some_and(|p| !p.hidden))
+            .filter(|th| self.listed(th))
             .filter(|th| shown.is_none_or(|p| p.id == th.project_id))
             .filter(|th| !searching || th.title.to_lowercase().contains(&q) || self.project(&th.project_id).is_some_and(|p| p.name.to_lowercase().contains(&q)))
             .collect();
@@ -275,7 +275,7 @@ impl App {
             }
         }
 
-        let mut bottom = Column::new();
+        let mut bottom = Column::new().push(self.undo_notice(t));
         let foot = |name: &'static str, hint: &'static str, msg: Msg, on: bool| {
             let ink = if on { t.sidebar_foreground } else { t.sidebar_icon };
             let face = button(container(icon(name, t.s(16.0), ink)).center(t.s(32.0))).padding(0).on_press(msg).style(|_, _| button::Style::default());
@@ -431,7 +431,7 @@ impl App {
         let corner: El<'a> = if hovered && !busy {
             // What waits for the user is not put off (`canSnooze`).
             let waits = matches!(status, Some(Status::Input | Status::Approval));
-            let snooze = (!waits).then(|| act("", "clock", 12.0, "Snooze thread", Msg::SnoozeMenu(th.id.clone())));
+            let snooze = (!waits).then(|| act("", "clock", 12.0, "Snooze thread", Msg::ThreadMenu(MenuMsg::Open(th.id.clone(), MenuPage::Snooze))));
             row![].push(snooze).push(act("Settle", "check", 14.0, "Settle thread", Msg::Settle(th.id.clone(), true))).align_y(Alignment::Center).into()
         } else if let Some(status) = status {
             self.status_label(t, status, &crew)
@@ -447,7 +447,11 @@ impl App {
         // What is open, new or needs a look stands out; what was read steps back.
         let recedes = !active && !beside && status.is_none_or(|s| matches!(s, Status::Working | Status::Waiting));
         let weight = if recedes { uifont::current() } else { uifont::medium() };
-        let title = fit(&th.title, t.s(14.0)).line(t.s(20.0)).font(weight).color(if recedes { t.meta } else { ui::fade(t.sidebar_foreground, 0.9) });
+        let ink = if recedes { t.meta } else { ui::fade(t.sidebar_foreground, 0.9) };
+        let ink = if self.names.wanted(&th.id) { ui::fade(ink, 0.55) } else { ink };
+        let field = self.name_field(t, &th.id, false);
+        let naming = field.is_some();
+        let title = field.unwrap_or_else(|| fit(&th.title, t.s(14.0)).line(t.s(20.0)).font(weight).color(ink).into());
         let body = column![
             row![
                 project_bot(t, pname, t.s(BOT), mood_for(busy, th.updated_at), busy && !self.settings().calm),
@@ -466,12 +470,12 @@ impl App {
         let card = mouse_area(row_face(t, face, active, beside))
             .on_enter(Msg::Hover(th.id.clone()))
             .on_exit(Msg::Unhover(th.id.clone()))
-            .on_right_press(Msg::OpenThreadMenu(th.id.clone()));
+            .on_right_press(Msg::ThreadMenu(MenuMsg::Open(th.id.clone(), MenuPage::Main)));
         // Only the open thread's row has a face for frost and snow to hold on to.
         let hold = if active { 1.0 } else { 0.0 };
         let card = crate::winter::frost(card, 8.0).ice(0.9 * hold).snow(5.0 * hold).key(crate::view::key_of(&("row", &th.id)));
-        let row = container(crate::peek::peek(card, self.window, !self.covered(), move || self.thread_card(t, th))).padding([2, 0]);
-        crate::split::draggable(row, &th.id, self.takes_beside())
+        let row = container(crate::peek::peek(card, self.window, !naming && !self.covered(), move || self.thread_card(t, th))).padding([2, 0]);
+        crate::split::draggable(row, &th.id, !naming && self.takes_beside())
     }
 
     /// A one-line row for a snoozed or settled thread (36 px): a grayed bot, the title, its age.
@@ -495,13 +499,18 @@ impl App {
             text(label).size(t.s(12.0)).color(quiet).wrapping(uifont::Wrapping::None).into()
         };
         let bot: El<'a> = if lit { project_bot(t, pname, t.s(BOT), mood_for(false, th.updated_at), false) } else { faded_bot(pname, t.s(BOT)) };
-        let line = row![bot, fit(&th.title, t.s(14.0)).line(t.s(20.0)).color(if lit { ui::fade(t.sidebar_foreground, 0.9) } else { quiet }).width(Length::Fill), corner].spacing(10).align_y(Alignment::Center);
+        let field = self.name_field(t, &th.id, false);
+        let naming = field.is_some();
+        let ink = if lit { ui::fade(t.sidebar_foreground, 0.9) } else { quiet };
+        let ink = if self.names.wanted(&th.id) { ui::fade(ink, 0.55) } else { ink };
+        let title = field.unwrap_or_else(|| fit(&th.title, t.s(14.0)).line(t.s(20.0)).color(ink).width(Length::Fill).into());
+        let line = row![bot, title, corner].spacing(10).align_y(Alignment::Center);
         let face = button(container(line).center_y(t.s(36.0)).padding(Padding { left: 10.0, right: if hovered { 4.0 } else { 10.0 }, ..Padding::ZERO }).width(Length::Fill)).padding(0).on_press(Msg::SelectThread(th.id.clone())).width(Length::Fill).style(|_, _| button::Style::default());
         let line = mouse_area(row_face(t, face, active, beside))
             .on_enter(Msg::Hover(th.id.clone()))
             .on_exit(Msg::Unhover(th.id.clone()))
-            .on_right_press(Msg::OpenThreadMenu(th.id.clone()));
-        crate::split::draggable(crate::peek::peek(line, self.window, !self.covered(), move || self.thread_card(t, th)), &th.id, self.takes_beside())
+            .on_right_press(Msg::ThreadMenu(MenuMsg::Open(th.id.clone(), MenuPage::Main)));
+        crate::split::draggable(crate::peek::peek(line, self.window, !naming && !self.covered(), move || self.thread_card(t, th)), &th.id, !naming && self.takes_beside())
     }
 
     /// What the card beside a thread's row tells (`SidebarThreadTooltip` in `Sidebar.tsx`): the
@@ -533,7 +542,7 @@ impl App {
     }
 
     /// The branch a thread works on: its worktree's, or the one its project's folder is on.
-    fn branch_of(&self, th: &Thread) -> Option<String> {
+    pub(crate) fn branch_of(&self, th: &Thread) -> Option<String> {
         th.worktree.as_ref().map(|w| w.branch.clone()).or_else(|| self.git.get(&th.project_id).and_then(|g| g.branch.clone()))
     }
 
@@ -553,61 +562,6 @@ impl App {
         }
         let height = 8.0 + (projects.len() + 1) as f32 * 33.0;
         ui::floating(t, self.window, ui::menu(t, 224.0, rows), Point::new(8.0, t.s(82.0)), iced::Size::new(t.s(224.0), t.s(height)), Msg::FilterMenu(false))
-    }
-
-    /// Right-click on a thread: settle, snooze, and the rest.
-    pub fn thread_menu_overlay<'a>(&'a self, t: Tokens, menu: &'a ThreadMenu) -> El<'a> {
-        let Some(th) = self.thread(&menu.thread_id) else { return space().into() };
-        let id = th.id.clone();
-        let now = now_secs();
-        let place = self.place(th, now);
-        let it = |name: &'static str, label: &'static str, msg: Msg| ui::item(label).icon(name).on(msg);
-        let mut rows: Vec<El<'a>> = vec![match place {
-            Place::Settled => it("undo-2", "Un-settle", Msg::Settle(id.clone(), false)).el(t),
-            _ => it("check", "Settle", Msg::Settle(id.clone(), true)).el(t),
-        }];
-        if place == Place::Snoozed {
-            rows.push(it("alarm-clock-off", "Wake now", Msg::Wake(id.clone())).el(t));
-        } else {
-            let waits = self.store.state.crew(&id).iter().any(|a| self.waits_for(&a.id).is_some());
-            let snooze = ui::item("Snooze").icon("alarm-clock").on((!waits).then_some(Msg::ThreadSnoozeList));
-            rows.push(snooze.trail(icon(if menu.snoozing { "chevron-up" } else { "chevron-down" }, t.s(12.0), t.muted_foreground)).el(t));
-            if menu.snoozing && !waits {
-                for p in settle::presets(now, self.utc_offset) {
-                    rows.push(ui::item(p.label).icon("clock").hint(t, settle::when_label(p.until, now, self.utc_offset)).on(Msg::Snooze(id.clone(), p.until)).el(t));
-                }
-            }
-        }
-        rows.push(ui::menu_rule(t));
-        if self.takes_beside() && !self.in_sight(self.store.state.lead_of(&id)) {
-            rows.push(it("columns-2", "Open beside", Msg::Split(crate::split::SplitMsg::Open(id.clone()))).el(t));
-        }
-        if !menu.snoozing && self.project(&th.project_id).is_some_and(|p| p.remote.is_none()) {
-            rows.push(it("terminal", "Open terminal", Msg::Terminal(id.clone())).el(t));
-            if self.movable(&id) {
-                rows.push(it("git-fork", "Create worktree", Msg::CreateWorktree(id.clone())).el(t));
-            }
-            if menu.restoring {
-                rows.push(it("undo-2", "Replace files and index?", Msg::Checkpoint(CheckpointMsg::Restore(id.clone()))).danger().el(t));
-                rows.push(it("x", "Cancel", Msg::CloseThreadMenu).el(t));
-            } else {
-                rows.push(it("check-check", "Save checkpoint", Msg::Checkpoint(CheckpointMsg::Save(id.clone()))).el(t));
-                rows.push(it("history", "Restore checkpoint…", Msg::Checkpoint(CheckpointMsg::Ask)).el(t));
-            }
-            rows.push(ui::menu_rule(t));
-        }
-        if self.active_lead() == Some(self.store.state.lead_of(&id)) && self.page == Page::Chat {
-            rows.push(it("bot", "Add agent", Msg::ToggleAddAgent).el(t));
-            if !self.running.contains_key(&id) {
-                rows.push(it("refresh-cw", "New chat in this project…", Msg::FreshOpen).el(t));
-            }
-            rows.push(ui::menu_rule(t));
-        }
-        rows.push(it("square-pen", "New thread here", Msg::NewThread(th.project_id.clone())).el(t));
-        rows.push(it("folder", "Project…", Msg::ProjectMenuFromThread(th.project_id.clone())).el(t));
-        rows.push(it("trash", "Delete thread", Msg::DeleteThread(id)).danger().el(t));
-        let height = rows.len() as f32 * 28.0 + 16.0;
-        ui::floating(t, self.window, ui::menu(t, 248.0, rows), menu.at, iced::Size::new(t.s(248.0), t.s(height)), Msg::CloseThreadMenu)
     }
 }
 

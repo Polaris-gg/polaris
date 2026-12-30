@@ -115,12 +115,32 @@ pub fn editor<'a, M: 'a>(
 /// Tells when what is in `field` gets the focus, and when it loses that. A click is over by then:
 /// what is selected on hearing of it stays selected.
 pub fn heeded<'a, M: 'a>(field: impl Into<Element<'a, M>>, on: impl Fn(bool) -> M + 'a) -> Element<'a, M> {
+    Element::new(Heeded { content: field.into(), on: Box::new(move |heard| Some(on(heard == Heard::Taken))) })
+}
+
+/// A field that stands where a name did, to change it: leaving it keeps what is typed (`done`),
+/// and Escape gives that up (`dropped`).
+pub fn naming<'a, M: Clone + 'a>(field: impl Into<Element<'a, M>>, done: M, dropped: M) -> Element<'a, M> {
+    let on = move |heard| match heard {
+        Heard::Taken => None,
+        Heard::Left => Some(done.clone()),
+        Heard::Escaped => Some(dropped.clone()),
+    };
     Element::new(Heeded { content: field.into(), on: Box::new(on) })
+}
+
+/// What became of a field's focus.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Heard {
+    Taken,
+    Left,
+    /// It was given up with Escape.
+    Escaped,
 }
 
 struct Heeded<'a, M> {
     content: Element<'a, M>,
-    on: Box<dyn Fn(bool) -> M + 'a>,
+    on: Box<dyn Fn(Heard) -> Option<M> + 'a>,
 }
 
 #[derive(Debug, Default)]
@@ -133,7 +153,7 @@ struct Heed {
 
 impl Heed {
     /// What is to be told after this event, if anything is.
-    fn after(&mut self, event: &Event, has: bool) -> Option<bool> {
+    fn after(&mut self, event: &Event, has: bool) -> Option<Heard> {
         match event {
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => self.pressed = true,
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => self.pressed = false,
@@ -142,7 +162,11 @@ impl Heed {
         let news = has != self.had && !(has && self.pressed);
         news.then(|| {
             self.had = has;
-            has
+            match event {
+                _ if has => Heard::Taken,
+                Event::Keyboard(keyboard::Event::KeyPressed { key: keyboard::Key::Named(keyboard::key::Named::Escape), .. }) => Heard::Escaped,
+                _ => Heard::Left,
+            }
         })
     }
 }
@@ -186,8 +210,8 @@ impl<M> Widget<M, Theme, Renderer> for Heeded<'_, M> {
         self.content.as_widget_mut().update(&mut tree.children[0], event, layout, cursor, renderer, clipboard, shell, viewport);
         let mut focused = AnyFocused(false);
         self.content.as_widget_mut().operate(&mut tree.children[0], layout, renderer, &mut focused);
-        if let Some(has) = tree.state.downcast_mut::<Heed>().after(event, focused.0) {
-            shell.publish((self.on)(has));
+        if let Some(told) = tree.state.downcast_mut::<Heed>().after(event, focused.0).and_then(&self.on) {
+            shell.publish(told);
         }
     }
     fn mouse_interaction(&self, tree: &Tree, layout: Layout<'_>, cursor: mouse::Cursor, viewport: &Rectangle, renderer: &Renderer) -> mouse::Interaction {
@@ -297,12 +321,24 @@ impl<M> Widget<M, Theme, Renderer> for Undo<'_, M> {
         shell: &mut Shell<'_, M>,
         viewport: &Rectangle,
     ) {
-        if let Event::Keyboard(keyboard::Event::KeyPressed { key, physical_key, modifiers, .. }) = event
-            && let Some(redo) = undo_key(key, *physical_key, *modifiers)
-        {
+        let mut has_focus = || {
             let mut focused = AnyFocused(false);
             self.content.as_widget_mut().operate(&mut tree.children[0], layout, renderer, &mut focused);
-            if focused.0 {
+            focused.0
+        };
+        if let Event::Keyboard(keyboard::Event::KeyPressed { key, physical_key, modifiers, text, .. }) = event {
+            let way = undo_key(key, *physical_key, *modifiers);
+            // What was just done to a thread is taken back before what was typed ahead of that.
+            if crate::undo::comes_first() && has_focus() {
+                match way {
+                    Some(false) => return,
+                    None if text.is_some() && !modifiers.command() => crate::undo::stand_back(),
+                    _ => {}
+                }
+            }
+            if let Some(redo) = way
+                && has_focus()
+            {
                 let st = tree.state.downcast_mut::<UndoState>();
                 let target = if redo { st.history.redo() } else { st.history.undo() };
                 if let Some(text) = target {
@@ -491,9 +527,9 @@ mod tests {
         let (down, up) = (Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)), Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)));
         let other = Event::Mouse(mouse::Event::CursorEntered);
         let mut heed = Heed::default();
-        assert_eq!([heed.after(&down, true), heed.after(&other, true), heed.after(&up, true), heed.after(&other, true)], [None, None, Some(true), None]);
+        assert_eq!([heed.after(&down, true), heed.after(&other, true), heed.after(&up, true), heed.after(&other, true)], [None, None, Some(Heard::Taken), None]);
         // Lost with a click elsewhere, it is told at once; and so is one that was given without a click.
-        assert_eq!([heed.after(&down, false), heed.after(&up, false), heed.after(&other, true), heed.after(&other, false)], [Some(false), None, Some(true), Some(false)]);
+        assert_eq!([heed.after(&down, false), heed.after(&up, false), heed.after(&other, true), heed.after(&other, false)], [Some(Heard::Left), None, Some(Heard::Taken), Some(Heard::Left)]);
     }
 
     #[test]
