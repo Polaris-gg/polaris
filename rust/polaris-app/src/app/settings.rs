@@ -9,6 +9,8 @@ pub fn ui_family(st: &Settings) -> Option<String> {
 
 /// The picker's entry for "no custom font".
 pub const DEFAULT_FONT_LABEL: &str = "Default (Inter)";
+/// Shown in the list of fonts for code when the user has not picked one.
+pub const DEFAULT_CODE_FONT_LABEL: &str = "System monospace";
 
 /// Native file dialog for a font, through whatever the desktop provides.
 pub(super) async fn pick_font() -> Option<PathBuf> {
@@ -249,7 +251,7 @@ impl App {
             }
             Msg::SetCodeFont(family) => {
                 let st = &mut self.store.state.settings;
-                st.code_font_family = (family != DEFAULT_FONT_LABEL).then_some(family);
+                st.code_font_family = (family != DEFAULT_CODE_FONT_LABEL).then_some(family);
                 crate::uifont::set_own(st);
                 self.persist();
             }

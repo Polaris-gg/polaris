@@ -509,11 +509,11 @@ impl App {
         let st = self.settings();
         let desc = match &st.code_font_family {
             Some(f) => format!("{f}. Changes show right away."),
-            None => "System monospace, unless you pick an installed family.".into(),
+            None => "Code, tool output and changes. Any installed font will do.".into(),
         };
-        let mut options = vec![DEFAULT_FONT_LABEL.to_owned()];
+        let mut options = vec![DEFAULT_CODE_FONT_LABEL.to_owned()];
         options.extend(self.font_families.iter().cloned());
-        let selected = st.code_font_family.clone().unwrap_or_else(|| DEFAULT_FONT_LABEL.to_owned());
+        let selected = st.code_font_family.clone().unwrap_or_else(|| DEFAULT_CODE_FONT_LABEL.to_owned());
         let picker = ghost_pick(t, options, Some(selected), Msg::SetCodeFont).width(190);
         let preview = text("The quick brown fox jumps over the lazy dog. 0123456789")
             .size(t.s(13.0))
