@@ -170,6 +170,25 @@ pub struct SmoothScroll<'a, M, T, R> {
     /// this where more of it follows.
     paper: Option<Color>,
     seek: Option<Seek>,
+    /// Something is dragged over it: near its upper and its lower edge it moves by itself.
+    pulls: bool,
+}
+
+impl<'a, M, T, R> SmoothScroll<'a, M, T, R> {
+    fn new(content: impl Into<Element<'a, M, T, R>>, key: u64, bar: Color) -> Self {
+        Self { content: content.into(), key, bottom: false, bar, fit: false, show: None, keeps: false, paper: None, seek: None, pulls: false }
+    }
+}
+
+/// So near to its edge a list is pulled along, and this fast at the edge itself, in px a second.
+const EDGE: f32 = 44.0;
+const PULLED: f32 = 720.0;
+
+/// How fast a list in `bounds` moves while something is dragged over it at the height `y`.
+fn pull(y: f32, bounds: Rectangle) -> f32 {
+    let edge = EDGE.min(bounds.height / 4.0);
+    let near = |gap: f32| ((edge - gap) / edge).clamp(0.0, 1.0);
+    PULLED * (near(bounds.y + bounds.height - y) - near(y - bounds.y))
 }
 
 /// How far the text fades there.
@@ -283,6 +302,8 @@ struct ScrollState {
     /// The last [`Seek`] that was answered, and what it found, with the time the ring began.
     sought: u64,
     ring: Option<(Rectangle, Instant)>,
+    /// When something that is dragged moved it last.
+    pulled: Option<Instant>,
 }
 
 impl Default for ScrollState {
@@ -302,6 +323,7 @@ impl Default for ScrollState {
             keeps: false,
             sought: 0,
             ring: None,
+            pulled: None,
         }
     }
 }
@@ -391,47 +413,55 @@ pub fn smooth_scroll<'a, M: 'a, T: 'a, R: iced::advanced::Renderer + 'a>(
     bottom: bool,
     bar: Color,
 ) -> Element<'a, M, T, R> {
-    Element::new(SmoothScroll { content: content.into(), key, bottom, bar, fit: false, show: None, keeps: false, paper: None, seek: None })
+    Element::new(SmoothScroll { bottom, ..SmoothScroll::new(content, key, bar) })
 }
 
 /// [`smooth_scroll`] over a page that is shown at a part of it.
 pub fn smooth_scroll_seek<'a, M: 'a, T: 'a, R: iced::advanced::Renderer + 'a>(content: impl Into<Element<'a, M, T, R>>, key: u64, bar: Color, seek: Option<Seek>) -> Element<'a, M, T, R> {
-    Element::new(SmoothScroll { content: content.into(), key, bottom: false, bar, fit: false, show: None, keeps: false, paper: None, seek })
+    Element::new(SmoothScroll { seek, ..SmoothScroll::new(content, key, bar) })
 }
 
 /// [`smooth_scroll`] that is only as tall as its content and scrolls once it runs out of room.
 pub fn smooth_scroll_fit<'a, M: 'a, T: 'a, R: iced::advanced::Renderer + 'a>(content: impl Into<Element<'a, M, T, R>>, key: u64, bar: Color) -> Element<'a, M, T, R> {
-    Element::new(SmoothScroll { content: content.into(), key, bottom: false, bar, fit: true, show: None, keeps: false, paper: None, seek: None })
+    Element::new(SmoothScroll { fit: true, ..SmoothScroll::new(content, key, bar) })
+}
+
+/// [`smooth_scroll`], or [`smooth_scroll_fit`], over which something is dragged (`pulls`).
+pub fn smooth_scroll_pulled<'a, M: 'a, T: 'a, R: iced::advanced::Renderer + 'a>(content: impl Into<Element<'a, M, T, R>>, key: u64, bar: Color, fit: bool, pulls: bool) -> Element<'a, M, T, R> {
+    Element::new(SmoothScroll { fit, pulls, ..SmoothScroll::new(content, key, bar) })
 }
 
 /// [`smooth_scroll_fit`] over a text that is to be read to its end: that there is more of it can be
 /// seen without a try. `paper`: the color it stands on.
 pub fn smooth_scroll_whole<'a, M: 'a, T: 'a, R: iced::advanced::Renderer + 'a>(content: impl Into<Element<'a, M, T, R>>, key: u64, bar: Color, paper: Color) -> Element<'a, M, T, R> {
-    Element::new(SmoothScroll { content: content.into(), key, bottom: false, bar, fit: true, show: None, keeps: false, paper: Some(paper), seek: None })
+    Element::new(SmoothScroll { fit: true, paper: Some(paper), ..SmoothScroll::new(content, key, bar) })
 }
 
 /// [`smooth_scroll`] over boxes laid out by `content` itself (`stacked.rs`): a new number in
 /// `show` glides to the box at that place.
 pub fn smooth_scroll_to<'a, M: 'a, T: 'a, R: iced::advanced::Renderer + 'a>(content: impl Into<Element<'a, M, T, R>>, key: u64, bar: Color, show: (u64, usize)) -> Element<'a, M, T, R> {
-    Element::new(SmoothScroll { content: content.into(), key, bottom: false, bar, fit: false, show: Some(Show::sight(show)), keeps: false, paper: None, seek: None })
+    Element::new(SmoothScroll { show: Some(Show::sight(show)), ..SmoothScroll::new(content, key, bar) })
 }
 
 /// [`smooth_scroll`] over a list that is laid out as several boxes, which goes to one of them. It
 /// starts there when it comes into sight, and is where it was when it does so once more. `fit`: it
 /// is only as tall as its content.
 pub fn smooth_scroll_show<'a, M: 'a, T: 'a, R: iced::advanced::Renderer + 'a>(content: impl Into<Element<'a, M, T, R>>, key: u64, bar: Color, show: Option<Show>, fit: bool) -> Element<'a, M, T, R> {
-    Element::new(SmoothScroll { content: content.into(), key, bottom: false, bar, fit, show, keeps: true, paper: None, seek: None })
+    Element::new(SmoothScroll { fit, show, keeps: true, ..SmoothScroll::new(content, key, bar) })
 }
 
 /// [`smooth_scroll_fit`] over a list of rows: a new number in `show` brings the row at that place
 /// into sight.
 pub fn smooth_scroll_fit_to<'a, M: 'a, T: 'a, R: iced::advanced::Renderer + 'a>(content: impl Into<Element<'a, M, T, R>>, key: u64, bar: Color, show: (u64, usize)) -> Element<'a, M, T, R> {
-    Element::new(SmoothScroll { content: content.into(), key, bottom: false, bar, fit: true, show: Some(Show::sight(show)), keeps: false, paper: None, seek: None })
+    Element::new(SmoothScroll { fit: true, show: Some(Show::sight(show)), ..SmoothScroll::new(content, key, bar) })
 }
 
 fn shift(cursor: mouse::Cursor, bounds: Rectangle, offset: f32) -> mouse::Cursor {
+    let moved = |p: Point| Point::new(p.x, p.y + offset);
     match cursor {
-        mouse::Cursor::Available(p) if bounds.contains(p) => mouse::Cursor::Available(Point::new(p.x, p.y + offset)),
+        mouse::Cursor::Available(p) if bounds.contains(p) => mouse::Cursor::Available(moved(p)),
+        // What lies over the list has the pointer: it is still told where that is.
+        mouse::Cursor::Levitating(p) if bounds.contains(p) => mouse::Cursor::Levitating(moved(p)),
         _ => mouse::Cursor::Unavailable,
     }
 }
@@ -609,8 +639,10 @@ impl<M, T, R: iced::advanced::Renderer> Widget<M, T, R> for SmoothScroll<'_, M, 
             let now = Track { key: self.key, top: bounds.y, offset: st.offset(), view: st.view_h, to: st.target, goal: None };
             TRACKS.with_borrow_mut(|tracks| tracks.insert(self.key, now));
         }
+        // With something dragged over it the layer that shows this has the pointer.
+        let over = if self.pulls { cursor.land() } else { cursor };
         match event {
-            Event::Mouse(mouse::Event::WheelScrolled { delta }) if cursor.is_over(bounds) && !shell.is_event_captured() => {
+            Event::Mouse(mouse::Event::WheelScrolled { delta }) if over.is_over(bounds) && !shell.is_event_captured() => {
                 let by = match delta {
                     mouse::ScrollDelta::Lines { y, .. } | mouse::ScrollDelta::Pixels { y, .. } => -y,
                 };
@@ -636,7 +668,17 @@ impl<M, T, R: iced::advanced::Renderer> Widget<M, T, R> for SmoothScroll<'_, M, 
             e if is_redraw(e) => {
                 let still = self.seek.as_ref().is_some_and(|seek| seek.still);
                 st.ring = st.ring.filter(|(_, since)| ring(since.elapsed().as_secs_f32(), still).is_some());
-                if st.glide.running() || st.ring.is_some() {
+                let pull = over.position_over(bounds).filter(|_| self.pulls).map_or(0.0, |p| pull(p.y, bounds));
+                let pulled = pull != 0.0 && turns(st.target, st.max(), pull);
+                if pulled {
+                    let now = Instant::now();
+                    let secs = st.pulled.replace(now).map_or(0.0, |last| now.duration_since(last).as_secs_f32().min(0.05));
+                    st.jump(st.target + pull * secs);
+                    st.last_scroll = Some(now);
+                } else {
+                    st.pulled = None;
+                }
+                if st.glide.running() || st.ring.is_some() || pulled {
                     shell.request_redraw();
                 } else if st.last_scroll.is_some_and(|s| s.elapsed() < Duration::from_millis(1500)) || st.drag.is_some() {
                     // The scrollbar fades out; a slower redraw is enough for that.
@@ -869,22 +911,23 @@ impl<M: Clone + 'static, T, R: iced::advanced::Renderer> Widget<M, T, R> for Hov
         let st = tree.state.downcast_mut::<HoverState>();
         let bounds = layout.bounds();
         st.bounds = bounds;
-        match event {
-            Event::Mouse(mouse::Event::CursorMoved { .. } | mouse::Event::CursorLeft | mouse::Event::WheelScrolled { .. })
-            | Event::Window(iced::window::Event::Unfocused) => {
-                let over = cursor.position().is_some_and(|p| bounds.contains(p) && viewport.contains(p));
-                if over != st.over {
-                    st.over = over;
-                    st.hover.set(if over { 1.0 } else { 0.0 }, if over { HOVER_IN } else { HOVER_OUT });
-                    shell.request_redraw();
-                }
+        let moved = matches!(
+            event,
+            Event::Mouse(mouse::Event::CursorMoved { .. } | mouse::Event::CursorLeft | mouse::Event::WheelScrolled { .. }) | Event::Window(iced::window::Event::Unfocused)
+        );
+        let drawn = is_redraw(event);
+        // What lies under a resting pointer changes, too, when things around it come and go. In a
+        // menu only the mouse that moves takes the highlight from the keyboard.
+        if moved || drawn && !st.row {
+            let over = cursor.position().is_some_and(|p| bounds.contains(p) && viewport.contains(p));
+            if over != st.over {
+                st.over = over;
+                st.hover.set(if over { 1.0 } else { 0.0 }, if over { HOVER_IN } else { HOVER_OUT });
+                shell.request_redraw();
             }
-            e if is_redraw(e) => {
-                if st.hover.running() || st.active.running() {
-                    shell.request_redraw();
-                }
-            }
-            _ => {}
+        }
+        if drawn && (st.hover.running() || st.active.running()) {
+            shell.request_redraw();
         }
     }
     fn mouse_interaction(&self, tree: &Tree, layout: Layout<'_>, cursor: mouse::Cursor, viewport: &Rectangle, renderer: &R) -> mouse::Interaction {
@@ -2147,6 +2190,39 @@ mod menu_tests {
         assert!((corner.x - 300.0).abs() < 1e-3 && (corner.y - 500.0).abs() < 1e-3, "{corner:?}");
         let far = Point::new(b.x + b.width, b.y) * grow;
         assert!((far.x - 496.0).abs() < 1e-3 && (far.y - 402.0).abs() < 1e-3, "2 % in from the far corner: {far:?}");
+    }
+}
+
+#[cfg(test)]
+mod hover_tests {
+    use super::*;
+    use iced::widget::space;
+
+    /// Has a face of 100 x 20 px at `y` hear of `event` with the pointer resting at (50, 10), and
+    /// says whether it is lit.
+    fn lit(face: &mut Hover<'_, (), (), ()>, tree: &mut Tree, y: f32, event: Event) -> bool {
+        let all = Rectangle { x: 0.0, y: 0.0, width: 200.0, height: 200.0 };
+        let node = face.layout(tree, &(), &layout::Limits::new(Size::ZERO, all.size())).move_to(iced::Point::new(0.0, y));
+        let cursor = mouse::Cursor::Available(iced::Point::new(50.0, 10.0));
+        face.update(tree, &event, Layout::new(&node), cursor, &(), &mut iced::advanced::clipboard::Null, &mut Shell::new(&mut vec![]), &all);
+        tree.state.downcast_ref::<HoverState>().over
+    }
+
+    #[test]
+    fn a_face_that_moves_is_lit_by_where_it_is() {
+        let face = || hover::<(), (), ()>(space().width(100).height(20), Color::WHITE, 0.0);
+        let (moved, drawn) = (|| Event::Mouse(mouse::Event::CursorMoved { position: iced::Point::new(50.0, 10.0) }), || Event::Window(iced::window::Event::RedrawRequested(Instant::now())));
+        let mut card = face();
+        let mut tree = Tree::new(&card as &dyn Widget<(), (), ()>);
+        assert!(lit(&mut card, &mut tree, 0.0, moved()));
+        // Another row came above it, and the mouse stays where it is.
+        assert!(!lit(&mut card, &mut tree, 40.0, drawn()));
+        assert!(lit(&mut card, &mut tree, 0.0, drawn()));
+        // A menu's row waits for the mouse.
+        let mut row = face().runs(());
+        let mut tree = Tree::new(&row as &dyn Widget<(), (), ()>);
+        assert!(!lit(&mut row, &mut tree, 0.0, drawn()));
+        assert!(lit(&mut row, &mut tree, 0.0, moved()));
     }
 }
 

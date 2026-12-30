@@ -205,7 +205,7 @@ impl App {
             let failed = previous.iter().filter(|s| s.status == SubStatus::Failed).count();
             let words = if unfolded { "Previous agents".to_owned() } else { format!("Previous agents ({})", previous.len()) };
             let accessory = (failed > 0).then(|| text(format!("{failed} failed")).size(t.s(10.0)).color(t.error_text).wrapping(Wrapping::None).into());
-            col = col.push(crate::sidebar::section_head(t, words, false, accessory, unfolded, Msg::Lineage(LineageMsg::TogglePrevious)));
+            col = col.push(crate::sidebar::section_head(t, words, crate::sidebar::Tone::Quiet, accessory, unfolded, Msg::Lineage(LineageMsg::TogglePrevious)));
             if unfolded {
                 col = col.push(rows(t, thread, previous.into_iter().map(|s| self.agent_row(t, thread, s)).collect(), Group::Previous, more(Group::Previous)));
             }

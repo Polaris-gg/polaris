@@ -20,9 +20,10 @@ fn after<'a>(waiting: &[&'a str], here: Option<&str>) -> Option<&'a str> {
 }
 
 impl App {
-    /// The threads the dashboard lists, the newest first.
+    /// The threads the dashboard lists, the newest first. A new one in which nothing was sent is
+    /// none yet.
     pub(crate) fn threads_in_sight(&self) -> Vec<&Thread> {
-        let mut all: Vec<&Thread> = self.store.state.threads.iter().filter(|th| self.listed(th)).collect();
+        let mut all: Vec<&Thread> = self.store.state.threads.iter().filter(|th| self.listed(th) && !self.unsent(th)).collect();
         all.sort_by_key(|th| std::cmp::Reverse(th.updated_at));
         all
     }

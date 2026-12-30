@@ -2,6 +2,7 @@ use crate::left_out::{self, LeftOut};
 use crate::lineage::{Handoff, Who};
 use crate::model::*;
 use anyhow::{Context, Result};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -55,6 +56,8 @@ pub struct Store {
     path: PathBuf,
     pub state: State,
     left_out: LeftOut,
+    /// Several changes are made in a row: whether there is something to save after them.
+    held: Cell<Option<bool>>,
 }
 
 impl Store {
@@ -68,7 +71,7 @@ impl Store {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
             Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
         };
-        let store = Self { path, state, left_out };
+        let store = Self { path, state, left_out, held: Cell::default() };
         store.note_isolation();
         Ok(store)
     }
@@ -94,7 +97,20 @@ impl Store {
         }
     }
 
+    /// What is changed from here on is saved at once, by [`Store::release`].
+    pub fn hold(&self) {
+        self.held.set(Some(false));
+    }
+
+    pub fn release(&self) -> Result<()> {
+        if self.held.take() == Some(true) { self.save() } else { Ok(()) }
+    }
+
     pub fn save(&self) -> Result<()> {
+        if self.held.get().is_some() {
+            self.held.set(Some(true));
+            return Ok(());
+        }
         self.note_isolation();
         if let Some(dir) = self.path.parent() {
             private_dir(dir)?;
@@ -203,7 +219,7 @@ impl Store {
         self.left_out.keep_only(if keep_projects { &["projects", "threads"] } else { &[] });
         if keep_projects {
             self.state.projects = old.projects.clone();
-            self.state.threads = old.threads;
+            (self.state.threads, self.state.pins) = (old.threads, old.pins);
             // What was looked at goes with what the sites left behind.
             self.state.projects.iter_mut().for_each(|p| p.pages.clear());
         }
@@ -303,6 +319,7 @@ impl Store {
     pub fn delete_project(&mut self, id: &str) -> Result<()> {
         self.state.projects.retain(|p| p.id != id);
         self.state.threads.retain(|t| t.project_id != id);
+        self.state.drop_lost_pins();
         self.save()
     }
 
@@ -465,6 +482,7 @@ impl Store {
     /// Deletes a thread, with the agents added to it.
     pub fn delete_thread(&mut self, id: &str) -> Result<()> {
         self.state.threads.retain(|t| t.id != id && t.lead.as_deref() != Some(id));
+        self.state.drop_lost_pins();
         self.save()
     }
 }

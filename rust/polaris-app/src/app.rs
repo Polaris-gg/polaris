@@ -945,6 +945,8 @@ pub struct App {
     pub attachments: Vec<polaris_core::attachment::Attachment>,
     /// Attachments picked in other threads and not sent yet (kept until the app closes).
     pub(crate) attachments_of: HashMap<String, Vec<polaris_core::attachment::Attachment>>,
+    /// What was in the composer of each thread on screen when it was opened (`drafts.rs`).
+    pub(crate) opened_drafts: Vec<(String, Option<String>)>,
     /// Replies quoted in the composer, and comments on lines: they go with the next prompt
     /// (`context::with_quotes`).
     pub quotes: Vec<Quote>,
@@ -997,9 +999,14 @@ pub struct App {
     /// Empty threads turned into computer threads, and the project each came from.
     pub computer_from: HashMap<String, String>,
     pub drop_hover: bool,
-    /// The thread beside the one with the focus (`split.rs`), and the one that is dragged there.
+    /// The thread beside the one with the focus (`split.rs`), and the one that is dragged.
     pub(crate) beside: Option<crate::split::Beside>,
     pub(crate) dragged: Option<String>,
+    /// Which part of the sidebar it is over (`landing.rs`), and where it was picked up.
+    pub(crate) landing: Option<crate::landing::Landing>,
+    pub(crate) picked_up: Point,
+    /// Several threads of the sidebar that one menu is for.
+    pub(crate) chosen: crate::picked::Picked,
     /// Counts how often the chat came in anew, with none of the threads that were on screen.
     pub(crate) scene: u32,
     pub menu: Option<ProjectMenu>,
@@ -1008,6 +1015,8 @@ pub struct App {
     pub(crate) undos: crate::undo::Undos,
     /// The sidebar row under the pointer (it grows a Settle button).
     pub hover_thread: Option<String>,
+    /// Its row stands on a shelf at the sidebar's foot.
+    pub(crate) hover_shelf: bool,
     pub show_settled: bool,
     pub show_snoozed: bool,
     /// The pages and threads opened, for the back and forward arrows.
@@ -1248,6 +1257,7 @@ impl App {
             editor: text_editor::Content::new(),
             attachments: vec![],
             attachments_of: HashMap::new(),
+            opened_drafts: vec![],
             quotes: vec![],
             comment: None,
             remarks: vec![],
@@ -1276,6 +1286,9 @@ impl App {
             drop_hover: false,
             beside: None,
             dragged: None,
+            landing: None,
+            picked_up: Point::ORIGIN,
+            chosen: Default::default(),
             scene: 0,
             menu: None,
             thread_menu: None,
@@ -1314,6 +1327,7 @@ impl App {
             skill_filter: String::new(),
             skill_source: false,
             hover_thread: None,
+            hover_shelf: false,
             show_settled: false,
             show_snoozed: false,
             nav: Default::default(),
@@ -1575,10 +1589,11 @@ impl App {
                 .state
                 .threads
                 .iter()
-                .filter(|t| app.in_a_list(t))
+                .filter(|t| app.in_a_list(t) && (!app.unsent(t) || app.draft_says(t).is_some()))
                 .max_by_key(|t| t.updated_at)
                 .map(|t| t.id.clone());
         }
+        app.drop_empty_threads();
         let all_git = Task::batch([app.git_all(), app.refresh_git()]);
         let first_run = app.store.state.projects.is_empty() && polaris_core::import::default_db().exists();
         let import = if first_run {
@@ -1627,6 +1642,7 @@ impl App {
         let boot = Task::batch([all_git, scale, size, probe, load_providers(), crate::open_in::look(), usage, iced::system::theme().map(Msg::SystemTheme), started_again()].into_iter().chain(custom).chain(import).chain(crate::shot::boot()));
         let boot = Task::batch([boot, app.link_boot()]);
         app.split_words();
+        app.drafts_opened(&[]);
         app.sight().iter().for_each(|id| app.mark_read(id));
         app.note_place();
         (app, boot)
@@ -1769,7 +1785,7 @@ impl App {
     /// The latest thread of the project in a folder. Both are made when they are not there yet.
     fn thread_in(&mut self, dir: &Path) -> Option<String> {
         let id = self.store.add_project(dir).ok()?;
-        self.latest_thread_of(&id).or_else(|| self.store.add_thread(&id, ProviderKind::Claude).ok())
+        self.latest_thread_of(&id).or_else(|| self.fresh_thread(&id, None).ok())
     }
 
     pub fn latest_thread_of(&self, project_id: &str) -> Option<String> {
@@ -1777,7 +1793,7 @@ impl App {
             .state
             .threads
             .iter()
-            .filter(|t| t.project_id == project_id && self.in_a_list(t))
+            .filter(|t| t.project_id == project_id && self.in_a_list(t) && !self.unsent(t))
             .max_by_key(|t| t.updated_at)
             .map(|t| t.id.clone())
     }
@@ -1930,6 +1946,8 @@ impl App {
         let task = Task::batch([task, self.split_sync(thread_before.as_deref())]);
         let sight = self.sight();
         if sight != sight_before {
+            let here = self.active_lead().map(str::to_owned);
+            self.chosen.clear(here.as_deref());
             sight_before.iter().filter(|id| !sight.contains(id)).for_each(|left| self.seen_so_far(left));
             sight.iter().filter(|id| !sight_before.contains(id)).for_each(|opened| self.mark_read(opened));
             // The page fades in when it shows something else, not when a thread comes or goes
@@ -1980,6 +1998,8 @@ impl App {
         let moved_on = self.page != page_before || self.active_thread != thread_before || self.editor.text() != text_before;
         self.swap_draft(thread_before, text_before);
         self.split_words();
+        self.drafts_opened(&sight_before);
+        self.hover_sync();
         if retyped {
             self.question_typed();
         }
@@ -2047,6 +2067,7 @@ impl App {
             Layer::Stash => self.stash_menu.is_some(),
             Layer::PageAsk => self.web.asks_for_keys(),
             Layer::Naming => self.names.changing(),
+            Layer::Picked => self.chosen.any(),
             Layer::KeywordField => self.keywords.adding.is_some() && self.settings().keywords_on && self.page == Page::Chat,
         }
     }
@@ -2054,13 +2075,13 @@ impl App {
     /// Whether a dialog or a menu is over the page (the fields of the keyword strip and of a
     /// thread's title, and what a web page asks, are part of the page).
     pub fn covered(&self) -> bool {
-        topmost(|layer| !matches!(layer, Layer::KeywordField | Layer::Naming | Layer::PageAsk) && self.layer_open(layer)).is_some()
+        topmost(|layer| !matches!(layer, Layer::KeywordField | Layer::Naming | Layer::Picked | Layer::PageAsk) && self.layer_open(layer)).is_some()
     }
 
     /// The same of what takes the keys: a pop-up does not that only comes with the pointer.
     pub(crate) fn keys_taken(&self) -> bool {
         let takes = |layer| match layer {
-            Layer::KeywordField | Layer::Naming => false,
+            Layer::KeywordField | Layer::Naming | Layer::Picked => false,
             Layer::Popup => self.popup_held(),
             layer => self.layer_open(layer),
         };
@@ -2105,6 +2126,7 @@ impl App {
             Layer::Comment => Msg::Quote(crate::citations::QuoteMsg::Cancel),
             Layer::Stash => Msg::Stash(crate::stash::StashMsg::Close),
             Layer::Naming => Msg::Name(crate::naming::NameMsg::Drop),
+            Layer::Picked => Msg::ThreadMenu(crate::thread_menu::MenuMsg::Unpick),
             Layer::KeywordField => Msg::Keyword(crate::keywords::KeywordMsg::Adding(None)),
         })
     }
@@ -2785,7 +2807,7 @@ impl App {
                 match self.store.add_project(&path) {
                     Ok(id) => {
                         self.page = Page::Chat;
-                        self.active_thread = self.latest_thread_of(&id).or_else(|| self.store.add_thread(&id, self.provider).ok());
+                        self.active_thread = self.latest_thread_of(&id).or_else(|| self.fresh_thread(&id, None).ok());
                         if roblox {
                             if let Some(p) = self.store.project_mut(&id) {
                                 p.roblox = true;
@@ -2927,7 +2949,7 @@ impl App {
             Msg::NewThread(project_id) => {
                 self.menu = None;
                 self.page = Page::Chat;
-                match self.store.add_thread(&project_id, self.provider) {
+                match self.fresh_thread(&project_id, None) {
                     Ok(id) => self.active_thread = Some(id),
                     Err(e) => self.failed("Could not create thread", e),
                 }
@@ -2935,7 +2957,7 @@ impl App {
             Msg::NewComputerThread => {
                 self.menu = None;
                 self.page = Page::Chat;
-                match self.store.computer_project().and_then(|p| self.store.add_thread(&p, self.provider)) {
+                match self.store.computer_project().and_then(|p| self.fresh_thread(&p, None)) {
                     Ok(id) => self.active_thread = Some(id),
                     Err(e) => self.failed("Could not create thread", e),
                 }
@@ -2986,7 +3008,7 @@ impl App {
                 match self.store.add_project(&path) {
                     Ok(id) => {
                         self.path_input.clear();
-                        match self.store.add_thread(&id, self.provider) {
+                        match self.fresh_thread(&id, None) {
                             Ok(t) => self.active_thread = Some(t),
                             Err(e) => self.failed("Could not create thread", e),
                         }
@@ -3129,7 +3151,7 @@ impl App {
                             (p.isolated, p.roblox, p.scripts) = (isolated, roblox, scripts);
                         }
                         self.page = Page::Chat;
-                        self.active_thread = self.store.add_thread(&id, self.provider).ok();
+                        self.active_thread = self.fresh_thread(&id, None).ok();
                         self.hush("duplicate");
                         self.persist();
                         return self.refresh_git();
@@ -3159,7 +3181,10 @@ impl App {
             }
             Msg::LinkClicked(uri) => return self.open_link(uri, crate::keys::command_held()),
             Msg::WindowResized(size) => self.window = size,
-            Msg::Hover(id) => self.hover_thread = Some(id),
+            Msg::Hover(id) => {
+                self.hover_shelf = self.thread(&id).is_some_and(|th| self.on_a_shelf(th));
+                self.hover_thread = Some(id);
+            }
             Msg::Unhover(id) => {
                 if self.hover_thread.as_deref() == Some(id.as_str()) {
                     self.hover_thread = None;
@@ -3202,7 +3227,10 @@ impl App {
                     (t.snoozed_at, t.snoozed_until) = (Some(now_secs().max(t.updated_at)), Some(until));
                 });
             }
-            Msg::Wake(id) => return self.file(&id, None, |t| (t.snoozed_at, t.snoozed_until) = (None, None)),
+            Msg::Wake(id) => {
+                let (now, days) = (now_secs(), self.settings().auto_settle_days);
+                return self.file(&id, None, |t| polaris_core::settle::wake(t, now, days));
+            }
             Msg::ProjectMenuFromThread(project_id) => {
                 let at = self.thread_menu.take().map(|m| m.at).unwrap_or(self.cursor);
                 self.menu = Some(ProjectMenu { project_id, at, mode: Menu::Main });
@@ -3218,6 +3246,7 @@ impl App {
                 self.filter_open = open;
             }
             Msg::FilterProject(id) => {
+                self.chosen.clear(None);
                 self.project_filter = id;
                 self.filter_open = false;
             }
@@ -3828,7 +3857,9 @@ impl App {
             return polaris_core::settle::Place::Active;
         }
         let running = crew.iter().any(|a| self.running.contains_key(&a.id));
-        polaris_core::settle::place(t, now, self.settings().auto_settle_days, running)
+        // A pinned one stays until the user puts it away.
+        let days = if self.store.state.is_pinned(&t.id) { 0 } else { self.settings().auto_settle_days };
+        polaris_core::settle::place(t, now, days, running)
     }
 
     pub(crate) fn report(&mut self, r: anyhow::Result<()>) {
@@ -5567,6 +5598,8 @@ enum Layer {
     PageAsk,
     /// The field in the place of a thread's title.
     Naming,
+    /// Threads of the sidebar are picked: Escape lets go of them.
+    Picked,
     /// Under everything: the keyword strip's own field.
     KeywordField,
 }
@@ -5575,7 +5608,7 @@ enum Layer {
 /// closes.
 fn topmost(open: impl Fn(Layer) -> bool) -> Option<Layer> {
     use Layer::*;
-    [Drag, KeywordListen, ScriptListen, Palette, Viewer, Fresh, ModelMenu, Popup, Script, Roblox, TermClose, Rewind, PlanSave, Ship, NewPull, Add, PlanMenu, Filter, PageList, TermMenu, FileMenu, LinkMenu, ThreadMenu, ProjectMenu, KeywordMenu, Comment, Stash, PageAsk, Naming, KeywordField].into_iter().find(|layer| open(*layer))
+    [Drag, KeywordListen, ScriptListen, Palette, Viewer, Fresh, ModelMenu, Popup, Script, Roblox, TermClose, Rewind, PlanSave, Ship, NewPull, Add, PlanMenu, Filter, PageList, TermMenu, FileMenu, LinkMenu, ThreadMenu, ProjectMenu, KeywordMenu, Comment, Stash, PageAsk, Naming, Picked, KeywordField].into_iter().find(|layer| open(*layer))
 }
 
 #[cfg(test)]
@@ -5626,6 +5659,7 @@ mod frost_tests {
         // So is the field in the place of a thread's title.
         assert_eq!(topmost(|l| matches!(l, Layer::Naming | Layer::ThreadMenu)), Some(Layer::ThreadMenu));
         assert_eq!(topmost(|l| l == Layer::Naming), Some(Layer::Naming));
+        assert_eq!(topmost(|l| matches!(l, Layer::Picked | Layer::ThreadMenu)), Some(Layer::ThreadMenu));
         // What a web page asks is part of it: any menu goes first.
         assert_eq!(topmost(|l| matches!(l, Layer::PageAsk | Layer::ThreadMenu)), Some(Layer::ThreadMenu));
         assert_eq!(topmost(|l| matches!(l, Layer::PageAsk | Layer::PageList)), Some(Layer::PageList));

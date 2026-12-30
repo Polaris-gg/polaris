@@ -51,6 +51,7 @@ pub mod ports;
 pub mod processes;
 pub mod provider;
 pub mod pulls;
+mod pins;
 pub mod plan;
 pub mod questions;
 pub mod queue;

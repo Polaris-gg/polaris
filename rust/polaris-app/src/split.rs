@@ -1,5 +1,6 @@
 //! Two threads side by side. One is dragged in from the sidebar and dropped on the left or the
-//! right half of the chat, or opened beside the one on screen from its menu.
+//! right half of the chat, or opened beside the one on screen from its menu. (Dropped on a part of
+//! the sidebar it is filed there: `landing.rs`.)
 //!
 //! The one with the focus is [`App::active_thread`], as ever: its composer takes the keys, and the
 //! right panel is its own. A press in the other pane moves the focus there first and then does
@@ -9,6 +10,7 @@
 use crate::anim::Tween;
 use crate::app::*;
 use crate::icons::icon;
+use crate::landing::Landing;
 use crate::theme::Tokens;
 use crate::ui::{self, fade};
 use crate::uifont::{self, text};
@@ -70,9 +72,11 @@ fn same(a: &str, b: &str) -> bool {
 
 #[derive(Clone, Debug)]
 pub enum SplitMsg {
-    /// A thread is dragged out of the sidebar. Letting go of the mouse button drops it, see
+    /// A thread's row is dragged. Letting go of the mouse button drops it, see
     /// [`App::split_drop`].
     Drag(String),
+    /// It is over a part of the sidebar that takes it, or over one that takes none.
+    Over(Option<Landing>),
     Cancel,
     /// Beside the thread on screen, from the menu of this one.
     Open(String),
@@ -130,6 +134,11 @@ impl App {
         self.page == Page::Chat && self.active_thread.is_some()
     }
 
+    /// This one can: the only one on screen has nowhere to go.
+    fn takes(&self, id: &str) -> bool {
+        self.takes_beside() && (self.split_shown() || self.active_lead() != Some(id))
+    }
+
     /// Both threads are on screen, side by side.
     pub(crate) fn split_shown(&self) -> bool {
         self.beside.is_some() && self.page == Page::Chat && self.active_thread.is_some() && !self.panel_alone() && self.chat_area() > 2.0 * LEAST
@@ -183,12 +192,10 @@ impl App {
     pub(crate) fn split_update(&mut self, msg: SplitMsg) -> Task<Msg> {
         match msg {
             SplitMsg::Drag(id) => {
-                // The only one on screen has nowhere to go.
-                let alone = self.active_lead() == Some(id.as_str()) && !self.split_shown();
-                if self.takes_beside() && !alone {
-                    (self.dragged, self.popup, self.hover_thread) = (Some(id), None, None);
-                }
+                (self.dragged, self.popup, self.hover_thread) = (Some(id), None, None);
+                (self.landing, self.picked_up) = (None, self.cursor);
             }
+            SplitMsg::Over(landing) => self.landing = landing,
             SplitMsg::Cancel => self.dragged = None,
             SplitMsg::Open(id) => {
                 self.thread_menu = None;
@@ -231,9 +238,14 @@ impl App {
 
     /// The mouse button is let go of, wherever the pointer is.
     pub(crate) fn split_drop(&mut self) -> Task<Msg> {
+        let lands = self.lands();
         let Some(id) = self.dragged.take() else { return Task::none() };
+        if let Some(lands) = lands {
+            return self.land(&id, lands);
+        }
         let (x, width) = self.chat_span();
-        aim(self.cursor, x, width).map_or(Task::none(), |left| self.put(&id, left))
+        let side = aim(self.cursor, x, width).filter(|_| self.takes(&id));
+        side.map_or(Task::none(), |left| self.put(&id, left))
     }
 
     /// Shows a thread at the left or at the right, with the focus, and what was there on the other
@@ -334,8 +346,8 @@ impl App {
         (1.0 + if self.sidebar_hidden() { 0.0 } else { SIDEBAR_WIDTH + 1.0 }, self.chat_width())
     }
 
-    /// While a thread is dragged: the two halves of the chat it can go to, and its name at the
-    /// pointer.
+    /// While a thread is dragged: the two halves of the chat it can go to, and at the pointer its
+    /// name and what the sidebar would do to it there.
     pub(crate) fn split_layer(&self, t: Tokens) -> Option<El<'_>> {
         let thread = self.thread(self.dragged.as_deref()?)?;
         let (x, width) = self.chat_span();
@@ -350,14 +362,15 @@ impl App {
             let zone = container(label).center(Length::Fill).style(move |_| container::Style { background: Some(back.into()), border: Border { color: line, width: if hot { 1.5 } else { 1.0 }, radius: ui::CARD_RADIUS.into() }, ..Default::default() });
             container(zone).padding(8).width(Length::Fill).height(Length::Fill).into()
         };
-        let zones = container(container(row![side(true), side(false)]).width(width).height(Length::Fill)).padding(Padding { left: x, top: 1.0, bottom: 1.0, ..Padding::ZERO });
+        let zones = self.takes(&thread.id).then(|| container(container(row![side(true), side(false)]).width(width).height(Length::Fill)).padding(Padding { left: x, top: 1.0, bottom: 1.0, ..Padding::ZERO }));
         let name = self.project(&thread.project_id).map_or("?", |p| p.name.as_str());
-        let held = row![project_bot(t, name, t.s(18.0), crate::bot::Mood::Idle, false), crate::fit::fit(&thread.title, t.s(13.0)).font(uifont::medium()).color(t.foreground)].spacing(8).align_y(Alignment::Center);
-        let held = container(held).padding([8, 10]).max_width(t.s(240.0)).style(ui::popover(t, 10.0));
+        let mut held: Vec<El<'_>> = vec![project_bot(t, name, t.s(18.0), crate::bot::Mood::Idle, false), crate::fit::fit(&thread.title, t.s(13.0)).font(uifont::medium()).color(t.foreground).into()];
+        held.extend(self.lands().and_then(|(_, verb)| crate::landing::badge(t, verb)));
+        let held = container(crate::fit::giving(held, 1, 8.0)).padding([8, 10]).max_width(t.s(260.0)).style(ui::popover(t, 10.0));
         // Beside the pointer, and all of it in the window.
-        let at = Point::new((self.cursor.x + 14.0).min(self.window.width - t.s(250.0)), (self.cursor.y + 10.0).min(self.window.height - t.s(50.0)));
+        let at = Point::new((self.cursor.x + 14.0).min(self.window.width - t.s(270.0)), (self.cursor.y + 10.0).min(self.window.height - t.s(50.0)));
         let held = container(held).padding(Padding { left: at.x.max(0.0), top: at.y.max(0.0), ..Padding::ZERO });
-        let all = stack![zones, held].width(Length::Fill).height(Length::Fill);
+        let all = stack![].push(zones).push(held).width(Length::Fill).height(Length::Fill);
         Some(mouse_area(all).interaction(mouse::Interaction::Grabbing).into())
     }
 }
@@ -611,7 +624,8 @@ impl Widget<Msg, iced::Theme, iced::Renderer> for Resting<'_> {
 
 // --------------------------------------------------------------- A row that can be dragged
 
-/// A thread's row in the sidebar: dragged further than a click moves, it is on its way to a pane.
+/// A thread's row in the sidebar: dragged further than a click moves, it is on its way to a pane,
+/// or to another part of the sidebar.
 pub fn draggable<'a>(content: impl Into<El<'a>>, thread: &'a str, on: bool) -> El<'a> {
     El::new(Draggable { content: content.into(), thread, on })
 }

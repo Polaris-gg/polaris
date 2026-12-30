@@ -7,6 +7,7 @@ use crate::checkpoints::CheckpointMsg;
 use crate::fields;
 use crate::icons::icon;
 use crate::naming::{NameMsg, twice};
+use crate::picked::All;
 use crate::split::SplitMsg;
 use crate::theme::Tokens;
 use crate::ui::{self, Item};
@@ -28,6 +29,8 @@ pub struct ThreadMenu {
     pub thread_id: String,
     pub at: Point,
     pub page: MenuPage,
+    /// It is for all of these, which were picked (`picked.rs`).
+    pub many: Vec<String>,
     /// What is typed for the end of a snooze.
     until: String,
     /// A click on the title over the chat opened it, then and there.
@@ -35,8 +38,12 @@ pub struct ThreadMenu {
 }
 
 impl ThreadMenu {
+    fn snooze(&self, until: u64) -> Msg {
+        if self.many.is_empty() { Msg::Snooze(self.thread_id.clone(), until) } else { on(MenuMsg::All(All::Snooze(until))) }
+    }
+
     pub fn new(thread_id: String, at: Point, page: MenuPage) -> Self {
-        Self { thread_id, at, page, until: String::new(), title: None }
+        Self { thread_id, at, page, many: vec![], until: String::new(), title: None }
     }
 }
 
@@ -71,14 +78,27 @@ pub enum MenuMsg {
     /// The thread settles by itself, or it does not.
     Settles(String, bool),
     Archive(String, bool),
+    /// Keeps the thread on top of the sidebar, or no longer.
+    Pin(String, bool),
+    /// Throws away what waits in its composer.
+    Discard(String),
     /// Another thread where this one works: in its worktree, or on the project's branch.
     NewLike(String),
+    /// For each thread the menu is for.
+    All(All),
+    /// None is picked any more.
+    Unpick,
 }
 
 impl App {
     pub(crate) fn menu_update(&mut self, msg: MenuMsg) -> Task<Msg> {
         match msg {
-            MenuMsg::Open(id, page) => return self.open_thread_menu(ThreadMenu::new(id, self.cursor, page)),
+            MenuMsg::Open(id, page) => {
+                let menu = self.row_menu(id, page);
+                return self.open_thread_menu(menu);
+            }
+            MenuMsg::All(what) => return self.do_to_all(what),
+            MenuMsg::Unpick => self.chosen.clear(None),
             // Under the title, so that a second click there falls beside it. That one closes the
             // menu, or comes before the menu is drawn.
             MenuMsg::OverChat(_) | MenuMsg::Close if self.thread_menu.as_ref().and_then(|menu| menu.title).is_some_and(|(at, from)| twice(at, from, self.cursor)) => {
@@ -104,7 +124,7 @@ impl App {
             MenuMsg::Snooze => {
                 let Some(menu) = &self.thread_menu else { return Task::none() };
                 if let Some(until) = settle::until(&menu.until, now_secs(), self.utc_offset) {
-                    return self.update_inner(Msg::Snooze(menu.thread_id.clone(), until));
+                    return self.update_inner(menu.snooze(until));
                 }
             }
             MenuMsg::Unread(id) => {
@@ -122,16 +142,17 @@ impl App {
                 }
             }
             MenuMsg::Archive(id, on) => return self.archive(&id, on),
+            MenuMsg::Pin(id, true) => {
+                let first = self.store.state.pins.first().cloned();
+                return self.pin(&id, first.as_deref());
+            }
+            MenuMsg::Pin(id, false) => return self.file(&id, Some(Deed::Unpinned), |_| {}),
+            MenuMsg::Discard(id) => return self.discard_draft(&id),
             MenuMsg::NewLike(id) => {
                 self.thread_menu = None;
-                let Some(like) = self.thread(&id).cloned() else { return Task::none() };
-                match self.store.add_thread(&like.project_id, self.provider) {
-                    Ok(new) => {
-                        if let Some(th) = self.store.thread_mut(&new) {
-                            th.worktree = like.worktree;
-                        }
-                        return self.update_inner(Msg::SelectThread(new));
-                    }
+                let Some((project, tree)) = self.thread(&id).map(|like| (like.project_id.clone(), like.worktree.clone())) else { return Task::none() };
+                match self.fresh_thread(&project, tree.as_ref()) {
+                    Ok(new) => return self.update_inner(Msg::SelectThread(new)),
                     Err(e) => self.failed("Could not create thread", e),
                 }
             }
@@ -233,9 +254,12 @@ impl App {
 
     pub fn thread_menu_overlay<'a>(&'a self, t: Tokens, menu: &'a ThreadMenu) -> El<'a> {
         let Some(th) = self.thread(&menu.thread_id) else { return space().into() };
+        let many = menu.many.len();
         let mut rows = match menu.page {
+            MenuPage::Main if many > 0 => self.rows_for_all(t, menu),
+            MenuPage::Main if self.unsent(th) => self.draft_rows(t, th),
             MenuPage::Main => self.main_rows(t, menu, th),
-            MenuPage::Snooze => self.snooze_rows(t, menu, th),
+            MenuPage::Snooze => self.snooze_rows(t, menu),
             MenuPage::Copy => self.copy_rows(t, th),
             MenuPage::Checkpoint => vec![
                 item("check-check", "Save checkpoint", Msg::Checkpoint(CheckpointMsg::Save(th.id.clone()))).el(t),
@@ -246,19 +270,25 @@ impl App {
                 item("x", "Cancel", on(MenuMsg::Close)).el(t),
             ],
             MenuPage::Delete => {
+                let (what, whose, label, does) = match many {
+                    0 => (format!("Delete “{}”?", th.title), "Its conversation is", "Delete thread", Msg::DeleteThread(th.id.clone())),
+                    1 => ("Delete 1 thread?".to_owned(), "Its conversation is", "Delete thread", on(MenuMsg::All(All::Delete))),
+                    many => (format!("Delete {many} threads?"), "Their conversations are", "Delete threads", on(MenuMsg::All(All::Delete))),
+                };
                 let ask = column![
-                    text(format!("Delete “{}”?", th.title)).size(t.s(14.0)).font(uifont::medium()),
-                    text("Its conversation is gone for good. Files on disk are not touched.").size(t.s(12.0)).color(t.muted_foreground),
+                    text(what).size(t.s(14.0)).font(uifont::medium()),
+                    text(format!("{whose} gone for good. Files on disk are not touched.")).size(t.s(12.0)).color(t.muted_foreground),
                 ];
                 vec![
                     container(ask.spacing(2)).padding([6, 8]).into(),
-                    item("trash", "Delete thread", Msg::DeleteThread(th.id.clone())).danger().el(t),
+                    item("trash", label, does).danger().el(t),
                     item("x", "Cancel", on(MenuMsg::Close)).el(t),
                 ]
             }
         };
         let title = match menu.page {
             MenuPage::Main | MenuPage::Delete => None,
+            MenuPage::Snooze if many > 1 => Some("Snooze threads"),
             MenuPage::Snooze => Some("Snooze thread"),
             MenuPage::Copy => Some("Copy"),
             MenuPage::Checkpoint | MenuPage::Restore => Some("Checkpoint"),
@@ -288,6 +318,12 @@ impl App {
             Some(branch) => ui::item(format!("New thread on {branch}")).icon("message-square-plus").on(on(MenuMsg::NewLike(id()))).el(t),
             None => item("message-square-plus", "New thread here", Msg::NewThread(th.project_id.clone())).el(t),
         });
+        let pinned = self.store.state.is_pinned(lead);
+        rows.push(if pinned {
+            item("pin-off", "Unpin thread", on(MenuMsg::Pin(lead.to_owned(), false))).el(t)
+        } else {
+            item("pin", "Pin thread", on(MenuMsg::Pin(lead.to_owned(), true))).el(t)
+        });
         rows.push(match place {
             Place::Settled => item("undo-2", "Un-settle", Msg::Settle(id(), false)).el(t),
             _ => item("check", "Settle", Msg::Settle(id(), true)).el(t),
@@ -312,7 +348,8 @@ impl App {
             let label = if only { "Show all projects".to_owned() } else { format!("Filter by {}", p.name) };
             rows.push(ui::item(label).icon("folder-tree").on(Msg::FilterProject((!only).then(|| p.id.clone()))).el(t));
         }
-        if self.settings().auto_settle_days > 0 {
+        // A pinned one does not anyway.
+        if self.settings().auto_settle_days > 0 && !pinned {
             let settles = !th.stays;
             let hint = if settles { "On" } else { "Off" };
             rows.push(ui::item("Settle by itself").icon("timer").hint(t, hint).on(on(MenuMsg::Settles(id(), !settles))).el(t));
@@ -352,13 +389,23 @@ impl App {
         rows
     }
 
+    /// The menu of a new thread in which nothing was sent yet (`buildDraftActionMenuItems`).
+    fn draft_rows<'a>(&'a self, t: Tokens, th: &'a Thread) -> Vec<El<'a>> {
+        vec![
+            ui::item("Copy").icon("copy").on(on(MenuMsg::Page(MenuPage::Copy))).trail(icon("chevron-right", t.s(12.0), t.muted_foreground)).el(t),
+            item("folder", "Project…", Msg::ProjectMenuFromThread(th.project_id.clone())).el(t),
+            ui::menu_rule(t),
+            item("trash", "Discard draft", on(MenuMsg::Discard(th.id.clone()))).danger().el(t),
+        ]
+    }
+
     /// The choices, and a field for any other time.
-    fn snooze_rows<'a>(&'a self, t: Tokens, menu: &'a ThreadMenu, th: &'a Thread) -> Vec<El<'a>> {
+    fn snooze_rows<'a>(&'a self, t: Tokens, menu: &'a ThreadMenu) -> Vec<El<'a>> {
         let now = now_secs();
         let label = |until| settle::when_label(until, now, self.utc_offset);
         let mut rows: Vec<El<'a>> = settle::presets(now, self.utc_offset)
             .into_iter()
-            .map(|p| ui::item(p.label).icon("clock").hint(t, label(p.until)).on(Msg::Snooze(th.id.clone(), p.until)).el(t))
+            .map(|p| ui::item(p.label).icon("clock").hint(t, label(p.until)).on(menu.snooze(p.until)).el(t))
             .collect();
         rows.push(ui::menu_rule(t));
         let field = fields::input("2h, 14:30, fri 9:00", &menu.until, |words| on(MenuMsg::Until(words)), |i| {

@@ -15,12 +15,14 @@ use polaris_core::catalog::{self, ModelInfo};
 use polaris_core::model::{Message, NEW_THREAD, ProviderKind, Thread};
 use polaris_core::provider::{Once, TurnRequest, once};
 use polaris_core::{context, titles};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 const FIELD: &str = "thread-title";
 /// How long a model may take for a title.
 const WRITING: Duration = Duration::from_secs(60);
+/// So many agents are asked for titles at the same time, when that is wanted for several threads.
+const AT_ONCE: usize = 2;
 
 #[derive(Clone, Debug)]
 pub enum NameMsg {
@@ -42,8 +44,10 @@ pub enum NameMsg {
 #[derive(Default)]
 pub struct Names {
     field: Option<Field>,
-    /// The threads for which the user asked for another title.
+    /// The threads for which the user asked for another title, and those of them whose turn is
+    /// still to come.
     wanted: HashSet<String>,
+    line: VecDeque<String>,
     /// The row that was clicked last, when, and where.
     clicked: Option<(String, Instant, Point)>,
 }
@@ -79,6 +83,9 @@ impl App {
     pub(crate) fn name_update(&mut self, msg: NameMsg) -> Task<Msg> {
         match msg {
             NameMsg::Row(id) => {
+                if self.pick(&id) {
+                    return Task::none();
+                }
                 let click = (id.clone(), Instant::now(), self.cursor);
                 if self.names.clicked.replace(click).is_some_and(|(last, at, from)| last == id && twice(at, from, self.cursor)) {
                     return self.name_update(NameMsg::Begin { thread: id, over_chat: false });
@@ -110,14 +117,10 @@ impl App {
             NameMsg::Ask(id) => {
                 self.thread_menu = None;
                 let lead = self.store.state.lead_of(&id).to_owned();
-                let Some(th) = self.thread(&lead).filter(|_| !self.names.wanted(&lead)) else { return Task::none() };
-                let Some(model) = self.title_writer(th).or_else(|| self.writer_for(Some(th)).and_then(|id| catalog::find_model(&id))) else {
-                    self.say(Tone::Warn, "No agent can write a title", "Set one up in Settings → Providers.");
-                    return Task::none();
-                };
-                let ask = titles::again(&th.title, &th.messages);
-                self.names.wanted.insert(lead.clone());
-                return self.find_title(&lead, model, ask, true);
+                if self.names.wanted.insert(lead.clone()) {
+                    self.names.line.push_back(lead);
+                    return self.next_title();
+                }
             }
             NameMsg::Found { thread, was, asked, title } => {
                 if asked {
@@ -132,7 +135,30 @@ impl App {
                     Err(why) if asked && still => self.failed("Could not find a title", why),
                     Err(_) => {}
                 }
+                if asked {
+                    return self.next_title();
+                }
             }
+        }
+        Task::none()
+    }
+
+    /// Asks for the title of the next thread in line, while not too many are asked for.
+    fn next_title(&mut self) -> Task<Msg> {
+        while self.names.wanted.len() - self.names.line.len() < AT_ONCE
+            && let Some(lead) = self.names.line.pop_front()
+        {
+            let Some(th) = self.thread(&lead) else {
+                self.names.wanted.remove(&lead);
+                continue;
+            };
+            let Some(model) = self.title_writer(th).or_else(|| self.writer_for(Some(th)).and_then(|id| catalog::find_model(&id))) else {
+                self.names.wanted.remove(&lead);
+                self.say(Tone::Warn, "No agent can write a title", "Set one up in Settings → Providers.");
+                continue;
+            };
+            let ask = titles::again(&th.title, &th.messages);
+            return self.find_title(&lead, model, ask, true);
         }
         Task::none()
     }
@@ -291,6 +317,22 @@ mod tests {
         assert_eq!(called(&app), "Piers and lengths");
         drop(app.update(found("Piers and lengths", "Harbor piers")));
         assert_eq!(called(&app), "Harbor piers");
+
+        // Asked for several threads they come in line, few at a time.
+        app.providers = vec![];
+        let more = [0, 1, 2].map(|n| {
+            let id = app.store.add_thread(&project, ProviderKind::Claude).unwrap();
+            app.store.thread_mut(&id).unwrap().title = format!("Boat {n}");
+            id
+        });
+        more.iter().for_each(|id| drop(app.update(Msg::Name(NameMsg::Ask(id.clone())))));
+        let waits = |app: &App| (more.each_ref().map(|id| app.names.wanted(id)), app.names.line.len());
+        assert_eq!(waits(&app), ([true; 3], 1));
+        for (left, id) in [(0, &more[0]), (0, &more[1]), (0, &more[2])] {
+            drop(app.update(Msg::Name(NameMsg::Found { thread: id.clone(), was: app.thread(id).unwrap().title.clone(), asked: true, title: Ok("Tugs".into()) })));
+            assert_eq!(waits(&app).1, left);
+        }
+        assert_eq!((waits(&app).0, app.thread(&more[2]).unwrap().title.as_str()), ([false; 3], "Tugs"));
 
         // A thread that got a title of its own keeps it with its first prompt.
         let task = app.store.add_thread(&project, ProviderKind::Claude).unwrap();
