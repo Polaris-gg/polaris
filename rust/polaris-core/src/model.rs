@@ -765,6 +765,8 @@ pub struct Settings {
     /// Links in the chat and the terminals open beside the chat, not in the system's browser.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub links_inside: bool,
+    #[serde(default, skip_serializing_if = "NewPage::is_default")]
+    pub new_page: NewPage,
     /// The composer's list after `/` has the skills too. After `$` they always are.
     #[serde(default = "yes")]
     pub slash_skills: bool,
@@ -799,6 +801,24 @@ pub struct DiffLook {
 }
 
 impl DiffLook {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// What a page that is opened beside the chat begins with.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NewPage {
+    /// The device it is as large as, by its name. Nothing: it fills the panel.
+    pub device: Option<String>,
+    /// In hundredths. Nothing: 100.
+    pub zoom: Option<u16>,
+    /// It is told to be dark, or light. Nothing: whatever Polaris is.
+    pub dark: Option<bool>,
+}
+
+impl NewPage {
     fn is_default(&self) -> bool {
         *self == Self::default()
     }

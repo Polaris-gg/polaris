@@ -1,6 +1,7 @@
 //! Settings: a nav sidebar (same sections as the web app) and section cards.
 
 use crate::app::*;
+use crate::browser_tab::{DEVICES, WebMsg, ZOOMS};
 use crate::diff_tab::DiffMsg;
 use crate::icons::icon;
 use crate::theme::Tokens;
@@ -30,6 +31,16 @@ fn section_icon(s: Section) -> &'static str {
         Section::Updates => "download",
         Section::Diagnostics => "activity",
         Section::Licenses => "scroll-text",
+    }
+}
+
+/// One of the ways a new tab of the browser can begin, by its name in a list.
+#[derive(Clone, PartialEq)]
+struct Way(String, NewPage);
+
+impl std::fmt::Display for Way {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
     }
 }
 
@@ -463,6 +474,24 @@ impl App {
         .into()
     }
 
+    /// What new tabs of the browser begin with.
+    fn new_pages(&self, t: Tokens) -> [El<'_>; 3] {
+        let now = &self.settings().new_page;
+        let pick = |ways: Vec<Way>| -> El<'_> {
+            let picked = ways.iter().find(|way| way.1 == *now).cloned();
+            ghost_pick(t, ways, picked, |way: Way| Msg::Web(WebMsg::Begin(way.1))).into()
+        };
+        let devices = DEVICES.iter().map(|(name, wide, high)| Way(format!("{name} ({wide} × {high})"), NewPage { device: Some((*name).to_owned()), ..now.clone() }));
+        let sizes = std::iter::once(Way("Fill panel".into(), NewPage { device: None, ..now.clone() })).chain(devices);
+        let zooms = ZOOMS.map(|zoom| (zoom * 100.0).round() as u16).map(|zoom| Way(format!("{zoom} %"), NewPage { zoom: Some(zoom).filter(|zoom| *zoom != 100), ..now.clone() }));
+        let looks = [("System", None), ("Light", Some(false)), ("Dark", Some(true))].map(|(name, dark)| Way(name.into(), NewPage { dark, ..now.clone() }));
+        [
+            setting_row(t, "Default browser viewport", "The size of new tabs. Fill fits the panel; other sizes show the device toolbar.", pick(sizes.collect())),
+            setting_row(t, "Default browser zoom", "Page zoom applied to new browser tabs.", pick(zooms.to_vec())),
+            setting_row(t, "Default browser appearance", "The color scheme pages are told to prefer. System follows that of Polaris.", pick(looks.to_vec())),
+        ]
+    }
+
     fn s_integrations(&self, t: Tokens) -> Column<'_, Msg> {
         let st = self.settings();
         let places = [("system", "Your default browser"), ("polaris", "Polaris")].map(|(id, name)| crate::tasks::Choice(id.into(), name.into())).to_vec();
@@ -473,7 +502,8 @@ impl App {
             &format!("Where links in the chat and in terminals open: in your default browser, or in a tab beside the chat. With {} held, a link in the chat opens in your default browser either way.", crate::keys::COMMAND),
             ghost_pick(t, places, Some(picked), |c: crate::tasks::Choice| Msg::Web(crate::browser_tab::WebMsg::Links(c.0 == "polaris"))).into(),
         );
-        column![card(t, Some("Browser"), vec![links]), card(
+        let [size, zoom, look] = self.new_pages(t);
+        column![card(t, Some("Browser"), vec![links, size, zoom, look]), card(
             t,
             Some("Discord"),
             vec![
@@ -686,6 +716,9 @@ pub const SEARCHABLE: &[(&str, Section)] = &[
     ("ACP agents", Section::AcpAgents),
     ("Agent registry", Section::AcpAgents),
     ("Open links in", Section::Integrations),
+    ("Default browser viewport", Section::Integrations),
+    ("Default browser zoom", Section::Integrations),
+    ("Default browser appearance", Section::Integrations),
     ("Discord Rich Presence", Section::Integrations),
     ("Show the project on Discord", Section::Integrations),
     ("Show the thread on Discord", Section::Integrations),
