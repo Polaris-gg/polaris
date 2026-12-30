@@ -83,6 +83,9 @@ impl App {
                 Ok(id) => {
                     self.doc_editor = text_editor::Content::new();
                     self.active_doc = Some(id);
+                    // Ctrl+K has it on every page.
+                    self.page = Page::Workspace;
+                    return iced::widget::operation::focus(crate::hubs::DOC);
                 }
                 Err(e) => self.failed("Could not add the document", e),
             },

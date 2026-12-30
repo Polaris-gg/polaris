@@ -371,6 +371,7 @@ impl App {
             c("book-open", "Skills", &["skill.md", "agents", "prompts", "page"], Msg::GoSkills),
             c("archive", "Import", &["claude code", "codex", "sessions", "history", "page"], Msg::GoImport),
             c("notebook", "Workspace", &["docs", "boards", "notes", "page"], Msg::GoWorkspace),
+            c("pen-line", "New doc", &["document", "note", "write", "plan", "page"], Msg::NewDoc),
             Command { more: true, ..c("palette", "Change theme…", &["colors", "look", "appearance"], Msg::Palette(PaletteMsg::List(View::Themes))) }.keys(Action::Themes),
             Command { more: true, ..c("sun-moon", "Change appearance…", &["theme", "mode", "light", "dark", "system"], Msg::Palette(PaletteMsg::List(View::Schemes))) }.keys(Action::Appearance),
             c("leaf", if self.settings().calm { "Turn calm mode off" } else { "Turn calm mode on" }, &["quiet", "focus", "minimal", "plain", "effects", "distraction"], Msg::Toggle(Flag::Calm)),
@@ -753,6 +754,11 @@ mod tests {
         // On another page there is no thread.
         drop(app.update(Msg::GoHome));
         assert_eq!(rows(&mut app, View::Root, ""), [""; 0]);
+        // A document can be begun from there, too.
+        pick(&mut app, View::Root, "new doc");
+        assert!(app.page == Page::Workspace);
+        assert_eq!(app.active_doc.as_ref(), app.store.state.docs.first().map(|d| &d.id));
+        assert_eq!(app.store.state.docs.len(), 1);
     }
 
     #[test]
