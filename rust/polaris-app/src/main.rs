@@ -49,6 +49,7 @@ mod panel;
 mod palette;
 mod palettes;
 mod peek;
+mod picked;
 mod bot;
 mod browser_page;
 mod browser_tab;

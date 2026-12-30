@@ -550,7 +550,8 @@ impl App {
             None => space::horizontal().into(),
         };
         // What is open, new or needs a look stands out; what was read steps back.
-        let recedes = !active && !beside && !woke && status.is_none_or(|s| matches!(s, Status::Working | Status::Waiting));
+        let picked = self.chosen.has(&th.id);
+        let recedes = !active && !beside && !picked && !woke && status.is_none_or(|s| matches!(s, Status::Working | Status::Waiting));
         let weight = if recedes { uifont::current() } else { uifont::medium() };
         let ink = if recedes && !drafted { t.meta } else { ui::fade(t.sidebar_foreground, 0.9) };
         let ink = if self.names.wanted(&th.id) { ui::fade(ink, 0.55) } else { ink };
@@ -571,7 +572,7 @@ impl App {
             row![under, self.crew_glyphs(t, &crew)].spacing(6).height(t.s(14.0)).align_y(Alignment::Center),
         ];
         let face = button(body).on_press(Msg::Name(NameMsg::Row(th.id.clone()))).width(Length::Fill).padding([8, 10]).style(|_, _| button::Style::default());
-        let card = mouse_area(row_face(t, face, active, beside, drafted))
+        let card = mouse_area(row_face(t, face, active, beside, picked, drafted))
             .on_enter(Msg::Hover(th.id.clone()))
             .on_exit(Msg::Unhover(th.id.clone()))
             .on_right_press(Msg::ThreadMenu(MenuMsg::Open(th.id.clone(), MenuPage::Main)));
@@ -591,7 +592,8 @@ impl App {
         let beside = self.beside_lead() == Some(th.id.as_str());
         let mark = self.draft_mark(t, th).map(|(pen, _)| pen);
         let (drafted, woke) = (mark.is_some(), settle::woke(th, now));
-        let lit = hovered || active || beside || drafted;
+        let picked = self.chosen.has(&th.id);
+        let lit = hovered || active || beside || picked || drafted;
         let quiet = ui::fade(t.muted_foreground, 0.7);
         let corner: El<'a> = if hovered {
             let (name, hint, msg) = if snoozed { ("alarm-clock-off", "Wake now", Msg::Wake(th.id.clone())) } else { ("undo-2", "Un-settle thread", Msg::Settle(th.id.clone(), false)) };
@@ -615,7 +617,7 @@ impl App {
         let title = field.unwrap_or_else(|| fit(&th.title, t.s(14.0)).line(t.s(20.0)).color(ink).width(Length::Fill).into());
         let line = row![bot].push(mark).push(title).push(self.pin_mark(t, &th.id)).push(corner).spacing(10).align_y(Alignment::Center);
         let face = button(container(line).center_y(t.s(36.0)).padding(Padding { left: 10.0, right: if hovered { 4.0 } else { 10.0 }, ..Padding::ZERO }).width(Length::Fill)).padding(0).on_press(Msg::Name(NameMsg::Row(th.id.clone()))).width(Length::Fill).style(|_, _| button::Style::default());
-        let line = mouse_area(row_face(t, face, active, beside, drafted))
+        let line = mouse_area(row_face(t, face, active, beside, picked, drafted))
             .on_enter(Msg::Hover(th.id.clone()))
             .on_exit(Msg::Unhover(th.id.clone()))
             .on_right_press(Msg::ThreadMenu(MenuMsg::Open(th.id.clone(), MenuPage::Main)));
@@ -691,11 +693,18 @@ pub(crate) fn row_name(thread: &str) -> iced::widget::Id {
 }
 
 /// The face of a thread's row: lit while the thread is open, and quieter while it is only beside
-/// the one with the focus. `drafted`: something waits to be sent in it.
-fn row_face<'a>(t: Tokens, face: impl Into<El<'a>>, active: bool, beside: bool, drafted: bool) -> El<'a> {
-    let ring = (t.row_ring.a > 0.0 && active).then_some(t.row_ring);
+/// the one with the focus, or picked with others. `drafted`: something waits to be sent in it.
+fn row_face<'a>(t: Tokens, face: impl Into<El<'a>>, active: bool, beside: bool, picked: bool, drafted: bool) -> El<'a> {
+    let ring = (t.row_ring.a > 0.0 && (active || picked)).then_some(t.row_ring);
     let (paper, over) = if drafted { crate::drafts::paper(t) } else { (Color::TRANSPARENT, t.row_hover) };
-    crate::anim::hover(face, over, 8.0).base(paper, None, Default::default()).selected(active || beside, if active { t.row_active } else { t.row_hover }, ring).into()
+    // `--sidebar-row-selected`: in the light theme that of the open one.
+    let lit = match (active, picked) {
+        (true, _) => t.row_active,
+        (_, true) if t.dark => Color { a: t.row_active.a * 0.64, ..t.row_active },
+        (_, true) => t.row_active,
+        _ => t.row_hover,
+    };
+    crate::anim::hover(face, over, 8.0).base(paper, None, Default::default()).selected(active || beside || picked, lit, ring).into()
 }
 
 /// That a thread is back from its snooze. A click on it is enough: seen.

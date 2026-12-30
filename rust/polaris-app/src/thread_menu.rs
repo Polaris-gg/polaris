@@ -7,6 +7,7 @@ use crate::checkpoints::CheckpointMsg;
 use crate::fields;
 use crate::icons::icon;
 use crate::naming::{NameMsg, twice};
+use crate::picked::All;
 use crate::split::SplitMsg;
 use crate::theme::Tokens;
 use crate::ui::{self, Item};
@@ -28,6 +29,8 @@ pub struct ThreadMenu {
     pub thread_id: String,
     pub at: Point,
     pub page: MenuPage,
+    /// It is for all of these, which were picked (`picked.rs`).
+    pub many: Vec<String>,
     /// What is typed for the end of a snooze.
     until: String,
     /// A click on the title over the chat opened it, then and there.
@@ -35,8 +38,12 @@ pub struct ThreadMenu {
 }
 
 impl ThreadMenu {
+    fn snooze(&self, until: u64) -> Msg {
+        if self.many.is_empty() { Msg::Snooze(self.thread_id.clone(), until) } else { on(MenuMsg::All(All::Snooze(until))) }
+    }
+
     pub fn new(thread_id: String, at: Point, page: MenuPage) -> Self {
-        Self { thread_id, at, page, until: String::new(), title: None }
+        Self { thread_id, at, page, many: vec![], until: String::new(), title: None }
     }
 }
 
@@ -77,12 +84,21 @@ pub enum MenuMsg {
     Discard(String),
     /// Another thread where this one works: in its worktree, or on the project's branch.
     NewLike(String),
+    /// For each thread the menu is for.
+    All(All),
+    /// None is picked any more.
+    Unpick,
 }
 
 impl App {
     pub(crate) fn menu_update(&mut self, msg: MenuMsg) -> Task<Msg> {
         match msg {
-            MenuMsg::Open(id, page) => return self.open_thread_menu(ThreadMenu::new(id, self.cursor, page)),
+            MenuMsg::Open(id, page) => {
+                let menu = self.row_menu(id, page);
+                return self.open_thread_menu(menu);
+            }
+            MenuMsg::All(what) => return self.do_to_all(what),
+            MenuMsg::Unpick => self.chosen.clear(None),
             // Under the title, so that a second click there falls beside it. That one closes the
             // menu, or comes before the menu is drawn.
             MenuMsg::OverChat(_) | MenuMsg::Close if self.thread_menu.as_ref().and_then(|menu| menu.title).is_some_and(|(at, from)| twice(at, from, self.cursor)) => {
@@ -108,7 +124,7 @@ impl App {
             MenuMsg::Snooze => {
                 let Some(menu) = &self.thread_menu else { return Task::none() };
                 if let Some(until) = settle::until(&menu.until, now_secs(), self.utc_offset) {
-                    return self.update_inner(Msg::Snooze(menu.thread_id.clone(), until));
+                    return self.update_inner(menu.snooze(until));
                 }
             }
             MenuMsg::Unread(id) => {
@@ -238,10 +254,12 @@ impl App {
 
     pub fn thread_menu_overlay<'a>(&'a self, t: Tokens, menu: &'a ThreadMenu) -> El<'a> {
         let Some(th) = self.thread(&menu.thread_id) else { return space().into() };
+        let many = menu.many.len();
         let mut rows = match menu.page {
+            MenuPage::Main if many > 0 => self.rows_for_all(t, menu),
             MenuPage::Main if self.unsent(th) => self.draft_rows(t, th),
             MenuPage::Main => self.main_rows(t, menu, th),
-            MenuPage::Snooze => self.snooze_rows(t, menu, th),
+            MenuPage::Snooze => self.snooze_rows(t, menu),
             MenuPage::Copy => self.copy_rows(t, th),
             MenuPage::Checkpoint => vec![
                 item("check-check", "Save checkpoint", Msg::Checkpoint(CheckpointMsg::Save(th.id.clone()))).el(t),
@@ -252,19 +270,25 @@ impl App {
                 item("x", "Cancel", on(MenuMsg::Close)).el(t),
             ],
             MenuPage::Delete => {
+                let (what, whose, label, does) = match many {
+                    0 => (format!("Delete “{}”?", th.title), "Its conversation is", "Delete thread", Msg::DeleteThread(th.id.clone())),
+                    1 => ("Delete 1 thread?".to_owned(), "Its conversation is", "Delete thread", on(MenuMsg::All(All::Delete))),
+                    many => (format!("Delete {many} threads?"), "Their conversations are", "Delete threads", on(MenuMsg::All(All::Delete))),
+                };
                 let ask = column![
-                    text(format!("Delete “{}”?", th.title)).size(t.s(14.0)).font(uifont::medium()),
-                    text("Its conversation is gone for good. Files on disk are not touched.").size(t.s(12.0)).color(t.muted_foreground),
+                    text(what).size(t.s(14.0)).font(uifont::medium()),
+                    text(format!("{whose} gone for good. Files on disk are not touched.")).size(t.s(12.0)).color(t.muted_foreground),
                 ];
                 vec![
                     container(ask.spacing(2)).padding([6, 8]).into(),
-                    item("trash", "Delete thread", Msg::DeleteThread(th.id.clone())).danger().el(t),
+                    item("trash", label, does).danger().el(t),
                     item("x", "Cancel", on(MenuMsg::Close)).el(t),
                 ]
             }
         };
         let title = match menu.page {
             MenuPage::Main | MenuPage::Delete => None,
+            MenuPage::Snooze if many > 1 => Some("Snooze threads"),
             MenuPage::Snooze => Some("Snooze thread"),
             MenuPage::Copy => Some("Copy"),
             MenuPage::Checkpoint | MenuPage::Restore => Some("Checkpoint"),
@@ -376,12 +400,12 @@ impl App {
     }
 
     /// The choices, and a field for any other time.
-    fn snooze_rows<'a>(&'a self, t: Tokens, menu: &'a ThreadMenu, th: &'a Thread) -> Vec<El<'a>> {
+    fn snooze_rows<'a>(&'a self, t: Tokens, menu: &'a ThreadMenu) -> Vec<El<'a>> {
         let now = now_secs();
         let label = |until| settle::when_label(until, now, self.utc_offset);
         let mut rows: Vec<El<'a>> = settle::presets(now, self.utc_offset)
             .into_iter()
-            .map(|p| ui::item(p.label).icon("clock").hint(t, label(p.until)).on(Msg::Snooze(th.id.clone(), p.until)).el(t))
+            .map(|p| ui::item(p.label).icon("clock").hint(t, label(p.until)).on(menu.snooze(p.until)).el(t))
             .collect();
         rows.push(ui::menu_rule(t));
         let field = fields::input("2h, 14:30, fri 9:00", &menu.until, |words| on(MenuMsg::Until(words)), |i| {

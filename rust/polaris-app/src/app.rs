@@ -1005,6 +1005,8 @@ pub struct App {
     /// Which part of the sidebar it is over (`landing.rs`), and where it was picked up.
     pub(crate) landing: Option<crate::landing::Landing>,
     pub(crate) picked_up: Point,
+    /// Several threads of the sidebar that one menu is for.
+    pub(crate) chosen: crate::picked::Picked,
     /// Counts how often the chat came in anew, with none of the threads that were on screen.
     pub(crate) scene: u32,
     pub menu: Option<ProjectMenu>,
@@ -1286,6 +1288,7 @@ impl App {
             dragged: None,
             landing: None,
             picked_up: Point::ORIGIN,
+            chosen: Default::default(),
             scene: 0,
             menu: None,
             thread_menu: None,
@@ -1943,6 +1946,8 @@ impl App {
         let task = Task::batch([task, self.split_sync(thread_before.as_deref())]);
         let sight = self.sight();
         if sight != sight_before {
+            let here = self.active_lead().map(str::to_owned);
+            self.chosen.clear(here.as_deref());
             sight_before.iter().filter(|id| !sight.contains(id)).for_each(|left| self.seen_so_far(left));
             sight.iter().filter(|id| !sight_before.contains(id)).for_each(|opened| self.mark_read(opened));
             // The page fades in when it shows something else, not when a thread comes or goes
@@ -2062,6 +2067,7 @@ impl App {
             Layer::Stash => self.stash_menu.is_some(),
             Layer::PageAsk => self.web.asks_for_keys(),
             Layer::Naming => self.names.changing(),
+            Layer::Picked => self.chosen.any(),
             Layer::KeywordField => self.keywords.adding.is_some() && self.settings().keywords_on && self.page == Page::Chat,
         }
     }
@@ -2069,13 +2075,13 @@ impl App {
     /// Whether a dialog or a menu is over the page (the fields of the keyword strip and of a
     /// thread's title, and what a web page asks, are part of the page).
     pub fn covered(&self) -> bool {
-        topmost(|layer| !matches!(layer, Layer::KeywordField | Layer::Naming | Layer::PageAsk) && self.layer_open(layer)).is_some()
+        topmost(|layer| !matches!(layer, Layer::KeywordField | Layer::Naming | Layer::Picked | Layer::PageAsk) && self.layer_open(layer)).is_some()
     }
 
     /// The same of what takes the keys: a pop-up does not that only comes with the pointer.
     pub(crate) fn keys_taken(&self) -> bool {
         let takes = |layer| match layer {
-            Layer::KeywordField | Layer::Naming => false,
+            Layer::KeywordField | Layer::Naming | Layer::Picked => false,
             Layer::Popup => self.popup_held(),
             layer => self.layer_open(layer),
         };
@@ -2120,6 +2126,7 @@ impl App {
             Layer::Comment => Msg::Quote(crate::citations::QuoteMsg::Cancel),
             Layer::Stash => Msg::Stash(crate::stash::StashMsg::Close),
             Layer::Naming => Msg::Name(crate::naming::NameMsg::Drop),
+            Layer::Picked => Msg::ThreadMenu(crate::thread_menu::MenuMsg::Unpick),
             Layer::KeywordField => Msg::Keyword(crate::keywords::KeywordMsg::Adding(None)),
         })
     }
@@ -3239,6 +3246,7 @@ impl App {
                 self.filter_open = open;
             }
             Msg::FilterProject(id) => {
+                self.chosen.clear(None);
                 self.project_filter = id;
                 self.filter_open = false;
             }
@@ -5590,6 +5598,8 @@ enum Layer {
     PageAsk,
     /// The field in the place of a thread's title.
     Naming,
+    /// Threads of the sidebar are picked: Escape lets go of them.
+    Picked,
     /// Under everything: the keyword strip's own field.
     KeywordField,
 }
@@ -5598,7 +5608,7 @@ enum Layer {
 /// closes.
 fn topmost(open: impl Fn(Layer) -> bool) -> Option<Layer> {
     use Layer::*;
-    [Drag, KeywordListen, ScriptListen, Palette, Viewer, Fresh, ModelMenu, Popup, Script, Roblox, TermClose, Rewind, PlanSave, Ship, NewPull, Add, PlanMenu, Filter, PageList, TermMenu, FileMenu, LinkMenu, ThreadMenu, ProjectMenu, KeywordMenu, Comment, Stash, PageAsk, Naming, KeywordField].into_iter().find(|layer| open(*layer))
+    [Drag, KeywordListen, ScriptListen, Palette, Viewer, Fresh, ModelMenu, Popup, Script, Roblox, TermClose, Rewind, PlanSave, Ship, NewPull, Add, PlanMenu, Filter, PageList, TermMenu, FileMenu, LinkMenu, ThreadMenu, ProjectMenu, KeywordMenu, Comment, Stash, PageAsk, Naming, Picked, KeywordField].into_iter().find(|layer| open(*layer))
 }
 
 #[cfg(test)]
@@ -5649,6 +5659,7 @@ mod frost_tests {
         // So is the field in the place of a thread's title.
         assert_eq!(topmost(|l| matches!(l, Layer::Naming | Layer::ThreadMenu)), Some(Layer::ThreadMenu));
         assert_eq!(topmost(|l| l == Layer::Naming), Some(Layer::Naming));
+        assert_eq!(topmost(|l| matches!(l, Layer::Picked | Layer::ThreadMenu)), Some(Layer::ThreadMenu));
         // What a web page asks is part of it: any menu goes first.
         assert_eq!(topmost(|l| matches!(l, Layer::PageAsk | Layer::ThreadMenu)), Some(Layer::ThreadMenu));
         assert_eq!(topmost(|l| matches!(l, Layer::PageAsk | Layer::PageList)), Some(Layer::PageList));

@@ -2,6 +2,7 @@ use crate::left_out::{self, LeftOut};
 use crate::lineage::{Handoff, Who};
 use crate::model::*;
 use anyhow::{Context, Result};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -55,6 +56,8 @@ pub struct Store {
     path: PathBuf,
     pub state: State,
     left_out: LeftOut,
+    /// Several changes are made in a row: whether there is something to save after them.
+    held: Cell<Option<bool>>,
 }
 
 impl Store {
@@ -68,7 +71,7 @@ impl Store {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
             Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
         };
-        let store = Self { path, state, left_out };
+        let store = Self { path, state, left_out, held: Cell::default() };
         store.note_isolation();
         Ok(store)
     }
@@ -94,7 +97,20 @@ impl Store {
         }
     }
 
+    /// What is changed from here on is saved at once, by [`Store::release`].
+    pub fn hold(&self) {
+        self.held.set(Some(false));
+    }
+
+    pub fn release(&self) -> Result<()> {
+        if self.held.take() == Some(true) { self.save() } else { Ok(()) }
+    }
+
     pub fn save(&self) -> Result<()> {
+        if self.held.get().is_some() {
+            self.held.set(Some(true));
+            return Ok(());
+        }
         self.note_isolation();
         if let Some(dir) = self.path.parent() {
             private_dir(dir)?;

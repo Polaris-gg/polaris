@@ -290,7 +290,7 @@ fn strokes(pressed: Pressed, held: keyboard::Modifiers) -> Vec<Event> {
 /// `click:<x>,<y>`, `double:<x>,<y>`, `triple:<x>,<y>`, `right:<x>,<y>`,
 /// `drag:<x0>,<y0>,<x1>,<y1>` (`grab:` the same, not let go), `wheel:<x>,<y>,<lines>`,
 /// `key:<stroke>` (see [`stroke`]) and
-/// `hold:shift` until `hold:`. A step that does not read is left out.
+/// `hold:shift` or `hold:ctrl` until `hold:`. A step that does not read is left out.
 fn acts(script: &str) -> Vec<Act> {
     use mouse::Button::{Left, Right};
     let mut out = Vec::new();
@@ -314,7 +314,11 @@ fn acts(script: &str) -> Vec<Act> {
                 }
             }
             ("wheel", 3) => out.extend([Act::Move(at(0)), Act::Wheel(n[2])]),
-            ("hold", _) => out.push(Act::Hold(if rest == "shift" { keyboard::Modifiers::SHIFT } else { keyboard::Modifiers::empty() })),
+            ("hold", _) => out.push(Act::Hold(match rest {
+                "shift" => keyboard::Modifiers::SHIFT,
+                "ctrl" => keyboard::Modifiers::COMMAND,
+                _ => keyboard::Modifiers::empty(),
+            })),
             ("key", _) => out.extend(stroke(rest).map(|(key, held)| Act::Key(key, held))),
             _ => {}
         }
