@@ -49,6 +49,7 @@ impl App {
             .into(),
             tool: crate::view::tool_of(self.last_tool).1.to_owned(),
             split: self.split_saved(),
+            board: (!self.bench.board.is_first()).then(|| self.bench.board.clone()),
         }
     }
 

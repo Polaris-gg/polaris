@@ -186,6 +186,8 @@ pub struct App {
     pub keywords: crate::keywords::Keywords,
     /// The page with the shortcuts (`keys_view.rs`).
     pub(crate) keys: crate::keys_view::KeysPage,
+    /// The dashboard's arrangement.
+    pub(crate) bench: crate::dashboard::Bench,
     /// The thread last gone to with the keys, whose row is to be in sight, and how many there were.
     pub(crate) row_sought: (u64, String),
     pub(crate) leads: crate::next_up::Leads,
@@ -528,6 +530,9 @@ impl App {
             crate::minimap::shown(&lists);
         }
         self.gone_sync();
+        if self.page != Page::Dashboard {
+            self.bench.rest();
+        }
         self.names_sync();
         // "Edit from here?" asks about a prompt of the thread on screen: it goes when that does.
         if self.rewind.as_ref().is_some_and(|r| !r.busy && (self.page != Page::Chat || self.active_thread.as_deref() != Some(r.thread_id.as_str()))) {
@@ -756,6 +761,7 @@ impl App {
             Msg::ThreadMenu(msg) => return self.menu_update(msg),
             Msg::Name(msg) => return self.name_update(msg),
             Msg::Undo(msg) => return self.undo_update(msg),
+            Msg::Board(msg) => return self.board_update(msg),
             Msg::Terminal(id) => {
                 self.thread_menu = None;
                 if let Some(dir) = self.thread_dir(&id) && let Err(e) = polaris_core::platform::open_terminal(&dir) {

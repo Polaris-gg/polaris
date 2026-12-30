@@ -485,6 +485,7 @@ impl App {
                 // The same button lets go of the terminals' edge, and of a thread.
                 if !held {
                     self.terms.let_go();
+                    self.board_drop();
                     return self.split_drop();
                 }
             }

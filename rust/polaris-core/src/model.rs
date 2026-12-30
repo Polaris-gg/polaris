@@ -286,6 +286,9 @@ pub struct Layout {
     /// Two threads side by side.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub split: Option<SplitView>,
+    /// The dashboard, where somebody arranged it themselves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub board: Option<crate::board::Board>,
 }
 
 /// Two threads side by side, each by its first agent.

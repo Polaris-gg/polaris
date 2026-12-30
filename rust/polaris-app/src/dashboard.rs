@@ -1,9 +1,14 @@
 //! The dashboard (`polaris/dashboard/DashboardPage.tsx` in the Electron app): the greeting, the
-//! first steps, then its tiles in that app's default arrangement: Start and Today beside
+//! first steps, then its tiles. They come in that app's default arrangement: Start and Today beside
 //! Threads, pull requests and activity, and after them what only this app has: the models used,
-//! overall and per project.
+//! overall and per project. The user can arrange them otherwise ([`board`]).
+
+mod board;
+
+pub use board::{Bench, BoardMsg};
 
 use crate::app::*;
+use crate::bento::{Cell, Tall, bento};
 use crate::chat::quiet;
 use crate::diff_tab::combined::CombinedMsg;
 use crate::fit::fit;
@@ -16,6 +21,7 @@ use crate::view::*;
 use iced::widget::tooltip::Position;
 use iced::widget::{Column, column, container, row, space};
 use iced::{Alignment, Color, Length, Padding};
+use polaris_core::board::Kind;
 use polaris_core::model::*;
 use std::collections::HashMap;
 
@@ -142,16 +148,40 @@ impl Stats {
     }
 }
 
-/// Between tiles (`gap-4`), and the rows whose height their content does not set.
-const GAP: f32 = 16.0;
+/// The least height of a row (`minmax(11rem, auto)`), and those whose content does not set it.
+const ROW: f32 = 176.0;
 const ROW_LOW: f32 = 250.0;
 const ROW_ACTIVITY: f32 = 192.0;
+const ROW_THREADS: f32 = 480.0;
 const TILE_RADIUS: f32 = 18.0;
 /// The page's column (`WorkspacePageContainer` "wide") and the space around it.
 const PAGE: f32 = 1024.0;
 const PAGE_PAD: f32 = 24.0;
 /// From this many thread rows on, Threads stands two rows high beside Start and Today.
 const THREADS_TALL_FROM: usize = 5;
+
+/// What one of its tiles shows, before it has its frame.
+struct Part<'a> {
+    title: String,
+    /// Where its header leads.
+    action: Option<El<'a>>,
+    body: El<'a>,
+    tall: Tall,
+}
+
+/// How many columns and rows a tile takes when nobody chose a width. `tall`: there are enough
+/// threads for two rows. `calm`: Calm mode left out the charts.
+fn shape(kind: Kind, tall: bool, calm: bool) -> (usize, usize) {
+    match kind {
+        Kind::Threads => (4, if tall { 2 } else { 1 }),
+        Kind::Pulls if tall && calm => (6, 1),
+        Kind::Pulls | Kind::Activity if tall => (3, 1),
+        Kind::Pulls => (4, 1),
+        Kind::Activity => (6, 1),
+        Kind::Models | Kind::Projects => (3, 1),
+        Kind::Start | Kind::Usage | Kind::Note | Kind::Links => (2, 1),
+    }
+}
 
 /// A titled card (`DashboardTile.tsx`): a 44 px header with its name and where it leads, then
 /// its body. With a set `height` every card of a row ends on the same line.
@@ -209,7 +239,7 @@ fn model_label(provider: ProviderKind, id: &str) -> String {
 
 impl App {
     /// "Today": spend and tokens, then each agent's limits (`UsageTile.tsx`).
-    fn usage_tile(&self, t: Tokens, today: (f64, u64), height: Length) -> El<'_> {
+    fn usage_part(&self, t: Tokens, today: (f64, u64), tall: Tall) -> Part<'_> {
         let tokens = || container(text(format!("{} tokens today", polaris_core::discord::fmt_tokens(today.1))).size(t.s(12.0)).color(t.muted_foreground)).padding(Padding { bottom: 5.0, ..Padding::ZERO });
         let head = row![
             text(polaris_core::discord::fmt_cost(today.0)).size(t.s(30.0)).font(uifont::semibold()),
@@ -218,10 +248,10 @@ impl App {
         .spacing(12)
         .align_y(Alignment::End);
         let body = column![head, self.limit_grid(t)].spacing(16);
-        tile(t, "Today", Some(tile_link(t, "Open Usage", Msg::GoUsage)), body.into(), height)
+        Part { title: "Today".into(), action: Some(tile_link(t, "Open Usage", Msg::GoUsage)), body: body.into(), tall }
     }
 
-    fn models_tile(&self, t: Tokens, stats: &Stats, height: f32) -> El<'_> {
+    fn models_part(&self, t: Tokens, stats: &Stats) -> Part<'_> {
         let mut col = Column::new().spacing(11);
         let max = stats.models.first().map(|m| m.2).unwrap_or(1).max(1);
         for (id, provider, turns, cost) in &stats.models {
@@ -238,10 +268,10 @@ impl App {
         if stats.models.is_empty() {
             col = col.push(text("Nothing recorded yet. Models show up after your next turn.").size(t.s(12.0)).color(t.muted_foreground));
         }
-        tile(t, "Models used", None, smooth(t, col, 12, false), Length::Fixed(height))
+        Part { title: "Models used".into(), action: None, body: smooth(t, col, 12, false), tall: Tall::Set(ROW_LOW) }
     }
 
-    fn projects_tile(&self, t: Tokens, stats: &Stats) -> El<'_> {
+    fn projects_part(&self, t: Tokens, stats: &Stats) -> Part<'_> {
         let mut col = Column::new().spacing(6);
         for (pid, cost, models) in &stats.projects {
             let Some(p) = self.project(pid) else { continue };
@@ -271,11 +301,11 @@ impl App {
         if stats.projects.is_empty() {
             col = col.push(text("No projects with recorded turns yet.").size(t.s(12.0)).color(t.muted_foreground));
         }
-        tile(t, "Models by project", None, smooth(t, col, 13, false), Length::Fixed(ROW_LOW))
+        Part { title: "Models by project".into(), action: None, body: smooth(t, col, 13, false), tall: Tall::Set(ROW_LOW) }
     }
 
     /// The newest open pull requests (`PullRequestsTile.tsx`).
-    fn pulls_tile(&self, t: Tokens, height: Length) -> El<'_> {
+    fn pulls_part(&self, t: Tokens) -> Part<'_> {
         let calm = self.calm();
         let rows = if calm { 3 } else { 6 };
         let body: El<'_> = match &self.prs.open {
@@ -293,7 +323,7 @@ impl App {
                 smooth(t, col, 16, false)
             }
         };
-        tile(t, "Pull requests", Some(tile_link(t, "View all", Msg::GoPulls)), body, height)
+        Part { title: "Pull requests".into(), action: Some(tile_link(t, "View all", Msg::GoPulls)), body, tall: Tall::Set(ROW_ACTIVITY) }
     }
 
     /// Onboarding checked from real state, never ticked by hand. Gone once
@@ -356,7 +386,7 @@ impl App {
 
     /// "Start": a new thread in the project used last, the other projects, a thread on the
     /// computer itself, and the import (`StartTile.tsx`).
-    fn start_tile(&self, t: Tokens, height: Length) -> El<'_> {
+    fn start_part(&self, t: Tokens) -> Part<'_> {
         let mut projects: Vec<&Project> = self.store.state.projects.iter().filter(|p| !p.hidden && !p.computer).collect();
         // The project worked in last comes first, as the sidebar sorts them.
         let last = |p: &Project| self.store.state.threads.iter().filter(|th| th.project_id == p.id).map(|th| th.updated_at).max().unwrap_or(0);
@@ -364,7 +394,7 @@ impl App {
         let import = start_row(t, "download", "Import past sessions".into(), Msg::GoImport);
         let Some((first, rest)) = projects.split_first() else {
             let words = column![text("Add a project from the sidebar to start a thread.").size(t.s(14.0)).color(t.muted_foreground).align_x(Alignment::Center), import].spacing(8).align_x(Alignment::Center).max_width(t.s(256.0));
-            return tile(t, "Start", None, container(words).center_x(Length::Fill).padding([24, 0]).into(), height);
+            return Part { title: "Start".into(), action: None, body: container(words).center_x(Length::Fill).padding([24, 0]).into(), tall: Tall::Fits };
         };
         let mut body = Column::new().spacing(12);
         body = body.push(ui::btn(format!("New thread in {}", first.name)).primary().large().icon("plus").start().width(Length::Fill).on(Msg::NewThread(first.id.clone())).el(t));
@@ -378,7 +408,7 @@ impl App {
             let cap = container(text(keys).size(t.s(11.0)).color(t.foreground)).padding([1, 4]).style(move |_| surface(ui::fade(t.muted, 0.6), ui::fade(t.border, 0.8), 4.0));
             body = body.push(row![cap, text("starts a thread from anywhere.").size(t.s(12.0)).color(t.muted_foreground)].spacing(4).align_y(Alignment::Center));
         }
-        tile(t, "Start", None, body.into(), height)
+        Part { title: "Start".into(), action: None, body: body.into(), tall: Tall::Fits }
     }
 
     /// One thread of the Threads tile: its title over its project and state, then its age.
@@ -407,9 +437,13 @@ impl App {
     }
 
     /// "Threads": what is in motion, then the most recent (`ThreadsTile.tsx`).
-    fn threads_tile<'a>(&'a self, t: Tokens, active: &[(&'a Thread, Status)], recent: &[&'a Thread], height: Length) -> El<'a> {
+    fn threads_part<'a>(&'a self, t: Tokens, active: &[(&'a Thread, Status)], recent: &[&'a Thread]) -> Part<'a> {
+        // The tiles beside it say how tall it is; alone it shows the whole list, or most of it.
+        let labels = [active.is_empty(), recent.is_empty()].iter().filter(|none| !**none).count();
+        let whole = 60.0 + 54.0 * (active.len() + recent.len()) as f32 + 34.0 * labels as f32;
+        let part = |action, body| Part { title: "Threads".into(), action, body, tall: Tall::Gives(t.s(whole.min(ROW_THREADS))) };
         if active.is_empty() && recent.is_empty() {
-            return tile(t, "Threads", None, tile_note(t, "No threads yet. Start one and it shows up here."), height);
+            return part(None, tile_note(t, "No threads yet. Start one and it shows up here."));
         }
         let lead = !active.is_empty();
         let mut body = Column::new().spacing(12);
@@ -424,7 +458,15 @@ impl App {
         // What they changed, all in one list. (This app's own.)
         let changed = active.iter().map(|(th, _)| *th).chain(recent.iter().copied()).any(|th| th.messages.iter().any(|m| matches!(m, Message::Changes { files } if !files.is_empty())));
         let review = changed.then(|| tile_link(t, "Review changes", Msg::Combined(CombinedMsg::Open(None))));
-        tile(t, "Threads", review, smooth(t, body, 15, false), height)
+        part(review, smooth(t, body, 15, false))
+    }
+
+    /// What was used each day. Half the page has room for two weeks.
+    fn activity_part<'a>(&self, t: Tokens, days: &[(f64, u64)], today: u64, wide: bool) -> Part<'a> {
+        let (title, count) = if wide { ("Last 30 days", days.len()) } else { ("Last two weeks", 14) };
+        let days = days[days.len().saturating_sub(count)..].to_vec();
+        let chart = iced::widget::canvas(crate::activity::Activity { days, today, t }).width(Length::Fill).height(crate::activity::Activity::HEIGHT);
+        Part { title: title.into(), action: None, body: chart.into(), tall: Tall::Set(ROW_ACTIVITY) }
     }
 
     pub fn dashboard_page(&self, t: Tokens) -> El<'_> {
@@ -460,41 +502,55 @@ impl App {
         let activity = crate::activity::days(self.records(), now, crate::activity::DAYS);
         let today = activity.last().copied().unwrap_or_default();
 
-        // The web's grid has six columns 16 px apart; a tile spans two, three, four or all of them.
-        let wide = (self.main_row().min(PAGE) - 2.0 * PAGE_PAD).max(480.0);
-        let span = |n: f32| ((wide - 5.0 * GAP) / 6.0 * n + GAP * (n - 1.0)).floor();
-        let chart = |days: Vec<(f64, u64)>| iced::widget::canvas(crate::activity::Activity { days, today: now / 86_400, t }).width(Length::Fill).height(crate::activity::Activity::HEIGHT);
-
-        let mut grid = Column::new().spacing(GAP);
-        if tall {
-            // Threads stands two rows high: as tall as Start and Today together.
-            let left = column![self.start_tile(t, Length::Shrink), self.usage_tile(t, today, Length::Shrink)].spacing(GAP).width(span(2.0));
-            grid = grid.push(row![left, self.threads_tile(t, &active, &recent, Length::Fill)].spacing(GAP).height(Length::Shrink));
-            let pulls = self.pulls_tile(t, Length::Fixed(ROW_ACTIVITY));
-            grid = grid.push(if calm {
-                pulls
+        // Calm mode leaves out every chart, but not while the dashboard is arranged.
+        let editing = self.bench.editing;
+        let bare = calm && !editing;
+        let shown: Vec<_> = self.bench.board.shown().filter(|(kind, _)| !bare || !matches!(kind, Kind::Activity | Kind::Models | Kind::Projects)).collect();
+        let stats = shown.iter().any(|(kind, _)| matches!(kind, Kind::Models | Kind::Projects)).then(|| Stats::compute(self.records(), now)).unwrap_or_default();
+        let last = shown.len().saturating_sub(1);
+        let cells = shown.iter().enumerate().map(|(n, &(kind, own))| {
+            let (columns, rows) = shape(kind, tall, bare);
+            let (columns, rows) = match own.width().columns() {
+                0 => (columns, rows),
+                6 => (6, 1),
+                chosen => (chosen.into(), rows),
+            };
+            let mut part = match kind {
+                Kind::Start => self.start_part(t),
+                Kind::Threads => self.threads_part(t, &active, &recent),
+                Kind::Usage => self.usage_part(t, today, if tall { Tall::Fits } else { Tall::Set(self.limit_height(t)) }),
+                Kind::Pulls => self.pulls_part(t),
+                Kind::Activity => self.activity_part(t, &activity, now / 86_400, columns > 3),
+                Kind::Models => self.models_part(t, &stats),
+                Kind::Projects => self.projects_part(t, &stats),
+                Kind::Note => self.note_part(t, own),
+                Kind::Links => self.links_part(t, own),
+            };
+            if let (true, Tall::Set(height)) = (editing, &mut part.tall) {
+                *height += t.s(board::TOOLS);
+            }
+            let tall = part.tall;
+            let content = if editing {
+                self.loose_tile(t, kind, own, part, n == 0, n == last)
             } else {
-                let weeks = activity[activity.len().saturating_sub(14)..].to_vec();
-                row![container(pulls).width(span(3.0)), tile(t, "Last two weeks", None, chart(weeks).into(), Length::Fixed(ROW_ACTIVITY))].spacing(GAP).into()
-            });
-        } else {
-            grid = grid.push(row![container(self.start_tile(t, Length::Shrink)).width(span(2.0)), self.threads_tile(t, &active, &recent, Length::Fill)].spacing(GAP).height(Length::Shrink));
-            let low = self.limit_height(t);
-            grid = grid.push(row![container(self.usage_tile(t, today, Length::Fixed(low))).width(span(2.0)), self.pulls_tile(t, Length::Fixed(low))].spacing(GAP));
-            grid = grid.push((!calm).then(|| tile(t, "Last 30 days", None, chart(activity).into(), Length::Fixed(ROW_ACTIVITY))));
-        }
-        // Only this app has these two. Calm mode leaves out every chart.
-        if !calm {
-            let stats = Stats::compute(self.records(), now);
-            grid = grid.push(row![container(self.models_tile(t, &stats, ROW_LOW)).width(span(3.0)), self.projects_tile(t, &stats)].spacing(GAP));
-        }
+                tile(t, &part.title, part.action, part.body, if tall == Tall::Fits { Length::Shrink } else { Length::Fill })
+            };
+            Cell { key: key_of(&own.id), columns, rows, tall, content }
+        });
+        let grid = bento(ROW, cells);
 
-        let mut page = column![greeting].spacing(24);
-        if let Some(steps) = self.first_steps() {
-            page = page.push(self.first_steps_tile(t, steps));
+        let mut page = Column::new().spacing(24);
+        if editing {
+            page = page.push(self.board_help(t));
+        } else {
+            page = page.push(greeting);
+            if let Some(steps) = self.first_steps() {
+                page = page.push(self.first_steps_tile(t, steps));
+            }
         }
-        let page = page.push(grid).padding(Padding { top: PAGE_PAD, right: PAGE_PAD, bottom: 48.0, left: PAGE_PAD });
-        smooth(t, container(container(page).max_width(PAGE)).center_x(Length::Fill), 3, false)
+        page = if shown.is_empty() { page.push(container(text("No widgets left. Choose Customize, then add one.").size(t.s(14.0)).color(t.muted_foreground)).center_x(Length::Fill).padding([48, 0])) } else { page.push(grid) };
+        let page = page.padding(Padding { top: PAGE_PAD, right: PAGE_PAD, bottom: 48.0, left: PAGE_PAD });
+        smooth_pulled(t, container(container(page).max_width(PAGE)).center_x(Length::Fill), 3, false, self.bench.dragging(), None)
     }
 }
 

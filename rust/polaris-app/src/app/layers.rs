@@ -53,6 +53,8 @@ pub(super) enum Layer {
     Naming,
     /// Threads of the sidebar are picked: Escape lets go of them.
     Picked,
+    /// The dashboard is arranged, or a link added to it.
+    Arrange,
     /// Under everything: the keyword strip's own field.
     KeywordField,
 }
@@ -61,7 +63,7 @@ pub(super) enum Layer {
 /// closes.
 pub(super) fn topmost(open: impl Fn(Layer) -> bool) -> Option<Layer> {
     use Layer::*;
-    [Drag, KeywordListen, ScriptListen, Palette, Viewer, Fresh, ModelMenu, Popup, Script, Roblox, TermClose, Rewind, PlanSave, Ship, NewPull, Add, PlanMenu, Filter, PageList, TermMenu, FileMenu, LinkMenu, ThreadMenu, ProjectMenu, KeywordMenu, Comment, Stash, PageAsk, Naming, Picked, KeywordField].into_iter().find(|layer| open(*layer))
+    [Drag, KeywordListen, ScriptListen, Palette, Viewer, Fresh, ModelMenu, Popup, Script, Roblox, TermClose, Rewind, PlanSave, Ship, NewPull, Add, PlanMenu, Filter, PageList, TermMenu, FileMenu, LinkMenu, ThreadMenu, ProjectMenu, KeywordMenu, Comment, Stash, PageAsk, Naming, Picked, Arrange, KeywordField].into_iter().find(|layer| open(*layer))
 }
 
 impl App {
@@ -111,6 +113,7 @@ impl App {
             Layer::PageAsk => self.web.asks_for_keys(),
             Layer::Naming => self.names.changing(),
             Layer::Picked => self.chosen.any(),
+            Layer::Arrange => self.page == Page::Dashboard && self.bench.busy(),
             Layer::KeywordField => self.keywords.adding.is_some() && self.settings().keywords_on && self.page == Page::Chat,
         }
     }
@@ -118,13 +121,13 @@ impl App {
     /// Whether a dialog or a menu is over the page (the fields of the keyword strip and of a
     /// thread's title, and what a web page asks, are part of the page).
     pub fn covered(&self) -> bool {
-        topmost(|layer| !matches!(layer, Layer::KeywordField | Layer::Naming | Layer::Picked | Layer::PageAsk) && self.layer_open(layer)).is_some()
+        topmost(|layer| !matches!(layer, Layer::KeywordField | Layer::Naming | Layer::Picked | Layer::Arrange | Layer::PageAsk) && self.layer_open(layer)).is_some()
     }
 
     /// The same of what takes the keys: a pop-up does not that only comes with the pointer.
     pub(crate) fn keys_taken(&self) -> bool {
         let takes = |layer| match layer {
-            Layer::KeywordField | Layer::Naming | Layer::Picked => false,
+            Layer::KeywordField | Layer::Naming | Layer::Picked | Layer::Arrange => false,
             Layer::Popup => self.popup_held(),
             layer => self.layer_open(layer),
         };
@@ -171,6 +174,7 @@ impl App {
             Layer::Stash => Msg::Stash(crate::stash::StashMsg::Close),
             Layer::Naming => Msg::Name(crate::naming::NameMsg::Drop),
             Layer::Picked => Msg::ThreadMenu(crate::thread_menu::MenuMsg::Unpick),
+            Layer::Arrange => Msg::Board(crate::dashboard::BoardMsg::Escape),
             Layer::KeywordField => Msg::Keyword(crate::keywords::KeywordMsg::Adding(None)),
         })
     }

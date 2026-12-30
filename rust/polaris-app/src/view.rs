@@ -331,7 +331,7 @@ impl App {
             Page::Settings(s) => self.settings_sidebar(page_t, s),
         };
         let main = match self.page {
-            Page::Dashboard => self.with_bar(page_t, "Dashboard", space().into(), self.dashboard_page(page_t)),
+            Page::Dashboard => self.with_bar(page_t, "Dashboard", self.board_bar(page_t), self.dashboard_page(page_t)),
             Page::Workspace => self.with_bar(page_t, "Workspace", space().into(), self.workspace_page(page_t)),
             Page::Skills => self.with_tool_bar(page_t, space().into(), self.skills_page(page_t)),
             Page::Usage => {
