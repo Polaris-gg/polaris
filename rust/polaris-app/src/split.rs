@@ -92,7 +92,7 @@ pub enum SplitMsg {
 /// A pop-up whose button stands in a pane: with two of them there are two of it.
 fn in_pane(kind: PopupKind) -> bool {
     use PopupKind::*;
-    matches!(kind, DraftProject | Access | Usage | Context | Model | Tune | Checkout | Branch | Approval | Implement | Details)
+    matches!(kind, DraftProject | Access | Usage | Context | Model | Tune | Checkout | Branch | Approval | Implement | Details | Thread)
 }
 
 /// How wide the first of two panes is in `room`; a line of 1 px and the other one follow.

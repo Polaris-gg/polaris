@@ -297,6 +297,8 @@ pub enum PopupKind {
     Approval,
     /// The thread details, over the chat where they have no room beside it.
     Details,
+    /// What can be done with the thread on screen, under its title.
+    Thread,
     /// The tools a tool's page can switch to (the arrow beside its name in the title bar).
     Tools,
     /// The projects whose threads can be reviewed together.

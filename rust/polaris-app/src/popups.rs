@@ -136,7 +136,7 @@ impl App {
             PopupKind::Crumb(..) => (self.crumb_popup(t, thread), t.s(crate::file_crumbs::MENU), ui::MENU_PAD),
             PopupKind::Page(id) => (self.page_popup(t, id), t.s(crate::browser_page::MENU_W), ui::MENU_PAD),
             PopupKind::Devices(id) => (self.devices_popup(t, id), t.s(crate::browser_page::DEVICES_W), ui::MENU_PAD),
-            PopupKind::Details | PopupKind::Tools | PopupKind::Combined => return space().into(),
+            PopupKind::Details | PopupKind::Thread | PopupKind::Tools | PopupKind::Combined => return space().into(),
         };
         let meter = matches!(popup.kind, PopupKind::Usage | PopupKind::Context);
         let radius = if meter { crate::meters::CARD_RADIUS } else { ui::MENU_RADIUS };
@@ -400,7 +400,7 @@ impl App {
                 2.0 * ui::MENU_PAD + 28.0 * rows as f32
             }
             PopupKind::Implement => 2.0 * ui::MENU_PAD + 28.0,
-            PopupKind::DraftProject | PopupKind::Checkout | PopupKind::Branch | PopupKind::Surfaces | PopupKind::Details | PopupKind::Tools | PopupKind::Combined | PopupKind::DiffScope | PopupKind::DiffBase | PopupKind::FileEditors(_) | PopupKind::Crumb(..) | PopupKind::Page(_) | PopupKind::Devices(_) => 0.0,
+            PopupKind::DraftProject | PopupKind::Checkout | PopupKind::Branch | PopupKind::Surfaces | PopupKind::Details | PopupKind::Thread | PopupKind::Tools | PopupKind::Combined | PopupKind::DiffScope | PopupKind::DiffBase | PopupKind::FileEditors(_) | PopupKind::Crumb(..) | PopupKind::Page(_) | PopupKind::Devices(_) => 0.0,
         }
     }
 }

@@ -20,11 +20,11 @@ use crate::select::Sep;
 use crate::split::SplitMsg;
 use crate::terminals::TermMsg;
 use crate::theme::Tokens;
-use crate::thread_menu::MenuMsg;
+use crate::thread_menu::{MenuMsg, MenuPage};
 use crate::ui::{self, IconBtn, Position, fade};
 use crate::uifont::{self, Wrapping, text};
 use crate::view::*;
-use iced::widget::{Column, Row, button, canvas, column, container, markdown, row, space, stack, text_editor};
+use iced::widget::{Column, Row, button, canvas, column, container, markdown, mouse_area, row, space, stack, text_editor};
 use iced::{Alignment, Background, Border, Color, Length, Padding, Shadow, Vector};
 use polaris_core::model::*;
 use polaris_core::unseen;
@@ -515,7 +515,10 @@ impl App {
             let ink = if self.names.wanted(lead) { ui::fade(t.foreground, 0.55) } else { t.foreground };
             let words = row![fit(title, size).font(uifont::medium()).color(ink), space().width(t.s(18.0))].align_y(Alignment::Center);
             let chevron = container(icon("chevron-down", t.s(14.0), t.muted_foreground)).width(Length::Fill).height(Length::Fill).align_x(Alignment::End).align_y(Alignment::Center);
-            crumb(iced::widget::hover(words, chevron), Msg::ThreadMenu(MenuMsg::OverChat(thread.id.clone())), "Thread actions".to_owned())
+            let title = crumb(iced::widget::hover(words, chevron), Msg::ThreadMenu(MenuMsg::OverChat(thread.id.clone())), "Thread actions".to_owned());
+            let title = mouse_area(title).on_right_press(Msg::ThreadMenu(MenuMsg::Open(thread.id.clone(), MenuPage::Main)));
+            let here = self.has_focus(thread);
+            crate::anim::probe(title, move |r| if here { Msg::PillAt(PopupKind::Thread, r) } else { Msg::Split(SplitMsg::Pill(PopupKind::Thread, r)) })
         };
         // 12 px between the crumbs; the buttons' own 4 px sides are part of it.
         row![live, space().width(4), project_crumb, space().width(4), slash, space().width(4), thread_crumb].align_y(Alignment::Center).into()

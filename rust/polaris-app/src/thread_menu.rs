@@ -79,17 +79,17 @@ impl App {
     pub(crate) fn menu_update(&mut self, msg: MenuMsg) -> Task<Msg> {
         match msg {
             MenuMsg::Open(id, page) => return self.open_thread_menu(ThreadMenu::new(id, self.cursor, page)),
-            // Under the title, so that a second click there falls beside it.
+            // Under the title, so that a second click there falls beside it. That one closes the
+            // menu, or comes before the menu is drawn.
+            MenuMsg::OverChat(_) | MenuMsg::Close if self.thread_menu.as_ref().and_then(|menu| menu.title).is_some_and(|(at, from)| twice(at, from, self.cursor)) => {
+                let Some(menu) = self.thread_menu.take() else { return Task::none() };
+                return self.name_update(NameMsg::Begin { thread: menu.thread_id, over_chat: true });
+            }
             MenuMsg::OverChat(id) => {
-                let under = Point::new(self.cursor.x - 24.0, self.tokens().s(BAR - 4.0));
+                let under = self.pill_at.get(&PopupKind::Thread).map_or(self.cursor, |title| Point::new(title.x, title.y + title.height + 4.0));
                 return self.open_thread_menu(ThreadMenu { title: Some((Instant::now(), self.cursor)), ..ThreadMenu::new(id, under, MenuPage::Main) });
             }
-            MenuMsg::Close => {
-                let menu = self.thread_menu.take();
-                if let Some(menu) = menu.filter(|menu| menu.title.is_some_and(|(at, from)| twice(at, from, self.cursor))) {
-                    return self.name_update(NameMsg::Begin { thread: menu.thread_id, over_chat: true });
-                }
-            }
+            MenuMsg::Close => self.thread_menu = None,
             MenuMsg::Page(page) => {
                 if let Some(menu) = &mut self.thread_menu {
                     menu.page = page;
