@@ -575,7 +575,7 @@ impl App {
             space().height(t.s(4.0)),
             title,
             space().height(t.s(2.0)),
-            row![under].push(self.pull_mark(t, th)).push(self.crew_glyphs(t, &crew)).spacing(6).height(t.s(14.0)).align_y(Alignment::Center),
+            row![under].push(self.terminal_mark(t, &th.id)).push(self.pull_mark(t, th)).push(self.crew_glyphs(t, &crew)).spacing(6).height(t.s(14.0)).align_y(Alignment::Center),
         ];
         let face = button(body).on_press(Msg::Name(NameMsg::Row(th.id.clone()))).width(Length::Fill).padding([8, 10]).style(|_, _| button::Style::default());
         let card = mouse_area(stack![row_face(t, face, active, beside, picked, drafted)].push(keys.map(|keys| keys_pill(t, keys))))
@@ -621,7 +621,7 @@ impl App {
         let ink = if lit { ui::fade(t.sidebar_foreground, 0.9) } else { quiet };
         let ink = if self.names.wanted(&th.id) { ui::fade(ink, 0.55) } else { ink };
         let title = field.unwrap_or_else(|| fit(&th.title, t.s(14.0)).line(t.s(20.0)).color(ink).width(Length::Fill).into());
-        let line = row![bot].push(mark).push(title).push(self.pin_mark(t, &th.id)).push(self.pull_mark(t, th)).push(corner).spacing(10).align_y(Alignment::Center);
+        let line = row![bot].push(mark).push(title).push(self.pin_mark(t, &th.id)).push(self.terminal_mark(t, &th.id)).push(self.pull_mark(t, th)).push(corner).spacing(10).align_y(Alignment::Center);
         let face = button(container(line).center_y(t.s(36.0)).padding(Padding { left: 10.0, right: if hovered { 4.0 } else { 10.0 }, ..Padding::ZERO }).width(Length::Fill)).padding(0).on_press(Msg::Name(NameMsg::Row(th.id.clone()))).width(Length::Fill).style(|_, _| button::Style::default());
         let line = mouse_area(stack![row_face(t, face, active, beside, picked, drafted)].push(keys.map(|keys| keys_pill(t, keys))))
             .on_enter(Msg::Hover(th.id.clone()))
@@ -629,6 +629,11 @@ impl App {
             .on_right_press(Msg::ThreadMenu(MenuMsg::Open(th.id.clone(), MenuPage::Main)));
         let line = container(crate::peek::peek(line, self.window, !naming && !self.covered(), move || self.thread_card(t, th))).id(row_name(&th.id));
         crate::split::draggable(line, &th.id, !naming)
+    }
+
+    /// Something runs in a terminal of the thread (`terminalStatusFromRunningIds`).
+    fn terminal_mark<'a>(&self, t: Tokens, id: &str) -> Option<El<'a>> {
+        self.terms.at_work(id).then(|| ui::tip(t, icon("terminal", t.s(12.0), t.info_text), "Something runs in its terminal", None, Position::Top))
     }
 
     /// The pin of a pinned thread, which a click takes off.

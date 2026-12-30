@@ -478,6 +478,7 @@ Your own shell in the thread's folder, inside the window (`polaris-core/src/term
 - **Links**: hold Ctrl (⌘) and click. An address opens in your browser or [beside the chat](#web-pages), a path (`src/queue.ts:12`) in the panel, at its line.
 - **Commands in a reply**: a block of code with a single command for a shell has a play button, **Run in terminal**. It goes into the terminal in use under the chat, or into a new one while something runs there. The button is not there for several lines, for a command with signs in it that are not seen, or in an isolated project, whose agents mean the inside of their sandbox.
 - **Programs** get what they expect of a terminal: colors, the mouse, the whole screen (`alacritty_terminal` keeps the screen, the drawing is Polaris's own). They cannot write to the clipboard.
+- **While something runs** in one of a thread's terminals, a dev server for example, its row in the sidebar has a small terminal. Polaris looks every five seconds.
 
 It is the shell you use: `$SHELL` on Linux and macOS, PowerShell on Windows (7 where it is installed). It finds `T3CODE_PROJECT_ROOT` and, in a worktree, `T3CODE_WORKTREE_PATH`. In an isolated project it runs outside the sandbox: it is you who types there. A terminal ends with its shell, when you close it, with its thread and with Polaris, and nothing of it is kept. A shell that is still there three seconds after its terminal was closed is ended (Linux and macOS). Projects on another machine have none.
 
