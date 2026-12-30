@@ -559,7 +559,7 @@ impl App {
         let calm = self.settings().calm;
         let pname = project.map_or("?", |p| p.name.as_str());
         let computer = project.is_some_and(|p| p.computer);
-        let movable = self.store.state.movable_draft(&thread.id) && !running;
+        let movable = self.movable(&thread.id);
         let size = t.s(if width < 620.0 { 24.0 } else { 30.0 });
         let picker = |label: String, font_size: f32, font: iced::Font| -> El<'a> {
             let open = self.popup.as_ref().is_some_and(|p| p.kind == PopupKind::DraftProject);

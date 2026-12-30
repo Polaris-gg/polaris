@@ -253,7 +253,8 @@ mod tests {
         assert_eq!(behind(&mut app).await, 2);
         assert!(app.source.asked.len() == 1 && app.source.asked.values().all(|(_, well)| !well) && !app.source.asking);
 
-        drop(app.update(Msg::CreateWorktree(id.clone())));
+        let task = app.update(Msg::CreateWorktree(id.clone()));
+        crate::alone::see_through(&mut app, task).await;
         let made = app.thread(&id).unwrap().worktree.clone().unwrap().branch;
         assert!(made.starts_with("Ann-Lee/"), "{made}");
     }

@@ -203,7 +203,7 @@ impl App {
     fn checkout_popup<'a>(&'a self, t: Tokens, thread: &'a Thread) -> El<'a> {
         let own = thread.worktree.is_some();
         let mut rows = vec![ui::item(if own { "Worktree" } else { "Current checkout" }).icon("folder").selected(true).on(Msg::ClosePopup).el(t)];
-        if !own && self.store.state.movable_draft(&thread.id) {
+        if !own && self.movable(&thread.id) {
             rows.push(ui::item("New worktree").icon("git-fork").on(Msg::CreateWorktree(thread.id.clone())).el(t));
         }
         Column::with_children(rows).spacing(1).into()

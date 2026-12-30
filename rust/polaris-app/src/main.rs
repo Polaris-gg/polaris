@@ -17,6 +17,7 @@ mod app;
 mod beam;
 mod changes;
 mod chat;
+mod checkpoints;
 mod chips;
 mod citations;
 mod code;

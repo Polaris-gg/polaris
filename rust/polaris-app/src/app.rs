@@ -531,9 +531,7 @@ pub enum Msg {
     OpenThreadMenu(String),
     Terminal(String),
     CreateWorktree(String),
-    SaveCheckpoint(String),
-    ConfirmRestore,
-    RestoreCheckpoint(String),
+    Checkpoint(crate::checkpoints::CheckpointMsg),
     ThreadSnoozeList,
     CloseThreadMenu,
     Settle(String, bool),
@@ -2928,8 +2926,7 @@ impl App {
             Msg::DraftProject(target) => {
                 self.popup = None;
                 let Some(id) = self.active_thread.clone() else { return Task::none() };
-                if self.store.state.movable_draft(&id) && !self.running.contains_key(&id)
-                    && self.project(&target).is_some_and(|p| !p.hidden && !p.computer) {
+                if self.movable(&id) && self.project(&target).is_some_and(|p| !p.hidden && !p.computer) {
                     self.store.thread_mut(&id).unwrap().project_id = target;
                     self.computer_from.remove(&id);
                     self.persist();
@@ -2939,7 +2936,7 @@ impl App {
             Msg::ComputerThread(on) => {
                 self.popup = None;
                 let Some(id) = self.active_thread.clone() else { return Task::none() };
-                if !self.store.state.movable_draft(&id) || self.running.contains_key(&id) {
+                if !self.movable(&id) {
                     return Task::none();
                 }
                 let target = if on {
@@ -3161,9 +3158,6 @@ impl App {
                     m.snoozing = !m.snoozing;
                 }
             }
-            Msg::ConfirmRestore => {
-                if let Some(menu) = &mut self.thread_menu { menu.restoring = true; }
-            }
             Msg::Terminal(id) => {
                 self.thread_menu = None;
                 if let Some(dir) = self.thread_dir(&id) {
@@ -3175,50 +3169,9 @@ impl App {
             Msg::CreateWorktree(id) => {
                 self.thread_menu = None;
                 self.popup = None;
-                let Some(th) = self.thread(&id) else { return Task::none() };
-                if !self.store.state.movable_draft(&id) || self.running.contains_key(&id) { return Task::none() }
-                let Some(p) = self.project(&th.project_id).filter(|p| p.remote.is_none()) else { return Task::none() };
-                let base = polaris_core::worktree::current_branch(&p.path);
-                let root = polaris_core::store::home_dir().join("worktrees");
-                let prefix = polaris_core::source_control::prefix_of(&self.settings().source_control.prefix);
-                match polaris_core::worktree::create(&p.path, &root, &prefix, &th.title, None) {
-                    Ok(w) => {
-                        self.say(Tone::Good, "Worktree created", format!("The thread works on {} now.", w.branch));
-                        self.store.thread_mut(&id).unwrap().worktree = Some(polaris_core::model::WorktreeRef { path: w.path, branch: w.branch, base });
-                        self.persist();
-                        return Task::batch([self.refresh_git(), self.set_up_worktree(&id)]);
-                    }
-                    Err(e) => self.failed("Could not create a worktree", e),
-                }
+                return self.new_worktree(&id);
             }
-            Msg::SaveCheckpoint(ref id) | Msg::RestoreCheckpoint(ref id) => {
-                use polaris_core::checkpoint as cp;
-                let restore = matches!(msg, Msg::RestoreCheckpoint(_));
-                let menu = self.thread_menu.take();
-                if restore && !menu.is_some_and(|m| m.restoring && m.thread_id == *id) { return Task::none() }
-                let Some(dir) = self.thread_dir(id) else { return Task::none() };
-                if self.at_work().any(|k| self.thread_dir(k).as_ref() == Some(&dir)) {
-                    self.say(Tone::Warn, "An agent is at work in this checkout", "Wait for it to finish.");
-                    return Task::none();
-                }
-                let target = cp::ref_for(id, "manual");
-                let backup = cp::ref_for(id, "safety");
-                if !restore {
-                    match cp::capture(&dir, &target) {
-                        Ok(_) => self.say(Tone::Good, "Checkpoint saved", ""),
-                        Err(e) => self.failed("Could not save a checkpoint", e),
-                    }
-                } else if !cp::exists(&dir, &target) {
-                    self.say(Tone::Info, "There is no checkpoint yet", "Save one first.");
-                } else {
-                    match cp::restore(&dir, &target, &backup) {
-                        Ok(true) => self.say(Tone::Good, "Checkpoint restored", format!("The files as they were are saved at {backup}.")),
-                        Ok(false) => self.say(Tone::Error, "The checkpoint is unavailable", ""),
-                        Err(e) => self.failed("Could not restore the checkpoint", e),
-                    }
-                }
-                return self.refresh_git();
-            }
+            Msg::Checkpoint(m) => return self.checkpoint_update(m),
             Msg::CloseThreadMenu => self.thread_menu = None,
             Msg::Settle(id, settled) => {
                 if settled {

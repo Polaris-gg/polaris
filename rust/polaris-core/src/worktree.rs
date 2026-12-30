@@ -100,6 +100,12 @@ pub fn remove(repo: &Path, path: &Path, force: bool) -> Result<()> {
     Ok(())
 }
 
+/// Takes a worktree back that nobody has used yet, with its branch.
+pub fn undo(repo: &Path, made: &Worktree) -> Result<()> {
+    remove(repo, &made.path, false)?;
+    git(repo, &["branch", "-d", &made.branch]).map(drop)
+}
+
 /// Ends the name of a worktree's folder that is being deleted. `create` makes no names with a dot.
 const GONE: &str = ".gone";
 
