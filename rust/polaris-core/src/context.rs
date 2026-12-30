@@ -527,7 +527,7 @@ mod tests {
         assert_eq!(headline(&with_quotes(&["the plan".into()], "")), "the plan");
         let excerpt = with_quotes(&[remark::on_terminal("Terminal 1", "1 failed", (7, 7))], "");
         assert_eq!((headline(&excerpt), readable(&excerpt)), ("Terminal 1 line 7".into(), "Terminal 1 line 7".into()));
-        assert!(compact(&Thread { messages: vec![user(&sent, false)], ..Thread::new("t".into(), "p".into(), crate::model::ProviderKind::Claude, "T".into(), 0) }).contains("- Asked: Look at these. queue.ts L1 to L2: Why two? queue.ts L3: Name it.\n"));
+        assert!(compact(&Thread { messages: vec![user(&sent, false)].into(), ..Thread::new("t".into(), "p".into(), crate::model::ProviderKind::Claude, "T".into(), 0) }).contains("- Asked: Look at these. queue.ts L1 to L2: Why two? queue.ts L3: Name it.\n"));
     }
 
     #[test]

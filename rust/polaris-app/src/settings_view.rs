@@ -11,6 +11,7 @@ use iced::widget::{Column, button, column, container, row, space, text_input};
 use crate::ui;
 use crate::uifont::{self, text};
 use iced::{Alignment, Background, Border, Color, Length, Padding};
+use polaris_core::clock::Hours;
 use polaris_core::model::*;
 
 fn section_icon(s: Section) -> &'static str {
@@ -152,13 +153,15 @@ impl App {
             card(
                 t,
                 Some("Chat"),
-                vec![setting_row(
+                vec![toggle("Collapse composer on scroll", "Fold the composer of a thread into a single line while you scroll its messages. Click it or start typing to unfold it.", st.fold_composer, Flag::FoldComposer), setting_row(t, "Send shortcut", "Choose when Enter sends a prompt or inserts a new line.", ghost_pick(t, SendKey::ALL.to_vec(), Some(st.send_key), Msg::SetSendKey).into()), setting_row(
                     t,
                     "Follow-up behavior",
-                    if cfg!(target_os = "macos") {
-                        "Queue follow-ups while the agent runs or steer the current run. Press ⌘ + Enter to do the opposite for one message."
-                    } else {
-                        "Queue follow-ups while the agent runs or steer the current run. Press Ctrl + Enter to do the opposite for one message."
+                    // Where Ctrl + Enter is what sends, the button still does the opposite with it.
+                    match (st.send_key == SendKey::Enter, cfg!(target_os = "macos")) {
+                        (true, true) => "Queue follow-ups while the agent runs or steer the current run. Press ⌘ + Enter to do the opposite for one message.",
+                        (true, false) => "Queue follow-ups while the agent runs or steer the current run. Press Ctrl + Enter to do the opposite for one message.",
+                        (false, true) => "Queue follow-ups while the agent runs or steer the current run. Click Send with ⌘ held to do the opposite for one message.",
+                        (false, false) => "Queue follow-ups while the agent runs or steer the current run. Click Send with Ctrl held to do the opposite for one message.",
                     },
                     ghost_pick(t, polaris_core::model::FollowUp::ALL.to_vec(), Some(st.follow_up), Msg::SetFollowUp).into(),
                 )]
@@ -175,6 +178,7 @@ impl App {
                 t,
                 Some("Behavior"),
                 vec![
+                    setting_row(t, "Time format", "System default follows this computer's clock.", ghost_pick(t, Hours::EVERY.to_vec(), Some(st.hours), Msg::SetHours).into()),
                     setting_row(
                         t,
                         "Thread notifications",
@@ -306,8 +310,7 @@ impl App {
 
     /// The three color schemes, each drawn as a miniature of the app.
     fn schemes(&self, t: Tokens) -> El<'_> {
-        let st = self.settings();
-        let current = if st.follow_system { Scheme::System } else if self.dark { Scheme::Dark } else { Scheme::Light };
+        let (st, current) = (self.settings(), self.scheme());
         let mut cards = iced::widget::Row::new().spacing(14);
         for (scheme, label) in [(Scheme::System, "System"), (Scheme::Light, "Light"), (Scheme::Dark, "Dark")] {
             let preview: El<'_> = match scheme {
@@ -332,15 +335,20 @@ impl App {
         titled(t, "Color scheme", cards.into())
     }
 
+    /// The themes there are: each one's id, and what it is called.
+    pub(crate) fn theme_names(&self) -> Vec<(&str, &str)> {
+        let mut all = vec![("polaris", "Polaris")];
+        if self.looks.matugen.is_some() || self.settings().theme == crate::looks::MATUGEN_THEME_ID {
+            all.push((crate::looks::MATUGEN_THEME_ID, "Matugen (live)"));
+        }
+        all.extend(crate::palettes::THEMES.iter().map(|p| (p.0, p.1)));
+        all.extend(self.store.state.themes.iter().map(|x| (x.id.as_str(), x.label.as_str())));
+        all
+    }
+
     /// The theme library: each card shows its light and dark colors.
     fn themes(&self, t: Tokens) -> El<'_> {
-        let chosen = self.settings().theme.clone();
-        let mut ids = vec![("polaris", "Polaris")];
-        if self.looks.matugen.is_some() || chosen == crate::looks::MATUGEN_THEME_ID {
-            ids.push((crate::looks::MATUGEN_THEME_ID, "Matugen (live)"));
-        }
-        ids.extend(crate::palettes::THEMES.iter().map(|p| (p.0, p.1)));
-        ids.extend(self.store.state.themes.iter().map(|x| (x.id.as_str(), x.label.as_str())));
+        let (chosen, ids) = (self.settings().theme.clone(), self.theme_names());
         let orb = |look: Tokens| -> El<'_> {
             let fill = iced::Gradient::Linear(iced::gradient::Linear::new(std::f32::consts::PI * 1.15).add_stop(0.05, look.primary_text).add_stop(0.75, look.background).add_stop(1.0, look.sidebar));
             container(space().width(52).height(52))
@@ -408,6 +416,7 @@ impl App {
                 t,
                 Some("Interface"),
                 vec![
+                    setting_row(t, "Chat width", "Set how wide messages and the composer can grow on large screens.", ghost_pick(t, ChatWidth::ALL.to_vec(), Some(st.chat_width), Msg::SetChatWidth).into()),
                     setting_row(t, "Sidebar artwork", "The blueprint artwork behind “Polaris” at the top of the sidebar.", sw(t, st.sidebar_artwork, |_| Msg::Toggle(Flag::SidebarArtwork))),
                     setting_row(t, "Composer beam", "A moving border around the composer while the agent works.", sw(t, st.composer_beam, |_| Msg::Toggle(Flag::ComposerBeam))),
                     setting_row(t, "Idle beam", "A faint beam even when nothing is running.", sw(t, st.idle_beam, |_| Msg::Toggle(Flag::IdleBeam))),
@@ -664,6 +673,8 @@ pub const SEARCH_ID: &str = "settings-search";
 pub const SEARCHABLE: &[(&str, Section)] = &[
     ("Agent for new threads", Section::General),
     ("Isolate new projects", Section::General),
+    ("Collapse composer on scroll", Section::General),
+    ("Send shortcut", Section::General),
     ("Follow-up behavior", Section::General),
     ("Response streaming", Section::General),
     #[cfg(target_os = "linux")]
@@ -671,6 +682,7 @@ pub const SEARCHABLE: &[(&str, Section)] = &[
     ("Keywords", Section::General),
     ("Offer words I type often", Section::General),
     ("Keyword shortcuts", Section::General),
+    ("Time format", Section::General),
     ("Thread notifications", Section::General),
     ("In-app notifications", Section::General),
     ("Hide whitespace changes", Section::General),
@@ -702,6 +714,7 @@ pub const SEARCHABLE: &[(&str, Section)] = &[
     ("Background picture", Section::Appearance),
     ("Sidebar banner", Section::Appearance),
     ("Orbs", Section::Appearance),
+    ("Chat width", Section::Appearance),
     ("Sidebar artwork", Section::Appearance),
     ("Composer beam", Section::Appearance),
     ("Idle beam", Section::Appearance),

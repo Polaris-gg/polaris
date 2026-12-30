@@ -95,7 +95,7 @@ mod tests {
         let mut add = |title: &str, at: u64, messages: Vec<Message>| {
             let id = app.store.add_thread(&project, ProviderKind::Claude).unwrap();
             let thread = app.store.thread_mut(&id).unwrap();
-            (thread.title, thread.updated_at, thread.messages) = (title.into(), at, messages);
+            (thread.title, thread.updated_at, thread.messages) = (title.into(), at, messages.into());
             id
         };
         let old = add("Tides", 10, vec![prompt("When is the tide in?"), reply("The **tide** is in at noon."), reply("Anything else?")]);

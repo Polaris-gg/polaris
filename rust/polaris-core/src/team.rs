@@ -101,7 +101,7 @@ mod tests {
     fn thread(title: &str, msgs: Vec<Message>) -> Thread {
         let mut t: Thread = serde_json::from_str(r#"{"id":"t","project_id":"p","provider":"claude","title":""}"#).unwrap();
         t.title = title.into();
-        t.messages = msgs;
+        *t.messages = msgs;
         t
     }
 

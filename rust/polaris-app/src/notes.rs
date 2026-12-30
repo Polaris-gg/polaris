@@ -44,6 +44,8 @@ pub enum Tone {
 pub enum What {
     /// News of a thread, which opens from it: the one in the sidebar.
     Thread { news: News, thread: String, title: String },
+    /// A thread that was sent off beside the one on screen, and opens from it.
+    Begun { thread: String },
     /// A word of the app, and more about it below.
     Word { tone: Tone, title: String, about: String },
     /// The picture of a web page that was taken, with what can be done with it.
@@ -107,6 +109,11 @@ impl Notes {
         self.next
     }
 
+    /// The user sent this thread off and went on to the next.
+    pub fn begun(&mut self, thread: String) {
+        self.put(What::Begun { thread }, "", Some(STAYS), Instant::now());
+    }
+
     fn take(&mut self, id: u64) -> Option<Note> {
         if self.hovered == Some(id) {
             self.hovered = None;
@@ -131,7 +138,7 @@ impl Notes {
         match self.take(last)?.what {
             What::Word { title, about, .. } if about.is_empty() => Some(title),
             What::Word { title, about, .. } => Some(format!("{title}: {about}")),
-            What::Thread { .. } | What::Shot { .. } => None,
+            What::Thread { .. } | What::Begun { .. } | What::Shot { .. } => None,
         }
     }
 
@@ -243,7 +250,7 @@ impl App {
     pub fn note_update(&mut self, msg: NoteMsg) -> Task<Msg> {
         match msg {
             NoteMsg::Open(id) => {
-                if let Some(Note { what: What::Thread { thread, .. }, .. }) = self.notes.take(id) {
+                if let Some(Note { what: What::Thread { thread, .. } | What::Begun { thread }, .. }) = self.notes.take(id) {
                     return Task::done(Msg::SelectThread(thread));
                 }
             }
@@ -286,6 +293,10 @@ fn card<'a>(t: Tokens, n: &'a Note, copied: Option<&str>) -> El<'a> {
             };
             let open = ui::btn("Open thread").small().primary().on(Msg::Note(NoteMsg::Open(n.id))).el(t);
             (glyph, news.title(), Some(fit(title.as_str(), size).color(t.muted_foreground).into()), Some(open))
+        }
+        What::Begun { .. } => {
+            let open = ui::btn("Open").small().primary().on(Msg::Note(NoteMsg::Open(n.id))).el(t);
+            (mark("circle-check", t.success_text), "Started in background", None, Some(open))
         }
         What::Word { tone, title, about } => {
             let glyph = match tone {

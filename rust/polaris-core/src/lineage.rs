@@ -147,7 +147,7 @@ mod tests {
         Message::Worked { secs: 3, stopped }
     }
     fn thread(id: &str, messages: Vec<Message>) -> Thread {
-        Thread { messages, ..Thread::new(id.into(), "p".into(), ProviderKind::Claude, id.into(), 1) }
+        Thread { messages: messages.into(), ..Thread::new(id.into(), "p".into(), ProviderKind::Claude, id.into(), 1) }
     }
     fn of(from: &str, at: usize) -> Option<Fork> {
         Some(Fork { from: from.into(), at, detached: false })

@@ -7,6 +7,7 @@
 //! draws all of it; iced's software renderer gets plain rectangles instead.
 
 use crate::app::Msg;
+use crate::later::{self, Later};
 use crate::view::El;
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::renderer::{self, Quad};
@@ -293,17 +294,21 @@ struct Slot {
     points: Option<wgpu::Buffer>,
 }
 
-pub struct Pipe {
+struct Made {
     pipelines: [wgpu::RenderPipeline; 3],
     layout: wgpu::BindGroupLayout,
+}
+
+pub struct Pipe {
+    made: Later<Made>,
     /// One per thing painted in a frame, kept from frame to frame.
     slots: Vec<Slot>,
     used: usize,
     linear_target: bool,
 }
 
-impl Pipeline for Pipe {
-    fn new(device: &wgpu::Device, _: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
+impl Made {
+    fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("winter"), source: wgpu::ShaderSource::Wgsl(include_str!("winter.wgsl").into()) });
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("winter layout"),
@@ -340,7 +345,14 @@ impl Pipeline for Pipe {
             make("vs_flake", "fs_flake", &[points(wgpu::VertexStepMode::Instance)], wgpu::PrimitiveTopology::TriangleStrip),
             make("vs_pile", "fs_pile", &[points(wgpu::VertexStepMode::Vertex)], wgpu::PrimitiveTopology::TriangleStrip),
         ];
-        Pipe { pipelines, layout, slots: vec![], used: 0, linear_target: format.is_srgb() }
+        Self { pipelines, layout }
+    }
+}
+
+impl Pipeline for Pipe {
+    fn new(device: &wgpu::Device, _: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
+        let device = device.clone();
+        Pipe { made: Later::new(move || Made::new(&device, format)), slots: vec![], used: 0, linear_target: format.is_srgb() }
     }
 
     fn trim(&mut self) {
@@ -353,10 +365,10 @@ fn bytes(v: impl IntoIterator<Item = f32>) -> Vec<u8> {
 }
 
 impl Paint {
-    fn uniform(&self, view: Size, scale: f32, linear: bool) -> Vec<u8> {
+    fn uniform(&self, view: Size, scale: f32, linear: bool, shows: f32) -> Vec<u8> {
         let flag = |on: bool| if on { 1.0 } else { 0.0 };
         let c = self.card;
-        bytes([view.width, view.height, scale, flag(linear), c.x, c.y, c.width, c.height, self.radius, self.seed, flag(self.dark), self.strength])
+        bytes([view.width, view.height, scale, flag(linear), c.x, c.y, c.width, c.height, self.radius, self.seed, flag(self.dark), self.strength * shows])
     }
 }
 
@@ -364,6 +376,8 @@ impl Primitive for Paint {
     type Pipeline = Pipe;
 
     fn prepare(&self, pipe: &mut Pipe, device: &wgpu::Device, queue: &wgpu::Queue, bounds: &Rectangle, viewport: &Viewport) {
+        self.slot.store(usize::MAX, Ordering::Relaxed);
+        let Some((made, shows)) = pipe.made.get() else { return };
         // Should a frame ever end without `trim`, start over instead of growing for ever.
         if pipe.used >= 2048 {
             pipe.used = 0;
@@ -373,11 +387,11 @@ impl Primitive for Paint {
         self.slot.store(i, Ordering::Relaxed);
         if pipe.slots.len() <= i {
             let uniform = device.create_buffer(&wgpu::BufferDescriptor { label: Some("winter uniform"), size: UNIFORM as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-            let group = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("winter group"), layout: &pipe.layout, entries: &[wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() }] });
+            let group = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("winter group"), layout: &made.layout, entries: &[wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() }] });
             pipe.slots.push(Slot { uniform, group, points: None });
         }
         let slot = &mut pipe.slots[i];
-        queue.write_buffer(&slot.uniform, 0, &self.uniform(bounds.size(), viewport.scale_factor(), pipe.linear_target));
+        queue.write_buffer(&slot.uniform, 0, &self.uniform(bounds.size(), viewport.scale_factor(), pipe.linear_target, shows));
         if self.points.is_empty() {
             return;
         }
@@ -392,9 +406,9 @@ impl Primitive for Paint {
     }
 
     fn draw(&self, pipe: &Pipe, pass: &mut wgpu::RenderPass<'_>) -> bool {
-        let Some(slot) = pipe.slots.get(self.slot.load(Ordering::Relaxed)) else { return true };
+        let (Some(slot), Some((made, _))) = (pipe.slots.get(self.slot.load(Ordering::Relaxed)), pipe.made.get()) else { return true };
         let n = self.points.len() as u32;
-        pass.set_pipeline(&pipe.pipelines[self.kind as usize]);
+        pass.set_pipeline(&made.pipelines[self.kind as usize]);
         pass.set_bind_group(0, &slot.group, &[]);
         match (self.kind, &slot.points) {
             (Kind::Ice, _) => pass.draw(0..3, 0..1),
@@ -480,6 +494,8 @@ impl Widget<Msg, iced::Theme, iced::Renderer> for Flakes {
                 FIELD.with_borrow_mut(|f| f.tick(*now, self.0));
                 shell.request_redraw_at(*now + beat(focus.0));
             }
+            // What is still being made comes up without anybody moving anything.
+            Event::Window(window::Event::RedrawRequested(now)) if later::at_work() => shell.request_redraw_at(*now + beat(false)),
             _ => {}
         }
     }
@@ -761,6 +777,6 @@ mod tests {
     #[test]
     fn the_uniform_is_the_size_the_shader_expects() {
         let p = Paint { kind: Kind::Ice, card: CARD, radius: 22.0, seed: 1.0, dark: true, strength: 1.0, points: vec![], slot: Default::default() };
-        assert_eq!(p.uniform(Size::new(10.0, 10.0), 1.0, false).len(), UNIFORM);
+        assert_eq!(p.uniform(Size::new(10.0, 10.0), 1.0, false, 1.0).len(), UNIFORM);
     }
 }

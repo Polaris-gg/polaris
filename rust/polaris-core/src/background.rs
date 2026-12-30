@@ -346,7 +346,7 @@ mod tests {
         assert!(told.contains("\nIn the background: Command \"Production build\" failed\n") && !told.contains("Steps:"), "{told}");
         // What it used is that turn's, and the line is no tool of it.
         let mut t = crate::model::Thread::new("a".into(), "p".into(), crate::model::ProviderKind::Claude, "t".into(), 1);
-        t.messages = talk;
+        *t.messages = talk;
         let record = crate::model::UsageRecord { at: 170, project_id: "p".into(), provider: t.provider, model: "m".into(), cost_usd: 0.0, input_tokens: 7, output_tokens: 3, thread: Some("a".into()) };
         let used: Vec<(u64, usize)> = crate::thread_usage::turns(&t, &[record]).iter().map(|turn| (turn.input, turn.tools)).collect();
         assert_eq!(used, [(0, 0), (7, 0), (0, 0)]);

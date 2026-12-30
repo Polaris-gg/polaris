@@ -12,7 +12,7 @@ use crate::ui::{self, Position};
 use crate::uifont;
 use crate::view::*;
 use iced::widget::{button, column, container, mouse_area, row, space, text_editor};
-use iced::{Alignment, Color, Length, Shadow};
+use iced::{Alignment, Color, Length, Shadow, Task};
 use polaris_core::attachment::Attachment;
 use polaris_core::context::{self, Quote};
 use polaris_core::model::{NEW_THREAD, Thread, WorktreeRef, now_secs};
@@ -119,6 +119,33 @@ impl App {
         }
         self.persist();
         Ok(id)
+    }
+
+    /// Sends what is typed and opens a new thread of the project, for the next thing
+    /// (`composer.sendBackground` and `composer.sendAndNewThread` in the Electron app). It goes on
+    /// with what is picked in this one.
+    pub(crate) fn send_away(&mut self) -> Task<Msg> {
+        let Some(id) = self.active_thread.clone() else { return Task::none() };
+        let first = self.thread(&id).is_some_and(|th| self.unsent(th));
+        let (task, sent) = self.send_typed(polaris_core::queue::mode(self.settings().follow_up, false));
+        let Some(from) = self.thread(&id).filter(|_| sent != Sent::Not) else { return task };
+        let (project, picked) = (from.project_id.clone(), (from.provider, from.model.clone(), from.effort.clone(), from.fast, from.access, from.plan_mode));
+        let fresh = match self.fresh_thread(&project, None) {
+            Ok(fresh) => fresh,
+            Err(e) => {
+                self.failed("Could not create thread", e);
+                return task;
+            }
+        };
+        if let Some(th) = self.store.thread_mut(&fresh) {
+            (th.provider, th.model, th.effort, th.fast, th.access, th.plan_mode) = picked;
+        }
+        self.active_thread = Some(fresh);
+        // One that was there before is where it was in the sidebar.
+        if first {
+            self.notes.begun(id);
+        }
+        Task::batch([task, iced::widget::operation::focus(COMPOSER_ID)])
     }
 
     /// The empty ones that were left behind go when Polaris starts.
@@ -234,6 +261,67 @@ mod tests {
     #[test]
     fn what_was_not_sent_waits_in_the_sidebar() {
         crate::alone::run("drafts::tests::in_the_app");
+    }
+
+    #[test]
+    fn a_message_can_be_sent_off_beside_the_next() {
+        crate::alone::run("drafts::tests::sent_off");
+    }
+
+    #[ignore = "a_message_can_be_sent_off_beside_the_next runs it, as a process of its own"]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sent_off() {
+        let Some(dir) = crate::alone::folder() else { return };
+        let work = dir.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let (mut app, _) = App::new();
+        let project = app.store.add_project(&work).unwrap();
+        fn tell(app: &mut App, msg: Msg) {
+            drop(app.update(msg));
+        }
+        let write = |app: &mut App, words: &str| tell(app, Msg::Editor(text_editor::Action::Edit(text_editor::Edit::Paste(Arc::new(words.to_owned())))));
+        let here = |app: &App| app.active_thread.clone().unwrap();
+        tell(&mut app, Msg::NewThread(project));
+        let one = here(&app);
+        let picked = app.store.thread_mut(&one).unwrap();
+        (picked.provider, picked.model, picked.effort) = (ProviderKind::Claude, Some("claude-opus-5-6".into()), Some("high".into()));
+
+        // With nothing typed nothing goes, and the thread stays.
+        tell(&mut app, Msg::SendAway);
+        assert_eq!((here(&app), app.notes.list.len()), (one.clone(), 0));
+        write(&mut app, "Count the piers");
+        crate::alone::keys(&mut app, &format!("{}+Alt+Enter", crate::keys::COMMAND), false);
+        let two = here(&app);
+        assert!(two != one && app.running.contains_key(&one) && !app.running.contains_key(&two));
+        assert_eq!(app.editor.text().trim_end(), "");
+        let th = app.thread(&two).unwrap();
+        assert_eq!((app.unsent(th), th.model.as_deref(), th.effort.as_deref()), (true, Some("claude-opus-5-6"), Some("high")));
+        // What went is no draft any more.
+        assert!(app.thread(&one).unwrap().draft.is_empty() && app.begun(&one).is_none());
+        // A toast leads back to it.
+        let note = app.notes.list.last().unwrap();
+        assert_eq!(note.what, crate::notes::What::Begun { thread: one.clone() });
+        let open = Msg::Note(crate::notes::NoteMsg::Open(note.id));
+        let task = app.update(open);
+        crate::alone::see_through(&mut app, task).await;
+        assert_eq!((here(&app), app.notes.list.len(), app.editor.text().trim_end()), (one.clone(), 0, ""));
+
+        // One that was there before needs none: here the message waits for the turn that runs.
+        write(&mut app, "And the bridges");
+        tell(&mut app, Msg::SendAway);
+        assert_eq!((here(&app), app.notes.list.len(), app.thread(&one).unwrap().queued.len()), (two.clone(), 0, 1), "the empty one is taken up again");
+
+        // Files stay with the thread they wait in, also when keys go from one to the next.
+        let file = |name: &str| vec![Attachment { path: dir.join(name), name: name.into(), mime: "text/plain".into(), bytes: 1 }];
+        let has = |app: &App| app.attachments.iter().map(|a| a.name.clone()).collect::<Vec<_>>();
+        app.attachments = file("two");
+        tell(&mut app, Msg::SelectThread(one.clone()));
+        app.attachments = file("one");
+        tell(&mut app, Msg::SelectThread(two.clone()));
+        crate::alone::keys(&mut app, &format!("{}+1", crate::keys::COMMAND), false);
+        assert_eq!((here(&app), has(&app)), (one, vec!["one".to_owned()]));
+        tell(&mut app, Msg::SelectThread(two));
+        assert_eq!(has(&app), ["two"]);
     }
 
     #[ignore = "what_was_not_sent_waits_in_the_sidebar runs it, as a process of its own"]

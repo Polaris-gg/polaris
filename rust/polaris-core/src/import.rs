@@ -192,7 +192,7 @@ pub fn gather(sources: &[Source]) -> Result<Found> {
 pub fn add(store: &mut Store, found: Found) -> Result<Report> {
     let mut report = Report { failed: found.failed, ..Report::default() };
     merge(store, found.projects, &mut report);
-    store.save()?;
+    store.save_now()?;
     Ok(report)
 }
 
@@ -313,7 +313,7 @@ pub fn import_folders(store: &mut Store, folders: Vec<Folder>) -> Result<Report>
     }
     let mut report = Report::default();
     merge(store, folders.into_iter().map(|f| Incoming { name: f.name, path: f.path, threads: f.threads }).collect(), &mut report);
-    store.save()?;
+    store.save_now()?;
     Ok(report)
 }
 
@@ -501,7 +501,7 @@ fn has_table(db: &Connection, name: &str) -> bool {
 }
 
 fn thread(id: String, provider: ProviderKind, title: String, session_id: Option<String>, messages: Vec<Message>, updated_at: u64) -> Thread {
-    Thread { session_id, messages, ..Thread::new(id, String::new(), provider, title, updated_at) }
+    Thread { session_id, messages: messages.into(), ..Thread::new(id, String::new(), provider, title, updated_at) }
 }
 
 fn message(role: &str, text: String) -> Option<Message> {

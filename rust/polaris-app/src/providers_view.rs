@@ -146,7 +146,7 @@ impl App {
                 if let Some(j) = &mut self.setup.job {
                     j.result = Some(r);
                 }
-                return Task::batch([load_providers(), self.setup_update(SetupMsg::Check)]);
+                return Task::batch([self.look_for_agents(), self.setup_update(SetupMsg::Check)]);
             }
             SetupMsg::SignIn(p) => {
                 self.setup.note = None;

@@ -67,6 +67,9 @@ pub enum View {
     Snooze,
     /// Which model it goes on with.
     Model,
+    Themes,
+    /// Light, dark, or as the system has it.
+    Schemes,
     /// "Go to file".
     Files,
     /// "Search project contents".
@@ -81,7 +84,7 @@ impl View {
 
     /// It is a list that a command opened.
     fn picks(self) -> bool {
-        matches!(self, View::NewThreadIn | View::Snooze | View::Model)
+        matches!(self, View::NewThreadIn | View::Snooze | View::Model | View::Themes | View::Schemes)
     }
 }
 
@@ -270,6 +273,9 @@ impl App {
             rows.push(c("trash", "Discard draft", &["delete", "remove", "clear"], Msg::ThreadMenu(MenuMsg::Discard(thread.id.clone()))));
         }
         rows.push(Command { more: true, ..c("sparkles", "Switch model…", &["agent", "provider", "change", "pick"], Msg::Palette(PaletteMsg::List(View::Model))) });
+        if let Some((label, words, said)) = self.reference(thread) {
+            rows.push(c("link", label, &["copy", "pull request", "session", "id", "address", "reference"], Msg::CopySaying(words, said)).keys(Action::CopyThread));
+        }
         // The rest of its menu is there for who looks for it.
         if !typed.is_empty() && self.thread(lead).is_some_and(|th| !th.messages.is_empty()) {
             rows.push(c("pencil", "Rename thread", &["title", "name", "call"], Msg::Name(NameMsg::Begin { thread: lead.to_owned(), over_chat: true })));
@@ -322,6 +328,23 @@ impl App {
         all.into_iter().map(row).collect()
     }
 
+    /// The looks there are, by name.
+    fn theme_rows(&self) -> Vec<Command> {
+        let row = |(id, name): (&str, &str)| {
+            let when = (self.settings().theme == id).then(|| "Current".to_owned());
+            Command { when, ..Command::new("palette", name, &["theme", "appearance"], Msg::SetTheme(id.to_owned())) }
+        };
+        self.theme_names().into_iter().map(row).collect()
+    }
+
+    fn scheme_rows(&self) -> Vec<Command> {
+        let row = |(scheme, name, icon)| {
+            let when = (self.scheme() == scheme).then(|| "Current".to_owned());
+            Command { when, ..Command::new(icon, name, &["appearance", "mode"], Msg::SetScheme(scheme)) }
+        };
+        [(Scheme::Light, "Light", "sun"), (Scheme::Dark, "Dark", "moon"), (Scheme::System, "System", "monitor")].into_iter().map(row).collect()
+    }
+
     fn root(&self, typed: &str) -> Vec<Group> {
         let c = Command::new;
         let mut actions = Vec::new();
@@ -348,7 +371,9 @@ impl App {
             c("book-open", "Skills", &["skill.md", "agents", "prompts", "page"], Msg::GoSkills),
             c("archive", "Import", &["claude code", "codex", "sessions", "history", "page"], Msg::GoImport),
             c("notebook", "Workspace", &["docs", "boards", "notes", "page"], Msg::GoWorkspace),
-            c("palette", "Switch between light and dark", &["theme", "appearance", "mode"], Msg::SetScheme(if self.tokens().dark { Scheme::Light } else { Scheme::Dark })),
+            Command { more: true, ..c("palette", "Change theme…", &["colors", "look", "appearance"], Msg::Palette(PaletteMsg::List(View::Themes))) }.keys(Action::Themes),
+            Command { more: true, ..c("sun-moon", "Change appearance…", &["theme", "mode", "light", "dark", "system"], Msg::Palette(PaletteMsg::List(View::Schemes))) }.keys(Action::Appearance),
+            c("leaf", if self.settings().calm { "Turn calm mode off" } else { "Turn calm mode on" }, &["quiet", "focus", "minimal", "plain", "effects", "distraction"], Msg::Toggle(Flag::Calm)),
         ]);
         // A project opens its latest thread, or a first one.
         let projects = self.thread_projects().map(|p| {
@@ -383,6 +408,8 @@ impl App {
             View::NewThreadIn => return found(self.new_thread_in(), &p.query),
             View::Snooze => return list("Snooze thread", self.snoozes(&typed(&p.query).0)),
             View::Model => return list("Models", self.models()),
+            View::Themes => return list("Change theme", self.theme_rows()),
+            View::Schemes => return list("Change appearance", self.scheme_rows()),
             _ => {}
         }
         let mut all = self.root(&typed(&p.query).0);
@@ -494,7 +521,7 @@ impl App {
         let hint = match p.view {
             View::Root => "Search commands, projects, threads, and messages…".into(),
             View::Snooze => "Search, or type a time: 90m, 14:30, fri 9:00".into(),
-            View::NewThreadIn | View::Model => "Search…".into(),
+            View::NewThreadIn | View::Model | View::Themes | View::Schemes => "Search…".into(),
             View::Files | View::Text => self.finder_hint(p),
         };
         let field = crate::fields::input(&hint, &p.query, |q| Msg::Palette(PaletteMsg::Query(q)), |i| {
@@ -556,6 +583,7 @@ impl App {
             let words = match p.view {
                 View::NewThreadIn => "No matching projects.",
                 View::Model => "No matching models.",
+                View::Themes => "No matching themes.",
                 _ if p.said.as_ref().is_some_and(|search| !search.ended()) => "Searching…",
                 _ => "No matching commands, projects, threads, or messages.",
             };
@@ -666,12 +694,27 @@ mod tests {
         assert_eq!(rows(&mut app, View::Root, "thread"), [""; 0]);
         assert_eq!(rows(&mut app, View::Root, "switch"), ["Switch model…"]);
         let said = |text: &str| [Message::User { text: text.into(), attachments: vec![], at: Some(1), steer: false }, Message::Assistant { text: "Done.".into(), at: None }];
-        app.store.thread_mut(&id).unwrap().messages = [said("one"), said("two")].concat();
+        *app.store.thread_mut(&id).unwrap().messages = [said("one"), said("two")].concat();
         assert_eq!(rows(&mut app, View::Root, ""), ["Fork thread", "Snooze thread…", "Settle thread", "Switch model…"]);
         assert_eq!(rows(&mut app, View::Root, "> fork"), ["Fork thread"]);
         // What the lists hold is found without opening them.
         assert_eq!(rows(&mut app, View::Root, "snooze tomorrow"), ["Snooze thread: Tomorrow"]);
         assert_eq!(rows(&mut app, View::Snooze, "tom"), ["Tomorrow"]);
+        // The looks, with the one in use named.
+        let current = |app: &mut App, view: View| {
+            rows(app, view, " ");
+            app.commands(app.palette.as_ref().unwrap()).into_iter().filter(|c| c.when.is_some()).map(|c| c.label).collect::<Vec<_>>()
+        };
+        app.dark = app.settings().dark;
+        assert_eq!((current(&mut app, View::Themes), rows(&mut app, View::Schemes, " ")), (vec!["Polaris".to_owned()], ["Light", "Dark", "System"].map(str::to_owned).to_vec()));
+        pick(&mut app, View::Schemes, "dark");
+        pick(&mut app, View::Themes, "ocean");
+        assert_eq!((current(&mut app, View::Schemes), app.settings().theme.as_str()), (vec!["Dark".to_owned()], "ocean"));
+        // What names the thread elsewhere.
+        assert_eq!(rows(&mut app, View::Root, "copy session"), [""; 0]);
+        app.store.thread_mut(&id).unwrap().session_id = Some("piers".into());
+        assert_eq!(rows(&mut app, View::Root, "copy session"), ["Copy session ID"]);
+        app.store.thread_mut(&id).unwrap().session_id = None;
         // Any other time is typed.
         let own = |found: Vec<String>, start: &str| assert!(found.len() == 1 && found[0].starts_with(start), "{found:?}");
         own(rows(&mut app, View::Snooze, "90m"), "Until ");

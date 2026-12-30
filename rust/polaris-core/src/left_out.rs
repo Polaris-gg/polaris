@@ -6,6 +6,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 /// One thing that was left out.
+#[derive(Clone)]
 struct Piece {
     /// Where it stood: a list, or a group like `settings` with the name in it.
     at: Vec<String>,
@@ -15,7 +16,7 @@ struct Piece {
     instead: Option<Value>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct LeftOut(Vec<Piece>);
 
 /// Reads a state, piece by piece where it cannot be read as a whole. A text that is no JSON, or no
@@ -118,7 +119,7 @@ mod tests {
         let project = s.add_project(&dir.join("harbor")).unwrap();
         let known = s.add_thread(&project, crate::model::ProviderKind::Claude).unwrap();
         s.state.settings.diff.split = true;
-        s.save().unwrap();
+        s.save_now().unwrap();
         let read = || serde_json::from_slice::<Value>(&std::fs::read(&file).unwrap()).unwrap();
 
         // A newer version was here, with an agent that is not known yet.
@@ -136,14 +137,14 @@ mod tests {
         assert!(s.state.settings.diff.split && s.state.stash.is_empty(), "the rest is there");
         // Saving loses nothing of it.
         s.thread_mut(&known).unwrap().title = "Count the piers".into();
-        s.save().unwrap();
+        s.save_now().unwrap();
         let after = read();
         assert_eq!((&after["threads"][0]["title"], &after["threads"][1]), (&json!("Count the piers"), &strange));
         assert_eq!((&after["settings"]["default_provider"], &after["stash"]), (&json!("hal"), &newer["stash"]));
         // What is set here since then counts.
         let mut s = Store::open(file.clone()).unwrap();
         s.state.settings.default_provider = crate::model::ProviderKind::Codex;
-        s.save().unwrap();
+        s.save_now().unwrap();
         assert_eq!(read()["settings"]["default_provider"], json!("codex"));
         assert_eq!(Store::open(file.clone()).unwrap().left_out().as_deref(), Some("1 stashed prompt, 1 thread"));
         // "Wipe data" takes it along, but for the threads where these are kept.

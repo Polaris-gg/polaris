@@ -752,6 +752,36 @@ pub fn local_offset() -> i64 {
     cmd("date").arg("+%z").output().ok().and_then(|o| crate::settle::parse_offset(String::from_utf8_lossy(&o.stdout).trim())).unwrap_or(0)
 }
 
+/// Whether this computer shows the time of day with all twenty-four hours.
+#[cfg(windows)]
+pub(crate) fn shows_24_hours() -> bool {
+    /// The user's short format for a time, such as `h:mm tt` (`LOCALE_SSHORTTIME`).
+    const SHORT_TIME: u32 = 0x79;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetLocaleInfoEx(locale: *const u16, what: u32, out: *mut u16, room: i32) -> i32;
+    }
+    let mut format = [0u16; 80];
+    // SAFETY: no name stands for the user's own locale, and it writes no more than there is room.
+    unsafe { GetLocaleInfoEx(std::ptr::null(), SHORT_TIME, format.as_mut_ptr(), format.len() as i32) };
+    format.contains(&u16::from(b'H'))
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn shows_24_hours() -> bool {
+    use objc2_foundation::{NSDateFormatter, NSLocale, NSString};
+    // "j" stands for the hour as the user has it.
+    // SAFETY: both only read the user's settings.
+    let format = unsafe { NSDateFormatter::dateFormatFromTemplate_options_locale(&NSString::from_str("j"), 0, Some(&NSLocale::currentLocale())) };
+    format.is_some_and(|format| format.to_string().contains(['H', 'k']))
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub(crate) fn shows_24_hours() -> bool {
+    let format = cmd("locale").arg("t_fmt").output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    ["%T", "%R", "%H", "%k"].iter().any(|hours| format.contains(hours))
+}
+
 /// Whether a shell in a terminal runs a program, which then gets what is typed. `line`: the
 /// window's end of the terminal.
 #[cfg(not(windows))]

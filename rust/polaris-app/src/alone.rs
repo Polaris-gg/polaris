@@ -119,6 +119,11 @@ impl Hand {
         self.does(app, at, Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)));
     }
 
+    /// The wheel is turned, up with a positive number of `lines`.
+    pub fn wheel(&mut self, app: &mut App, at: Point, lines: f32) {
+        self.does(app, at, Event::Mouse(mouse::Event::WheelScrolled { delta: mouse::ScrollDelta::Lines { x: 0.0, y: lines } }));
+    }
+
     /// The app hears of it, too.
     pub fn moves(&mut self, app: &mut App, to: Point) {
         drop(app.update(Msg::CursorMoved(to)));

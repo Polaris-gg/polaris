@@ -65,7 +65,7 @@ mod tests {
     fn thread(id: &str) -> Thread {
         let mut t = Thread::new(id.into(), "p".into(), ProviderKind::Claude, "Count the piers".into(), 1000);
         t.session_id = Some("s".into());
-        t.messages = vec![Message::User { text: "Count them".into(), attachments: vec![], at: None, steer: false }];
+        *t.messages = vec![Message::User { text: "Count them".into(), attachments: vec![], at: None, steer: false }];
         t
     }
 

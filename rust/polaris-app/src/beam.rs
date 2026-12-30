@@ -7,6 +7,7 @@
 
 use crate::app::Msg;
 use crate::fx::{Look, Shape};
+use crate::later::Later;
 use crate::view::El;
 use iced::wgpu;
 use iced::widget::canvas::{self, Path, Stroke};
@@ -474,7 +475,8 @@ pub fn line_at(f: &Frame, size: Size, p: Point) -> Color {
 /// Bytes of one `Beam` uniform in `beam.wgsl`: seven `vec4`s and three lists of nine blobs.
 const UNIFORM: usize = (7 + 3 * 9 * 2) * 16;
 
-fn uniform(f: &Frame, size: Size, radius: f32, scale: f32, linear_target: bool) -> Vec<u8> {
+/// `shows`: how much of all this is there by now.
+fn uniform(f: &Frame, size: Size, radius: f32, scale: f32, linear_target: bool, shows: f32) -> Vec<u8> {
     let shape = match f.shape {
         Shape::Ring => 0.0,
         Shape::Breath => 1.0,
@@ -485,7 +487,7 @@ fn uniform(f: &Frame, size: Size, radius: f32, scale: f32, linear_target: bool) 
     let mut v: Vec<f32> = Vec::with_capacity(UNIFORM / 4);
     v.extend([size.width, size.height, radius, scale]);
     v.extend([shape, f.angle, flag(f.dark), flag(linear_target)]);
-    v.extend(f.show);
+    v.extend([f.show[0] * shows, f.show[1] * shows, f.show[2] * shows, f.show[3]]);
     v.extend(f.filters);
     v.extend(f.corners);
     v.extend([f.spot[0], f.spot[1], f.spot[2], 0.0]);
@@ -499,9 +501,13 @@ fn uniform(f: &Frame, size: Size, radius: f32, scale: f32, linear_target: bool) 
     v.into_iter().flat_map(f32::to_ne_bytes).collect()
 }
 
-pub struct Pipe {
+struct Made {
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
+}
+
+pub struct Pipe {
+    made: Later<Made>,
     /// One uniform buffer per look painted in a frame, kept from frame to frame.
     slots: Vec<(wgpu::Buffer, wgpu::BindGroup)>,
     /// How many of them this frame has handed out.
@@ -510,8 +516,8 @@ pub struct Pipe {
     linear_target: bool,
 }
 
-impl Pipeline for Pipe {
-    fn new(device: &wgpu::Device, _: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
+impl Made {
+    fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("beam"), source: wgpu::ShaderSource::Wgsl(include_str!("beam.wgsl").into()) });
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("beam layout"),
@@ -540,7 +546,14 @@ impl Pipeline for Pipe {
             multiview: None,
             cache: None,
         });
-        Pipe { pipeline, layout, slots: vec![], used: 0, linear_target: format.is_srgb() }
+        Self { pipeline, layout }
+    }
+}
+
+impl Pipeline for Pipe {
+    fn new(device: &wgpu::Device, _: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
+        let device = device.clone();
+        Pipe { made: Later::new(move || Made::new(&device, format)), slots: vec![], used: 0, linear_target: format.is_srgb() }
     }
 
     fn trim(&mut self) {
@@ -561,6 +574,9 @@ impl Primitive for Prim {
     type Pipeline = Pipe;
 
     fn prepare(&self, pipe: &mut Pipe, device: &wgpu::Device, queue: &wgpu::Queue, bounds: &Rectangle, viewport: &Viewport) {
+        GPU.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.first.store(usize::MAX, std::sync::atomic::Ordering::Relaxed);
+        let Some((made, shows)) = pipe.made.get() else { return };
         // Should a frame ever end without `trim`, start over instead of growing for ever.
         if pipe.used > 64 {
             pipe.used = 0;
@@ -569,20 +585,20 @@ impl Primitive for Prim {
         for f in &self.frames {
             if pipe.slots.len() <= pipe.used {
                 let buffer = device.create_buffer(&wgpu::BufferDescriptor { label: Some("beam uniform"), size: UNIFORM as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-                let group = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("beam group"), layout: &pipe.layout, entries: &[wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() }] });
+                let group = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("beam group"), layout: &made.layout, entries: &[wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() }] });
                 pipe.slots.push((buffer, group));
             }
-            queue.write_buffer(&pipe.slots[pipe.used].0, 0, &uniform(f, bounds.size(), self.radius, viewport.scale_factor(), pipe.linear_target));
+            queue.write_buffer(&pipe.slots[pipe.used].0, 0, &uniform(f, bounds.size(), self.radius, viewport.scale_factor(), pipe.linear_target, shows));
             pipe.used += 1;
         }
-        GPU.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     fn draw(&self, pipe: &Pipe, pass: &mut wgpu::RenderPass<'_>) -> bool {
         let first = self.first.load(std::sync::atomic::Ordering::Relaxed);
-        pass.set_pipeline(&pipe.pipeline);
+        let Some((made, _)) = pipe.made.get() else { return true };
+        pass.set_pipeline(&made.pipeline);
         for i in 0..self.frames.len() {
-            let Some((_, group)) = pipe.slots.get(first + i) else { break };
+            let Some((_, group)) = pipe.slots.get(first.saturating_add(i)) else { break };
             pass.set_bind_group(0, group, &[]);
             pass.draw(0..3, 0..1);
         }
@@ -954,7 +970,7 @@ mod tests {
     #[test]
     fn the_uniform_is_the_size_the_shader_expects() {
         let f = at(&fx::look(Tier::High, true).unwrap(), 1.0);
-        let bytes = uniform(&f, CARD, 22.0, 1.25, false);
+        let bytes = uniform(&f, CARD, 22.0, 1.25, false, 1.0);
         assert_eq!(bytes.len(), UNIFORM);
         assert_eq!(UNIFORM, 976);
         let float = |i: usize| f32::from_ne_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap());

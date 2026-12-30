@@ -252,6 +252,14 @@ mod tests {
         // While the model picker is open the numbers are those of its models.
         drop(app.update(Msg::OpenPopup(PopupKind::Model)));
         drop(app.update(Msg::SetRail(Rail::Of(ProviderKind::Claude))));
+        // The picker's other keys go from agent to agent, round the ends.
+        for (key, rail) in [("Up", Rail::Of(ProviderKind::Codex)), ("Down", Rail::Of(ProviderKind::Claude))] {
+            crate::alone::keys(&mut app, &format!("{}+Shift+{key}", crate::keys::COMMAND), false);
+            assert_eq!(app.rail, rail);
+        }
+        app.rail = Rail::Starred;
+        assert_eq!((app.rail_beside(-1), app.rail_beside(1)), (Rail::Of(ProviderKind::Acp), Rail::Of(ProviderKind::OpenCode)));
+        app.rail = Rail::Of(ProviderKind::Claude);
         assert_eq!(go(&mut app, "2"), "settled");
         let second = polaris_core::catalog::models().into_iter().filter(|m| m.provider == ProviderKind::Claude).nth(1).unwrap().id;
         assert_eq!((app.thread(&settled).unwrap().model.as_deref(), app.popup.is_some()), (Some(second), false));

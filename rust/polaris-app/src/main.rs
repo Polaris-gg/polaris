@@ -34,6 +34,7 @@ mod landing;
 mod keys;
 mod keys_view;
 mod keywords;
+mod later;
 mod leave;
 mod link;
 mod notes;
@@ -69,6 +70,7 @@ mod cover;
 mod dashboard;
 mod desktop_entry;
 mod driver;
+mod feed;
 mod fields;
 mod file_crumbs;
 mod file_icons;
@@ -191,7 +193,12 @@ fn main() -> iced::Result {
     prefer_x11_for_file_drops();
     desktop_entry::ensure();
     driver::watch();
-    app::run()
+    // The system's fonts are read beside the rest of the start: the more of them there are, the
+    // longer it takes.
+    std::thread::spawn(iced::advanced::graphics::text::font_system);
+    let end = app::run();
+    polaris_core::saving::all_written();
+    end
 }
 
 #[cfg(test)]

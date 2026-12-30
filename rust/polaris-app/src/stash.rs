@@ -164,7 +164,7 @@ impl App {
         let before = self.store.state.stash.clone();
         let dropped = stash::put(&mut self.store.state.stash, entry);
         let draft = self.store.thread_mut(thread_id).map(|t| std::mem::take(&mut t.draft)).unwrap_or_default();
-        if let Err(e) = self.store.save() {
+        if let Err(e) = self.store.save_now() {
             self.store.state.stash = before;
             if let Some(t) = self.store.thread_mut(thread_id) {
                 t.draft = draft;

@@ -155,14 +155,14 @@ mod tests {
         let user = |text: &str| Message::User { text: text.into(), attachments: vec![], at: None, steer: false };
         let mut t = Thread::new("a".into(), "p".into(), ProviderKind::Claude, "t".into(), 1);
         assert!(!is_turn(&t));
-        t.messages = vec![user("/compact"), user("hello")];
+        *t.messages = vec![user("/compact"), user("hello")];
         assert!(!is_turn(&t));
-        t.messages = vec![user("hello"), user("/compact")];
+        *t.messages = vec![user("hello"), user("/compact")];
         assert!(is_turn(&t));
         t.provider = ProviderKind::Cursor;
         assert!(!is_turn(&t), "to an agent that cannot be asked to it is a prompt like any other");
         t.provider = ProviderKind::Claude;
-        t.messages = vec![user("/compact")];
+        *t.messages = vec![user("/compact")];
         t.session_id = Some("s".into());
         assert!(!possible(&t), "nothing was said yet");
         t.messages.push(user("hello"));

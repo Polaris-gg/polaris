@@ -147,7 +147,7 @@ mod tests {
     /// Two turns of Claude's, and a fork merged back after each.
     fn merged_twice() -> Thread {
         let mut t = Thread::new("t".into(), "p".into(), Claude, "T".into(), 1);
-        t.messages = vec![user("fix it", false), said("fixed"), user("and test it", false), said("tested")];
+        *t.messages = vec![user("fix it", false), said("fixed"), user("and test it", false), said("tested")];
         t.marks = vec![Mark { at: 0, provider: Claude, point: point("s1", "a") }, Mark { at: 2, provider: Claude, point: point("s1", "c") }];
         let who = Who { provider: Claude, model: None };
         let merged = |at: usize, text: &str| Handoff { from: Some("fork".into()), at, upto: 0, by: who.clone(), to: who.clone(), text: text.into(), heard: false };
@@ -217,7 +217,7 @@ mod tests {
     #[test]
     fn it_counts_for_the_agent_it_was_noted_for() {
         let mut t = Thread::new("t".into(), "p".into(), Claude, "T".into(), 1);
-        t.messages = vec![user("fix it", false), said("fixed")];
+        *t.messages = vec![user("fix it", false), said("fixed")];
         t.marks = vec![Mark { at: 0, provider: Claude, point: point("s1", "a") }];
         (t.back, t.seed) = (back(&t, false), Some("This chat went back.".into()));
         assert!(start(&t).is_some());
