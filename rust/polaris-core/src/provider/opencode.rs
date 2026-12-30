@@ -1,16 +1,18 @@
-//! OpenCode. One process per turn; the conversation continues in the same session.
+//! OpenCode. A process runs for a turn, or for as long as it has something going after it; the
+//! conversation continues in the same session.
 //!
 //! 2.x is spoken to over the Agent Client Protocol (`opencode acp`, see `acp.rs`): its text
-//! comes as it is written, it asks before it acts where the access level says so, and it is
-//! told when a turn is stopped. (`POLARIS_OPENCODE_RUN=1` goes back to the way below.)
-//! Its sub-agents work in the background: the prompt is answered while they still work, and
-//! when one reports, the session goes on by itself. A turn stays until OpenCode's own records
-//! say that nothing is left, and a stop reaches each of the turn's sessions that still works
-//! (`acp::Family`).
+//! comes as it is written, it asks before it acts where the access level says so, it hears what
+//! is said while it works, and it is told when a turn is stopped. (`POLARIS_OPENCODE_RUN=1` goes
+//! back to the way below.)
+//! Its sub-agents work in the background, and so do commands that it starts that way: the prompt
+//! is answered while they still work, and when one is over, the session goes on by itself. What
+//! goes on is in OpenCode's own records (`opencode/records.rs`), and a stop reaches each of the
+//! sessions that still works (`acp::Family`). Its commands end with the process.
 //!
 //! 1.x runs as `opencode run --format json`, one JSON event per line on stdout, which hands
-//! text over in whole parts and cannot ask. There a stopped turn is asked to stop (SIGTERM;
-//! Ctrl+C on Windows).
+//! text over in whole parts, cannot ask and hears nothing while it works. There a stopped turn is
+//! asked to stop (SIGTERM; Ctrl+C on Windows).
 //!
 //! Either way a stopped turn is not just killed: OpenCode 2.x marks a session as busy while a
 //! turn is going, takes a turn whose process just died for unfinished work, and goes on with
@@ -18,8 +20,11 @@
 //! A turn that was told to stop is recorded as interrupted and stays stopped. An app that
 //! closes while a turn runs tells it first (`leaving.rs`).
 
+mod records;
+
+use self::records::{database, failed, family_cost, family_tokens, records, reports, session_context, standing};
 use super::acp::{self, AcpSpec};
-use super::{AgentEvent, GIVEN, TurnRequest, short, whole};
+use super::{AgentEvent, GIVEN, Prompt, TurnRequest, short, whole};
 use crate::catalog::Access;
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
@@ -142,8 +147,7 @@ pub fn spec(access: Access) -> AcpSpec {
         cancel_meta: Value::Null,
         // Its question tool asks with a form.
         forms: true,
-        // Its sub-agents work in the background.
-        family: Some(acp::Family { busy: family_busy }),
+        family: Some(acp::Family { look: standing, reports, failed }),
         // Its agents are the modes of a session, and one of them plans.
         plan: acp::Plans::Option(acp::PlanMode { option: "mode", plan: PLANNER, build: "build" }),
     }
@@ -166,10 +170,6 @@ fn permission(mut config: Value, plan: bool) -> String {
 /// (they are on another machine).
 static SPENT: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, f64>>> = std::sync::LazyLock::new(Default::default);
 
-fn database() -> std::path::PathBuf {
-    crate::import::opencode_data_dir().join("opencode.db")
-}
-
 /// What the session had cost before this turn: nothing where it is new, else what OpenCode's
 /// own records say, or for a session on another machine what it said at the end of the last
 /// turn. `None`: not known.
@@ -179,51 +179,6 @@ fn spent_before(req: &TurnRequest) -> Option<f64> {
         return SPENT.lock().ok()?.get(session).copied();
     }
     family_cost(&records()?, session)
-}
-
-/// OpenCode's own records, to read.
-fn records() -> Option<rusqlite::Connection> {
-    rusqlite::Connection::open_with_flags(database(), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()
-}
-
-/// Which of `sessions` still have work, by OpenCode's records ([`acp::Family`]). They are its
-/// own account of it (`doorbell.ts` in its source): a session that is being worked on has
-/// `time_suspended` set, one that is owed a round has its `doorbell` set, and both are written
-/// with the work itself. A sub-agent that was started and has not begun has a job that runs;
-/// `since` leaves out the jobs of sub-agents that an earlier turn left behind, which nothing
-/// here will finish. `None`: the records are not laid out this way.
-fn busy_in(db: &rusqlite::Connection, sessions: &[String], since: u64) -> Option<Vec<String>> {
-    let sql = "select id from session_v2 where id in (select value from json_each(?1)) and (time_suspended is not null or doorbell = 1) \
-               union select child_session_id from job where kind = 'subagent' and status = 'running' and time_created >= ?2 \
-               and child_session_id is not null and session_id in (select value from json_each(?1))";
-    let mut query = db.prepare(sql).ok()?;
-    let busy = query.query_map(rusqlite::params![json!(sessions).to_string(), since as i64], |row| row.get::<_, String>(0)).ok()?;
-    busy.collect::<Result<Vec<_>, _>>().ok()
-}
-
-fn family_busy(sessions: &[String], since: u64) -> Option<Vec<String>> {
-    busy_in(&records()?, sessions, since)
-}
-
-/// The records of an OpenCode on another machine are out of reach.
-fn unread(_sessions: &[String], _since: u64) -> Option<Vec<String>> {
-    None
-}
-
-/// A session's cost with that of the sessions its subagents ran in, which is what OpenCode
-/// reports as the session's.
-fn family_cost(db: &rusqlite::Connection, session: &str) -> Option<f64> {
-    let sql = "with recursive family(id) as (select ?1 union all select s.id from session_v2 s join family f on s.parent_id = f.id) \
-               select sum(cost) from session_v2 where id in (select id from family)";
-    db.query_row(sql, [session], |row| row.get::<_, Option<f64>>(0)).ok().flatten()
-}
-
-/// The tokens a session and those of its subagents have taken in and put out so far.
-fn family_tokens(db: &rusqlite::Connection, session: &str) -> Option<(u64, u64)> {
-    let sql = "with recursive family(id) as (select ?1 union all select s.id from session_v2 s join family f on s.parent_id = f.id) \
-               select sum(tokens_input), sum(tokens_output) from session_v2 where id in (select id from family)";
-    let (input, output) = db.query_row(sql, [session], |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, Option<i64>>(1)?))).ok()?;
-    Some((input? as u64, output? as u64))
 }
 
 /// As [`spent_before`], for the tokens. Those on another machine are not counted this way.
@@ -249,41 +204,74 @@ fn turn_cost(before: Option<f64>, after: Option<f64>) -> f64 {
     }
 }
 
-/// A turn over ACP.
+/// What the turns of one process take, one after the other.
+struct Counter<'a> {
+    tx: &'a UnboundedSender<AgentEvent>,
+    /// Its records are on another machine.
+    remote: bool,
+    /// When the turn began (ms since 1970), and what the session had cost and counted by then.
+    since: u64,
+    cost: Option<f64>,
+    tokens: Option<(u64, u64)>,
+}
+
+impl Counter<'_> {
+    /// A turn is over.
+    fn count(&mut self, ended: &acp::Ended) {
+        let now = acp::millis();
+        // A turn that went on by itself, or after its prompt's answer, did so after OpenCode last
+        // said what it used, if it said so at all: its records have the whole of it.
+        let db = if self.remote { None } else { records() };
+        let whole = db.as_ref().filter(|_| ended.followed);
+        let spent = whole.and_then(|db| family_cost(db, &ended.session)).or(ended.spent);
+        let counted = db.as_ref().and_then(|db| family_tokens(db, &ended.session));
+        let tokens = whole.and_then(|_| turn_tokens(self.tokens?, counted?)).or(ended.tokens);
+        if let (Some(total), Ok(mut known)) = (spent, SPENT.lock()) {
+            known.insert(ended.session.clone(), total);
+        }
+        let cost_usd = turn_cost(self.cost, spent);
+        if tokens.is_some() || cost_usd > 0.0 {
+            let (input_tokens, output_tokens) = tokens.unwrap_or_default();
+            let model = ended.model.clone().filter(|m| m != DEFAULT_MODEL).unwrap_or_else(|| "opencode".into());
+            let _ = self.tx.send(AgentEvent::Cost { model, cost_usd, input_tokens, output_tokens });
+        }
+        // How much of the prompt came from the cache is in OpenCode's records only.
+        let (said, window) = ended.context;
+        if !self.remote
+            && (said.is_some() || ended.followed)
+            && let Some((latest, cache_hit)) = session_context(&database(), &ended.session, self.since)
+            && let Some(used) = step_used(&latest["tokens"]).filter(|_| ended.followed).or(said)
+        {
+            let _ = self.tx.send(AgentEvent::OpenCodeContext { used, window, cache_hit });
+        }
+        (self.since, self.cost, self.tokens) = (now, spent.or(self.cost), counted);
+    }
+}
+
+/// A turn over ACP, and those that come after it in the same process.
 async fn converse(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>) -> Result<()> {
-    let started_at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis() as u64;
-    let (before, counted) = (spent_before(req), tokens_before(req));
+    let mut counter = Counter { tx, remote: req.remote.is_some(), since: acp::millis(), cost: spent_before(req), tokens: tokens_before(req) };
     let mut spec = spec(req.access);
     spec.env = vec![("OPENCODE_CONFIG_CONTENT".into(), permission(req.access.opencode_asking(), req.plan))];
-    if req.remote.is_some() {
-        spec.family = Some(acp::Family { busy: unread });
+    if counter.remote {
+        // Its records are out of reach: what is on the line is gone by.
+        spec.family = Some(acp::Family { look: |_, _| None, reports: |_, _| vec![], failed: |_, _| None });
     }
-    let mut ended = acp::Ended::default();
-    acp::drive(req, tx, &spec, &mut |turn| ended = turn.clone()).await?;
-    // A turn that stayed for its sub-agents or for a command went on after OpenCode last said
-    // what it used, if it said so at all: its records have the whole of it.
-    let db = if ended.followed && req.remote.is_none() { records() } else { None };
-    let spent = db.as_ref().and_then(|db| family_cost(db, &ended.session)).or(ended.spent);
-    let tokens = db.as_ref().and_then(|db| turn_tokens(counted?, family_tokens(db, &ended.session)?)).or(ended.tokens);
-    if let (Some(total), Ok(mut known)) = (spent, SPENT.lock()) {
-        known.insert(ended.session.clone(), total);
+    acp::drive(req, tx, &spec, &mut |ended| counter.count(ended)).await
+}
+
+/// The turn for `opencode run`. Nobody can be asked through that: what needs leave is refused. It
+/// hears nothing while it works either, and whoever has something to say is told so at once. What
+/// was said until then goes along with the prompt.
+fn one_way(req: &TurnRequest) -> TurnRequest {
+    let mut req = TurnRequest { answers: None, ..req.clone() };
+    let inboxes = [req.steers.take(), req.next.take()];
+    let first = Prompt { text: std::mem::take(&mut req.prompt), attachments: std::mem::take(&mut req.attachments), hold: req.hold.take(), ..Default::default() };
+    let said = inboxes.into_iter().flatten().flat_map(|inbox| inbox.close()).fold(first, Prompt::and);
+    if let Some(to) = said.setting {
+        req.takes(to);
     }
-    let cost_usd = turn_cost(before, spent);
-    if tokens.is_some() || cost_usd > 0.0 {
-        let (input_tokens, output_tokens) = tokens.unwrap_or_default();
-        let model = req.model.clone().filter(|m| m != DEFAULT_MODEL).unwrap_or_else(|| "opencode".into());
-        let _ = tx.send(AgentEvent::Cost { model, cost_usd, input_tokens, output_tokens });
-    }
-    // How much of the prompt came from the cache is in OpenCode's records only.
-    let (said, window) = ended.context;
-    if req.remote.is_none()
-        && (said.is_some() || ended.followed)
-        && let Some((latest, cache_hit)) = session_context(&database(), &ended.session, started_at)
-        && let Some(used) = step_used(&latest["tokens"]).filter(|_| ended.followed).or(said)
-    {
-        let _ = tx.send(AgentEvent::OpenCodeContext { used, window, cache_hit });
-    }
-    Ok(())
+    TurnRequest { prompt: said.text, attachments: said.attachments, hold: said.hold, ..req }
 }
 
 pub async fn run(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>) -> Result<()> {
@@ -305,8 +293,7 @@ pub async fn run(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>) -> Result<
     if req.compacts() {
         anyhow::bail!("OpenCode compacts a session from here from version 2.0 on. Update OpenCode, or start a new chat with fresh context.");
     }
-    // Nobody can be asked through `opencode run`: what needs leave is refused.
-    let req = &TurnRequest { answers: None, ..req.clone() };
+    let req = &one_way(req);
     // It takes its prompt as an argument: it may not start before the prompt may go.
     req.ready().await;
     let mut cmd = super::spawn_command(req, &program, &args(req, v2), &[("OPENCODE_CONFIG_CONTENT", permission(req.access.opencode_permission(), req.plan))])?;
@@ -433,32 +420,6 @@ impl Drop for Turn {
             crate::platform::terminate(child, std::time::Duration::from_secs(5));
         }
     }
-}
-
-/// OpenCode 2.x can omit step_finish from stdout. Read completed assistant
-/// messages from its local session, newest first, without writing to the database.
-fn session_context(path: &std::path::Path, session: &str, started_at: u64) -> Option<(Value, Option<f64>)> {
-    let db = rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
-    read_session_context(&db, session, started_at)
-}
-
-fn read_session_context(db: &rusqlite::Connection, session: &str, started_at: u64) -> Option<(Value, Option<f64>)> {
-    let mut stmt = db.prepare("select data from session_message where session_id = ?1 and type = 'assistant' order by seq desc").ok()?;
-    let rows = stmt.query_map([session], |row| row.get::<_, String>(0)).ok()?;
-    let mut latest = None;
-    let (mut prompt, mut read) = (0.0, 0.0);
-    for row in rows {
-        let Ok(message) = serde_json::from_str::<Value>(&row.ok()?) else { continue };
-        let tokens = &message["tokens"];
-        let Some(input) = tokens["input"].as_u64() else { continue };
-        let cached = tokens["cache"]["read"].as_u64().unwrap_or_default() as f64;
-        read += cached;
-        prompt += input as f64 + cached + tokens["cache"]["write"].as_u64().unwrap_or_default() as f64;
-        if latest.is_none() && message["time"]["created"].as_u64().is_some_and(|created| created >= started_at) {
-            latest = Some(message);
-        }
-    }
-    Some((latest?, (prompt > 0.0).then(|| 100.0 * read / prompt)))
 }
 
 async fn model_window(program: &std::path::Path, dir: &std::path::Path, model: &Value) -> Option<u64> {
@@ -603,6 +564,36 @@ mod tests {
         assert_eq!((spent_before(&new), tokens_before(&new)), (Some(0.0), Some((0, 0))));
     }
 
+    /// OpenCode says what the session has come to, and each turn is told by what it adds to that.
+    #[test]
+    fn the_turns_of_one_process_are_counted_one_by_one() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut counter = Counter { tx: &tx, remote: true, since: 0, cost: Some(0.0), tokens: Some((0, 0)) };
+        let turn = |model: Option<&str>, tokens: Option<(u64, u64)>, spent: Option<f64>| acp::Ended { session: "counted".into(), model: model.map(str::to_owned), tokens, spent, ..Default::default() };
+        for ended in [turn(Some("opencode/big-pickle"), Some((40, 2)), Some(0.5)), turn(Some(DEFAULT_MODEL), Some((60, 3)), Some(0.75)), turn(None, None, Some(0.75)), turn(None, Some((1, 1)), None), turn(None, None, Some(1.75))] {
+            counter.count(&ended);
+        }
+        let cost = |model: &str, cost_usd: f64, (input_tokens, output_tokens): (u64, u64)| AgentEvent::Cost { model: model.into(), cost_usd, input_tokens, output_tokens };
+        let told: Vec<AgentEvent> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert_eq!(told, [cost("opencode/big-pickle", 0.5, (40, 2)), cost("opencode", 0.25, (60, 3)), cost("opencode", 0.0, (1, 1)), cost("opencode", 1.0, (0, 0))]);
+        // The next process in that session goes on from there.
+        assert_eq!(SPENT.lock().unwrap().get("counted"), Some(&1.75));
+    }
+
+    /// `opencode run` hears nothing: the app is told so, and what was said before that goes along.
+    #[test]
+    fn what_is_said_before_the_agent_is_known_to_be_deaf_goes_along() {
+        use crate::catalog::Access;
+        use crate::provider::{Prompts, Setting};
+        let ((steers, heard), (next, prompts)) = (Prompts::channel(), Prompts::channel());
+        let setting = Setting { model: Some("opencode/big-pickle".into()), effort: Some("high".into()), service_tier: None, access: Access::Full, plan: true };
+        steers.send(Prompt { text: "and the tests".into(), setting: Some(setting), ..Default::default() }).unwrap();
+        let asked = TurnRequest { prompt: "build it".into(), steers: Some(heard), next: Some(prompts), ..super::super::test_request(crate::model::ProviderKind::OpenCode, Access::Full, true) };
+        let req = one_way(&asked);
+        assert_eq!((req.prompt.as_str(), req.model.as_deref(), req.effort.as_deref(), req.plan), ("build it\n\nand the tests", Some("opencode/big-pickle"), Some("high"), true));
+        assert!(req.answers.is_none() && steers.is_closed() && next.is_closed());
+    }
+
     #[test]
     fn a_turn_that_plans_edits_nothing_at_any_access_level() {
         use crate::catalog::Access;
@@ -617,28 +608,6 @@ mod tests {
         assert!(!args(&req, true).iter().any(|arg| arg == "--agent"));
         req.plan = true;
         assert!(args(&req, false).windows(2).any(|pair| pair[0] == "--agent" && pair[1] == "plan"));
-    }
-
-    #[test]
-    fn a_session_has_work_for_as_long_as_opencodes_records_say() {
-        let db = rusqlite::Connection::open_in_memory().unwrap();
-        db.execute_batch("create table session_v2 (id text, parent_id text, time_suspended integer, doorbell integer);
-            create table job (id text, session_id text, child_session_id text, kind text, status text, time_created integer);
-            insert into session_v2 values ('s', null, null, 0), ('working', 's', 1798402739362, 0), ('rung', 's', null, 1), ('done', 's', null, 0), ('stranger', null, 1798402739362, 0);
-            insert into job values ('begun', 's', 'begun', 'subagent', 'running', 2000), ('left-behind', 's', 'left-behind', 'subagent', 'running', 500),
-                ('shell', 's', 'shell', 'shell', 'running', 2000), ('over', 's', 'over', 'subagent', 'completed', 2000);").unwrap();
-        let busy = |sessions: &[&str]| {
-            let mut busy = busy_in(&db, &sessions.iter().map(|session| session.to_string()).collect::<Vec<_>>(), 1000).unwrap();
-            busy.sort();
-            busy
-        };
-        // Being worked on, owed a round, or started in this turn and not begun.
-        assert_eq!(busy(&["s", "working", "rung", "done"]), ["begun", "rung", "working"]);
-        // Only what was asked about: another session's work is not this turn's.
-        assert_eq!((busy(&["done"]), busy(&["s"])), (vec![], vec!["begun".to_owned()]));
-        // Records laid out another way are not read at all.
-        assert_eq!(busy_in(&rusqlite::Connection::open_in_memory().unwrap(), &["s".to_owned()], 0), None);
-        assert_eq!(unread(&["s".to_owned()], 0), None);
     }
 
     #[test]
@@ -673,20 +642,6 @@ mod tests {
         tokens["total"] = json!(1170);
         assert_eq!(step_context(&tokens), Some(AgentEvent::Context { used: Some(1170), window: None }));
         assert_eq!(step_context(&Value::Null), None);
-    }
-
-    #[test]
-    fn reads_current_context_and_session_cache_rate() {
-        let db = rusqlite::Connection::open_in_memory().unwrap();
-        db.execute_batch("create table session_message (session_id text, type text, seq integer, data text)").unwrap();
-        for (seq, created, input, read, write) in [(1, 100, 50, 30, 20), (2, 200, 60, 40, 0)] {
-            let message = json!({"time": {"created": created}, "tokens": {"input": input, "cache": {"read": read, "write": write}}});
-            db.execute("insert into session_message values ('session', 'assistant', ?1, ?2)", rusqlite::params![seq, message.to_string()]).unwrap();
-        }
-        let (latest, rate) = read_session_context(&db, "session", 150).unwrap();
-        assert_eq!(step_context(&latest["tokens"]), Some(AgentEvent::Context { used: Some(100), window: None }));
-        assert_eq!(rate, Some(35.0));
-        assert!(read_session_context(&db, "session", 201).is_none());
     }
 
     #[test]

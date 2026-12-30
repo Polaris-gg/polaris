@@ -17,6 +17,7 @@ use iced::widget::{Column, Row, button, column, container, rich_text, row, senso
 use iced::{Alignment, Background, Border, Color, Font, Length, Padding, Task};
 use polaris_core::find_file::{self, Found};
 use polaris_core::find_text::{self, Options, Search};
+use std::borrow::Cow;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -474,15 +475,20 @@ fn more<'a>(t: Tokens, rows: usize) -> El<'a> {
 }
 
 /// Some words of which those that were typed stand out.
-fn marked<'a>(words: &'a str, hits: &[Range<usize>], size: f32, quiet: Color, loud: Color) -> El<'a> {
+pub(crate) fn marked<'a>(words: impl Into<Cow<'a, str>>, hits: &[Range<usize>], size: f32, quiet: Color, loud: Color) -> El<'a> {
+    let words = words.into();
+    let part = |range: Range<usize>| match &words {
+        Cow::Borrowed(words) => Cow::Borrowed(&words[range]),
+        Cow::Owned(words) => Cow::Owned(words[range].to_owned()),
+    };
     let mut spans = vec![];
     let mut at = 0;
     for hit in hits {
-        spans.push(span::<(), Font>(&words[at..hit.start]).color(quiet));
-        spans.push(span(&words[hit.clone()]).color(loud).font(uifont::semibold()));
+        spans.push(span::<(), Font>(part(at..hit.start)).color(quiet));
+        spans.push(span(part(hit.clone())).color(loud).font(uifont::semibold()));
         at = hit.end;
     }
-    spans.push(span(&words[at..]).color(quiet));
+    spans.push(span(part(at..words.len())).color(quiet));
     rich_text(spans).size(size).font(uifont::current()).wrapping(Wrapping::None).into()
 }
 

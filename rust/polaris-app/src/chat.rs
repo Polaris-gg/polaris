@@ -1080,7 +1080,7 @@ impl App {
                     col = col.push(row(quotes.iter().map(|q| crate::citations::chip(t, q, Place::Sent(thread_id, idx)))).spacing(6).wrap());
                 }
                 if !words.is_empty() {
-                    col = col.push(prose(t, words).size(t.s(BODY)).line_height(BODY_LINE).color(t.foreground));
+                    col = col.push(prose(t, words).size(t.s(BODY)).line_height(BODY_LINE).color(t.foreground).source(Some(crate::said::PROMPT | idx as u64)));
                 }
                 if !attachments.is_empty() {
                     col = col.push(row(attachment_chips(t, attachments, false)).spacing(6).wrap());
@@ -1437,6 +1437,10 @@ impl App {
         // What sits on the composer's top edge: the messages queued behind the running turn,
         // then what the agent waits for, or else its list of steps; then what it left running;
         // then the usage limit, or that the thread is put away.
+        // What came of it while the user was gone stands over all of that.
+        if let Some(gone) = self.gone_banner(t, thread) {
+            strips.push(gone);
+        }
         if let Some(setup) = self.setup_banner(t, thread) {
             strips.push(setup);
         }

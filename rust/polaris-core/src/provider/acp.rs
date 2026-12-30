@@ -47,6 +47,7 @@ use self::options::pick;
 use self::subs::Subs;
 use self::talk::Talk;
 use self::turn::Turn;
+use crate::background::{Report, Work};
 use crate::catalog::Access;
 use crate::provider::ended::gone;
 use crate::provider::leaving::{Held, SESSION_LIMIT};
@@ -86,28 +87,42 @@ pub struct AcpSpec {
     /// The agent may put a form to the user (`elicitation/create`), which is how OpenCode asks
     /// its own questions: said to it only where somebody is there to answer.
     pub forms: bool,
-    /// Its sub-agents work in sessions of their own that can outlast the prompt (OpenCode):
-    /// how the turn keeps up with them.
+    /// Its sub-agents work in sessions of their own that can outlast the prompt, and it keeps
+    /// records of what goes on (OpenCode).
     pub family: Option<Family>,
     /// How it is told to plan first.
     pub plan: Plans,
 }
 
-/// An agent whose sub-agents work in the background. OpenCode's tool that starts one returns
-/// at once: the prompt is answered while they still work, and when one reports, the session
-/// that started it goes on by itself, outside any prompt, with nothing on the line to mark
-/// the end of that. So the turn stays until the agent's own records say that nothing is left
-/// (`acp/follow.rs`), and a stop reaches each of them: telling only the prompt leaves them at
-/// work, and they wake the session again.
+/// An agent whose records say what the line does not. OpenCode's sub-agents and some of its
+/// commands work in the background: the tool that starts one returns at once, the prompt is
+/// answered while it still works, and when it is over the session goes on by itself, outside any
+/// prompt, with nothing on the line that says why, or that it is done. So the agent's own records
+/// are gone by (`acp/follow.rs`, `acp/talk.rs`), and a stop reaches each of the sub-agents: telling
+/// only the prompt leaves them at work, and they wake the session again.
 ///
 /// The same goes for a command of its own: OpenCode answers the prompt as soon as it has taken
 /// the command, and the session works on it after that.
 #[derive(Clone, Copy, Debug)]
 pub struct Family {
-    /// Which of `sessions` (the turn's own, then those of the sub-agents the agent told of)
-    /// still have work by its records, where `since` (ms since 1970) is when the turn began;
-    /// `None` when the records cannot be read.
-    pub busy: fn(sessions: &[String], since: u64) -> Option<Vec<String>>,
+    /// What goes on in `sessions` (the turn's own, then those of the sub-agents the agent told
+    /// of), where `since` (ms since 1970) is when the agent was started. `None` when the records
+    /// cannot be read.
+    pub look: fn(sessions: &[String], since: u64) -> Option<Standing>,
+    /// What the turn's own session has heard since then of work in the background that is over:
+    /// that is what it goes on because of.
+    pub reports: fn(session: &str, since: u64) -> Vec<Report>,
+    /// What went wrong there, where the last that the session did since then ended that way.
+    pub failed: fn(session: &str, since: u64) -> Option<String>,
+}
+
+/// What an agent's records say of a turn's sessions ([`Family::look`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Standing {
+    /// Those that have work.
+    pub busy: Vec<String>,
+    /// What the turn's own has going in the background.
+    pub work: Vec<Work>,
 }
 
 /// When an agent says what a tool call is about.
@@ -236,7 +251,7 @@ async fn converse(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>, spec: &Ac
     (turn.tools, turn.subs) = (Tools::new(spec.calls), Subs::new(spec.calls));
     turn.paragraphs = spec.family.is_some() || spec.asks == Asks::Grok;
     turn.plans = spec.plan;
-    let began = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_millis() as u64);
+    let began = millis();
 
     let init = hello(conn, &mut turn, spec).await?;
     sign_in(conn, &mut turn, spec, &init).await?;
@@ -274,6 +289,7 @@ async fn converse(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>, spec: &Ac
     held.enter(&session_id);
     (turn.session, conn.session) = (Some(session_id.clone()), Some(session_id.clone()));
     conn.closes = !caps["sessionCapabilities"]["close"].is_null();
+    conn.steers = init["_meta"]["steering"]["supported"] == true;
     conn.cancel_meta = spec.cancel_meta.clone();
     conn.family = spec.family.map(|family| (family, began));
 
@@ -311,6 +327,11 @@ async fn converse(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>, spec: &Ac
     Talk::new(req, spec, conn, turn, started, began, used).tells(told).run().await
 }
 
+/// The time, in ms since 1970.
+pub(in crate::provider) fn millis() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_millis() as u64)
+}
+
 /// The text of a field, where there is any in it.
 fn words(value: &Value) -> Option<&str> {
     value.as_str().map(str::trim).filter(|s| !s.is_empty())
@@ -319,7 +340,7 @@ fn words(value: &Value) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::played::{marked, marks, no_sh, says, turn_request};
+    use super::played::{family, marked, marks, no_sh, says, turn_request};
     use crate::model::Planning;
     use crate::provider::{Answer, Decision};
     use std::time::Duration;
@@ -355,7 +376,7 @@ while read -r line; do :; done"#;
                 command: Some("sh".into()),
                 args: ["-c", script, "sh"].into_iter().map(OsString::from).chain([marks().into_os_string()]).collect(),
                 env: vec![("WORKS".into(), works.into()), ("ANSWER".into(), format!(r#"{{"jsonrpc":"2.0","id":3,"result":{answer}}}"#)), ("SAYS".into(), says)],
-                family: Some(Family { busy: marked }),
+                family: Some(family(marked)),
                 ..super::super::opencode::spec(Access::Full)
             };
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();

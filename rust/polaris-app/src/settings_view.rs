@@ -514,8 +514,10 @@ impl App {
         let count = text(format!("{} bindings", rows.len())).size(t.s(11.0)).color(t.muted_foreground);
         let typing = [("Send the message", vec!["Enter"]), ("Start a new line", vec!["Shift", "Enter"]), ("Open a project's or a thread's menu", vec!["Right click"])];
         let typing: Vec<El<'_>> = typing.into_iter().map(|(what, keys)| setting_row(t, what, "", caps(&keys.into_iter().map(str::to_owned).collect::<Vec<_>>()))).collect();
-        let terminal: Vec<El<'_>> = crate::term_keys::OWN.iter().map(|(own, .., what)| setting_row(t, what, "", caps(&crate::term_keys::caps(*own)))).collect();
-        let page: Vec<El<'_>> = crate::page_keys::OWN.iter().map(|(own, .., what)| setting_row(t, what, "", caps(&crate::page_keys::caps(*own)))).collect();
+        // While a terminal or a page has the keys, only these are the app's.
+        let everywhere = || crate::keys::SHORTCUTS.iter().filter(|s| crate::keys::EVERYWHERE.contains(&s.action)).map(|s| setting_row(t, s.what, "", caps(&s.caps())));
+        let terminal: Vec<El<'_>> = crate::term_keys::OWN.iter().map(|(own, .., what)| setting_row(t, what, "", caps(&crate::term_keys::caps(*own)))).chain(everywhere()).collect();
+        let page: Vec<El<'_>> = crate::page_keys::OWN.iter().map(|(own, .., what)| setting_row(t, what, "", caps(&crate::page_keys::caps(*own)))).chain(everywhere()).collect();
         let mut all = column![
             ui::group(t, "Keybindings", Some(count.into()), ui::rows(t, rows)),
             ui::group(t, "In a terminal", None, ui::rows(t, terminal)),

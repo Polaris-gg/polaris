@@ -1,6 +1,7 @@
 //! What Grok has going in the background in the turn's own session: commands and monitors, which
 //! it tells of in words of its own (`wakes.rs`), and sub-agents. Most of them wake it when they
-//! are over, or when they have news (the Electron app's `XAiAcpExtension`).
+//! are over, or when they have news (the Electron app's `XAiAcpExtension`). OpenCode has a list of
+//! its own ([`Tasks::are`]).
 
 use super::wakes::{HELPER_OVER, TASK_OVER, TOLD};
 use super::words;
@@ -27,6 +28,11 @@ pub(super) struct Tasks {
 impl Tasks {
     pub fn work(&self) -> Vec<Work> {
         self.running.iter().map(|(work, _)| work.clone()).collect()
+    }
+
+    /// All of it, by the agent's own records ([`super::Family`]).
+    pub fn are(&mut self, work: Vec<Work>) {
+        self.running = work.into_iter().map(|work| (work, true)).collect();
     }
 
     pub fn any(&self) -> bool {

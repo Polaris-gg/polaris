@@ -177,8 +177,7 @@ async fn leave(conn: Conn, mut child: Child) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::super::played::{child, command_request, marked, marks, no_sh, scripted};
-    use super::super::Family;
+    use super::super::played::{child, command_request, family, marked, marks, no_sh, scripted};
     use std::time::Instant;
 
     /// What the "agent" has noted by the time that it has noted `last`. One that is killed then
@@ -300,10 +299,38 @@ echo left >> "$2""#;
         let mut link = Link::new(agent, Stop::Leave).unwrap();
         let conn = link.conn.as_mut().unwrap();
         // The prompt was answered, and the turn stays for the sub-agent when the user stops it.
-        (conn.session, conn.family) = (Some("stop-session".into()), Some((Family { busy: marked }, 0)));
+        (conn.session, conn.family) = (Some("stop-session".into()), Some((family(marked), 0)));
         conn.kids.note(&child("stop-child", "running"));
         drop(link);
         assert_eq!(noted(&log, "left\n").await, "close child\nclose session\nleft\n");
+    }
+
+    /// What it only has going in the background ends with it: nobody is told to close then, unless
+    /// its session has just gone on.
+    #[tokio::test]
+    async fn a_stop_at_rest_ends_what_runs_in_the_background() {
+        if no_sh() {
+            return;
+        }
+        let script = r#"while read -r line; do
+  case "$line" in *'"session/close"'*) echo close >> "$2"; rm -f "$1/rest-session";; esac
+done
+echo left >> "$2""#;
+        for (name, goes_on, told) in [("rests", false, vec!["left"]), ("goes-on", true, vec!["close", "left"])] {
+            let log = log_of(name);
+            if goes_on {
+                std::fs::write(marks().join("rest-session"), "").unwrap();
+            }
+            let mut link = Link::new(scripted(script, []).arg(marks()).arg(&log).spawn().unwrap(), Stop::Leave).unwrap();
+            let conn = link.conn.as_mut().unwrap();
+            (conn.session, conn.busy, conn.family) = (Some("rest-session".into()), true, Some((family(marked), 0)));
+            drop(link);
+            let noted = noted(&log, "left\n").await;
+            // One that takes its time is told again.
+            let mut heard: Vec<&str> = noted.lines().collect();
+            heard.dedup();
+            assert_eq!(heard, told);
+        }
     }
 
     #[tokio::test]

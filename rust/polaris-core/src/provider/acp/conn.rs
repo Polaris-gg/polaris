@@ -6,7 +6,7 @@ use super::forms::form_refused;
 use super::link::not_supported;
 use super::own::Own;
 use super::turn::{Turn, notification};
-use super::{Asks, Family, own, words};
+use super::{Asks, Family, Standing, own, words};
 use crate::provider::input::Input;
 use crate::provider::{Answer, short};
 use anyhow::{Context, Result, bail};
@@ -43,6 +43,8 @@ pub(super) struct Conn {
     pub(super) session: Option<String>,
     /// The agent takes `session/close`.
     pub(super) closes: bool,
+    /// It takes something into its open prompt ([`super::talk::STEERING`]).
+    pub(super) steers: bool,
     /// What goes with `session/cancel` ([`super::AcpSpec::cancel_meta`]).
     pub(super) cancel_meta: Value,
     /// The request of the prompt that waits for its answer.
@@ -58,8 +60,17 @@ pub(super) struct Conn {
     pub(super) kids: Kids,
     /// The prompt is a command, which the agent may work on after its answer ([`only_taken`]).
     pub(super) commanded: bool,
-    /// The family, and when the turn began: what a stop needs to reach the sub-agents.
+    /// A call of the prompt's has returned, and what it started runs on.
+    pub(super) left: bool,
+    /// The family, and when the agent was started: what a stop needs to reach the sub-agents.
     pub(super) family: Option<(Family, u64)>,
+}
+
+/// Whether the call that is over with this has left something running (OpenCode: a command, a
+/// script).
+fn leaves_running(update: &Value) -> bool {
+    let of = &update["rawOutput"]["metadata"];
+    update["status"] == "completed" && (of["status"] == "running" || of["jobID"].is_string())
 }
 
 impl Conn {
@@ -75,6 +86,7 @@ impl Conn {
             last: 0,
             session: None,
             closes: false,
+            steers: false,
             cancel_meta: Value::Null,
             prompt: None,
             busy: false,
@@ -82,6 +94,7 @@ impl Conn {
             asked: vec![],
             kids: Kids::default(),
             commanded: false,
+            left: false,
             family: None,
         }
     }
@@ -113,12 +126,12 @@ impl Conn {
         }
     }
 
-    /// The sessions of its family that have work, by the agent's records: the turn's own, and those
-    /// of the sub-agents.
-    pub(super) fn busy_sessions(&self) -> Option<Vec<String>> {
+    /// How it stands with its family by the agent's records: with the turn's own session, and with
+    /// those of the sub-agents.
+    pub(super) fn standing(&self) -> Option<Standing> {
         let (family, since) = self.family?;
         let sessions: Vec<String> = self.session.iter().chain(&self.kids.seen).cloned().collect();
-        (family.busy)(&sessions, since)
+        (family.look)(&sessions, since)
     }
 
     /// A request on the way to the first prompt: reads until its answer, handling whatever else
@@ -168,6 +181,7 @@ impl Conn {
     pub(super) fn hear(&mut self, msg: &Value, turn: &mut Turn<'_>) {
         let Some(req_id) = msg.get("id") else {
             self.kids.note(msg);
+            self.left |= leaves_running(&msg["params"]["update"]);
             return notification(msg, turn);
         };
         let (method, params) = (msg["method"].as_str().unwrap_or_default(), &msg["params"]);
@@ -186,9 +200,14 @@ impl Conn {
         self.cancel_for(turn);
     }
 
-    fn cancel_for(&self, turn: &mut Turn<'_>) {
-        if let Some(session) = turn.cancels.take() {
-            self.cancel(&session);
+    fn cancel_for(&mut self, turn: &mut Turn<'_>) {
+        match turn.cancels.take() {
+            // A sub-agent in a session of its own has no prompt that could end (`follow::settle`).
+            Some(session) if self.family.is_some() && self.session.as_ref() != Some(&session) => {
+                self.request("session/close", json!({"sessionId": session}));
+            }
+            Some(session) => self.cancel(&session),
+            None => {}
         }
     }
 }

@@ -1,6 +1,7 @@
-//! The command palette (Ctrl+K): every page, action, project and thread, by name; and its other
-//! views (`CommandPalette.tsx`): "New thread in…", which asks for the project, and the two that look
-//! through the project's files (`finder.rs`).
+//! The command palette (Ctrl+K): every page, action, project and thread, by name, what can be done
+//! with the thread on screen, and what was said in the threads (`said.rs`); and its other views
+//! (`CommandPalette.tsx`): the lists that some commands open, as "New thread in…" does, and the two
+//! that look through the project's files (`finder.rs`).
 
 use crate::app::*;
 use crate::finder::{Finder, FinderMsg};
@@ -13,6 +14,11 @@ use crate::uifont::{self, text};
 use crate::view::*;
 use iced::widget::{Column, Row, button, column, container, mouse_area, row, stack};
 use iced::{Alignment, Background, Border, Length, Padding, Task};
+use polaris_core::catalog;
+use polaris_core::find_said::Search;
+use polaris_core::model::{Message, Thread};
+use polaris_core::settle::{self, Place};
+use std::ops::Range;
 
 pub const INPUT_ID: &str = "palette";
 /// The dialog's width and greatest height (`max-w-xl max-h-105`).
@@ -23,6 +29,10 @@ const FIELD: f32 = 48.0;
 const FOOT: f32 = 41.0;
 /// How many threads show before anything is typed (`RECENT_THREAD_LIMIT`).
 const RECENT: usize = 12;
+/// The heading over what can be done with the thread on screen.
+const HERE: &str = "This thread";
+/// The most models that typed words offer outside of their own list.
+const MODELS: usize = 5;
 
 #[derive(Debug, Clone)]
 pub enum PaletteMsg {
@@ -33,10 +43,12 @@ pub enum PaletteMsg {
     /// Opens the view that looks through the project's files for names or for text, or closes it.
     Find(View),
     Finder(FinderMsg),
-    /// Opens the list of projects a new thread can go to.
-    NewThreadIn,
-    /// From that list to the commands.
+    /// Opens a list that has more to pick from: the projects a new thread can go to.
+    List(View),
+    /// From such a list to the commands.
     Back,
+    /// The look with this number at what was said has more threads to go through.
+    LookOn(u64),
     Query(String),
     Move(i32),
     Run,
@@ -48,6 +60,10 @@ pub enum View {
     #[default]
     Root,
     NewThreadIn,
+    /// Until when the thread on screen is out of the way.
+    Snooze,
+    /// Which model it goes on with.
+    Model,
     /// "Go to file".
     Files,
     /// "Search project contents".
@@ -58,6 +74,11 @@ impl View {
     /// It looks through the project's files.
     pub fn finds(self) -> bool {
         matches!(self, View::Files | View::Text)
+    }
+
+    /// It is a list that a command opened.
+    fn picks(self) -> bool {
+        matches!(self, View::NewThreadIn | View::Snooze | View::Model)
     }
 }
 
@@ -70,6 +91,9 @@ pub struct Palette {
     pub steps: u64,
     /// What the views that look through files hold. `None` there: there is no project.
     pub finder: Option<Finder>,
+    /// What was said in the threads that has the typed words, and how many looks there were at it.
+    pub said: Option<Search>,
+    pub looks: u64,
 }
 
 impl Palette {
@@ -79,26 +103,28 @@ impl Palette {
     }
 }
 
-struct Command {
-    icon: &'static str,
-    label: String,
+pub(crate) struct Command {
+    pub icon: &'static str,
+    pub label: String,
     /// The end of the label that stands out: a project's name.
-    strong: Option<String>,
+    pub strong: Option<String>,
+    /// The parts of the label that stand out: the typed words in a message.
+    pub marks: Vec<Range<usize>>,
     /// A quieter line under the label.
-    note: Option<String>,
+    pub note: Option<String>,
     /// How long ago, at the row's end.
-    when: Option<String>,
-    keys: Option<&'static str>,
+    pub when: Option<String>,
+    pub keys: Option<&'static str>,
     /// It opens another list.
-    more: bool,
+    pub more: bool,
     /// What it is found by besides its label, the most telling first.
-    terms: Vec<String>,
-    msg: Msg,
+    pub terms: Vec<String>,
+    pub msg: Msg,
 }
 
 impl Command {
-    fn new(icon: &'static str, label: impl Into<String>, terms: &[&str], msg: Msg) -> Self {
-        Self { icon, label: label.into(), strong: None, note: None, when: None, keys: None, more: false, terms: terms.iter().map(|w| (*w).to_owned()).collect(), msg }
+    pub fn new(icon: &'static str, label: impl Into<String>, terms: &[&str], msg: Msg) -> Self {
+        Self { icon, label: label.into(), strong: None, marks: vec![], note: None, when: None, keys: None, more: false, terms: terms.iter().map(|w| (*w).to_owned()).collect(), msg }
     }
 
     fn strong(mut self, name: &str) -> Self {
@@ -106,7 +132,7 @@ impl Command {
         self
     }
 
-    fn note(mut self, note: impl Into<String>) -> Self {
+    pub fn note(mut self, note: impl Into<String>) -> Self {
         self.note = Some(note.into());
         self
     }
@@ -141,13 +167,16 @@ struct Group {
     searched: bool,
 }
 
-/// What of `groups` the typed words leave, the best fits of each group first. Words after a `>`
-/// look at the actions only.
+/// The words that were typed, and whether they look at the actions only: those after a `>` do.
+pub(crate) fn typed(query: &str) -> (String, bool) {
+    let query = query.trim_start();
+    (query.trim_start_matches('>').split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase(), query.starts_with('>'))
+}
+
+/// What of `groups` the typed words leave, the best fits of each group first.
 fn found(groups: Vec<Group>, query: &str) -> Vec<Group> {
-    let typed = query.to_lowercase();
-    let only_actions = typed.starts_with('>');
-    let typed = typed.trim_start_matches('>').split_whitespace().collect::<Vec<_>>().join(" ");
-    let kept = groups.into_iter().filter(|g| !only_actions || g.label == "Actions");
+    let (typed, only_actions) = typed(query);
+    let kept = groups.into_iter().filter(|g| !only_actions || matches!(g.label, "Actions" | HERE));
     if typed.is_empty() {
         return kept.filter(|g| !g.searched && !g.rows.is_empty()).collect();
     }
@@ -163,7 +192,7 @@ fn found(groups: Vec<Group>, query: &str) -> Vec<Group> {
 /// the picker says.
 fn start(narrowed: Option<String>, current: Option<String>, here: bool, several: bool) -> Msg {
     if narrowed.is_none() && !here && several {
-        return Msg::Palette(PaletteMsg::NewThreadIn);
+        return Msg::Palette(PaletteMsg::List(View::NewThreadIn));
     }
     narrowed.or(current).map_or(Msg::OpenAdd, Msg::NewThread)
 }
@@ -199,7 +228,73 @@ impl App {
         vec![Group { label: "Projects", rows, searched: false }]
     }
 
-    fn root(&self) -> Vec<Group> {
+    /// The thread on screen.
+    fn thread_here(&self) -> Option<&Thread> {
+        self.active_thread.as_deref().filter(|_| self.page == Page::Chat).and_then(|id| self.thread(id))
+    }
+
+    /// What can be done with it. Once words are typed, also what the lists behind these have for
+    /// them: "snooze tomorrow", "switch opus".
+    fn this_thread(&self, typed: &str) -> Vec<Command> {
+        let Some(thread) = self.thread_here() else { return vec![] };
+        let c = Command::new;
+        let mut rows = vec![];
+        // A turn that runs has no whole reply yet.
+        let end = if self.running.contains_key(&thread.id) { thread.messages.iter().rposition(Message::starts_turn).unwrap_or(0) } else { thread.messages.len() };
+        if let Some(at) = thread.messages[..end].iter().rposition(|m| matches!(m, Message::Assistant { .. })) {
+            rows.push(c("git-fork", "Fork thread", &["branch off", "copy", "duplicate"], Msg::ForkFrom(thread.id.clone(), at)).note("Go on from the last reply in a thread of its own"));
+        }
+        let snoozes = self.snoozes();
+        let lead = self.store.state.lead_of(&thread.id);
+        match self.thread(lead).filter(|th| !th.messages.is_empty()).map(|th| self.place(th, polaris_core::model::now_secs())) {
+            Some(Place::Snoozed) => rows.push(c("alarm-clock-off", "Wake thread", &["snooze", "un-snooze"], Msg::Wake(lead.to_owned()))),
+            Some(place) => {
+                if !snoozes.is_empty() {
+                    rows.push(Command { more: true, ..c("alarm-clock", "Snooze thread…", &["later", "remind", "put off", "hide"], Msg::Palette(PaletteMsg::List(View::Snooze))) });
+                }
+                let settled = place == Place::Settled;
+                let (icon, label) = if settled { ("undo-2", "Un-settle thread") } else { ("check", "Settle thread") };
+                rows.push(c(icon, label, &["done", "archive", "finish", "put away"], Msg::Settle(lead.to_owned(), !settled)));
+            }
+            None => {}
+        }
+        rows.push(Command { more: true, ..c("sparkles", "Switch model…", &["agent", "provider", "change", "pick"], Msg::Palette(PaletteMsg::List(View::Model))) });
+        if !typed.is_empty() {
+            rows.extend(snoozes.into_iter().map(|row| Command { label: format!("Snooze thread: {}", row.label), ..row }));
+            // Only those that are named: "model" alone is none of them.
+            let named = |row: &Command| typed.split(' ').any(|word| word.len() > 1 && std::iter::once(&row.label).chain(&row.terms[..2]).any(|name| name.to_lowercase().contains(word)));
+            rows.extend(self.models().into_iter().filter(|row| named(row) && row.rank(typed.trim_start_matches("switch ").trim_start_matches("to ")).is_some()).take(MODELS).map(|row| Command { label: format!("Switch to {}", row.label), ..row }));
+        }
+        rows
+    }
+
+    /// Until when it can be out of the way: not while it waits for the user.
+    fn snoozes(&self) -> Vec<Command> {
+        let Some(thread) = self.thread_here().filter(|th| !self.store.state.crew(&th.id).iter().any(|agent| self.waits_for(&agent.id).is_some())) else { return vec![] };
+        let (now, lead) = (polaris_core::model::now_secs(), self.store.state.lead_of(&thread.id));
+        if self.thread(lead).is_none_or(|th| th.messages.is_empty() || self.place(th, now) == Place::Snoozed) {
+            return vec![];
+        }
+        let row = |p: settle::Preset| Command { when: Some(settle::when_label(p.until, now, self.utc_offset)), ..Command::new("clock", p.label, &["later"], Msg::Snooze(lead.to_owned(), p.until)) };
+        settle::presets(now, self.utc_offset).into_iter().map(row).collect()
+    }
+
+    /// The models it can go on with, the starred ones first, as in the picker under the message.
+    fn models(&self) -> Vec<Command> {
+        let Some(thread) = self.thread_here() else { return vec![] };
+        let settings = self.settings();
+        let mut all: Vec<_> = catalog::models().into_iter().enumerate().filter(|(_, m)| self.provider_available(m.provider)).collect();
+        all.sort_by_key(|(_, m)| !settings.favorites.iter().any(|id| id == m.id));
+        let row = |(i, m): (usize, catalog::ModelInfo)| {
+            let (nick, by) = (settings.nickname(m.id), m.provider.label());
+            let note = if nick.is_some() { format!("{by} · {}", m.name) } else { by.to_owned() };
+            let when = crate::popups::in_use(thread, &m).then(|| "In use".to_owned());
+            Command { when, ..Command::new("sparkles", nick.unwrap_or(m.name), &[m.name, by, "switch model"], Msg::PickModel(m.id.to_owned())).note(note).keys(Action::Model(i)) }
+        };
+        all.into_iter().map(row).collect()
+    }
+
+    fn root(&self, typed: &str) -> Vec<Group> {
         let c = Command::new;
         let mut actions = Vec::new();
         let several = self.thread_projects().nth(1).is_some();
@@ -208,10 +303,13 @@ impl App {
             actions.push(c("square-pen", "New thread in ", &["chat", "create", "draft"], Msg::NewThread(p.id.clone())).strong(&p.name).keys(keys));
         }
         if several {
-            actions.push(Command { more: true, ..c("square-pen", "New thread in…", &["project", "pick", "choose", "select"], Msg::Palette(PaletteMsg::NewThreadIn)).keys(Action::NewThread) });
+            actions.push(Command { more: true, ..c("square-pen", "New thread in…", &["project", "pick", "choose", "select"], Msg::Palette(PaletteMsg::List(View::NewThreadIn))).keys(Action::NewThread) });
+        }
+        actions.push(c("monitor", "New computer thread", &["no project", "without project", "none", "chat"], Msg::NewComputerThread).keys(Action::NewComputerThread));
+        if self.waits() {
+            actions.push(c("shield-question-mark", "Review next", &["thread", "needs you", "waiting", "approval", "question", "plan", "attention"], Msg::ReviewNext).keys(Action::ReviewNext));
         }
         actions.extend([
-            c("monitor", "New computer thread", &["no project", "without project", "none", "chat"], Msg::NewComputerThread).keys(Action::NewComputerThread),
             c("file-search", "Go to file", &["open file", "file picker", "find file", "quick open"], Msg::Palette(PaletteMsg::Find(View::Files))).keys(Action::GoToFile),
             c("text-search", "Search project contents", &["search project", "find in files", "grep", "content search", "text search"], Msg::Palette(PaletteMsg::Find(View::Text))).keys(Action::FindText),
             c("folder-plus", "Add project", &["folder", "clone", "repository", "repositories", "organization", "import"], Msg::OpenAdd),
@@ -240,6 +338,7 @@ impl App {
         });
         vec![
             Group { label: "Actions", rows: actions, searched: false },
+            Group { label: HERE, rows: self.this_thread(typed), searched: false },
             Group { label: "Projects", rows: projects.collect(), searched: true },
             Group { label: "Settings", rows: settings.into(), searched: true },
             Group { label: "Threads", rows: recent.collect(), searched: true },
@@ -248,10 +347,14 @@ impl App {
 
     /// The rows of the open list, under their headings.
     fn groups(&self, p: &Palette) -> Vec<Group> {
-        if p.view == View::NewThreadIn {
-            return found(self.new_thread_in(), &p.query);
+        let list = |label, rows| found(vec![Group { label, rows, searched: false }], &p.query);
+        match p.view {
+            View::NewThreadIn => return found(self.new_thread_in(), &p.query),
+            View::Snooze => return list("Snooze thread", self.snoozes()),
+            View::Model => return list("Models", self.models()),
+            _ => {}
         }
-        let mut all = self.root();
+        let mut all = self.root(&typed(&p.query).0);
         // Before anything is typed, the threads used last stand under the actions.
         if p.query.trim().is_empty()
             && let Some(threads) = all.last_mut()
@@ -260,7 +363,11 @@ impl App {
             threads.searched = false;
             threads.rows.truncate(RECENT);
         }
-        found(all, &p.query)
+        let mut all = found(all, &p.query);
+        // These have the words already, and stand in an order of their own.
+        let said = p.said.as_ref().map(|search| self.said_rows(search)).filter(|rows| !rows.is_empty());
+        all.extend(said.map(|rows| Group { label: "Messages", rows, searched: true }));
+        all
     }
 
     fn commands(&self, p: &Palette) -> Vec<Command> {
@@ -279,16 +386,18 @@ impl App {
                     return Task::none();
                 }
                 self.palette = Some(Palette::default());
+                self.utc_offset = settle::local_offset();
                 if !self.store.state.settings.palette_opened {
                     self.store.state.settings.palette_opened = true;
                     self.persist();
                 }
                 return iced::widget::operation::focus(INPUT_ID);
             }
-            PaletteMsg::NewThreadIn => {
-                self.palette = Some(Palette { view: View::NewThreadIn, ..Default::default() });
+            PaletteMsg::List(view) => {
+                self.palette = Some(Palette { view, ..Default::default() });
                 return iced::widget::operation::focus(INPUT_ID);
             }
+            PaletteMsg::LookOn(look) => return self.look_on(look),
             PaletteMsg::Back => {
                 self.palette = Some(Palette::default());
                 return iced::widget::operation::focus(INPUT_ID);
@@ -305,7 +414,7 @@ impl App {
                 // The field tells of a Backspace even when there is nothing left to take away:
                 // that one goes back to the commands.
                 if q.is_empty() && p.query.is_empty() {
-                    return if p.view == View::NewThreadIn { self.palette_update(PaletteMsg::Back) } else { Task::none() };
+                    return if p.view.picks() { self.palette_update(PaletteMsg::Back) } else { Task::none() };
                 }
                 p.query = q;
                 if let Some(finder) = &mut p.finder {
@@ -313,6 +422,7 @@ impl App {
                     return finder.ask(p.view, &p.query, true);
                 }
                 p.at = 0;
+                return self.look_for_said();
             }
             PaletteMsg::Move(by) => {
                 let n = self.palette.as_ref().map_or(0, |p| self.rows(p));
@@ -349,10 +459,10 @@ impl App {
     }
 
     pub fn palette_overlay<'a>(&'a self, t: Tokens, p: &'a Palette) -> El<'a> {
-        let sub = p.view == View::NewThreadIn;
+        let sub = p.view.picks();
         let hint = match p.view {
-            View::Root => "Search commands, projects, and threads…".into(),
-            View::NewThreadIn => "Search…".into(),
+            View::Root => "Search commands, projects, threads, and messages…".into(),
+            View::NewThreadIn | View::Snooze | View::Model => "Search…".into(),
             View::Files | View::Text => self.finder_hint(p),
         };
         let field = crate::fields::input(&hint, &p.query, |q| Msg::Palette(PaletteMsg::Query(q)), |i| {
@@ -411,7 +521,12 @@ impl App {
             }
         }
         if i == 0 {
-            let words = if p.view == View::NewThreadIn { "No matching projects." } else { "No matching commands, projects, or threads." };
+            let words = match p.view {
+                View::NewThreadIn => "No matching projects.",
+                View::Model => "No matching models.",
+                _ if p.said.as_ref().is_some_and(|search| !search.ended()) => "Searching…",
+                _ => "No matching commands, projects, threads, or messages.",
+            };
             return container(text(words).size(t.s(14.0)).color(t.muted_foreground)).center_x(Length::Fill).padding([40, 16]).into();
         }
         let bar = fade(t.muted_foreground, 0.5);
@@ -433,10 +548,11 @@ fn cap_of<'a>(t: Tokens, face: El<'a>) -> El<'a> {
 }
 
 fn command_row<'a>(t: Tokens, c: Command, i: usize, lit: bool) -> El<'a> {
-    let label = fit(c.label, t.s(14.0)).color(t.foreground);
+    let label = |words| fit(words, t.s(14.0)).color(t.foreground);
     let label: El<'a> = match c.strong {
-        Some(name) => row![label, fit(name, t.s(14.0)).font(uifont::semibold()).color(t.foreground)].into(),
-        None => label.into(),
+        _ if !c.marks.is_empty() => crate::finder::marked(c.label, &c.marks, t.s(14.0), t.muted_foreground, t.foreground),
+        Some(name) => row![label(c.label), fit(name, t.s(14.0)).font(uifont::semibold()).color(t.foreground)].into(),
+        None => label(c.label).into(),
     };
     let mut words = Column::new().push(container(label).center_y(t.s(20.0))).width(Length::Fill).clip(true);
     if let Some(note) = c.note {
@@ -485,6 +601,74 @@ mod tests {
     }
 
     #[test]
+    fn the_thread_on_screen_has_its_actions() {
+        crate::alone::run("palette::tests::in_the_app");
+    }
+
+    #[ignore = "the_thread_on_screen_has_its_actions runs it, as a process of its own"]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn in_the_app() {
+        use polaris_core::model::ProviderKind;
+        let Some(dir) = crate::alone::folder() else { return };
+        let work = dir.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let (mut app, _) = App::new();
+        let project = app.store.add_project(&work).unwrap();
+        let id = app.store.add_thread(&project, ProviderKind::Claude).unwrap();
+        let rows = |app: &mut App, view: View, words: &str| {
+            app.palette = Some(Palette { view, ..Default::default() });
+            drop(app.update(Msg::Palette(PaletteMsg::Query(words.into()))));
+            let groups = app.groups(app.palette.as_ref().unwrap());
+            let of = |label: &str| groups.iter().find(|g| g.label == label).map(|g| g.rows.iter().map(|c| c.label.clone()).collect::<Vec<_>>()).unwrap_or_default();
+            if view == View::Root { of(HERE) } else { groups.iter().flat_map(|g| g.rows.iter().map(|c| c.label.clone())).collect() }
+        };
+        let pick = |app: &mut App, view: View, words: &str| {
+            rows(app, view, words);
+            let row = app.commands(app.palette.as_ref().unwrap()).remove(0);
+            app.palette = None;
+            drop(app.update(row.msg));
+        };
+
+        // Nothing was said in it yet.
+        drop(app.update(Msg::SelectThread(id.clone())));
+        assert_eq!(rows(&mut app, View::Root, "thread"), [""; 0]);
+        assert_eq!(rows(&mut app, View::Root, "switch"), ["Switch model…"]);
+        let said = |text: &str| [Message::User { text: text.into(), attachments: vec![], at: Some(1), steer: false }, Message::Assistant { text: "Done.".into(), at: None }];
+        app.store.thread_mut(&id).unwrap().messages = [said("one"), said("two")].concat();
+        assert_eq!(rows(&mut app, View::Root, ""), ["Fork thread", "Snooze thread…", "Settle thread", "Switch model…"]);
+        assert_eq!(rows(&mut app, View::Root, "> fork"), ["Fork thread"]);
+        // What the lists hold is found without opening them.
+        assert_eq!(rows(&mut app, View::Root, "snooze tomorrow"), ["Snooze thread: Tomorrow"]);
+        assert_eq!(rows(&mut app, View::Snooze, "tom"), ["Tomorrow"]);
+        let opus = catalog::MODELS[0].name;
+        for words in ["switch to opus", "opus", "claude opus", "switch opus"] {
+            assert_eq!(rows(&mut app, View::Root, words), [format!("Switch to {opus}")], "{words}");
+        }
+        assert_eq!(rows(&mut app, View::Root, "claude").len(), 4.min(MODELS));
+        assert_eq!(rows(&mut app, View::Model, "opus"), [opus]);
+        pick(&mut app, View::Root, "switch opus");
+        assert_eq!(app.thread(&id).unwrap().model.as_deref(), Some(catalog::MODELS[0].id));
+
+        pick(&mut app, View::Root, "snooze tomorrow");
+        let snoozed = app.thread(&id).unwrap().snoozed_until.expect("it is out of the way");
+        assert!(snoozed > polaris_core::model::now_secs());
+        assert_eq!(rows(&mut app, View::Root, ""), ["Fork thread", "Wake thread", "Switch model…"]);
+        pick(&mut app, View::Root, "wake thread");
+        assert_eq!(app.thread(&id).unwrap().snoozed_until, None);
+        pick(&mut app, View::Root, "settle");
+        assert_eq!((app.thread(&id).unwrap().settled, rows(&mut app, View::Root, "settle")), (Some(true), vec!["Un-settle thread".to_owned()]));
+
+        // The fork has all that was said, and is on screen.
+        pick(&mut app, View::Root, "fork");
+        let fork = app.thread_here().unwrap();
+        assert_ne!(fork.id, id);
+        assert_eq!((fork.messages.len(), fork.fork.as_ref().map(|f| f.from.clone())), (4, Some(id)));
+        // On another page there is no thread.
+        drop(app.update(Msg::GoHome));
+        assert_eq!(rows(&mut app, View::Root, ""), [""; 0]);
+    }
+
+    #[test]
     fn letters_typed_too_early_are_not_lost() {
         let mut p = Palette::default();
         for letter in ["n", "e", "w"] {
@@ -497,7 +681,7 @@ mod tests {
     #[test]
     fn several_projects_ask_where_a_thread_goes() {
         let (site, app) = (|| Some("site".to_owned()), || Some("app".to_owned()));
-        assert!(matches!(start(None, app(), false, true), Msg::Palette(PaletteMsg::NewThreadIn)));
+        assert!(matches!(start(None, app(), false, true), Msg::Palette(PaletteMsg::List(View::NewThreadIn))));
         // With Shift, or with a single project, in the project in use.
         assert!(matches!(start(None, app(), true, true), Msg::NewThread(id) if id == "app"));
         assert!(matches!(start(None, app(), false, false), Msg::NewThread(id) if id == "app"));

@@ -542,7 +542,7 @@ impl<M> Widget<M, iced::Theme, iced::Renderer> for PageView<'_, M> {
             Event::Keyboard(keyboard::Event::ModifiersChanged(keys)) => state.keys = *keys,
             Event::Keyboard(keyboard::Event::KeyPressed { key, modified_key, physical_key, modifiers, text, repeat, .. }) if state.focused => {
                 // The window hears its own (`hear_keys`).
-                if page_keys::own(key, *modifiers).is_some() {
+                if page_keys::own(key, *modifiers).is_some() || crate::keys::everywhere(key, *modifiers).is_some() {
                     return;
                 }
                 // With the command key held, the key itself counts, not the sign it has with Shift.

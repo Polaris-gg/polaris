@@ -901,7 +901,7 @@ impl<M> Widget<M, iced::Theme, iced::Renderer> for TermView<'_, M> {
             }
             Event::Keyboard(keyboard::Event::KeyPressed { key, physical_key, modifiers, text, .. }) if state.focused => {
                 // The window hears its own (`hear_keys`).
-                if term_keys::own(key, *modifiers).is_some() {
+                if term_keys::own(key, *modifiers).is_some() || crate::keys::everywhere(key, *modifiers).is_some() {
                     return;
                 }
                 let press = Press { key, physical: *physical_key, held: *modifiers, text: text.as_deref() };

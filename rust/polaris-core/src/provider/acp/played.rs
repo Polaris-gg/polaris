@@ -1,5 +1,6 @@
 //! What the tests play an agent with.
 
+use super::{Family, Standing};
 use crate::catalog::Access;
 use crate::provider::TurnRequest;
 use serde_json::{Value, json};
@@ -74,10 +75,11 @@ pub(super) fn marks() -> std::path::PathBuf {
     dir
 }
 
-pub(super) fn marked(sessions: &[String], _since: u64) -> Option<Vec<String>> {
-    Some(sessions.iter().filter(|session| marks().join(session.as_str()).exists()).cloned().collect())
+pub(super) fn marked(sessions: &[String], _since: u64) -> Option<Standing> {
+    Some(Standing { busy: sessions.iter().filter(|session| marks().join(session.as_str()).exists()).cloned().collect(), work: vec![] })
 }
 
-pub(super) fn unread(_sessions: &[String], _since: u64) -> Option<Vec<String>> {
-    None
+/// An agent that keeps records, which only say who has work.
+pub(super) fn family(look: fn(&[String], u64) -> Option<Standing>) -> Family {
+    Family { look, reports: |_, _| vec![], failed: |_, _| None }
 }

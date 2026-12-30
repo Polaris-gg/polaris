@@ -216,6 +216,12 @@ impl<'a> Turn<'a> {
         }
     }
 
+    /// Whether something the session itself asked waits for the user, or something of its `helpers`
+    /// too.
+    pub(super) fn asks(&self, helpers: bool) -> bool {
+        self.asked.values().any(|pending| helpers || pending.ask.helper.is_none())
+    }
+
     /// A permission request of the agent: its answer where no user is needed, or `None` once
     /// it was put to the user, whose answer comes later ([`Turn::answered`]).
     pub(super) fn permission(&mut self, params: &Value, rpc: &Value) -> Option<Value> {
@@ -304,10 +310,9 @@ impl<'a> Turn<'a> {
 
     /// Puts a request to the user.
     fn wait(&mut self, mut ask: Ask, params: &Value, rpc: &Value, how: How, rules: Vec<String>) -> Option<Value> {
-        // A sub-agent asks under the name of its own session.
-        match self.is_ours(params) {
-            true => self.goes_on(true),
-            false => ask.helper = params["sessionId"].as_str().map(str::to_owned),
+        ask.helper = self.helper_of(params);
+        if ask.helper.is_none() {
+            self.goes_on(true);
         }
         // Two requests for one tool call are two requests.
         if self.asked.contains_key(&ask.id) {
@@ -351,6 +356,20 @@ impl<'a> Turn<'a> {
                 pending.rpc
             })
             .collect()
+    }
+
+    /// The session of the sub-agent that asks for something, where one does. Grok's asks under the
+    /// name of its own session. OpenCode's asks under that of the turn's, and is named beside the
+    /// call. One that a sub-agent started goes by the name of that one, which has a row.
+    pub(super) fn helper_of(&self, params: &Value) -> Option<String> {
+        let child = [&params["toolCall"]["_meta"][CHILD_SESSION], &params["_meta"][CHILD_SESSION]].into_iter().find(|child| child.is_object());
+        let named = match child {
+            Some(child) if child["depth"].as_u64() > Some(1) => &child["parentID"],
+            Some(child) => &child["id"],
+            None if self.is_ours(params) => return None,
+            None => &params["sessionId"],
+        };
+        named.as_str().map(str::to_owned)
     }
 
     pub(super) fn is_ours(&self, params: &Value) -> bool {
@@ -503,15 +522,18 @@ pub(super) fn notification(msg: &Value, turn: &mut Turn<'_>) {
     if turn.asks == Asks::Grok && let Some(plan) = own::plan_written(update) {
         turn.written = Some(plan);
     }
+    let mut another = false;
     match events.first_mut() {
         Some(AgentEvent::Text(text)) => {
-            let apart = match update["messageId"].as_str().or(prompt).filter(|_| turn.paragraphs) {
+            let named = update["messageId"].as_str().filter(|_| turn.paragraphs);
+            let apart = match named.or(prompt).filter(|_| turn.paragraphs) {
                 Some(message) => turn.writing.replace(message.to_owned()).is_some_and(|last| last != message),
                 None => std::mem::take(&mut turn.apart),
             };
             if apart {
                 text.insert_str(0, "\n\n");
             }
+            another = apart && named.is_some();
         }
         // A step, a thought or a compaction stands between two messages.
         Some(AgentEvent::ToolUse { .. } | AgentEvent::ToolResult { .. } | AgentEvent::Thinking(_) | AgentEvent::Compaction(_)) => turn.writing = None,
@@ -519,6 +541,10 @@ pub(super) fn notification(msg: &Value, turn: &mut Turn<'_>) {
     }
     if turn.paragraphs {
         events.extend(turn.subs.call(update, &events));
+    }
+    // The message before that one is whole: what the user said meanwhile stands between the two.
+    if another {
+        events.insert(0, AgentEvent::Said);
     }
     turn.tells(events);
 }
@@ -578,6 +604,28 @@ mod tests {
         // The program does not ask again, and an answer to nothing says nothing.
         assert_eq!(turn.permission(&command_request(), &json!(10)), Some(picked("a1")["result"].clone()));
         assert_eq!(turn.answered(Answer { id: "t9".into(), decision: Decision::Approve, answers: vec![] }), None);
+    }
+
+    /// As OpenCode 2.6.7 asks for one that works in the background (from a run of the real one).
+    #[test]
+    fn a_request_says_which_sub_agent_asks() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let req = turn_request(crate::model::ProviderKind::OpenCode, Access::Supervised, true);
+        let mut turn = Turn::of(&tx, &req, Asks::Plain);
+        turn.session = Some("s".into());
+        let mut asks = command_request();
+        let mut whose = |child: Value| {
+            asks["toolCall"]["_meta"] = json!({CHILD_SESSION: child});
+            assert_eq!(turn.permission(&asks, &json!(0)), None);
+            match rx.try_recv() {
+                Ok(AgentEvent::Ask(ask)) => ask.helper,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(whose(json!({"id": "kid", "parentID": "s", "depth": 1, "title": "Ping check"})).as_deref(), Some("kid"));
+        assert_eq!(whose(json!({"id": "grandkid", "parentID": "kid", "depth": 2, "title": "Ping again"})).as_deref(), Some("kid"));
+        assert_eq!(whose(Value::Null), None);
+        assert_eq!((turn.asks(false), turn.forget(|_, session| session == "kid").len(), turn.asks(false), turn.asks(true)), (true, 1, false, true));
     }
 
     #[test]
@@ -869,7 +917,7 @@ mod tests {
         let told: Vec<AgentEvent> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
         let text = |text: &str| AgentEvent::Text(text.into());
         // A thought between two messages shows as a row of its own: nothing to set apart.
-        assert_eq!(told, [text("I asked a sub-agent. "), text("I will say what it finds."), text("\n\nIt found the line."), AgentEvent::Thinking("One more look.".into()), text("Done.")]);
+        assert_eq!(told, [text("I asked a sub-agent. "), text("I will say what it finds."), AgentEvent::Said, text("\n\nIt found the line."), AgentEvent::Thinking("One more look.".into()), text("Done.")]);
         // Any other agent's messages are left as they come.
         let mut plain = Turn::new(&tx, Access::Full);
         notification(&says("s", "agent_message_chunk", "m1", "a"), &mut plain);

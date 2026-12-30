@@ -538,6 +538,12 @@ pub enum Msg {
     ToggleSidebar,
     /// To the page or thread shown before this one, and back again.
     NavBack,
+    /// Opens the next thread that waits for the user.
+    ReviewNext,
+    /// To the words found in a message: the thread, its place there, and how they stand in it.
+    GoToSaid(String, usize, String),
+    /// Puts away what a thread tells of the time the user was gone.
+    GoneClose(String),
     NavForward,
     /// The sidebar's filter menu, open or closed.
     FilterMenu(bool),
@@ -1161,6 +1167,8 @@ pub struct App {
     pub fresh_open: bool,
     /// Per thread with several agents: the agent tab seen last, opened again from the sidebar.
     pub crew_tab: HashMap<String, String>,
+    /// What to tell of the threads on screen that were opened with news (`gone.rs`), by thread.
+    pub(crate) gone: HashMap<String, crate::gone::Card>,
     /// The chat's "Add agent" choices are showing.
     pub adding_agent: bool,
     /// Installed font families for the picker, read when Appearance opens.
@@ -1357,6 +1365,7 @@ impl App {
             importing: false,
             fresh_open: false,
             crew_tab: HashMap::new(),
+            gone: HashMap::new(),
             adding_agent: false,
             font_families: vec![],
             live: HashMap::new(),
@@ -1725,6 +1734,7 @@ impl App {
             A::Sidebar => Some(Msg::ToggleSidebar),
             A::Back => Some(Msg::NavBack),
             A::Forward => Some(Msg::NavForward),
+            A::ReviewNext => Some(Msg::ReviewNext),
             A::Palette => Some(Msg::Palette(crate::palette::PaletteMsg::Toggle)),
             A::GoToFile => Some(Msg::Palette(crate::palette::PaletteMsg::Find(crate::palette::View::Files))),
             A::FindText => Some(Msg::Palette(crate::palette::PaletteMsg::Find(crate::palette::View::Text))),
@@ -1856,9 +1866,13 @@ impl App {
         let stepping = matches!(msg, Msg::NavBack | Msg::NavForward);
         let (page_before, thread_before, text_before) = (self.page, self.active_thread.clone(), self.editor.text());
         let task = self.update_inner(msg);
+        if page_before == Page::Chat && (self.page != Page::Chat || self.active_thread != thread_before) {
+            thread_before.iter().for_each(|left| self.seen_so_far(left));
+        }
         if self.page == Page::Chat && (page_before != Page::Chat || self.active_thread != thread_before) {
             self.mark_read();
         }
+        self.gone_sync();
         // "Edit from here?" asks about a prompt of the thread on screen: it goes when that does.
         if self.rewind.as_ref().is_some_and(|r| !r.busy && (self.page != Page::Chat || self.active_thread.as_deref() != Some(r.thread_id.as_str()))) {
             self.rewind = None;
@@ -1880,7 +1894,7 @@ impl App {
         // neither does a picture shown large.
         if self.page != page_before || self.active_thread != thread_before {
             (self.cite, self.viewer, self.comment) = (None, None, None);
-            crate::select::unmark();
+            crate::select::shown(self.active_thread.as_ref().filter(|_| self.page == Page::Chat).map(crate::view::key_of));
         }
         // A queued message is rewritten in its own thread's composer: elsewhere what was typed
         // stays behind as that thread's draft, and the message as it was.
@@ -2118,6 +2132,7 @@ impl App {
     /// The thread on screen has been seen: what its agents finished is no news anymore.
     fn mark_read(&mut self) {
         let Some(lead) = self.active_lead().map(str::to_owned) else { return };
+        self.catch_up(&lead);
         for th in self.store.state.threads.iter_mut().filter(|th| th.unread && (th.id == lead || th.lead.as_deref() == Some(lead.as_str()))) {
             th.unread = false;
             self.save_soon = true;
@@ -2319,6 +2334,9 @@ impl App {
                 let open = folder.and_then(|dir| self.thread_in(&dir)).map_or(Task::none(), |id| Task::done(Msg::SelectThread(id)));
                 return Task::batch([front, open]);
             }
+            Msg::ReviewNext => return self.review_next(),
+            Msg::GoToSaid(thread, at, words) => return self.go_to_said(thread, at, &words),
+            Msg::GoneClose(id) => drop(self.gone.remove(&id)),
             Msg::GoHome => {
                 self.page = Page::Dashboard;
                 self.hour = local_hour();
@@ -3611,7 +3629,7 @@ impl App {
             Msg::Selected(selected) => {
                 self.cite = None;
                 // Only a reply can be cited, and only when all that is selected is part of one.
-                if let Some((s, source)) = selected.filter(|s| !s.text.trim().is_empty()).and_then(|s| s.source.map(|source| (s, source))) {
+                if let Some((s, source)) = selected.filter(|s| !s.text.trim().is_empty()).and_then(|s| s.source.map(|source| (s, source))).filter(|(_, source)| source & crate::said::PROMPT == 0) {
                     self.cite_n += 1;
                     let n = self.cite_n;
                     self.cite = Some(CiteAt { text: s.text, source, at: s.at, n, shown: false });
@@ -4864,6 +4882,9 @@ impl App {
         if let (Some(turn), Some(t)) = (turn, self.store.thread_mut(thread_id)) {
             takeover::turn_over(t, &turn.who, failed);
         }
+        if seen {
+            self.seen_so_far(thread_id);
+        }
         self.persist();
     }
 
@@ -5420,11 +5441,13 @@ pub(crate) fn hear_keys(ev: event::Event, status: event::Status, _window: iced::
     match ev {
         // A terminal with the focus owns all keys but a few.
         event::Event::Keyboard(iced::keyboard::Event::KeyPressed { key, modifiers, repeat, .. }) if crate::term_view::focused().is_some() => {
-            crate::term_keys::own(&key, modifiers).filter(|_| !repeat).map(|own| Msg::Term(TermMsg::Key(own)))
+            let own = || crate::term_keys::own(&key, modifiers).map(|own| Msg::Term(TermMsg::Key(own)));
+            crate::keys::everywhere(&key, modifiers).map(Msg::Shortcut).or_else(own).filter(|_| !repeat)
         }
         // So does a web page.
         event::Event::Keyboard(iced::keyboard::Event::KeyPressed { key, modifiers, repeat, .. }) if crate::page_view::focused().is_some() => {
-            crate::page_keys::own(&key, modifiers).filter(|_| !repeat).map(|own| Msg::Web(WebMsg::Key(own)))
+            let own = || crate::page_keys::own(&key, modifiers).map(|own| Msg::Web(WebMsg::Key(own)));
+            crate::keys::everywhere(&key, modifiers).map(Msg::Shortcut).or_else(own).filter(|_| !repeat)
         }
         event::Event::Keyboard(iced::keyboard::Event::KeyPressed { key, modifiers, text, repeat, .. }) => match key.as_ref() {
             // A key held down goes on as a shortcut of the app, not as a keyword's: a

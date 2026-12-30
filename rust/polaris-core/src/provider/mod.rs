@@ -276,19 +276,27 @@ impl Prompt {
             gate.passed().await;
         }
     }
+
+    /// With what was said after it, in one.
+    pub(crate) fn and(mut self, next: Prompt) -> Prompt {
+        self.text = format!("{}\n\n{}", self.text, next.text);
+        self.attachments.extend(next.attachments);
+        (self.setting, self.hold) = (next.setting.or(self.setting), next.hold.or(self.hold));
+        self
+    }
 }
 
 /// Whether an agent hears what is said while it works, as far as its driver can hand that on
 /// (`supportsActiveSteering` in the Electron app, which has it for more of them). The others are
 /// stopped for it, and go on in the same session.
 pub fn hears(provider: ProviderKind) -> bool {
-    !matches!(provider, ProviderKind::OpenCode | ProviderKind::Pi)
+    provider != ProviderKind::Pi
 }
 
 /// Whether an agent's program stays after its turn while it has something going in the background
 /// ([`AgentEvent::Rests`]), as far as its driver knows of that.
 pub fn stays(provider: ProviderKind) -> bool {
-    matches!(provider, ProviderKind::Claude | ProviderKind::Codex | ProviderKind::Grok)
+    matches!(provider, ProviderKind::Claude | ProviderKind::Codex | ProviderKind::Grok | ProviderKind::OpenCode)
 }
 
 /// Whether a program that runs with one setting takes `now` along with its next prompt
@@ -296,8 +304,9 @@ pub fn stays(provider: ProviderKind) -> bool {
 pub fn resets(provider: ProviderKind, was: &Setting, now: &Setting) -> bool {
     match provider {
         ProviderKind::Codex => true,
-        // It hears what it may do when it starts.
+        // They hear what they may do when they start.
         ProviderKind::Grok => was.access == now.access,
+        ProviderKind::OpenCode => (was.access, was.plan) == (now.access, now.plan),
         _ => was == now,
     }
 }
@@ -443,6 +452,16 @@ pub struct TurnRequest {
 }
 
 impl TurnRequest {
+    /// The turns from here on run with another setting. It names the model as the app does.
+    pub(crate) fn takes(&mut self, to: Setting) {
+        self.model = match self.provider {
+            // Its models have no other name here.
+            ProviderKind::OpenCode => to.model,
+            _ => crate::catalog::own_id(self.provider, to.model.as_deref()).map(str::to_owned),
+        };
+        (self.effort, self.service_tier, self.access, self.plan) = (to.effort, to.service_tier, to.access, to.plan);
+    }
+
     /// Returns once the agent may have its prompt. A driver passes here before it gives the
     /// agent anything to act on: where the prompt goes to a running program, after that has
     /// started; where it is an argument of the program, before.

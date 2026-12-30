@@ -66,7 +66,7 @@ impl App {
         let title = text(format!("{} changed file{}", files.len(), if files.len() == 1 { "" } else { "s" })).size(t.s(12.0)).font(uifont::medium()).color(t.foreground).wrapping(Wrapping::None);
         let mut said = row![title].spacing(12).align_y(Alignment::Center);
         if added + removed > 0 {
-            said = said.push(row![stat(t, '+', added, 12.0), stat(t, '-', removed, 12.0)].spacing(4));
+            said = said.push(stats(t, added, removed));
         }
         let mut buttons = row![].spacing(4).align_y(Alignment::Center);
         if files.iter().any(|f| f.path.contains(['/', '\\'])) {
@@ -128,6 +128,12 @@ impl App {
 /// A name in the code font that keeps its end when it is too long (`MiddleTruncate`).
 fn name<'a>(name: &str, size: f32, line: f32, ink: Color) -> El<'a> {
     container(fit(name.to_owned(), size).font(uifont::code_font()).color(ink).line(line).keep_end()).width(Length::Fill).into()
+}
+
+/// Both beside words of 12 px. The letters of the code font stand higher in their line.
+pub(crate) fn stats<'a>(t: Tokens, added: usize, removed: usize) -> El<'a> {
+    let both = row![stat(t, '+', added, 12.0), stat(t, '-', removed, 12.0)].spacing(4);
+    container(both).padding(iced::padding::top(t.s(3.0))).into()
 }
 
 fn stat<'a>(t: Tokens, sign: char, lines: usize, size: f32) -> El<'a> {

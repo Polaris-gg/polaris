@@ -69,6 +69,9 @@ pub(super) const TASK_OVER: &str = "task-completed-";
 pub(super) const HELPER_OVER: &str = "subagent-completed-";
 pub(super) const TOLD: &str = "notifications-";
 
+/// The turn that an agent began by itself without a word of that, by its records (OpenCode).
+pub(super) const UNSAID: &str = "unsaid";
+
 /// Which prompt Grok is at, beside those that it is given.
 #[derive(Debug, Default)]
 pub(super) struct Wakes {
@@ -136,7 +139,7 @@ impl Wakes {
     /// The prompt of that name is one of its own. Where Grok never says the names that it is
     /// given, any other may stand for the turn's.
     fn tells(&self, prompt: &str) -> bool {
-        self.named || [TASK_OVER, HELPER_OVER, TOLD].iter().any(|own| prompt.starts_with(own))
+        self.named || prompt == UNSAID || [TASK_OVER, HELPER_OVER, TOLD].iter().any(|own| prompt.starts_with(own))
     }
 }
 

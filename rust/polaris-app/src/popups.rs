@@ -81,6 +81,11 @@ fn grows(kind: PopupKind) -> bool {
     matches!(kind, PopupKind::Model | PopupKind::Usage | PopupKind::Context)
 }
 
+/// Whether the thread goes on with this model.
+pub(crate) fn in_use(thread: &Thread, m: &catalog::ModelInfo) -> bool {
+    thread.model.as_deref() == Some(m.id) || (thread.model.is_none() && m.provider == thread.provider && (catalog::default_model(thread.provider).id == m.id || catalog::codex_default_id() == Some(m.id)))
+}
+
 impl App {
     pub fn popup_overlay<'a>(&'a self, t: Tokens, popup: &'a Popup) -> El<'a> {
         if popup.kind == PopupKind::Tools {
@@ -306,8 +311,7 @@ impl App {
             }
             any = true;
             let locked = !self.provider_available(m.provider);
-            let chosen = thread.model.as_deref() == Some(m.id)
-                || (thread.model.is_none() && m.provider == thread.provider && (catalog::default_model(thread.provider).id == m.id || catalog::codex_default_id() == Some(m.id)));
+            let chosen = in_use(thread, &m);
             let starred = fav.iter().any(|f| f == m.id);
             let by = if locked { format!("{} is not installed: set it up", m.provider.label()) } else { m.provider.label().split(' ').next().unwrap_or("").to_owned() };
             // A model with a nickname is listed by it, and keeps its own name beside its agent's.
