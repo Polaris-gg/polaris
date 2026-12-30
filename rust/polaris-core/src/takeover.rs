@@ -159,7 +159,8 @@ mod tests {
     fn turn(t: &mut Thread, ask: &str, reply: &str, session: &str) {
         let me = Who::of(t);
         take_over(t);
-        t.messages.push(Message::User { text: ask.into(), attachments: vec![], at: Some(t.messages.len() as u64), steer: false });
+        let at = Some(t.messages.len() as u64);
+        t.messages.push(Message::User { text: ask.into(), attachments: vec![], at, steer: false });
         super::session(t, &me, session.into());
         t.seed = None;
         heard(t);
@@ -171,7 +172,8 @@ mod tests {
     fn failure(t: &mut Thread, ask: &str) {
         let me = Who::of(t);
         take_over(t);
-        t.messages.push(Message::User { text: ask.into(), attachments: vec![], at: Some(t.messages.len() as u64), steer: false });
+        let at = Some(t.messages.len() as u64);
+        t.messages.push(Message::User { text: ask.into(), attachments: vec![], at, steer: false });
         t.messages.push(Message::Error { text: "not signed in".into() });
         turn_over(t, &me, true);
     }
@@ -220,7 +222,8 @@ mod tests {
         assert_eq!(t.messages.len(), before.messages.len());
         // Nor does it if the agent goes on by itself meanwhile: the other one was sent nothing.
         give(&mut t, who(Codex), false);
-        t.messages.push(crate::background::notice(&t.messages, &[], 5));
+        let notice = crate::background::notice(&t.messages, &[], 5);
+        t.messages.push(notice);
         turn_over(&mut t, &who(Claude), false);
         assert_eq!((t.parts[0].upto, t.handoffs.len()), (t.messages.len(), 1));
         give(&mut t, who(Claude), false);
@@ -335,7 +338,8 @@ mod tests {
     fn command(t: &mut Thread, reply: &str, session: &str) {
         let me = Who::of(t);
         take_over(t);
-        t.messages.push(Message::User { text: "/harbor".into(), attachments: vec![], at: Some(t.messages.len() as u64), steer: false });
+        let at = Some(t.messages.len() as u64);
+        t.messages.push(Message::User { text: "/harbor".into(), attachments: vec![], at, steer: false });
         super::session(t, &me, session.into());
         t.messages.push(Message::Assistant { text: reply.into(), at: None });
         turn_over(t, &me, false);

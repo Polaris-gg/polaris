@@ -555,7 +555,7 @@ mod tests {
             let at = now_secs() - ago;
             let th = app.store.state.threads.iter_mut().find(|th| th.id == id).unwrap();
             (th.title, th.updated_at, th.settled) = (title.into(), at, settled);
-            th.messages = vec![
+            *th.messages = vec![
                 Message::User { text: "go".into(), attachments: vec![], at: Some(at), steer: false },
                 Message::Changes { files: files.iter().map(|path| FileChange { path: (*path).into(), added: 1, removed: 0 }).collect() },
             ];

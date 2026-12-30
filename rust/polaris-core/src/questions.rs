@@ -235,7 +235,7 @@ mod tests {
         let user = || Message::User { text: "go".into(), attachments: vec![], at: None, steer: false };
         let said = |a: &str| vec![("Which one?".to_owned(), a.to_owned())];
         // Claude Code: the request has a name of its own, the call waits for its result.
-        t.messages = vec![user(), step("old", TOOL, false), user(), step("toolu_1", TOOL, true), step("toolu_2", TOOL, false), step("read", "Read", true)];
+        *t.messages = vec![user(), step("old", TOOL, false), user(), step("toolu_1", TOOL, true), step("toolu_2", TOOL, false), step("read", "Read", true)];
         assert!(!note(&mut t, &ask("req_7", &["Which one?"]), said("the first")));
         assert_eq!(t.answered, [Answered { id: "toolu_2".into(), pairs: said("the first") }]);
         // Two calls at once: the one that asked this, and not the one that has its answer.
@@ -290,7 +290,7 @@ mod tests {
         t.open_questions.clear();
         assert!(!serde_json::to_string(&t).unwrap().contains("open_questions"));
         // The answer stays with the step that asked, however many turns ago that was.
-        t.messages = vec![user(), step, user(), user()];
+        *t.messages = vec![user(), step, user(), user()];
         let pairs = vec![("Which one?".to_owned(), " that\n".to_owned()), ("And why?".to_owned(), "because".to_owned())];
         assert_eq!(message(&pairs), "Which one?\nthat\n\nAnd why?\nbecause");
         assert!(!note(&mut t, &ask, pairs.clone()));

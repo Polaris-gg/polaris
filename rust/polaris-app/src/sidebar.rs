@@ -874,7 +874,7 @@ mod tests {
 
     fn thread(messages: Vec<Message>) -> Thread {
         let mut t = Thread::new("t".into(), "p".into(), ProviderKind::Claude, "Title".into(), 0);
-        t.messages = messages;
+        *t.messages = messages;
         t
     }
 

@@ -294,7 +294,7 @@ mod tests {
     use super::*;
 
     fn thread(messages: Vec<Message>) -> Thread {
-        Thread { messages, ..Thread::new("t".into(), "p".into(), ProviderKind::Claude, "t".into(), 1) }
+        Thread { messages: messages.into(), ..Thread::new("t".into(), "p".into(), ProviderKind::Claude, "t".into(), 1) }
     }
 
     #[test]

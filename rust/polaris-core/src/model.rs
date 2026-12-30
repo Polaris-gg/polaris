@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -185,6 +186,47 @@ pub struct FileChange {
 /// What a thread is called until something is asked in it.
 pub const NEW_THREAD: &str = "New thread";
 
+/// What was said in a thread. A copy shares it until one of the two changes: a copy of the whole
+/// state, which is what gets written (`saving.rs`), takes no time.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(from = "Vec<Message>")]
+pub struct Talk(Arc<Vec<Message>>);
+
+impl Serialize for Talk {
+    fn serialize<S: serde::Serializer>(&self, to: S) -> Result<S::Ok, S::Error> {
+        self.0.as_slice().serialize(to)
+    }
+}
+
+impl std::ops::Deref for Talk {
+    type Target = Vec<Message>;
+
+    fn deref(&self) -> &Vec<Message> {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Talk {
+    fn deref_mut(&mut self) -> &mut Vec<Message> {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
+impl From<Vec<Message>> for Talk {
+    fn from(messages: Vec<Message>) -> Self {
+        Self(Arc::new(messages))
+    }
+}
+
+impl<'a> IntoIterator for &'a Talk {
+    type Item = &'a Message;
+    type IntoIter = std::slice::Iter<'a, Message>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Thread {
     pub id: String,
@@ -205,7 +247,7 @@ pub struct Thread {
     #[serde(default)]
     pub access: crate::catalog::Access,
     #[serde(default)]
-    pub messages: Vec<Message>,
+    pub messages: Talk,
     #[serde(default)]
     pub updated_at: u64,
     /// What the agent's session does not know of the talk before it: sent ahead of the next
@@ -582,7 +624,7 @@ pub struct WorktreeRef {
 impl Thread {
     /// An empty thread.
     pub fn new(id: String, project_id: String, provider: ProviderKind, title: String, updated_at: u64) -> Thread {
-        Thread { id, project_id, provider, title, session_id: None, model: None, effort: None, fast: false, access: Default::default(), messages: vec![], updated_at, seed: None, base: None, settled: None, snoozed_until: None, snoozed_at: None, stays: false, archived: None, draft: String::new(), lead: None, worktree: None, at_work: false, resume_at: None, seen: None, unread: false, fork: None, queued: vec![], queue_held: false, subagents: vec![], plans: vec![], plan_mode: false, planning: None, answered: vec![], open_questions: vec![], put_by: String::new(), handoffs: vec![], parts: vec![], marks: vec![], back: None, background: vec![], context: None }
+        Thread { id, project_id, provider, title, session_id: None, model: None, effort: None, fast: false, access: Default::default(), messages: Talk::default(), updated_at, seed: None, base: None, settled: None, snoozed_until: None, snoozed_at: None, stays: false, archived: None, draft: String::new(), lead: None, worktree: None, at_work: false, resume_at: None, seen: None, unread: false, fork: None, queued: vec![], queue_held: false, subagents: vec![], plans: vec![], plan_mode: false, planning: None, answered: vec![], open_questions: vec![], put_by: String::new(), handoffs: vec![], parts: vec![], marks: vec![], back: None, background: vec![], context: None }
     }
 
     /// The plan that the tool call under `id` proposed.

@@ -114,11 +114,14 @@ fn opening_size_now(layout: &Layout) -> iced::Size {
 }
 
 pub fn run() -> iced::Result {
-    let state = Store::open_default().ok().map(|s| s.state);
-    let size = opening_size_now(&state.as_ref().map(|s| s.layout.clone()).unwrap_or_default());
+    let opened = Store::open_default();
+    let state = opened.as_ref().ok().map(|store| &store.state);
+    let size = opening_size_now(&state.map(|s| s.layout.clone()).unwrap_or_default());
     // iced sets blur only when it makes the window, so a change needs a restart.
     let blur = state.is_some_and(|s| s.settings.transparent && s.settings.transparent_blur);
-    let mut app = iced::application(App::new, App::update, App::window_view).default_font(crate::uifont::current());
+    // Reading it takes a while when there is much of it, so the app goes on with this one.
+    let opened = std::cell::Cell::new(Some(opened));
+    let mut app = iced::application(move || App::with(opened.take().unwrap_or_else(Store::open_default)), App::update, App::window_view).default_font(crate::uifont::current());
     for file in crate::uifont::BUNDLED {
         app = app.font(file);
     }
@@ -878,7 +881,18 @@ impl App {
     }
 }
 
-pub fn load_providers() -> Task<Msg> {
+/// How long the answers of the agents hold ([`App::look_for_agents`]).
+const ASK_AGAIN: std::time::Duration = std::time::Duration::from_secs(60);
+
+impl App {
+    /// Finds out which agents there are, and what models they have.
+    pub(crate) fn look_for_agents(&mut self) -> Task<Msg> {
+        self.agents_asked = Instant::now();
+        load_providers()
+    }
+}
+
+fn load_providers() -> Task<Msg> {
     Task::perform(
         async {
             let mut out: ProviderInfo = vec![];
@@ -1140,6 +1154,8 @@ pub struct App {
     pub wipe_armed: bool,
     pub git: HashMap<String, GitInfo>,
     pub providers: ProviderInfo,
+    /// When the agents were last asked what there is of them ([`App::look_for_agents`]).
+    agents_asked: Instant,
     /// The text last copied with a Copy button (that button shows "Copied").
     pub copied: Option<String>,
     /// How many times something was copied: "Copied" is over once the last of them was seen.
@@ -1259,8 +1275,14 @@ pub struct App {
 }
 
 impl App {
+    #[cfg(test)]
     pub(crate) fn new() -> (Self, Task<Msg>) {
-        let (store, unread) = match Store::open_default() {
+        Self::with(Store::open_default())
+    }
+
+    /// The app with what was saved, or without it when that cannot be read.
+    fn with(opened: anyhow::Result<Store>) -> (Self, Task<Msg>) {
+        let (store, unread) = match opened {
             Ok(s) => (s, None),
             Err(e) => (Store::open(std::env::temp_dir().join("polaris-rust-state.json")).expect("temp state"), Some(e)),
         };
@@ -1437,6 +1459,7 @@ impl App {
             wipe_armed: false,
             git: HashMap::new(),
             providers: vec![],
+            agents_asked: Instant::now(),
             bwrap: polaris_core::sandbox::bwrap_available(),
             started: HashMap::new(),
             running: HashMap::new(),
@@ -2677,8 +2700,10 @@ impl App {
                     if let Some(t) = self.active_thread.as_deref().and_then(|id| self.thread(id)) {
                         self.rail = Rail::Of(t.provider);
                     }
-                    // Ask OpenCode again which models this PC has, so a new login or install shows up.
-                    return Task::batch([load_providers(), iced::widget::operation::focus(crate::popups::MODEL_SEARCH_ID)]);
+                    // So that a new sign-in or a new agent shows up. Every one of them is started
+                    // for it, so not each time.
+                    let look = if self.agents_asked.elapsed() > ASK_AGAIN { self.look_for_agents() } else { Task::none() };
+                    return Task::batch([look, iced::widget::operation::focus(crate::popups::MODEL_SEARCH_ID)]);
                 }
             }
             Msg::ClosePopup => {
@@ -2967,7 +2992,7 @@ impl App {
                     return self.diag_update(crate::diagnostics::DiagMsg::Look);
                 }
                 if s == Section::Providers {
-                    return Task::batch([load_providers(), self.setup_update(crate::providers_view::SetupMsg::Check)]);
+                    return Task::batch([self.look_for_agents(), self.setup_update(crate::providers_view::SetupMsg::Check)]);
                 }
                 if s == Section::Appearance && self.font_families.is_empty() {
                     return Task::perform(async { tokio::task::spawn_blocking(polaris_core::font::system_families).await.unwrap_or_default() }, Msg::FamiliesLoaded);
@@ -3855,6 +3880,8 @@ impl App {
                 if std::mem::take(&mut self.save_soon) {
                     self.persist();
                 }
+                let written = self.store.trouble();
+                self.report(written);
                 if self.ticks % 12 == 0 {
                     self.hour = local_hour();
                 }

@@ -19,6 +19,7 @@ pub fn for_certain(wait: Duration) {
 fn after(wait: Duration) {
     std::thread::spawn(move || {
         std::thread::sleep(wait);
+        polaris_core::saving::all_written();
         std::process::exit(0);
     });
 }

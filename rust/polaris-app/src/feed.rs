@@ -476,7 +476,7 @@ mod tests {
         let project = app.store.add_project(&work).unwrap();
         let id = app.store.add_thread(&project, ProviderKind::Claude).unwrap();
         let said = |i: usize| [Message::User { text: format!("Pier {i}?"), attachments: vec![], at: Some(1), steer: false }, Message::Assistant { text: "It is there.\n\n".repeat(6), at: None }];
-        app.store.thread_mut(&id).unwrap().messages = (0..12).flat_map(said).collect();
+        *app.store.thread_mut(&id).unwrap().messages = (0..12).flat_map(said).collect();
         drop(app.update(Msg::SelectThread(id.clone())));
         let mut hand = crate::alone::Hand::new().await;
         let over = Point::new(600.0, 300.0);

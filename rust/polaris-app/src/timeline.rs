@@ -712,7 +712,7 @@ mod tests {
         let mut t = Thread::new("a".into(), "p".into(), ProviderKind::Claude, "a".into(), 0);
         let who = Who { provider: ProviderKind::Claude, model: None };
         let handoff = |at: usize| Handoff { from: Some("b".into()), at, upto: 9, by: who.clone(), to: who.clone(), text: "said".into(), heard: false };
-        t.messages = vec![user(), say("1"), user(), say("2")];
+        *t.messages = vec![user(), say("1"), user(), say("2")];
         // One before the second prompt, one while its turn ran, one after it.
         t.handoffs = vec![handoff(2), handoff(3), handoff(4)];
         assert_eq!(fork_marks(&t, &[]), [(2, ForkMark::Handoff(0)), (4, ForkMark::Handoff(1)), (4, ForkMark::Handoff(2))]);

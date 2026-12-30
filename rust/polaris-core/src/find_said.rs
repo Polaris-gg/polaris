@@ -214,7 +214,7 @@ mod tests {
     }
 
     fn thread(id: &str, messages: Vec<Message>) -> Thread {
-        Thread { messages, ..Thread::new(id.into(), "p".into(), ProviderKind::Claude, "T".into(), 0) }
+        Thread { messages: messages.into(), ..Thread::new(id.into(), "p".into(), ProviderKind::Claude, "T".into(), 0) }
     }
 
     fn look(threads: &[Thread], typed: &str) -> Vec<Found> {

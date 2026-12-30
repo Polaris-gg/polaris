@@ -1,10 +1,12 @@
 use crate::left_out::{self, LeftOut};
 use crate::lineage::{Handoff, Who};
 use crate::model::*;
+use crate::saving;
 use anyhow::{Context, Result};
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Polaris's data folder: `$POLARIS_HOME`, else `~/.polaris`.
 pub fn home_dir() -> PathBuf {
@@ -51,13 +53,22 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     f.write_all(bytes)
 }
 
-/// All state lives in one JSON file, written atomically.
+/// All state lives in one JSON file, written atomically and in the background (`saving.rs`).
 pub struct Store {
-    path: PathBuf,
+    path: Place,
     pub state: State,
-    left_out: LeftOut,
+    left_out: Arc<LeftOut>,
     /// Several changes are made in a row: whether there is something to save after them.
     held: Cell<Option<bool>>,
+}
+
+/// The file. Whoever lets go of a store finds the last state in it.
+struct Place(PathBuf);
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        let _ = saving::written(&self.0);
+    }
 }
 
 impl Store {
@@ -66,12 +77,14 @@ impl Store {
     }
 
     pub fn open(path: PathBuf) -> Result<Self> {
+        // What this program is still writing there. Whoever saved hears what went wrong.
+        saving::idle(&path);
         let (state, left_out) = match std::fs::read_to_string(&path) {
             Ok(text) => left_out::read(&text).with_context(|| format!("{} is not valid state", path.display()))?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
             Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
         };
-        let store = Self { path, state, left_out, held: Cell::default() };
+        let store = Self { path: Place(path), state, left_out: Arc::new(left_out), held: Cell::default() };
         store.note_isolation();
         Ok(store)
     }
@@ -106,20 +119,36 @@ impl Store {
         if self.held.take() == Some(true) { self.save() } else { Ok(()) }
     }
 
+    /// What there is now gets written in the background. An error is one of an earlier state that
+    /// could not be written, or of its folder.
     pub fn save(&self) -> Result<()> {
         if self.held.get().is_some() {
             self.held.set(Some(true));
             return Ok(());
         }
+        let earlier = self.trouble();
+        self.hand_over()?;
+        earlier
+    }
+
+    /// Saves, and comes back once it is on the disk: around what cannot be undone.
+    pub fn save_now(&self) -> Result<()> {
+        self.hand_over()?;
+        saving::written(&self.path.0)
+    }
+
+    fn hand_over(&self) -> Result<()> {
         self.note_isolation();
-        if let Some(dir) = self.path.parent() {
+        if let Some(dir) = self.path.0.parent() {
             private_dir(dir)?;
         }
-        let tmp = self.path.with_extension("json.tmp");
-        let all = if self.left_out.is_empty() { serde_json::to_vec_pretty(&self.state) } else { self.left_out.with(&self.state).and_then(|all| serde_json::to_vec_pretty(&all)) };
-        write_private(&tmp, &all?)?;
-        std::fs::rename(&tmp, &self.path)?;
+        saving::hand_over(&self.path.0, self.state.clone(), self.left_out.clone());
         Ok(())
+    }
+
+    /// What went wrong when the state was written, once.
+    pub fn trouble(&self) -> Result<()> {
+        saving::trouble(&self.path.0)
     }
 
     pub fn add_project(&mut self, path: &Path) -> Result<String> {
@@ -203,7 +232,7 @@ impl Store {
                 moved(&mut w.path);
             }
         }
-        self.save()?;
+        self.save_now()?;
         Ok(dest)
     }
 
@@ -216,14 +245,16 @@ impl Store {
     /// touched, and git forgets the removed worktrees (`git worktree prune`).
     pub fn wipe(&mut self, keep_projects: bool) -> Result<()> {
         let old = std::mem::take(&mut self.state);
-        self.left_out.keep_only(if keep_projects { &["projects", "threads"] } else { &[] });
+        Arc::make_mut(&mut self.left_out).keep_only(if keep_projects { &["projects", "threads"] } else { &[] });
         if keep_projects {
             self.state.projects = old.projects.clone();
             (self.state.threads, self.state.pins) = (old.threads, old.pins);
             // What was looked at goes with what the sites left behind.
             self.state.projects.iter_mut().for_each(|p| p.pages.clear());
         }
-        let Some(dir) = self.path.parent().map(Path::to_owned) else { return self.save() };
+        let Some(dir) = self.path.0.parent().map(Path::to_owned) else { return self.save() };
+        // The file it is written to first is one of those that go.
+        saving::idle(&self.path.0);
         let exe = std::env::current_exe().ok().and_then(|e| e.canonicalize().ok());
         let mut failed = vec![];
         for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
@@ -252,7 +283,7 @@ impl Store {
                 }
             }
         }
-        self.save()?;
+        self.save_now()?;
         anyhow::ensure!(failed.is_empty(), "Some data could not be removed: {}", failed.join("; "));
         Ok(())
     }
@@ -385,7 +416,7 @@ impl Store {
         let end = crate::context::turn_end(&src.messages, at);
         let mut t = Thread::new(new_id("thread"), src.project_id.clone(), src.provider, format!("{} fork", src.title), now_secs());
         (t.model, t.effort, t.fast, t.access, t.worktree, t.plan_mode) = (src.model.clone(), src.effort.clone(), src.fast, src.access, src.worktree.clone(), src.plan_mode);
-        t.messages = src.messages[..end].to_vec();
+        *t.messages = src.messages[..end].to_vec();
         // The plans proposed up to there come along, each at its step. What became of the last
         // one stayed behind: here it waits again.
         t.plans = crate::plan::standing(&t.messages, &src.plans);
@@ -585,7 +616,7 @@ mod tests {
             let t = s.thread_mut(&src).unwrap();
             t.title = "Login form".into();
             (t.model, t.effort, t.session_id) = (Some("gpt-5.4".into()), Some("high".into()), Some("sess-1".into()));
-            t.messages = vec![user("fix it"), reply("fixed"), Message::Worked { secs: 3, stopped: false }, user("and the test"), reply("done")];
+            *t.messages = vec![user("fix it"), reply("fixed"), Message::Worked { secs: 3, stopped: false }, user("and the test"), reply("done")];
         }
         let fork = s.fork_thread(&src, 1).unwrap();
         let source = s.state.threads.iter().find(|t| t.id == src).unwrap().clone();
@@ -617,7 +648,7 @@ mod tests {
         let step = |id: &str| Message::Tool { id: id.into(), name: "ExitPlanMode".into(), summary: String::new(), output: Some(String::new()), is_error: false };
         {
             let t = s.thread_mut(&src).unwrap();
-            t.messages = vec![user("plan it"), step("a"), Message::Worked { secs: 2, stopped: false }, user("again"), step("b")];
+            *t.messages = vec![user("plan it"), step("a"), Message::Worked { secs: 2, stopped: false }, user("again"), step("b")];
             t.propose("a", "# First".into());
             t.propose("b", "# Second".into());
         }
@@ -649,7 +680,7 @@ mod tests {
             let t = s.thread_mut(&id).unwrap();
             t.session_id = Some("sess-1".into());
             t.unread = true;
-            t.messages = vec![
+            *t.messages = vec![
                 user("fix the form", 100, false),
                 step("s1", "Task"),
                 step("p1", "ExitPlanMode"),
@@ -663,7 +694,8 @@ mod tests {
                 reply("Tests pass."),
             ];
             // Then the agent went on by itself.
-            t.messages.push(crate::background::notice(&t.messages, &[], 360));
+            let notice = crate::background::notice(&t.messages, &[], 360);
+            t.messages.push(notice);
             t.subagents = vec![sub("s1"), sub("s2")];
             // Two steps left a question open, one in each of the first two turns.
             t.open_questions = ["s1", "s2"].map(|id| crate::questions::Open { id: id.into(), questions: vec![] }).into();
@@ -730,7 +762,7 @@ mod tests {
         let user = |text: &str, at: u64| Message::User { text: text.into(), attachments: vec![], at: Some(at), steer: false };
         let reply = |text: &str| Message::Assistant { text: text.into(), at: None };
         let of = |s: &Store, id: &str| s.state.threads.iter().find(|t| t.id == id).unwrap().clone();
-        s.thread_mut(&src).unwrap().messages = vec![user("fix it", 1), reply("fixed"), user("and the test", 2), reply("done")];
+        *s.thread_mut(&src).unwrap().messages = vec![user("fix it", 1), reply("fixed"), user("and the test", 2), reply("done")];
         s.thread_mut(&src).unwrap().model = Some("claude-opus-5-6".into());
         let fork = s.fork_thread(&src, 1).unwrap();
         assert_eq!(s.merge_back(&fork, false).unwrap_err().to_string(), crate::lineage::NO_RUN, "nothing was said in it yet");
@@ -797,7 +829,7 @@ mod tests {
         let of = |s: &Store, id: &str| s.state.threads.iter().find(|t| t.id == id).unwrap().clone();
         let t = s.thread_mut(&id).unwrap();
         let claude = Who::of(t);
-        (t.messages, t.session_id) = (vec![user("fix it", 1), reply("fixed")], Some("c1".into()));
+        (t.messages, t.session_id) = (vec![user("fix it", 1), reply("fixed")].into(), Some("c1".into()));
         takeover::give(t, Who { provider: ProviderKind::Codex, model: None }, false);
         takeover::take_over(t);
         t.messages.push(user("and the test", 2));
@@ -838,7 +870,7 @@ mod tests {
         let of = |s: &Store, id: &str| s.state.threads.iter().find(|t| t.id == id).unwrap().clone();
         let t = s.thread_mut(&id).unwrap();
         t.session_id = Some("c1".into());
-        t.messages = vec![user("look at it", 1), reply("I did"), changes(&[]), user("fix it", 2), reply("fixed"), changes(&["a.rs"]), user("thanks", 3), reply("sure")];
+        *t.messages = vec![user("look at it", 1), reply("I did"), changes(&[]), user("fix it", 2), reply("fixed"), changes(&["a.rs"]), user("thanks", 3), reply("sure")];
         t.marks = vec![mark(0, "a"), mark(3, "b"), mark(6, "c")];
 
         // A fork goes on where the turn it was made at ended. It knows the files as they were
@@ -871,7 +903,7 @@ mod tests {
 
         // A turn that nobody marked: the talk is told in words, as an earlier version did it.
         let t = s.thread_mut(&id).unwrap();
-        (t.messages, t.session_id) = (vec![user("look at it", 1), reply("I did"), user("fix it", 2)], Some("c1".into()));
+        (t.messages, t.session_id) = (vec![user("look at it", 1), reply("I did"), user("fix it", 2)].into(), Some("c1".into()));
         s.rewind_thread(&id, 2, true).unwrap();
         assert!(of(&s, &id).back.is_none() && of(&s, &id).seed.is_some());
         s.save().unwrap();

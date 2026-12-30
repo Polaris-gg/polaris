@@ -694,7 +694,7 @@ mod tests {
         assert_eq!(rows(&mut app, View::Root, "thread"), [""; 0]);
         assert_eq!(rows(&mut app, View::Root, "switch"), ["Switch model…"]);
         let said = |text: &str| [Message::User { text: text.into(), attachments: vec![], at: Some(1), steer: false }, Message::Assistant { text: "Done.".into(), at: None }];
-        app.store.thread_mut(&id).unwrap().messages = [said("one"), said("two")].concat();
+        *app.store.thread_mut(&id).unwrap().messages = [said("one"), said("two")].concat();
         assert_eq!(rows(&mut app, View::Root, ""), ["Fork thread", "Snooze thread…", "Settle thread", "Switch model…"]);
         assert_eq!(rows(&mut app, View::Root, "> fork"), ["Fork thread"]);
         // What the lists hold is found without opening them.

@@ -27,8 +27,10 @@ pub fn claim(folder: Option<&Path>) -> Result<bool> {
     Ok(ours)
 }
 
-/// Lets another Polaris have the window. Nothing may be saved after this.
+/// Lets another Polaris have the window, once everything is written. Nothing may be saved after
+/// this.
 pub fn release() {
+    crate::saving::all_written();
     if let Some(Lock(Some(file))) = HELD.lock().unwrap().take() {
         let _ = file.unlock();
     }

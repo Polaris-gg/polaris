@@ -53,7 +53,7 @@ mod tests {
         let user = |at: Option<u64>, steer: bool| Message::User { text: "go".into(), attachments: vec![], at, steer };
         let tool = |id: &str| Message::Tool { id: id.into(), name: "Bash".into(), summary: "ls".into(), output: None, is_error: false };
         let mut t = Thread::new("a".into(), "p".into(), ProviderKind::Claude, "t".into(), 1);
-        t.messages = vec![user(Some(100), false), tool("1"), tool("2"), user(Some(110), true), tool("3"), user(Some(200), false), user(None, false), tool("4")];
+        *t.messages = vec![user(Some(100), false), tool("1"), tool("2"), user(Some(110), true), tool("3"), user(Some(200), false), user(None, false), tool("4")];
         crate::compaction::note(&mut t.messages, crate::compaction::Compaction::Running);
         let rec = |thread: Option<&str>, at: u64, input: u64, output: u64| UsageRecord {
             at,
