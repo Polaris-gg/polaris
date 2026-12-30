@@ -649,10 +649,11 @@ mod tests {
                     continue;
                 }
                 // These two work in folders of Polaris's own, and in a clone that does not exist yet.
+                // The tests of a long module stand in a file of their own.
                 let name = path.file_name().unwrap().to_string_lossy().into_owned();
                 let text = std::fs::read_to_string(&path).unwrap_or_default();
                 let code = text.split("#[cfg(test)]").next().unwrap_or_default();
-                if !["git.rs", "update.rs", "clone.rs"].contains(&name.as_str()) {
+                if !["git.rs", "update.rs", "clone.rs", "tests.rs"].contains(&name.as_str()) {
                     assert!(!code.contains(r#"cmd("git")"#), "{name} runs git without the sandbox that an isolated project needs");
                 }
             }

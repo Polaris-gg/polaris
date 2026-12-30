@@ -1,0 +1,542 @@
+use super::*;
+use std::sync::mpsc::Receiver;
+
+/// The other end of a talk: it answers as a browser does.
+struct Other {
+    talk: Talk,
+    said: Receiver<Vec<u8>>,
+    history: Value,
+    /// Where a page is that another one opened.
+    frame: Value,
+    targets: u32,
+}
+
+const VIEW: View = View { page: (400, 300), pixels: (600, 450), scale: 1.5 };
+
+impl Other {
+    fn new() -> Other {
+        let (out, said) = mpsc::channel();
+        Other { talk: Talk::new(out), said, history: json!({"currentIndex": 0, "entries": []}), frame: Value::Null, targets: 0 }
+    }
+
+    /// With one tab that is there and shown.
+    fn with_a_page() -> Other {
+        let mut other = Other::new();
+        other.talk.open(1, "http://localhost:3000/", VIEW);
+        other.talk.show(1, true);
+        other.answer_all();
+        other
+    }
+
+    /// What was said since, unanswered.
+    fn lines(&self) -> Vec<Value> {
+        self.said.try_iter().map(|line| serde_json::from_slice(line.strip_suffix(&[0]).unwrap()).unwrap()).collect()
+    }
+
+    fn answer(&mut self, line: &Value) -> Vec<(Tab, News)> {
+        let result = match line["method"].as_str().unwrap() {
+            "Target.createTarget" => {
+                self.targets += 1;
+                json!({"targetId": format!("T{}", self.targets)})
+            }
+            "Target.attachToTarget" => json!({"sessionId": format!("line to {}", line["params"]["targetId"].as_str().unwrap())}),
+            "Page.getNavigationHistory" => self.history.clone(),
+            "Page.getFrameTree" => json!({"frameTree": {"frame": self.frame.clone()}}),
+            _ => json!({}),
+        };
+        self.talk.hear(json!({"id": line["id"], "result": result}))
+    }
+
+    /// Answers until nothing more is said. The methods that were, and the news.
+    fn answer_all(&mut self) -> (Vec<Value>, Vec<News>) {
+        let (mut all, mut news) = (Vec::new(), Vec::new());
+        loop {
+            let lines = self.lines();
+            if lines.is_empty() {
+                return (all, news);
+            }
+            for line in &lines {
+                news.extend(self.answer(line).into_iter().map(|(_, n)| n));
+            }
+            all.extend(lines);
+        }
+    }
+
+    /// The first page says something.
+    fn event(&mut self, method: &str, params: Value) -> Vec<News> {
+        self.talk.hear(json!({"method": method, "sessionId": "line to T1", "params": params})).into_iter().map(|(_, n)| n).collect()
+    }
+}
+
+fn methods(lines: &[Value]) -> Vec<&str> {
+    lines.iter().map(|l| l["method"].as_str().unwrap()).collect()
+}
+
+fn place(news: &[News]) -> Option<&Place> {
+    news.iter().rev().find_map(|n| match n {
+        News::Place(p) => Some(p),
+        _ => None,
+    })
+}
+
+#[test]
+fn a_tab_is_made_fitted_and_then_goes_to_its_address() {
+    let mut other = Other::new();
+    other.talk.open(1, "http://localhost:3000/", VIEW);
+    let (said, _) = other.answer_all();
+    let order = methods(&said);
+    assert_eq!(order[..3], ["Target.createTarget", "Target.attachToTarget", "Page.enable"]);
+    let at = |m: &str| order.iter().position(|o| *o == m).unwrap_or_else(|| panic!("{m} was not said"));
+    assert!(at("Page.addScriptToEvaluateOnNewDocument") < at("Page.navigate") && at("Emulation.setDeviceMetricsOverride") < at("Page.navigate"));
+    let fit = &said[at("Emulation.setDeviceMetricsOverride")];
+    assert_eq!((&fit["sessionId"], &fit["params"]["width"], &fit["params"]["deviceScaleFactor"]), (&json!("line to T1"), &json!(400), &json!(1.5)));
+    assert_eq!(said[at("Emulation.setVisibleSize")]["params"], json!({"width": 600, "height": 450}));
+    // Nobody looks at it yet.
+    assert!(!order.contains(&"Page.startScreencast") && !order.contains(&"Emulation.setEmulatedMedia"));
+    other.talk.show(1, true);
+    other.talk.show(1, true);
+    assert_eq!(methods(&other.lines()), ["Page.bringToFront", "Page.startScreencast"]);
+    // The same size again is nothing to say, and with another one the pictures begin anew.
+    other.talk.fit(1, VIEW);
+    assert!(other.lines().is_empty());
+    other.talk.fit(1, View::filling((800, 600), 1.5));
+    let fitted = ["Emulation.setDeviceMetricsOverride", "Emulation.setVisibleSize", "Page.stopScreencast", "Page.startScreencast"];
+    assert_eq!(methods(&other.lines()), fitted);
+    other.talk.show(1, false);
+    assert_eq!(methods(&other.lines()), ["Page.stopScreencast"]);
+    // None of a page that nobody looks at.
+    other.talk.fit(1, VIEW);
+    assert_eq!(methods(&other.lines()), fitted[..2]);
+}
+
+#[test]
+fn a_page_goes_nowhere_before_it_heard_how_it_is_to_be() {
+    let mut other = Other::new();
+    other.talk.open(1, "http://localhost:3000/", VIEW);
+    for _ in 0..2 {
+        let line = other.lines().remove(0);
+        other.answer(&line);
+    }
+    let said = other.lines();
+    assert_eq!((said[0]["method"].as_str(), said.last().unwrap()["method"].as_str()), (Some("Page.enable"), Some("Runtime.evaluate")));
+    // What comes meanwhile waits too, and the empty page it begins with is not the one that loads.
+    assert!(other.event("Page.frameStoppedLoading", json!({"frameId": "T1"})).is_empty() && other.talk.pages[&1].place.loading);
+    other.talk.show(1, true);
+    other.talk.look(1, "dark");
+    assert!(other.lines().is_empty());
+    other.answer(said.last().unwrap());
+    assert_eq!(methods(&other.lines()), ["Page.navigate", "Emulation.setEmulatedMedia", "Page.bringToFront", "Page.startScreencast"]);
+    // A page that asks something the moment it is there runs, and does not get to the rest.
+    other.talk.adopt(2, "P".into(), VIEW);
+    let line = other.lines().remove(0);
+    other.answer(&line);
+    assert!(other.lines().iter().all(|l| l["method"] != "Page.getFrameTree"));
+    let news = other.talk.hear(json!({"method": "Page.javascriptDialogOpening", "sessionId": "line to P", "params": {"type": "alert", "message": "Hello"}}));
+    assert_eq!((news.len(), methods(&other.lines())), (1, vec!["Page.getFrameTree"]));
+}
+
+#[test]
+fn a_page_has_its_look_before_it_is_loaded() {
+    let mut other = Other::new();
+    other.talk.open(1, "http://localhost:3000/", VIEW);
+    other.talk.look(1, "dark");
+    let (said, _) = other.answer_all();
+    let order = methods(&said);
+    assert!(order.iter().position(|m| *m == "Emulation.setEmulatedMedia") < order.iter().position(|m| *m == "Page.navigate"));
+    other.talk.look(1, "dark");
+    assert!(other.lines().is_empty());
+    other.talk.look(1, "light");
+    assert_eq!(other.lines()[0]["params"]["features"], json!([{"name": "prefers-color-scheme", "value": "light"}]));
+}
+
+#[test]
+fn a_page_copies_only_right_after_a_press() {
+    let mut other = Other::with_a_page();
+    let copies = |other: &mut Other| other.event("Runtime.bindingCalled", json!({"name": "polarisCopies", "payload": "words"}));
+    assert!(copies(&mut other).is_empty());
+    other.talk.mouse(1, Mouse::Moved, (1.0, 1.0), Held::default());
+    assert!(copies(&mut other).is_empty());
+    other.talk.mouse(1, Mouse::Pressed(Button::Left, 1), (1.0, 1.0), Held::default());
+    assert_eq!(copies(&mut other), [News::Copied("words".into())]);
+    other.talk.pages.get_mut(&1).unwrap().pressed = Instant::now().checked_sub(PRESSED);
+    assert!(copies(&mut other).is_empty());
+    other.talk.key(1, Key { down: true, ..Key::default() });
+    assert_eq!(copies(&mut other).len(), 1);
+    assert!(other.event("Runtime.bindingCalled", json!({"name": "polarisCopies", "payload": ""})).is_empty(), "nothing was selected");
+}
+
+#[test]
+fn a_browser_without_a_window_goes_by_the_name_of_one_with() {
+    let told = agent("Mozilla/5.0 HeadlessChrome/159.0.0.0 Safari/537.36", "HeadlessChrome/159.0.8154.112").unwrap();
+    assert_eq!(told["userAgent"], "Mozilla/5.0 Chrome/159.0.0.0 Safari/537.36");
+    let more = &told["userAgentMetadata"];
+    assert_eq!((&more["brands"][0], &more["fullVersionList"][0]["version"]), (&json!({"brand": "Chromium", "version": "159"}), &json!("159.0.8154.112")));
+    assert_eq!(agent("Mozilla/5.0 Chrome/159.0.0.0", "Chrome/159.0.8154.112"), None);
+}
+
+#[test]
+fn a_tab_closed_before_it_is_there_leaves_nothing_behind() {
+    let mut other = Other::new();
+    other.talk.open(1, "http://localhost:3000/", VIEW);
+    other.talk.pages.remove(&1);
+    assert_eq!(methods(&other.answer_all().0), ["Target.createTarget", "Target.closeTarget"]);
+}
+
+#[test]
+fn a_place_is_told_when_it_is_another_one() {
+    let mut other = Other::with_a_page();
+    assert!(place(&other.event("Page.frameStartedLoading", json!({"frameId": "T1"}))).unwrap().loading);
+    // A frame of the page is not the page.
+    assert!(other.event("Page.frameNavigated", json!({"frame": {"id": "F2", "parentId": "T1", "url": "http://ads.example/"}})).is_empty());
+    let blank = json!({"id": 1, "url": "about:blank", "title": ""});
+    other.history = json!({"currentIndex": 1, "entries": [blank, {"id": 4, "url": "http://localhost:3000/", "title": "Harbor"}]});
+    let news = other.event("Page.frameNavigated", json!({"frame": {"id": "T1", "url": "http://localhost:3000/", "urlFragment": "#top"}}));
+    assert_eq!(place(&news).unwrap().url, "http://localhost:3000/#top");
+    let (_, news) = other.answer_all();
+    let now = place(&news).unwrap();
+    // The empty page a tab begins with is none to go back to.
+    assert_eq!((now.title.as_str(), now.back, now.forward), ("Harbor", false, false));
+    other.history = json!({"currentIndex": 2, "entries": [blank, {"id": 4, "url": "http://localhost:3000/", "title": "Harbor"}, {"id": 7, "url": "http://localhost:3000/a", "title": "localhost:3000/a"}]});
+    other.event("Page.navigatedWithinDocument", json!({"frameId": "T1", "url": "http://localhost:3000/a"}));
+    let (_, news) = other.answer_all();
+    let now = place(&news).unwrap();
+    assert_eq!((now.title.as_str(), now.back, now.forward), ("", true, false), "an address is no title");
+    // Asked at the wrong moment, the browser speaks of the page before.
+    other.event("Page.navigatedWithinDocument", json!({"frameId": "T1", "url": "http://localhost:3000/b"}));
+    other.history["entries"][2]["title"] = "Berths".into();
+    assert_eq!(place(&other.answer_all().1).map(|p| p.title.as_str()).unwrap_or_default(), "");
+    other.talk.step(1, -1);
+    other.talk.step(1, 1);
+    let said = other.lines();
+    assert_eq!((said.len(), &said[0]["params"]["entryId"]), (1, &json!(4)));
+    assert_eq!(place(&other.event("Page.frameStoppedLoading", json!({"frameId": "T1"}))).map(|p| p.loading), Some(false));
+    assert!(other.event("Page.frameStoppedLoading", json!({"frameId": "T1"})).is_empty(), "nothing new");
+}
+
+#[test]
+fn an_address_without_a_page_says_why() {
+    let mut other = Other::with_a_page();
+    other.talk.go(1, "http://localhost:9/");
+    let line = other.lines().remove(0);
+    let news = other.talk.hear(json!({"id": line["id"], "result": {"frameId": "T1", "errorText": "net::ERR_CONNECTION_REFUSED"}}));
+    assert!(matches!(&news[..], [(1, News::Place(p))] if p.failed.as_deref() == Some("ERR_CONNECTION_REFUSED") && !p.loading && p.url == "http://localhost:9/"));
+    // One that another took the place of is no failure.
+    other.talk.go(1, "http://localhost:3000/a.zip");
+    other.talk.go(1, "http://localhost:3000/b.zip");
+    let lines = other.lines();
+    let aborted = |line: &Value| json!({"id": line["id"], "result": {"errorText": "net::ERR_ABORTED"}});
+    assert!(other.talk.hear(aborted(&lines[0])).is_empty());
+    // After one that was a file the page is the one before, which the window has to hear of.
+    assert!(matches!(&other.talk.hear(aborted(&lines[1]))[..], [(1, News::Place(p))] if p.url == "http://localhost:9/"));
+    // Gone back to, there is only the browser's own page to ask.
+    assert!(other.event("Page.frameNavigated", json!({"frame": {"id": "T1", "url": "chrome-error://chromewebdata/", "unreachableUrl": "http://gone.example/"}})).is_empty());
+    let line = other.lines().remove(0);
+    let news: Vec<_> = other.talk.hear(json!({"id": line["id"], "result": {"result": {"value": "ERR_NAME_NOT_RESOLVED"}}})).into_iter().map(|(_, n)| n).collect();
+    let now = place(&news).unwrap();
+    assert_eq!((now.url.as_str(), now.failed.as_deref()), ("http://gone.example/", Some("ERR_NAME_NOT_RESOLVED")));
+    other.event("Page.frameNavigated", json!({"frame": {"id": "T1", "url": "http://localhost:3000/"}}));
+    assert_eq!(other.talk.pages[&1].place.failed, None);
+}
+
+#[test]
+fn moves_and_the_wheel_go_one_at_a_time() {
+    let mut other = Other::with_a_page();
+    let held = Held::default();
+    for x in 1..=5 {
+        other.talk.mouse(1, Mouse::Moved, (x as f32, 9.0), held);
+    }
+    let first = other.lines();
+    assert_eq!((first.len(), &first[0]["params"]["x"]), (1, &json!(1.0)));
+    other.answer(&first[0]);
+    let next = other.lines();
+    assert_eq!((next.len(), &next[0]["params"]["x"]), (1, &json!(5.0)), "the ones between are of no use");
+    // A press is not held up, and comes where the mouse went before.
+    other.talk.mouse(1, Mouse::Moved, (8.0, 9.0), held);
+    other.talk.mouse(1, Mouse::Pressed(Button::Left, 1), (8.0, 9.0), Held { shift: true, ..held });
+    let press = other.lines();
+    assert_eq!(press.iter().map(|l| l["params"]["type"].as_str().unwrap()).collect::<Vec<_>>(), ["mouseMoved", "mousePressed"]);
+    assert_eq!((&press[1]["params"]["buttons"], &press[1]["params"]["modifiers"]), (&json!(1), &json!(8)));
+    for _ in 0..3 {
+        other.talk.mouse(1, Mouse::Rolled(0.0, 40.0), (8.0, 9.0), held);
+    }
+    let roll = other.lines();
+    assert_eq!((roll.len(), &roll[0]["params"]["deltaY"]), (1, &json!(40.0)));
+    other.answer(&roll[0]);
+    assert_eq!(other.lines()[0]["params"]["deltaY"], json!(80.0), "what came meanwhile, in one");
+}
+
+#[test]
+fn what_is_dragged_is_dropped_where_the_button_is_let_go() {
+    let mut other = Other::with_a_page();
+    let held = Held::default();
+    other.talk.mouse(1, Mouse::Pressed(Button::Left, 1), (10.0, 10.0), held);
+    other.lines();
+    other.event("Input.dragIntercepted", json!({"data": {"items": [{"mimeType": "text/plain", "data": "x"}]}}));
+    other.talk.mouse(1, Mouse::Moved, (20.0, 10.0), held);
+    other.talk.mouse(1, Mouse::Released(Button::Left, 1), (30.0, 10.0), held);
+    let said = other.lines();
+    assert_eq!(said.iter().map(|l| l["params"]["type"].as_str().unwrap()).collect::<Vec<_>>(), ["dragEnter", "dragOver", "drop", "mouseReleased"]);
+    assert_eq!((&said[2]["params"]["x"], &said[2]["params"]["data"]["items"][0]["data"]), (&json!(30.0), &json!("x")));
+    // From then on it is a mouse again.
+    other.talk.mouse(1, Mouse::Moved, (40.0, 10.0), held);
+    assert_eq!(other.lines()[0]["method"], "Input.dispatchMouseEvent");
+}
+
+#[test]
+fn a_page_can_open_one_and_close_itself() {
+    let mut other = Other::with_a_page();
+    let made = |target: &str, opener: &str| json!({"method": "Target.targetCreated", "params": {"targetInfo": {"targetId": target, "type": "page", "openerId": opener}}});
+    assert!(other.talk.hear(made("X", "somebody")).is_empty(), "none of ours");
+    assert_eq!(other.talk.hear(made("P", "T1")), [(1, News::Opened { target: "P".into() })]);
+    // It was at its address before there was a line to it.
+    other.frame = json!({"id": "P", "url": "http://localhost:3000/new", "urlFragment": "#top"});
+    other.talk.adopt(2, "P".into(), VIEW);
+    let (said, news) = other.answer_all();
+    assert!(methods(&said).contains(&"Emulation.setVisibleSize") && !methods(&said).contains(&"Page.navigate"), "it goes its own way");
+    assert_eq!(place(&news).map(|p| (p.url.as_str(), p.loading)), Some(("http://localhost:3000/new#top", false)));
+    // One that goes nowhere is no more than an empty page.
+    other.frame = json!({"id": "Q", "url": "about:blank"});
+    other.talk.adopt(3, "Q".into(), VIEW);
+    assert_eq!(place(&other.answer_all().1).map(|p| (p.url.as_str(), p.loading)), Some(("about:blank", false)));
+    other.talk.pages.remove(&3);
+    assert_eq!(other.talk.hear(json!({"method": "Target.targetDestroyed", "params": {"targetId": "P"}})), [(2, News::Closed)]);
+    assert_eq!(other.talk.pages.keys().collect::<Vec<_>>(), [&1]);
+}
+
+#[test]
+fn the_next_picture_waits_until_this_one_was_seen() {
+    let mut other = Other::with_a_page();
+    assert_eq!(other.event("Page.screencastFrame", json!({"data": "cG5n", "sessionId": 7})), [News::Picture(b"png".to_vec())]);
+    assert!(other.lines().is_empty());
+    other.talk.next_pictures();
+    let said = other.lines();
+    assert_eq!((said.len(), said[0]["method"].as_str(), &said[0]["params"]["sessionId"]), (1, Some("Page.screencastFrameAck"), &json!(7)));
+}
+
+#[test]
+fn a_list_is_shown_where_its_field_was_pressed() {
+    let mut other = Other::with_a_page();
+    // Pressed in a frame that begins 100 further right and 50 further down, at one and a half the size.
+    other.talk.mouse(1, Mouse::Pressed(Button::Left, 1), (180.0, 90.0), Held::default());
+    let list = json!({"list": {"x": 15, "y": 5, "w": 60, "h": 20, "dx": 5, "dy": 5, "now": 1, "choices": [{"n": 0, "words": "One", "group": "", "off": false}, {"n": 2, "words": "Three", "group": "Odd", "off": true}]}});
+    let news = other.event("Runtime.bindingCalled", json!({"name": "polarisTells", "payload": list.to_string(), "executionContextId": 12}));
+    let [News::List(list)] = &news[..] else { panic!("{news:?}") };
+    assert_eq!((list.at, list.chosen, list.choices.len()), ([115.0, 55.0, 60.0, 20.0], 1, 2));
+    assert_eq!(list.choices[1], Choice { number: 2, words: "Three".into(), group: "Odd".into(), off: true });
+    assert_eq!(other.talk.pages[&1].listing, Some(12));
+    assert_eq!(other.event("Runtime.bindingCalled", json!({"name": "polarisTells", "payload": "{\"pointer\":\"text\"}", "executionContextId": 12})), [News::Pointer("text".into())]);
+}
+
+#[test]
+fn addresses_as_people_type_them() {
+    for (typed, meant) in [
+        ("localhost:5173", "http://localhost:5173"),
+        (" 127.0.0.1/a ", "http://127.0.0.1/a"),
+        ("[::1]:80/", "http://[::1]:80/"),
+        ("shop.localhost:3000", "http://shop.localhost:3000"),
+        (":3000", "http://localhost:3000"),
+        ("8080", "http://localhost:8080"),
+        ("example.com/a?b=c", "https://example.com/a?b=c"),
+        ("localhostess.com", "https://localhostess.com"),
+        ("HTTP://example.com", "HTTP://example.com"),
+    ] {
+        assert_eq!(address(typed).as_deref(), Some(meant), "{typed}");
+    }
+    for typed in ["", "  ", "two words", "file:///etc/passwd", "javascript://x", "http://", "/path"] {
+        assert_eq!(address(typed), None, "{typed}");
+    }
+}
+
+#[test]
+fn an_address_is_shown_without_its_sign_in() {
+    let url = "https://me:pass@example.com:8443/a?b=c@d#e";
+    assert_eq!((host(url), label(url)), ("example.com:8443", "example.com:8443/a?b=c@d#e"));
+    assert_eq!((host("http://localhost:3000/"), label("http://localhost:3000/")), ("localhost:3000", "localhost:3000"));
+    assert_eq!(label("http://localhost:3000/a/"), "localhost:3000/a/");
+    assert_eq!(label("http://localhost:3000?a/"), "localhost:3000?a/");
+    assert_eq!((host("about:blank"), label("about:blank"), host("file:///etc")), ("", "about:blank", ""));
+}
+
+#[test]
+fn a_browser_in_a_snap_is_told_from_others() {
+    let dir = std::env::temp_dir().join(format!("polaris-snap-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = |name: &str, words: &str| {
+        std::fs::write(dir.join(name), words).unwrap();
+        dir.join(name)
+    };
+    assert!(is_snap(&file("chromium-browser", "#!/bin/sh\nexec /snap/bin/chromium \"$@\"\n")));
+    assert!(!is_snap(&file("google-chrome", "#!/bin/bash\nexec -a \"$0\" \"$HERE/chrome\" \"$@\"\n")));
+    assert!(!is_snap(&dir.join("none")));
+    let snap = file("snap", "");
+    #[cfg(unix)]
+    let snap = {
+        std::os::unix::fs::symlink(&snap, dir.join("chromium")).unwrap();
+        dir.join("chromium")
+    };
+    assert!(is_snap(&snap));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_page_is_in_the_list_once_and_on_top() {
+    let mut visits = vec![];
+    remember(&mut visits, "http://me:pass@localhost:3000/", "Harbor", 1);
+    remember(&mut visits, "http://localhost:3000/a", "", 2);
+    remember(&mut visits, "http://localhost:3000/", "", 3);
+    remember(&mut visits, "about:blank", "", 4);
+    let visit = |url: &str, title: &str, at: u64| Visit { url: url.into(), title: title.into(), at };
+    assert_eq!(visits, [visit("http://localhost:3000/", "Harbor", 3), visit("http://localhost:3000/a", "", 2)]);
+    for n in 0..60 {
+        remember(&mut visits, &format!("http://localhost:3000/{n}"), &"x".repeat(600), n);
+    }
+    assert_eq!((visits.len(), visits[0].at, visits[0].title.len()), (VISITS, 59, TITLE));
+}
+
+#[test]
+fn a_mac_is_told_what_a_key_does() {
+    let key = |key: &str, shift: bool| Key { down: true, key: key.into(), held: Held { meta: true, shift, ..Held::default() }, ..Key::default() };
+    assert_eq!((mac_command(&key("a", false)), mac_command(&key("c", false))), (Some("selectAll"), Some("copy")));
+    assert_eq!((mac_command(&key("z", false)), mac_command(&key("Z", true))), (Some("undo"), Some("redo")));
+    assert_eq!(mac_command(&key("ArrowLeft", true)), Some("moveToLeftEndOfLineAndModifySelection"));
+    assert_eq!(mac_command(&key("r", false)), None);
+    assert_eq!(mac_command(&Key { down: false, ..key("a", false) }), None);
+    assert_eq!(mac_command(&Key { held: Held::default(), ..key("a", false) }), None);
+}
+
+#[test]
+fn a_page_fills_its_place_at_every_scale() {
+    assert_eq!(View::filling((600, 450), 1.5), VIEW);
+    assert_eq!(View::filling((701, 1), 1.5).page, (468, 1), "no strip is left at the edge");
+    assert_eq!(View::filling((0, 0), 1.0), View { page: (1, 1), pixels: (1, 1), scale: 1.0 });
+}
+
+#[test]
+fn a_browser_is_asked_to_end_and_its_pipe_closed() {
+    let (from, mut says) = std::io::pipe().unwrap();
+    let (hears, to) = std::io::pipe().unwrap();
+    let (up, started) = mpsc::channel();
+    let (news, told) = mpsc::channel();
+    let browser = Browser::over(from, to, Arc::new(move |tab, n| news.send((tab, n)).unwrap()), up);
+    let mut lines = BufReader::new(hears).split(0).map(|l| serde_json::from_slice::<Value>(&l.unwrap()).unwrap());
+    assert_eq!(lines.next().unwrap()["method"], "Browser.getVersion");
+    says.write_all(b"{\"id\":1,\"result\":{\"userAgent\":\"HeadlessChrome/1\"}}\0").unwrap();
+    started.recv_timeout(Duration::from_secs(20)).unwrap();
+    assert_eq!(browser.with(|t| t.agent.clone()).unwrap()["userAgent"], "Chrome/1");
+    browser.open(3, "http://localhost:1/", VIEW);
+    let id = lines.find(|l| l["method"] == "Target.createTarget").unwrap()["id"].clone();
+    says.write_all(format!("{}\0", json!({"id": id, "error": {"message": "no more"}})).as_bytes()).unwrap();
+    assert!(matches!(told.recv_timeout(Duration::from_secs(20)), Ok((3, News::Place(p))) if p.failed.as_deref() == Some("no more")));
+    drop(browser);
+    assert_eq!(lines.next().unwrap()["method"], "Browser.close");
+    assert!(lines.next().is_none(), "the pipe is closed");
+}
+
+/// With the browser of this computer, if it has one: `cargo test -p polaris-core -- --ignored a_browser_of_this_computer`.
+#[test]
+#[ignore = "starts a browser"]
+fn a_browser_of_this_computer_shows_a_page_that_can_be_used() {
+    let Some(program) = find() else { return eprintln!("there is no browser here") };
+    let page = r#"<!doctype html><title>Harbor</title><body style="margin:0;font:16px sans-serif"><button style="position:absolute;left:0;top:0;width:200px;height:100px" onclick="document.title='Pressed'">Press</button>
+<select style="position:absolute;left:0;top:120px;width:200px;height:40px" onchange="document.title=this.value"><option>One<option>Two</select><input style="position:absolute;left:0;top:200px;width:200px;height:40px" oninput="document.title=this.value">
+<p style="position:absolute;left:0;top:260px;width:380px">Some words to select</p><button style="position:absolute;left:220px;top:0;width:100px;height:40px" onclick="navigator.clipboard.writeText('by a button')">Copy</button>
+<button style="position:absolute;left:220px;top:60px;width:100px;height:40px" onclick="getSelection().selectAllChildren(document.querySelector('p'));document.execCommand('copy')">Copy</button><a style="position:absolute;left:220px;top:120px;width:100px;height:40px" href="/other" target="_blank">Another</a><div style="height:3000px">"#;
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = server.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        // Browsers open more connections than they use at once: none may keep the others waiting.
+        for mut stream in server.incoming().flatten() {
+            std::thread::spawn(move || {
+                let mut ask = [0; 4096];
+                let _ = stream.read(&mut ask);
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{page}", page.len());
+            });
+        }
+    });
+    let profile = std::env::temp_dir().join(format!("polaris-browser-test-{}", std::process::id()));
+    let (news, told) = mpsc::channel();
+    let browser = Browser::start(&program, &profile, move |tab, n| drop(news.send((tab, n)))).unwrap();
+    let mut size = (0, 0);
+    let mut wait = |what: &str, until: &mut dyn FnMut(&News) -> bool| {
+        let end = Instant::now() + Duration::from_secs(30);
+        loop {
+            match told.recv_timeout(end.saturating_duration_since(Instant::now())) {
+                Ok((_, n)) => {
+                    if let News::Picture(png) = &n {
+                        let number = |at: usize| u32::from_be_bytes(png[at..at + 4].try_into().unwrap());
+                        size = (number(16), number(20));
+                    }
+                    if until(&n) {
+                        return size;
+                    }
+                }
+                Err(_) => panic!("{what} did not happen"),
+            }
+        }
+    };
+    let titled = |title: &'static str| move |n: &News| matches!(n, News::Place(p) if p.title == title);
+    browser.open(1, &format!("http://127.0.0.1:{port}/"), VIEW);
+    browser.show(1, true);
+    wait("the page", &mut titled("Harbor"));
+    wait("a picture in the pixels of the screen", &mut |n| matches!(n, News::Picture(_)));
+    let click = |x: f32, y: f32| {
+        for does in [Mouse::Moved, Mouse::Pressed(Button::Left, 1), Mouse::Released(Button::Left, 1)] {
+            browser.mouse(1, does, (x * 1.5, y * 1.5), Held::default());
+        }
+    };
+    click(100.0, 50.0);
+    wait("the press of the button", &mut titled("Pressed"));
+    // The list of a field is told, and picked from.
+    click(100.0, 140.0);
+    let mut listed = None;
+    wait("the list", &mut |n| {
+        if let News::List(l) = n {
+            listed = Some(l.clone());
+        }
+        listed.is_some()
+    });
+    let listed = listed.unwrap();
+    assert_eq!(listed.choices.iter().map(|c| c.words.as_str()).collect::<Vec<_>>(), ["One", "Two"]);
+    assert!((listed.at[1] - 120.0).abs() < 2.0, "{:?}", listed.at);
+    browser.pick(1, Some(1));
+    wait("the choice", &mut titled("Two"));
+    click(100.0, 220.0);
+    browser.key(1, Key { down: true, key: "a".into(), code: "KeyA".into(), number: 65, text: Some("a".into()), ..Key::default() });
+    browser.paste(1, "b \u{fc}".into());
+    wait("what was typed and pasted", &mut titled("ab \u{fc}"));
+    browser.key(1, Key { down: true, key: "a".into(), code: "KeyA".into(), number: 65, held: Held { ctrl: !cfg!(target_os = "macos"), meta: cfg!(target_os = "macos"), ..Held::default() }, ..Key::default() });
+    browser.key(1, Key { down: true, key: "c".into(), code: "KeyC".into(), number: 67, held: Held { ctrl: !cfg!(target_os = "macos"), meta: cfg!(target_os = "macos"), ..Held::default() }, ..Key::default() });
+    wait("the copy of all that was typed", &mut |n| *n == News::Copied("ab \u{fc}".into()));
+    click(270.0, 20.0);
+    wait("a copy by the page's script", &mut |n| *n == News::Copied("by a button".into()));
+    click(270.0, 80.0);
+    wait("a copy of the page's selection", &mut |n| *n == News::Copied("Some words to select".into()));
+    // A page that this one opens may be there before it is heard of.
+    click(270.0, 140.0);
+    let mut target = String::new();
+    wait("another page", &mut |n| {
+        if let News::Opened { target: t } = n {
+            target = t.clone();
+        }
+        !target.is_empty()
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    browser.adopt(2, target, VIEW);
+    wait("its address", &mut |n| matches!(n, News::Place(p) if p.url.ends_with("/other") && p.title == "Harbor"));
+    browser.close(2);
+    browser.shoot(1);
+    wait("a picture that was asked for", &mut |n| matches!(n, News::Shot(_)));
+    // Another size, and what is known of a place that does not answer.
+    for (at, pixels) in [(901, 700), (640, 700), (640, 380), (1200, 380), (1200, 900), (901, 700)].into_iter().enumerate() {
+        browser.fit(1, View::filling(pixels, if at % 2 == 0 { 2.0 } else { 1.5 }));
+        let bytes = [pixels.0.to_be_bytes(), pixels.1.to_be_bytes()].concat();
+        assert_eq!(wait("a picture of another size", &mut |n| matches!(n, News::Picture(p) if p[16..24] == bytes)), pixels);
+    }
+    browser.go(1, "http://127.0.0.1:9/");
+    wait("the reason", &mut |n| matches!(n, News::Place(p) if p.failed.is_some() && p.back));
+    browser.back(1);
+    wait("the page before", &mut |n| matches!(n, News::Place(p) if p.failed.is_none() && p.forward && !p.back && p.title == "ab \u{fc}"));
+    drop(browser);
+    wait("its end", &mut |n| *n == News::Ended);
+    let _ = std::fs::remove_dir_all(profile);
+}
