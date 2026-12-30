@@ -65,7 +65,7 @@ fn lock_or_ask(home: &Path, folder: Option<&Path>, patience: Duration) -> Result
         }
         if !asked {
             // From here, as the other process has a folder of its own to start from.
-            let folder = folder.and_then(|f| f.canonicalize().ok());
+            let folder = folder.and_then(|f| crate::platform::real_path(f).ok());
             let new = home.join(format!("open-request.{}", std::process::id()));
             write_private(&new, &serde_json::to_vec(&folder).unwrap_or_else(|_| b"null".to_vec()))
                 .and_then(|_| std::fs::rename(&new, request(home)))
@@ -125,7 +125,7 @@ mod tests {
                 }
             });
             assert!(lock_or_ask(&home, Some(&folder), soon).unwrap().is_none(), "the first window took it");
-            assert_eq!(window.join().unwrap(), Some(folder.canonicalize().unwrap()));
+            assert_eq!(window.join().unwrap(), Some(crate::platform::real_path(&folder).unwrap()));
         });
 
         // Started again while the first window closes.

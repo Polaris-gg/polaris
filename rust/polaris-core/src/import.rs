@@ -204,7 +204,7 @@ fn merge(store: &mut Store, projects: Vec<Incoming>, report: &mut Report) {
             continue;
         }
         // A project Polaris already has keeps its name and its hidden state.
-        let existing = p.path.canonicalize().ok().and_then(|c| store.state.projects.iter().find(|x| x.path == c).map(|x| x.id.clone()));
+        let existing = crate::platform::real_path(&p.path).ok().and_then(|c| store.state.projects.iter().find(|x| x.path == c).map(|x| x.id.clone()));
         let pid = match existing {
             Some(id) => {
                 report.already += 1;

@@ -185,8 +185,8 @@ pub fn bring_back(repo: &Path, path: &Path, branch: &str) -> Result<()> {
 /// A path as the system names it, so that two can be compared. A folder that is not there goes by
 /// the one it was in.
 pub fn real(path: &Path) -> PathBuf {
-    let whole = path.canonicalize().ok();
-    whole.or_else(|| Some(path.parent()?.canonicalize().ok()?.join(path.file_name()?))).unwrap_or_else(|| path.to_owned())
+    let whole = crate::platform::real_path(path).ok();
+    whole.or_else(|| Some(crate::platform::real_path(path.parent()?).ok()?.join(path.file_name()?))).unwrap_or_else(|| path.to_owned())
 }
 
 /// Whether a worktree has uncommitted changes (including new files).
