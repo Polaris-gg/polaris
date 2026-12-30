@@ -632,6 +632,7 @@ mod tests {
         // Kept across a restart, and a thread that never forked writes nothing about it.
         let again = Store::open(dir.join("s.json")).unwrap();
         assert_eq!(again.state.threads.iter().find(|t| t.id == fork).unwrap().fork, Some(Fork { from: src.clone(), at: 3, detached: false }));
+        s.save_now().unwrap();
         let raw = std::fs::read_to_string(dir.join("s.json")).unwrap();
         assert_eq!(raw.matches("\"fork\"").count(), 1, "only the fork has the field");
         assert!(s.fork_thread("thread-gone", 0).is_err());
@@ -730,6 +731,7 @@ mod tests {
         // The fork made before that point keeps its mark here; the later one has none any more.
         assert_eq!((fork_of(&s, &early).detached, fork_of(&s, &late).detached), (false, true));
         // Saved, and a thread that never went back writes nothing new.
+        s.save_now().unwrap();
         let raw = std::fs::read_to_string(dir.join("s.json")).unwrap();
         assert_eq!((raw.matches("\"detached\"").count(), raw.matches("\"base\"").count()), (1, 0));
 
@@ -810,6 +812,7 @@ mod tests {
         s.rewind_thread(&src, 2, true).unwrap();
         assert!(of(&s, &src).handoffs.is_empty());
         // Kept across a restart, and a thread without one writes nothing about it.
+        s.save_now().unwrap();
         let raw = std::fs::read_to_string(dir.join("s.json")).unwrap();
         assert_eq!(raw.matches("\"handoffs\"").count(), 1, "only the late fork has the field");
         s.merge_back(&fork, false).unwrap();
@@ -906,7 +909,7 @@ mod tests {
         (t.messages, t.session_id) = (vec![user("look at it", 1), reply("I did"), user("fix it", 2)].into(), Some("c1".into()));
         s.rewind_thread(&id, 2, true).unwrap();
         assert!(of(&s, &id).back.is_none() && of(&s, &id).seed.is_some());
-        s.save().unwrap();
+        s.save_now().unwrap();
         let raw = std::fs::read_to_string(dir.join("s.json")).unwrap();
         assert_eq!((raw.matches("\"marks\"").count(), raw.matches("\"back\"").count()), (4, 4), "the forks alone write of it");
     }
