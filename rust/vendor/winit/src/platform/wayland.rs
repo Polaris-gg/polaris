@@ -16,12 +16,26 @@
 
 use std::ffi::c_void;
 use std::ptr::NonNull;
+use std::sync::Mutex;
 
 use crate::event_loop::{ActiveEventLoop, EventLoop, EventLoopBuilder};
 use crate::monitor::MonitorHandle;
 use crate::window::{Window, WindowAttributes};
 
 pub use crate::window::Theme;
+
+static ACTIVATION_TOKEN: Mutex<Option<String>> = Mutex::new(None);
+
+/// Polaris: takes what the compositor gave out with a press on a notification. The next
+/// [`Window::focus_window`] brings its window to the front with it; without one it does nothing on
+/// Wayland.
+pub fn hand_activation_token(token: String) {
+    *ACTIVATION_TOKEN.lock().unwrap() = Some(token);
+}
+
+pub(crate) fn take_activation_token() -> Option<String> {
+    ACTIVATION_TOKEN.lock().unwrap().take()
+}
 
 /// Additional methods on [`ActiveEventLoop`] that are specific to Wayland.
 pub trait ActiveEventLoopExtWayland {

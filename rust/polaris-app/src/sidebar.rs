@@ -2,6 +2,7 @@
 //! the Working, Snoozed and Settled shelves over the footer.
 
 use crate::app::*;
+use crate::checkpoints::CheckpointMsg;
 use crate::fit::fit;
 use crate::icons::icon;
 use crate::theme::Tokens;
@@ -583,15 +584,15 @@ impl App {
         }
         if !menu.snoozing && self.project(&th.project_id).is_some_and(|p| p.remote.is_none()) {
             rows.push(it("terminal", "Open terminal", Msg::Terminal(id.clone())).el(t));
-            if self.store.state.movable_draft(&id) {
+            if self.movable(&id) {
                 rows.push(it("git-fork", "Create worktree", Msg::CreateWorktree(id.clone())).el(t));
             }
             if menu.restoring {
-                rows.push(it("undo-2", "Replace files and index?", Msg::RestoreCheckpoint(id.clone())).danger().el(t));
+                rows.push(it("undo-2", "Replace files and index?", Msg::Checkpoint(CheckpointMsg::Restore(id.clone()))).danger().el(t));
                 rows.push(it("x", "Cancel", Msg::CloseThreadMenu).el(t));
             } else {
-                rows.push(it("check-check", "Save checkpoint", Msg::SaveCheckpoint(id.clone())).el(t));
-                rows.push(it("history", "Restore checkpoint…", Msg::ConfirmRestore).el(t));
+                rows.push(it("check-check", "Save checkpoint", Msg::Checkpoint(CheckpointMsg::Save(id.clone()))).el(t));
+                rows.push(it("history", "Restore checkpoint…", Msg::Checkpoint(CheckpointMsg::Ask)).el(t));
             }
             rows.push(ui::menu_rule(t));
         }

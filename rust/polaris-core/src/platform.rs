@@ -1035,6 +1035,29 @@ pub fn open_terminal(dir: &std::path::Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Ends this process at once. Nothing is run any more, neither of its own nor of a library's.
+#[cfg(windows)]
+pub fn end_now(code: u8) -> ! {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn TerminateProcess(process: isize, code: u32) -> i32;
+    }
+    // SAFETY: the handle is this process's own, which needs no closing.
+    unsafe { TerminateProcess(GetCurrentProcess(), code.into()) };
+    std::process::abort()
+}
+
+/// Ends this process at once. Nothing is run any more, neither of its own nor of a library's.
+#[cfg(unix)]
+pub fn end_now(code: u8) -> ! {
+    unsafe extern "C" {
+        fn _exit(code: i32) -> !;
+    }
+    // SAFETY: it takes a number and does not come back.
+    unsafe { _exit(code.into()) }
+}
+
 /// Stops an agent process the way Ctrl+C would, so it can save its state, then kills it
 /// if it is still running after `grace`. Returns at once; the waiting happens on a thread, and
 /// what comes back is ready once the process has gone.

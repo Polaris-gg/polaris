@@ -20,7 +20,9 @@ use iced::{Alignment, Background, Border, Color, Length, Padding, Task};
 use polaris_core::keywords::Combo;
 use polaris_core::model::*;
 use polaris_core::scripts::{self as rules, Icon, Place, Script};
+use polaris_core::worktree;
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// So many lines of a setup action's output show (`OUTPUT_TAIL_LINES`).
@@ -64,8 +66,9 @@ pub enum ScriptMsg {
     /// The setup action of a thread's worktree printed a line, or came to its end.
     Line(String, String),
     Done(String, Result<(), String>),
-    /// The worktree of a thread that goes on is there again, or could not be made.
-    Back(String, Result<(), String>),
+    /// The worktree of a thread that goes on is there again, or the one that it was to get (which is
+    /// this), or it could not be made.
+    Back(String, Result<Option<WorktreeRef>, String>),
     Cancel(String),
     Again(String),
     Dismiss(String),
@@ -90,11 +93,24 @@ pub struct Editing {
     doubt: bool,
 }
 
-/// The setup action of a thread's worktree, while it runs and after it failed.
+/// What the folder of a thread waits for.
+#[derive(Clone, Copy, PartialEq)]
+enum Step {
+    /// The project's setup action.
+    Script,
+    /// A worktree of its own.
+    New,
+    /// Its worktree, which was gone.
+    Again,
+    /// The files of a checkpoint.
+    Files,
+}
+
+/// The setup action of a thread's worktree, or what comes before it, while it runs and after it
+/// failed.
 pub struct SettingUp {
     name: String,
-    /// It makes the worktree itself, which was gone.
-    checkout: bool,
+    step: Step,
     /// The thread's messages wait for its end.
     wait: bool,
     lines: VecDeque<String>,
@@ -125,6 +141,17 @@ impl Scripts {
     /// Whether a setup action runs: its clock ticks.
     pub fn at_work(&self) -> bool {
         self.setting_up.values().any(|s| s.failed.is_none())
+    }
+
+    /// A thread's messages wait while the files in its folder go back to a checkpoint. Dropped, the
+    /// handle ends the wait, but not what git does.
+    pub fn wait_for_files(&mut self, thread_id: &str, work: iced::task::Handle) {
+        let it = SettingUp { name: String::new(), step: Step::Files, wait: true, lines: VecDeque::new(), since: now_secs(), failed: None, _work: work.abort_on_drop() };
+        self.setting_up.insert(thread_id.to_owned(), it);
+    }
+
+    pub fn files_are_back(&mut self, thread_id: &str) {
+        self.setting_up.remove(thread_id);
     }
 
     /// Whether a thread's messages wait for its worktree to be set up.
@@ -287,8 +314,18 @@ impl App {
             ScriptMsg::Back(thread, end) => {
                 let waited = self.scripts.setting_up.remove(&thread);
                 match end {
-                    // It is as good as new: it is set up as one, and then what was sent goes.
-                    Ok(()) if waited.is_some() => return Task::batch([self.set_up_worktree(&thread), self.refresh_git(), self.queue_next(&thread)]),
+                    // One that is there again is as good as new: it is set up as one, and then what
+                    // was sent goes.
+                    Ok(new) if waited.is_some() => {
+                        if let Some(w) = new {
+                            self.say(crate::notes::Tone::Good, "Worktree created", format!("The thread works on {} now.", w.branch));
+                            if let Some(t) = self.store.thread_mut(&thread) {
+                                t.worktree = Some(w);
+                            }
+                            self.persist();
+                        }
+                        return Task::batch([self.set_up_worktree(&thread), self.refresh_git(), self.queue_next(&thread)]);
+                    }
                     Err(why) if waited.is_some() => {
                         self.task_stopped(&thread, &why);
                         self.scripts.setting_up.extend(waited.map(|s| (thread.clone(), SettingUp { failed: Some((now_secs(), why)), ..s })));
@@ -305,8 +342,11 @@ impl App {
                 self.hold_queue(&thread);
             }
             ScriptMsg::Again(thread) => {
-                let checkout = self.scripts.setting_up.remove(&thread).is_some_and(|s| s.checkout);
-                return if checkout { self.bring_back(&thread) } else { self.set_up_worktree(&thread) };
+                return match self.scripts.setting_up.remove(&thread).map(|s| s.step) {
+                    Some(Step::New) => self.new_worktree(&thread),
+                    Some(Step::Again) => self.bring_back(&thread),
+                    _ => self.set_up_worktree(&thread),
+                };
             }
             ScriptMsg::Dismiss(thread) => {
                 self.scripts.setting_up.remove(&thread);
@@ -410,16 +450,49 @@ impl App {
     pub(crate) fn bring_back(&mut self, thread_id: &str) -> Task<Msg> {
         let Some(t) = self.thread(thread_id) else { return Task::none() };
         let Some((p, w)) = self.project(&t.project_id).zip(t.worktree.clone()) else { return Task::none() };
-        let (id, name) = (thread_id.to_owned(), w.branch.clone());
-        let work = Task::perform(self.worktree_again(p.path.clone(), w), move |end| Msg::Script(ScriptMsg::Back(id.clone(), end)));
-        let (task, work) = work.abortable();
-        // It waits for this now, not for the one that failed before.
+        let (name, work) = (w.branch.clone(), self.worktree_again(p.path.clone(), w));
+        self.wait_for_worktree(thread_id, Step::Again, name, async move { work.await.map(|()| None) })
+    }
+
+    /// Gives a thread that has not begun a worktree of its own.
+    pub(crate) fn new_worktree(&mut self, thread_id: &str) -> Task<Msg> {
+        let Some(t) = self.thread(thread_id).filter(|_| self.movable(thread_id)) else { return Task::none() };
+        let Some(p) = self.project(&t.project_id).filter(|p| p.remote.is_none()) else { return Task::none() };
+        let (repo, name) = (p.path.clone(), t.title.clone());
+        let prefix = polaris_core::source_control::prefix_of(&self.settings().source_control.prefix);
+        let here = Arc::new(());
+        let waits = Arc::downgrade(&here);
+        let make = move || {
+            let base = worktree::current_branch(&repo);
+            let made = worktree::create(&repo, &polaris_core::store::home_dir().join("worktrees"), &prefix, &name, None).map_err(|e| format!("{e:#}"))?;
+            // It was cancelled meanwhile, or the thread is gone.
+            if waits.strong_count() == 0 {
+                let _ = worktree::undo(&repo, &made);
+            }
+            Ok(Some(WorktreeRef { path: made.path, branch: made.branch, base }))
+        };
+        self.wait_for_worktree(thread_id, Step::New, String::new(), async move {
+            let _here = here;
+            tokio::task::spawn_blocking(make).await.unwrap_or_else(|e| Err(e.to_string()))
+        })
+    }
+
+    /// The thread's messages wait until its worktree is there.
+    fn wait_for_worktree(&mut self, thread_id: &str, step: Step, name: String, work: impl Future<Output = Result<Option<WorktreeRef>, String>> + Send + 'static) -> Task<Msg> {
+        let id = thread_id.to_owned();
+        let (task, work) = Task::perform(work, move |end| Msg::Script(ScriptMsg::Back(id.clone(), end))).abortable();
+        // They wait for this now, not for the one that failed before.
         if let Some(t) = self.store.thread_mut(thread_id) {
             t.queue_held = false;
         }
-        self.scripts.setting_up.insert(thread_id.to_owned(), SettingUp { name, checkout: true, wait: true, lines: VecDeque::new(), since: now_secs(), failed: None, _work: work.abort_on_drop() });
+        self.scripts.setting_up.insert(thread_id.to_owned(), SettingUp { name, step, wait: true, lines: VecDeque::new(), since: now_secs(), failed: None, _work: work.abort_on_drop() });
         self.persist();
         task
+    }
+
+    /// Whether a thread is so new that it can still go to another project, or into a worktree.
+    pub(crate) fn movable(&self, thread_id: &str) -> bool {
+        self.store.state.movable_draft(thread_id) && !self.running.contains_key(thread_id) && !self.scripts.holds(thread_id)
     }
 
     /// Runs the project's setup action, if it has one, in the worktree a thread just got.
@@ -443,7 +516,7 @@ impl App {
             let _ = out.send(Msg::Script(ScriptMsg::Done(id, end))).await;
         });
         let (task, work) = Task::run(stream, |m| m).abortable();
-        self.scripts.setting_up.insert(thread_id.to_owned(), SettingUp { name, checkout: false, wait, lines: VecDeque::new(), since: now_secs(), failed: None, _work: work.abort_on_drop() });
+        self.scripts.setting_up.insert(thread_id.to_owned(), SettingUp { name, step: Step::Script, wait, lines: VecDeque::new(), since: now_secs(), failed: None, _work: work.abort_on_drop() });
         task
     }
 
@@ -508,16 +581,17 @@ impl App {
             return self.worktree_away(thread).then(|| crate::chat::banner_strip(t, strip.into()));
         };
         let id = || thread.id.clone();
-        let (glyph, ink, says, until) = match &s.failed {
-            None if s.checkout => ("git-branch", muted, "Making the worktree again…", now_secs()),
-            None => ("terminal", muted, "Setting up worktree…", now_secs()),
-            Some((at, _)) if s.checkout => ("circle-alert", t.warning_text, "The worktree could not be made again", *at),
-            Some((at, _)) => ("circle-alert", t.warning_text, "Worktree ready, setup script failed", *at),
+        // What it is at, and what it was at when that failed. Files that could not be put back are
+        // told of by a toast.
+        let (glyph, does, failed) = match s.step {
+            Step::Script => ("terminal", "Setting up worktree…", "Worktree ready, setup script failed"),
+            Step::New => ("git-branch", "Making the worktree…", "The worktree could not be made"),
+            Step::Again => ("git-branch", "Making the worktree again…", "The worktree could not be made again"),
+            Step::Files => ("history", "Putting the files back…", ""),
         };
-        let name = match &s.failed {
-            None => s.name.clone(),
-            Some((_, why)) if s.checkout => why.clone(),
-            Some((_, why)) => format!("{}: {why}", s.name),
+        let (glyph, ink, says, until, name) = match &s.failed {
+            None => (glyph, muted, does, now_secs(), s.name.clone()),
+            Some((at, why)) => ("circle-alert", t.warning_text, failed, *at, if s.step == Step::Script { format!("{}: {why}", s.name) } else { why.clone() }),
         };
         let mut head = row![
             container(icon(glyph, size, ink)).center_x(t.s(28.0)),
@@ -528,9 +602,11 @@ impl App {
         .spacing(6)
         .align_y(Alignment::Center);
         head = match s.failed {
+            // Half of them would be back.
+            None if s.step == Step::Files => head,
             None => head.push(ui::btn("Cancel").ghost().small().on(Msg::Script(ScriptMsg::Cancel(id()))).el(t)),
             Some(_) => head
-                .push(ui::btn(if s.checkout { "Try again" } else { "Run again" }).ghost().small().on(Msg::Script(ScriptMsg::Again(id()))).el(t))
+                .push(ui::btn(if s.step == Step::Script { "Run again" } else { "Try again" }).ghost().small().on(Msg::Script(ScriptMsg::Again(id()))).el(t))
                 .push(IconBtn::new("x").small().on(Msg::Script(ScriptMsg::Dismiss(id()))).el(t, "Dismiss", None, Position::Top)),
         };
         // The pet stands on this edge, at its right end: the buttons keep clear of its feet.

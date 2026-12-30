@@ -15,10 +15,16 @@ onto it. The change adds the receiving side of Wayland drag and drop:
 - `state.rs` and `seat/mod.rs`: the manager state, per-seat data devices, and
   `sctk::delegate_data_device!(WinitState)`.
 
-No public API changes. The approach follows the `wl_data_device` patch for winit 0.30 described
-in storytold/photocraft#386 (Apache-2.0) and emilk/egui#8805; the code here is written against
-0.30.13 and smithay-client-toolkit 0.19.2.
+It also lets a window come to the front on Wayland, where that takes a token of the compositor:
+
+- `src/platform/wayland.rs`: `hand_activation_token` takes one, as it comes with a press on a
+  notification (`polaris-core/src/system_notes.rs`).
+- `src/platform_impl/linux/wayland/window/mod.rs`: `focus_window` uses it. Upstream does nothing.
+
+That function is the only change of the public API. The approach of the drops follows the
+`wl_data_device` patch for winit 0.30 described in storytold/photocraft#386 (Apache-2.0) and
+emilk/egui#8805; the code here is written against 0.30.13 and smithay-client-toolkit 0.19.2.
 
 Examples, tests and benches of the original crate are left out (their `[[example]]`/`[[test]]`
 sections are stripped from `Cargo.toml`). To update: copy the new release's `src`, `Cargo.toml`,
-`build.rs` and license file, strip the target sections again, and re-apply the three edits above.
+`build.rs` and license file, strip the target sections again, and re-apply the edits above.

@@ -10,7 +10,7 @@ publish = false
 
 [workspace.dependencies]
 # Bundled: imports must work on machines without the `sqlite3` tool.
-rusqlite = { version = "0.37", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

@@ -11,8 +11,8 @@
 //! sessions that still works (`acp::Family`). Its commands end with the process.
 //!
 //! 1.x runs as `opencode run --format json`, one JSON event per line on stdout, which hands
-//! text over in whole parts, cannot ask and hears nothing while it works. There a stopped turn is
-//! asked to stop (SIGTERM; Ctrl+C on Windows).
+//! text over in whole parts, cannot ask and hears nothing while it works. It reads the prompt from
+//! its input. There a stopped turn is asked to stop (SIGTERM; Ctrl+C on Windows).
 //!
 //! Either way a stopped turn is not just killed: OpenCode 2.x marks a session as busy while a
 //! turn is going, takes a turn whose process just died for unfinished work, and goes on with
@@ -29,7 +29,7 @@ use crate::catalog::Access;
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use std::process::Stdio;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc::UnboundedSender;
 
 /// The catalog entry that means "let OpenCode pick its configured model".
@@ -113,9 +113,6 @@ fn args(req: &TurnRequest, v2: bool) -> Vec<std::ffi::OsString> {
         a.push("--variant".into());
         a.push(v.into());
     }
-    let prompt = crate::attachment::prompt_with_paths(&req.prompt, &req.attachments);
-    a.push("--".into());
-    a.push(prompt.into());
     a
 }
 
@@ -293,18 +290,28 @@ pub async fn run(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>) -> Result<
     if req.compacts() {
         anyhow::bail!("OpenCode compacts a session from here from version 2.0 on. Update OpenCode, or start a new chat with fresh context.");
     }
-    let req = &one_way(req);
-    // It takes its prompt as an argument: it may not start before the prompt may go.
+    run_once(&one_way(req), tx, &program, v2).await
+}
+
+/// A turn of `opencode run`.
+async fn run_once(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>, program: &std::path::Path, v2: bool) -> Result<()> {
+    // The prompt goes to it right away: it may not start before the prompt may go.
     req.ready().await;
-    let mut cmd = super::spawn_command(req, &program, &args(req, v2), &[("OPENCODE_CONFIG_CONTENT", permission(req.access.opencode_permission(), req.plan))])?;
+    let mut cmd = super::spawn_command(req, program, &args(req, v2), &[("OPENCODE_CONFIG_CONTENT", permission(req.access.opencode_permission(), req.plan))])?;
     let started_at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis() as u64;
     let mut turn = Turn(Some(cmd
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .context("could not start opencode")?));
     let child = turn.0.as_mut().unwrap();
+    // Not as an argument: what npm installs on Windows is a `.cmd`, which takes none with line
+    // breaks, and from 1.2 on OpenCode puts one with spaces in quotes.
+    let mut stdin = child.stdin.take().unwrap();
+    let prompt = crate::attachment::prompt_with_paths(&req.prompt, &req.attachments);
+    // When it ends without reading, its output says why.
+    tokio::spawn(async move { drop(stdin.write_all(prompt.as_bytes()).await) });
     let mut stderr = child.stderr.take().unwrap();
     let err_task = tokio::spawn(async move {
         let mut s = String::new();
@@ -404,7 +411,7 @@ pub async fn run(req: &TurnRequest, tx: &UnboundedSender<AgentEvent>) -> Result<
         // This runs outside the sandbox, so not in the folder of an isolated project: OpenCode would
         // load the plugins there.
         let dir = if req.sandbox { crate::platform::home() } else { req.project_dir.clone() };
-        let window = model_window(&program, &dir, model).await;
+        let window = model_window(program, &dir, model).await;
         let _ = tx.send(AgentEvent::OpenCodeContext { used: step_used.unwrap_or(used), window, cache_hit });
     }
     Ok(())
@@ -592,6 +599,32 @@ mod tests {
         let req = one_way(&asked);
         assert_eq!((req.prompt.as_str(), req.model.as_deref(), req.effort.as_deref(), req.plan), ("build it\n\nand the tests", Some("opencode/big-pickle"), Some("high"), true));
         assert!(req.answers.is_none() && steers.is_closed() && next.is_closed());
+    }
+
+    /// What npm installs on Windows is a `.cmd`, and that takes no argument with a line break.
+    #[tokio::test]
+    async fn the_prompt_of_a_run_arrives_as_it_is() {
+        let dir = std::env::temp_dir().join(format!("polaris-opencode-run-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let program = dir.join(if cfg!(windows) { "opencode.cmd" } else { "opencode" });
+        let answer = r#"{"type":"text","sessionID":"ses_1","part":{"text":"heard"}}"#;
+        if cfg!(windows) {
+            std::fs::write(&program, format!("@echo off\r\nfindstr \"^\" > \"%~dp0said.txt\"\r\necho %*> \"%~dp0args.txt\"\r\necho {answer}\r\n")).unwrap();
+        } else {
+            // Written by another program: one this one still holds open to write cannot be started.
+            let script = format!("#!/bin/sh\ncd \"$(dirname \"$0\")\"\ncat > said.txt\necho \"$*\" > args.txt\necho '{answer}'\n");
+            let made = std::process::Command::new("sh").args(["-c", r#"printf %s "$SCRIPT" > "$0" && chmod +x "$0""#]).arg(&program).env("SCRIPT", script).status().unwrap();
+            assert!(made.success());
+        }
+        let prompt = "Say \"hello\" to\nboth lines & %PATH%\n\n- $HOME";
+        let req = TurnRequest { prompt: prompt.into(), project_dir: dir.clone(), ..super::super::test_request(crate::model::ProviderKind::OpenCode, crate::catalog::Access::Full, false) };
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        run_once(&req, &tx, &program, false).await.unwrap();
+        let told: Vec<AgentEvent> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert_eq!(told, [AgentEvent::Session("ses_1".into()), AgentEvent::Text("heard".into()), AgentEvent::Said]);
+        let read = |file: &str| std::fs::read_to_string(dir.join(file)).unwrap().replace("\r\n", "\n");
+        assert_eq!((read("said.txt").trim_end(), read("args.txt").trim_end()), (prompt, "run --format json"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

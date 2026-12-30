@@ -1453,54 +1453,63 @@ fn check_head(dir: &Path, listed: &str) -> Result<()> {
 /// Starts the branch and commits if asked, pushes the branch, and opens the
 /// pull request with `gh`. Returns its address.
 pub async fn create(dir: PathBuf, outline: Outline, plan: Plan) -> Result<String> {
-    check_plan(&outline, &plan).map_err(anyhow::Error::msg)?;
-    let commit = plan.commit && !outline.uncommitted.is_empty();
-    // Everything that can be checked is checked before anything changes.
-    check_head(&dir, outline.commits.first().map(|c| c.hash.as_str()).or(outline.fork_point.as_deref()).unwrap_or_default())?;
-    if let Some(b) = &plan.new_branch {
-        check_branch_name(&dir, b).await?;
-    }
-    let ident = if commit { signed(&dir, outline.forge.is_github(), plan.identity.as_ref(), plan.save_identity).await? } else { vec![] };
-    let mut branch = outline.branch.clone();
-    if let Some(b) = &plan.new_branch {
-        git_run(&dir, &["switch", "-c", b], 30).await?;
-        branch = b.clone();
-    }
-    let moved = |e: anyhow::Error| if plan.new_branch.is_some() { anyhow::anyhow!("{e:#} (You are now on branch {branch}; your changes are kept. Try again.)") } else { e };
-    if commit {
-        commit_files(&dir, &outline.uncommitted, plan.title.trim(), &by_name(&ident)).await.map_err(moved)?;
-    }
-    let push_repo = outline.push_repo.clone().unwrap_or_default();
+    let head = publish(&dir, &outline, &plan).await?;
     if let Forge::Forgejo(host) = &outline.forge {
-        if plan.via_fork {
-            return Err(moved(anyhow::anyhow!("You cannot push to {}. Fork it on {host}, add your fork as a remote, push your branch there and try again.", plan.repo)));
-        }
-        push(&dir, &outline.forge, &outline.remote, &push_repo, &branch).await.map_err(moved)?;
-        let head = match outline.push_repo.as_deref().and_then(|p| p.split_once('/')) {
-            Some((owner, _)) if !outline.push_repo.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(&plan.repo)) => format!("{owner}:{branch}"),
-            _ => branch.clone(),
-        };
         // Forgejo marks a draft by its title.
         let title = if plan.draft { format!("WIP: {}", plan.title.trim()) } else { plan.title.trim().to_owned() };
         let body = serde_json::json!({ "base": plan.base, "head": head, "title": title, "body": plan.body });
         let made = crate::forgejo::json(host, "POST", &format!("repos/{}/pulls", plan.repo), Some(&body)).await?;
         return Some(text(&made["html_url"])).filter(|u| u.starts_with("https://")).with_context(|| format!("{host} did not say where the pull request is"));
     }
+    let mut args = vec!["pr", "create", "--repo", plan.repo.as_str(), "--base", plan.base.as_str(), "--head", head.as_str(), "--title", plan.title.trim(), "--body-file", "-"];
+    if plan.draft {
+        args.push("--draft");
+    }
+    let out = gh(&dir, &args, Some(&plan.body)).await?;
+    out.lines().rev().map(str::trim).find(|l| l.starts_with("https://")).map(str::to_owned).context("gh did not say where the pull request is")
+}
+
+/// What comes before the pull request itself: the new branch, the commit and the push. Gives the
+/// branch by the name that the server knows it by.
+async fn publish(dir: &Path, outline: &Outline, plan: &Plan) -> Result<String> {
+    check_plan(outline, plan).map_err(anyhow::Error::msg)?;
+    let commit = plan.commit && !outline.uncommitted.is_empty();
+    // Everything that can be checked is checked before anything changes.
+    check_head(dir, outline.commits.first().map(|c| c.hash.as_str()).or(outline.fork_point.as_deref()).unwrap_or_default())?;
+    if let Some(b) = &plan.new_branch {
+        check_branch_name(dir, b).await?;
+    }
+    let ident = if commit { signed(dir, outline.forge.is_github(), plan.identity.as_ref(), plan.save_identity).await? } else { vec![] };
+    let mut branch = outline.branch.clone();
+    if let Some(b) = &plan.new_branch {
+        git_run(dir, &["switch", "-c", b], 30).await?;
+        branch = b.clone();
+    }
+    let moved = |e: anyhow::Error| if plan.new_branch.is_some() { anyhow::anyhow!("{e:#} (You are now on branch {branch}; your changes are kept. Try again.)") } else { e };
+    if commit {
+        commit_files(dir, &outline.uncommitted, plan.title.trim(), &by_name(&ident)).await.map_err(moved)?;
+    }
+    let push_repo = outline.push_repo.clone().unwrap_or_default();
+    if let Forge::Forgejo(host) = &outline.forge
+        && plan.via_fork
+    {
+        return Err(moved(anyhow::anyhow!("You cannot push to {}. Fork it on {host}, add your fork as a remote, push your branch there and try again.", plan.repo)));
+    }
     // The repository the branch ends up in, for naming the head.
     let pushed_to = if plan.via_fork {
-        let listed = git_sync(&dir, &["rev-parse", "HEAD"]).unwrap_or_default();
-        let (fork, login) = ensure_fork(&dir, &push_repo).await.map_err(moved)?;
-        let remote = match remote_for(&dir, &fork) {
+        let listed = git_sync(dir, &["rev-parse", "HEAD"]).unwrap_or_default();
+        let (fork, login) = ensure_fork(dir, &push_repo).await.map_err(moved)?;
+        let remote = match remote_for(dir, &fork) {
             Some(r) => r,
             None => {
-                let remotes = git_sync(&dir, &["remote"]).unwrap_or_default();
+                let remotes = git_sync(dir, &["remote"]).unwrap_or_default();
                 let name = free_remote_name(&remotes.lines().collect::<Vec<_>>(), &login);
                 let url = format!("https://github.com/{fork}.git");
-                if crate::sandbox::is_isolated(&dir) {
+                if crate::sandbox::is_isolated(dir) {
                     let of = |what: &str| format!("remote.{name}.{what}");
-                    crate::git::set(&dir, &[(&of("url"), &url), (&of("fetch"), &format!("+refs/heads/*:refs/remotes/{name}/*"))]).map_err(moved)?;
+                    crate::git::set(dir, &[(&of("url"), &url), (&of("fetch"), &format!("+refs/heads/*:refs/remotes/{name}/*"))]).map_err(moved)?;
                 } else {
-                    git_run(&dir, &["remote", "add", &name, &url], 10).await.map_err(moved)?;
+                    git_run(dir, &["remote", "add", &name, &url], 10).await.map_err(moved)?;
                 }
                 name
             }
@@ -1508,8 +1517,8 @@ pub async fn create(dir: PathBuf, outline: Outline, plan: Plan) -> Result<String
         // A new fork takes GitHub a moment to be ready for pushes.
         let mut tries = 0;
         loop {
-            check_head(&dir, &listed).map_err(moved)?;
-            match push(&dir, &outline.forge, &remote, &fork, &branch).await {
+            check_head(dir, &listed).map_err(moved)?;
+            match push(dir, &outline.forge, &remote, &fork, &branch).await {
                 Ok(_) => break,
                 Err(e) if tries < 5 && { let m = e.to_string(); m.contains("not found") || m.contains("404") || m.contains("403") } => {
                     tries += 1;
@@ -1520,20 +1529,14 @@ pub async fn create(dir: PathBuf, outline: Outline, plan: Plan) -> Result<String
         }
         Some(fork)
     } else {
-        push(&dir, &outline.forge, &outline.remote, &push_repo, &branch).await.map_err(moved)?;
+        push(dir, &outline.forge, &outline.remote, &push_repo, &branch).await.map_err(moved)?;
         outline.push_repo.clone()
     };
     // From another repository (a fork) the head is named with its owner (`owner:branch`).
-    let head = match pushed_to.as_deref().and_then(|p| p.split_once('/')) {
+    Ok(match pushed_to.as_deref().and_then(|p| p.split_once('/')) {
         Some((owner, _)) if !pushed_to.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(&plan.repo)) => format!("{owner}:{branch}"),
         _ => branch.clone(),
-    };
-    let mut args = vec!["pr", "create", "--repo", plan.repo.as_str(), "--base", plan.base.as_str(), "--head", head.as_str(), "--title", plan.title.trim(), "--body-file", "-"];
-    if plan.draft {
-        args.push("--draft");
-    }
-    let out = gh(&dir, &args, Some(&plan.body)).await?;
-    out.lines().rev().map(str::trim).find(|l| l.starts_with("https://")).map(str::to_owned).context("gh did not say where the pull request is")
+    })
 }
 
 // ------------------------------------------------- descriptions by an agent
@@ -2159,8 +2162,8 @@ mod tests {
         assert!(d.contains("+two") && d.contains("b.txt"), "{d}");
         assert!(!describe_diff(&work, &o, "main", false).contains("b.txt"));
 
-        // From the base branch: a new branch, the work committed, pushed; then
-        // gh refuses (no GitHub remote, or no gh at all) and says so.
+        // From the base branch: a new branch, the work committed, pushed. What follows that is up to
+        // `gh`, which no test asks.
         git(&work, &["stash", "-u"]);
         git(&work, &["switch", "main"]);
         git(&work, &["stash", "pop"]);
@@ -2168,12 +2171,12 @@ mod tests {
         assert!(o.needs_branch("main") && o.commits.is_empty());
         let plan = Plan { repo: "o/r".into(), base: "main".into(), title: "Add b".into(), new_branch: Some("add-b".into()), commit: true, identity: Some(("T".into(), "t@t.io".into())), ..Default::default() };
         let o = Outline { gh: true, push_repo: Some("o/r".into()), ..o };
-        let create = |o: &Outline| tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(create(work.clone(), o.clone(), plan.clone()));
+        let publish = || tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(publish(&work, &o, &plan));
         git(&work, &["commit", "--allow-empty", "-m", "Not in the outline"]);
-        assert!(create(&o).unwrap_err().to_string().contains("changed since"));
+        assert!(publish().unwrap_err().to_string().contains("changed since"));
         git(&work, &["reset", "--soft", "HEAD^"]);
         std::fs::write(work.join("later.txt"), "not in the outline\n").unwrap();
-        assert!(create(&o).is_err());
+        assert_eq!(publish().unwrap(), "add-b");
         let pushed = std::process::Command::new("git").arg("-C").arg(&origin).args(["log", "--format=%s", "add-b"]).output().unwrap();
         assert_eq!(String::from_utf8_lossy(&pushed.stdout).lines().next(), Some("Add b"));
         let held = std::process::Command::new("git").arg("-C").arg(&origin).args(["show", "--name-only", "--format=", "add-b"]).output().unwrap();

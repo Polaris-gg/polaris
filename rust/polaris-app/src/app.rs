@@ -531,9 +531,7 @@ pub enum Msg {
     OpenThreadMenu(String),
     Terminal(String),
     CreateWorktree(String),
-    SaveCheckpoint(String),
-    ConfirmRestore,
-    RestoreCheckpoint(String),
+    Checkpoint(crate::checkpoints::CheckpointMsg),
     ThreadSnoozeList,
     CloseThreadMenu,
     Settle(String, bool),
@@ -798,6 +796,8 @@ pub enum Msg {
     WindowFocus(bool),
     /// The notes in the window's corner (`notes.rs`).
     Note(crate::notes::NoteMsg),
+    /// The system's notifications (`outside.rs`).
+    Outside(crate::outside::OutsideMsg),
     /// "Edit from here": a thread goes back to before one of its prompts (`rewind.rs`).
     Rewind(crate::rewind::RewindMsg),
     Roblox(crate::roblox_view::RobloxMsg),
@@ -1041,6 +1041,8 @@ pub struct App {
     /// The notes in the window's corner, and what the threads were last told to wait for
     /// (`notes.rs`).
     pub notes: crate::notes::Notes,
+    /// The system's notifications, and the number on the app's icon.
+    pub outside: polaris_core::system_notes::Desk,
     /// The dialog of "Edit from here", while it is open.
     pub rewind: Option<crate::rewind::Rewind>,
     /// The open guide to connecting Roblox Studio, and how many checks it has made.
@@ -1334,6 +1336,7 @@ impl App {
             recall: None,
             keywords: Default::default(),
             notes: Default::default(),
+            outside: Default::default(),
             rewind: None,
             roblox: None,
             roblox_runs: 0,
@@ -1424,6 +1427,12 @@ impl App {
         app.sync_acp_models();
         if let Some(e) = unread {
             app.warn_for_good("Could not read the saved state", format!("Polaris started empty and leaves the file as it is. {}. {e:#}", e.root_cause()));
+        }
+        if crate::driver::failed() {
+            app.warn_for_good("The graphics driver failed", "Polaris started again without it. It draws on the processor now, which has more to do. Restart Polaris to try the driver again.");
+        }
+        if let Some(what) = app.store.left_out() {
+            app.warn_for_good("Some of what is saved is left out", format!("This version cannot read it: {what}. It stays in the file for the newer Polaris that wrote it."));
         }
         // `polaris /path/to/repo` opens that folder as a project.
         if let Some(id) = std::env::args().nth(1).and_then(|arg| app.thread_in(&PathBuf::from(arg))) {
@@ -2491,7 +2500,12 @@ impl App {
                     np.writing = None;
                 }
                 let hide = iced::window::latest().and_then(|id| iced::window::set_mode(id, iced::window::Mode::Hidden));
-                let leave = Task::perform(polaris_core::provider::left(LEAVE_LIMIT), |_| Msg::Closed);
+                // A press on a notification would open nothing any more.
+                let told = self.outside.clear();
+                let leave = async move {
+                    let _ = tokio::join!(polaris_core::provider::left(LEAVE_LIMIT), tokio::time::timeout(std::time::Duration::from_secs(1), told));
+                };
+                let leave = Task::perform(leave, |()| Msg::Closed);
                 return Task::batch([hide, leave]);
             }
             Msg::Closed => {
@@ -2925,8 +2939,7 @@ impl App {
             Msg::DraftProject(target) => {
                 self.popup = None;
                 let Some(id) = self.active_thread.clone() else { return Task::none() };
-                if self.store.state.movable_draft(&id) && !self.running.contains_key(&id)
-                    && self.project(&target).is_some_and(|p| !p.hidden && !p.computer) {
+                if self.movable(&id) && self.project(&target).is_some_and(|p| !p.hidden && !p.computer) {
                     self.store.thread_mut(&id).unwrap().project_id = target;
                     self.computer_from.remove(&id);
                     self.persist();
@@ -2936,7 +2949,7 @@ impl App {
             Msg::ComputerThread(on) => {
                 self.popup = None;
                 let Some(id) = self.active_thread.clone() else { return Task::none() };
-                if !self.store.state.movable_draft(&id) || self.running.contains_key(&id) {
+                if !self.movable(&id) {
                     return Task::none();
                 }
                 let target = if on {
@@ -3158,9 +3171,6 @@ impl App {
                     m.snoozing = !m.snoozing;
                 }
             }
-            Msg::ConfirmRestore => {
-                if let Some(menu) = &mut self.thread_menu { menu.restoring = true; }
-            }
             Msg::Terminal(id) => {
                 self.thread_menu = None;
                 if let Some(dir) = self.thread_dir(&id) {
@@ -3172,50 +3182,9 @@ impl App {
             Msg::CreateWorktree(id) => {
                 self.thread_menu = None;
                 self.popup = None;
-                let Some(th) = self.thread(&id) else { return Task::none() };
-                if !self.store.state.movable_draft(&id) || self.running.contains_key(&id) { return Task::none() }
-                let Some(p) = self.project(&th.project_id).filter(|p| p.remote.is_none()) else { return Task::none() };
-                let base = polaris_core::worktree::current_branch(&p.path);
-                let root = polaris_core::store::home_dir().join("worktrees");
-                let prefix = polaris_core::source_control::prefix_of(&self.settings().source_control.prefix);
-                match polaris_core::worktree::create(&p.path, &root, &prefix, &th.title, None) {
-                    Ok(w) => {
-                        self.say(Tone::Good, "Worktree created", format!("The thread works on {} now.", w.branch));
-                        self.store.thread_mut(&id).unwrap().worktree = Some(polaris_core::model::WorktreeRef { path: w.path, branch: w.branch, base });
-                        self.persist();
-                        return Task::batch([self.refresh_git(), self.set_up_worktree(&id)]);
-                    }
-                    Err(e) => self.failed("Could not create a worktree", e),
-                }
+                return self.new_worktree(&id);
             }
-            Msg::SaveCheckpoint(ref id) | Msg::RestoreCheckpoint(ref id) => {
-                use polaris_core::checkpoint as cp;
-                let restore = matches!(msg, Msg::RestoreCheckpoint(_));
-                let menu = self.thread_menu.take();
-                if restore && !menu.is_some_and(|m| m.restoring && m.thread_id == *id) { return Task::none() }
-                let Some(dir) = self.thread_dir(id) else { return Task::none() };
-                if self.at_work().any(|k| self.thread_dir(k).as_ref() == Some(&dir)) {
-                    self.say(Tone::Warn, "An agent is at work in this checkout", "Wait for it to finish.");
-                    return Task::none();
-                }
-                let target = cp::ref_for(id, "manual");
-                let backup = cp::ref_for(id, "safety");
-                if !restore {
-                    match cp::capture(&dir, &target) {
-                        Ok(_) => self.say(Tone::Good, "Checkpoint saved", ""),
-                        Err(e) => self.failed("Could not save a checkpoint", e),
-                    }
-                } else if !cp::exists(&dir, &target) {
-                    self.say(Tone::Info, "There is no checkpoint yet", "Save one first.");
-                } else {
-                    match cp::restore(&dir, &target, &backup) {
-                        Ok(true) => self.say(Tone::Good, "Checkpoint restored", format!("The files as they were are saved at {backup}.")),
-                        Ok(false) => self.say(Tone::Error, "The checkpoint is unavailable", ""),
-                        Err(e) => self.failed("Could not restore the checkpoint", e),
-                    }
-                }
-                return self.refresh_git();
-            }
+            Msg::Checkpoint(m) => return self.checkpoint_update(m),
             Msg::CloseThreadMenu => self.thread_menu = None,
             Msg::Settle(id, settled) => {
                 if settled {
@@ -3416,18 +3385,23 @@ impl App {
             Msg::SkillSource(source) => self.skill_source = source,
             Msg::SetNotificationMode(mode) => {
                 self.store.state.settings.notification_mode = mode;
+                if !mode.alerts() {
+                    drop(self.outside.clear());
+                }
                 self.persist();
             }
             Msg::WindowFocus(focused) => {
                 self.focused = focused;
-                // Who comes back may have changed files elsewhere.
+                // Who comes back has seen what was told outside, and may have changed files elsewhere.
                 if focused {
+                    drop(self.outside.clear());
                     self.diffs.stale = true;
                     self.combined.stale_all();
                     self.files.stale();
                 }
             }
             Msg::Note(msg) => return self.note_update(msg),
+            Msg::Outside(msg) => return self.outside_update(msg),
             Msg::Rewind(msg) => return self.rewind_update(msg),
             Msg::Roblox(msg) => return self.roblox_update(msg),
             Msg::Script(msg) => return self.script_update(msg),
@@ -3490,7 +3464,7 @@ impl App {
                     return Task::none();
                 }
                 // Start over in a fresh window: nothing loaded from the old data stays in memory.
-                return match std::env::current_exe().map_err(anyhow::Error::from).and_then(|exe| polaris_core::update::restart(&exe)) {
+                return match std::env::current_exe().map_err(anyhow::Error::from).and_then(|exe| crate::driver::restart(&exe)) {
                     Ok(()) => {
                         crate::leave::for_certain(std::time::Duration::ZERO);
                         iced::exit()

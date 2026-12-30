@@ -145,7 +145,7 @@ impl App {
                     return Task::none();
                 }
                 self.persist();
-                return match update::restart(&exe) {
+                return match crate::driver::restart(&exe) {
                     Ok(()) => {
                         // The new one listens for paired devices, at the same port.
                         self.link.stop();

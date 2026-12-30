@@ -543,7 +543,7 @@ fn painted(doc: &'static [u8], px: u32) -> Option<image::Handle> {
 
 /// The pixels of a vector picture at `px` square, the picture as large as fits and in the
 /// middle: four bytes each, the colours not multiplied by their opacity (what an image holds).
-fn raster(doc: &[u8], px: u32) -> Option<Vec<u8>> {
+pub(crate) fn raster(doc: &[u8], px: u32) -> Option<Vec<u8>> {
     use resvg::{tiny_skia, usvg};
     let tree = usvg::Tree::from_data(doc, &usvg::Options::default()).ok()?;
     let (wide, high, side) = (tree.size().width(), tree.size().height(), px as f32);
