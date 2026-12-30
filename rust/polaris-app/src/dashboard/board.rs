@@ -282,9 +282,10 @@ impl App {
         let body = stack![body, mouse_area(space().width(Length::Fill).height(Length::Fill)).on_press(grab.clone()).interaction(hand)];
         let face = container(column![
             container(head).center_y(t.s(44.0)).padding(Padding { right: 10.0, left: 12.0, ..Padding::ZERO }).width(Length::Fill),
-            container(tools).height(t.s(TOOLS)).padding(Padding { right: 10.0, left: 12.0, ..Padding::ZERO }).width(Length::Fill),
+            container(tools).height(t.s(TOOLS)).padding(Padding { right: 10.0, left: 16.0, ..Padding::ZERO }).width(Length::Fill),
             body,
         ])
+        .id(tile_name(&tile.id))
         .width(Length::Fill)
         .height(height)
         .clip(true);
@@ -362,6 +363,11 @@ impl App {
     }
 }
 
+/// The name of a tile's face while it can be moved.
+fn tile_name(id: &str) -> iced::widget::Id {
+    format!("tile:{id}").into()
+}
+
 /// The name of one of the user's own tiles.
 fn named(kind: Kind, tile: &Tile) -> String {
     let title = tile.title.trim();
@@ -418,5 +424,116 @@ impl canvas::Program<Msg> for Edge {
             None => round(0.5, self.line, 1.0, &[4.0, 4.0]),
         }
         vec![frame.into_geometry()]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::alone::Hand;
+    use iced::Point;
+    use text_editor::{Action, Edit};
+
+    #[test]
+    fn a_path_leads_to_its_page() {
+        assert!(matches!(page_at("/usage"), Some(Msg::GoUsage)));
+        assert!(matches!(page_at("/usage/?tab=limits"), Some(Msg::GoUsage)));
+        assert!(matches!(page_at("/settings/acp-agents"), Some(Msg::GoSection(Section::AcpAgents))));
+        assert!(matches!(page_at("/"), Some(Msg::GoHome)));
+        assert!(page_at("/settings/boats").is_none() && page_at("/boats").is_none());
+    }
+
+    #[test]
+    fn the_dashboard_is_arranged() {
+        crate::alone::run("dashboard::board::tests::in_the_app");
+    }
+
+    fn order(app: &App) -> Vec<&str> {
+        app.bench.board.tiles.iter().map(|tile| tile.id.as_str()).collect()
+    }
+
+    fn tell(app: &mut App, msg: BoardMsg) {
+        drop(app.update(Msg::Board(msg)));
+    }
+
+    #[ignore = "the_dashboard_is_arranged runs it, as a process of its own"]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn in_the_app() {
+        if crate::alone::folder().is_none() {
+            return;
+        }
+        let (mut app, _) = App::new();
+        let app = &mut app;
+        app.window = Size::new(1366.0, 1200.0);
+        let mut hand = Hand::new().await;
+        drop(app.update(Msg::GoHome));
+        tell(app, BoardMsg::Arrange(true));
+        // From the head of one tile to the middle of another.
+        let mut drag = |app: &mut App, from: &str, to: &str| {
+            let from = hand.find(app, &[tile_name(from)]).unwrap();
+            let to = hand.find(app, &[tile_name(to)]).unwrap().center();
+            let head = Point::new(from.x + 18.0, from.y + 22.0);
+            hand.moves(app, head);
+            hand.press(app, head);
+            hand.moves(app, to);
+            let aims = app.bench.over.clone();
+            hand.release(app, to);
+            drop(app.update(Msg::Panel(crate::panel::PanelMsg::Drag(false))));
+            aims
+        };
+        assert_eq!(drag(app, "start", "usage").as_deref(), Some("usage"));
+        assert_eq!(order(app)[..3], ["threads", "usage", "start"]);
+        assert_eq!(drag(app, "pulls", "pulls"), None, "on itself");
+        assert!(!app.bench.dragging());
+        drag(app, "activity", "threads");
+        assert_eq!(order(app)[..4], ["activity", "threads", "usage", "start"]);
+
+        // Escape ends a drag first, then the arranging.
+        tell(app, BoardMsg::Grab("start".into()));
+        tell(app, BoardMsg::Over("activity".into()));
+        drop(app.update(Msg::Escape));
+        drop(app.update(Msg::Panel(crate::panel::PanelMsg::Drag(false))));
+        assert_eq!((order(app)[0], app.bench.busy()), ("activity", true));
+
+        // A note, a list, a tile less; what was changed last comes back.
+        tell(app, BoardMsg::Add(Kind::Note));
+        tell(app, BoardMsg::Add(Kind::Links));
+        let (note, links) = (order(app)[7].to_owned(), order(app)[8].to_owned());
+        tell(app, BoardMsg::Title(note.clone(), "Tides".into()));
+        tell(app, BoardMsg::Remove("models".into()));
+        tell(app, BoardMsg::Size(note.clone(), Width::Large));
+        tell(app, BoardMsg::Reset);
+        assert!(app.bench.board.is_first() && app.bench.notes.is_empty());
+        tell(app, BoardMsg::Back);
+        assert_eq!((order(app).len(), app.bench.notes.len()), (8, 1));
+        drop(app.update(Msg::Escape));
+        assert!(!app.bench.busy());
+
+        // What is written and pinned.
+        let write = |words: &str| BoardMsg::Write(note.clone(), Action::Edit(Edit::Paste(std::sync::Arc::new(words.into()))));
+        tell(app, write("high at six\nlow at noon"));
+        for (label, url) in [("Limits", "/usage"), ("", "localhost:4173/map"), ("Nowhere", "/boats")] {
+            tell(app, BoardMsg::AddLink(Some(links.clone())));
+            tell(app, BoardMsg::Label(label.into()));
+            tell(app, BoardMsg::Address(url.into()));
+            tell(app, BoardMsg::Keep);
+        }
+        assert!(app.bench.adding.as_ref().unwrap().why.is_some(), "no such page");
+        drop(app.update(Msg::Escape));
+        assert!(app.bench.adding.is_none());
+        let kept = app.bench.board.clone();
+
+        // It is there after a restart.
+        app.store.save().unwrap();
+        let (mut again, _) = App::new();
+        assert_eq!(again.bench.board, kept);
+        let tile = |id: &str| kept.tiles.iter().find(|tile| tile.id == id).unwrap();
+        assert_eq!((tile(&note).text.as_str(), tile(&note).title.as_str(), tile(&note).width()), ("high at six\nlow at noon", "Tides", Width::Large));
+        assert_eq!(again.bench.notes[&note].text().trim_end(), "high at six\nlow at noon");
+        assert_eq!(tile(&links).links.iter().map(|link| link.url.as_str()).collect::<Vec<_>>(), ["/usage", "http://localhost:4173/map"]);
+        // Another page ends the arranging.
+        tell(&mut again, BoardMsg::Arrange(true));
+        drop(again.update(Msg::GoUsage));
+        assert!(!again.bench.busy());
     }
 }
