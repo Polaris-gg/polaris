@@ -533,7 +533,7 @@ impl App {
         let probe = Task::perform(async { tokio::time::sleep(std::time::Duration::from_millis(2500)).await }, |_| Msg::FrogProbe);
         let scale = iced::window::latest().and_then(iced::window::scale_factor).map(|s| { crate::bot::set_scale(s); Msg::Nothing });
         let boot = Task::batch([all_git, scale, size, probe, load_providers(), crate::open_in::look(), usage, iced::system::theme().map(Msg::SystemTheme), started_again()].into_iter().chain(custom).chain(import).chain(crate::shot::boot()));
-        let boot = Task::batch([boot, app.link_boot()]);
+        let boot = Task::batch([boot, app.link_boot(), app.read_pictures()]);
         app.bind_keys();
         app.split_words();
         app.drafts_opened(&[]);

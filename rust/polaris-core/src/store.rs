@@ -183,6 +183,7 @@ impl Store {
             scripts: vec![],
             last_script: None,
             icon: None,
+            picture: None,
             pages: vec![],
         });
         Ok(id)
@@ -315,6 +316,7 @@ impl Store {
             scripts: vec![],
             last_script: None,
             icon: None,
+            picture: None,
             pages: vec![],
         });
         self.save()?;
@@ -378,6 +380,7 @@ impl Store {
             scripts: vec![],
             last_script: None,
             icon: None,
+            picture: None,
             pages: vec![],
         });
         self.save()?;
