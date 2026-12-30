@@ -290,7 +290,7 @@ mod tests {
         tell(&mut app, Msg::SendAway);
         assert_eq!((here(&app), app.notes.list.len()), (one.clone(), 0));
         write(&mut app, "Count the piers");
-        crate::alone::keys(&mut app, "Ctrl+Alt+Enter", false);
+        crate::alone::keys(&mut app, &format!("{}+Alt+Enter", crate::keys::COMMAND), false);
         let two = here(&app);
         assert!(two != one && app.running.contains_key(&one) && !app.running.contains_key(&two));
         assert_eq!(app.editor.text().trim_end(), "");
@@ -318,7 +318,7 @@ mod tests {
         tell(&mut app, Msg::SelectThread(one.clone()));
         app.attachments = file("one");
         tell(&mut app, Msg::SelectThread(two.clone()));
-        crate::alone::keys(&mut app, "Ctrl+1", false);
+        crate::alone::keys(&mut app, &format!("{}+1", crate::keys::COMMAND), false);
         assert_eq!((here(&app), has(&app)), (one, vec!["one".to_owned()]));
         tell(&mut app, Msg::SelectThread(two));
         assert_eq!(has(&app), ["two"]);

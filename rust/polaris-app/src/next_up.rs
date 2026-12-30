@@ -254,7 +254,7 @@ mod tests {
         drop(app.update(Msg::SetRail(Rail::Of(ProviderKind::Claude))));
         // The picker's other keys go from agent to agent, round the ends.
         for (key, rail) in [("Up", Rail::Of(ProviderKind::Codex)), ("Down", Rail::Of(ProviderKind::Claude))] {
-            crate::alone::keys(&mut app, &format!("Ctrl+Shift+{key}"), false);
+            crate::alone::keys(&mut app, &format!("{}+Shift+{key}", crate::keys::COMMAND), false);
             assert_eq!(app.rail, rail);
         }
         app.rail = Rail::Starred;
