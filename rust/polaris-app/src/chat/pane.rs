@@ -296,7 +296,7 @@ impl App {
         } else if computer {
             picker("Choose a project".into(), t.s(14.0), uifont::medium())
         } else {
-            quiet(container(text("or start without a project").size(t.s(14.0)).font(uifont::medium()).color(t.muted_foreground)).center_y(t.s(20.0)).padding([0, 6]), Msg::ComputerThread(true), t.accent, 6.0).into()
+            quiet(container(text(if calm { crate::calm::JUST_CHAT } else { "or start without a project" }).size(t.s(14.0)).font(uifont::medium()).color(t.muted_foreground)).center_y(t.s(20.0)).padding([0, 6]), Msg::ComputerThread(true), t.accent, 6.0).into()
         };
         let heading = column![container(question).center_y(size * 1.2), below].spacing(10).align_x(Alignment::Center);
         let heading = crate::anim::reveal(heading, t.background, 0.0).rise(10.0).duration(0.3);

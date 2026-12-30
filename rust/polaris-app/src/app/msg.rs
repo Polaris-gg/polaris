@@ -445,6 +445,8 @@ pub enum Msg {
     UsageDays(u32),
     /// The Usage page's table: by day (or hour) rather than by model.
     UsageBreakdown(bool),
+    /// Calm mode's "Show details" on the page Usage.
+    UsageDetails(bool),
     /// Switches line wrap in the code block with this key.
     ToggleWrap(u64),
     /// Cuts the cells of the table with this key to one line, or shows them whole again.

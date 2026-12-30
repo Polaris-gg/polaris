@@ -320,7 +320,7 @@ impl App {
         let t = self.tokens();
         crate::mascot::set(self.settings().mascot);
         let st = self.settings();
-        crate::winter::set(crate::winter::Season { snow: st.snow && !st.calm, ice: st.ice, dark: t.dark });
+        crate::winter::set(crate::winter::Season { snow: st.snow && !st.calm, ice: st.ice && !st.calm, dark: t.dark });
         if self.companion.studio { return self.star_view(t); }
         // Transparent mode: the page, the sidebar and what opens over them let what is behind through.
         let glass = self.glass();

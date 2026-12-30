@@ -171,6 +171,7 @@ impl App {
             Msg::UsageTab(tab) => self.usage_tab = tab,
             Msg::UsageDays(days) => self.usage_days = days,
             Msg::UsageBreakdown(by_day) => self.usage_by_day = by_day,
+            Msg::UsageDetails(open) => self.usage_details = open,
             Msg::ImportTab(tab) => self.import_tab = tab,
             Msg::SessionsScanned(found) => {
                 self.picked.retain(|p| found.iter().any(|f| &f.path == p));

@@ -320,6 +320,8 @@ pub struct App {
     pub usage_tab: crate::pages::UsageTab,
     pub usage_days: u32,
     pub usage_by_day: bool,
+    /// Calm mode: everything under the first charts of the page Usage is open.
+    pub usage_details: bool,
     /// What the reader switched on single code blocks and tables of replies.
     pub blocks: crate::chat::Blocks,
     /// The list the word at the composer's caret asks for, and the word (its kind, line and
@@ -428,8 +430,11 @@ impl App {
         let settings = &self.store.state.settings;
         let dark = if settings.follow_system { self.system_dark } else { self.dark };
         let mut t = self.theme_tokens(&settings.theme, dark);
+        if settings.calm {
+            t = Tokens::calm(t.dark);
+        }
         (t.scale, t.changes) = (settings.text_scale, settings.diff_colors);
-        if settings.ice { t.icy() } else { t }
+        if settings.ice && !settings.calm { t.icy() } else { t }
     }
 
     pub fn project(&self, id: &str) -> Option<&Project> {
@@ -599,7 +604,7 @@ impl App {
             Msg::GoWorkspace | Msg::GoTools | Msg::OpenTool(..) | Msg::GoSkills | Msg::NewDoc | Msg::OpenDoc(..) | Msg::DocEditor(..) |
             Msg::DocTitle(..) | Msg::DeleteDoc(..) | Msg::SettingsSearch(..) | Msg::SettingsFound | Msg::OpenSettings | Msg::CloseSettings |
             Msg::GoSetting(..) | Msg::ToggleLegacy | Msg::GoSection(..) | Msg::HistoryLoaded(..) | Msg::GoPulls | Msg::UsageTab(..) |
-            Msg::UsageDays(..) | Msg::UsageBreakdown(..) | Msg::ImportTab(..) | Msg::SessionsScanned(..) | Msg::PickFolder(..) | Msg::PickAll(..) |
+            Msg::UsageDays(..) | Msg::UsageBreakdown(..) | Msg::UsageDetails(..) | Msg::ImportTab(..) | Msg::SessionsScanned(..) | Msg::PickFolder(..) | Msg::PickAll(..) |
             Msg::ImportFolders | Msg::SkillOpen(..) | Msg::SkillFilter(..) | Msg::SkillSource(..) | Msg::ImportArm(..) | Msg::ImportActive) => return self.pages_msg(msg),
             msg @ (Msg::AntigravityLoaded(..) | Msg::OpenCodeLoaded(..) | Msg::CodexLimitsLoaded(..) | Msg::ProvidersLoaded(..) | Msg::RefreshUsage |
             Msg::UsageLoaded(..)) => return self.agents_msg(msg),

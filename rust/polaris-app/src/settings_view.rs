@@ -343,12 +343,13 @@ impl App {
     /// The three color schemes, each drawn as a miniature of the app.
     fn schemes(&self, t: Tokens) -> El<'_> {
         let (st, current) = (self.settings(), self.scheme());
+        let look = |dark: bool| if st.calm { Tokens::calm(dark) } else { self.theme_tokens(&st.theme, dark) };
         let mut cards = iced::widget::Row::new().spacing(14);
         for (scheme, label) in [(Scheme::System, "System"), (Scheme::Light, "Light"), (Scheme::Dark, "Dark")] {
             let preview: El<'_> = match scheme {
-                Scheme::Light => miniature(Tokens::themed(&st.theme, false)),
-                Scheme::Dark => miniature(Tokens::themed(&st.theme, true)),
-                Scheme::System => row![miniature(Tokens::themed(&st.theme, false)), miniature(Tokens::themed(&st.theme, true))].into(),
+                Scheme::Light => miniature(look(false)),
+                Scheme::Dark => miniature(look(true)),
+                Scheme::System => row![miniature(look(false)), miniature(look(true))].into(),
             };
             let on = scheme == current;
             cards = cards.push(
@@ -416,7 +417,8 @@ impl App {
             }
             grid = grid.push(r);
         }
-        titled(t, "Themes", grid.into())
+        let paused = self.calm().then(|| text(crate::calm::PAUSED).size(t.s(14.0)).color(t.muted_foreground));
+        titled(t, "Themes", Column::new().push(paused).push(grid).spacing(12).into())
     }
 
     fn s_appearance(&self, t: Tokens) -> Column<'_, Msg> {
@@ -427,13 +429,18 @@ impl App {
             .spacing(6)
             .align_y(Alignment::Center);
         column![
-            card(t, Some("Calm"), vec![setting_row(t, "Calm mode", "Less movement: no beams, orbs, art or hopping bots. Your theme and effects come back when you turn it off.", sw(t, st.calm, |_| Msg::Toggle(Flag::Calm)))]),
+            card(t, Some("Calm"), vec![setting_row(t, "Calm mode", "Softer colors, less text and nothing moving. Your theme and effects come back when you turn it off.", sw(t, st.calm, |_| Msg::Toggle(Flag::Calm)))]),
             card(
                 t,
                 Some("Winter"),
                 vec![
-                    setting_row(t, "Snow", "Snow falls behind the pages and piles up on the composer, messages and cards. Keeps the window redrawing, so it uses some graphics power. Calm mode stops it.", sw(t, st.snow, |_| Msg::Toggle(Flag::Snow))),
-                    setting_row(t, "Ice", "Frost creeps in from the edges of cards, messages, menus and buttons.", sw(t, st.ice, |_| Msg::Toggle(Flag::Ice))),
+                    setting_row(
+                        t,
+                        "Snow",
+                        self.unless_paused("Snow falls behind the pages and piles up on the composer, messages and cards. Keeps the window redrawing, so it uses some graphics power."),
+                        sw(t, st.snow, |_| Msg::Toggle(Flag::Snow)),
+                    ),
+                    setting_row(t, "Ice", self.unless_paused("Frost creeps in from the edges of cards, messages, menus and buttons."), sw(t, st.ice, |_| Msg::Toggle(Flag::Ice))),
                 ]
             ),
             self.s_mascot(t),
@@ -451,9 +458,9 @@ impl App {
                     setting_row(t, "Chat width", "Set how wide messages and the composer can grow on large screens.", ghost_pick(t, ChatWidth::ALL.to_vec(), Some(st.chat_width), Msg::SetChatWidth).into()),
                     setting_row(t, "Word wrap", "Wrap long lines in code blocks, diffs, and file previews by default.", sw(t, st.wraps(), |_| Msg::Toggle(Flag::WordWrap))),
                     setting_row(t, "Diff colors", "Choose colors for additions and deletions, including change counts.", ghost_pick(t, DiffColors::ALL.to_vec(), Some(st.diff_colors), |to| Msg::Set(Set::DiffColors(to))).into()),
-                    setting_row(t, "Sidebar artwork", "The blueprint artwork behind “Polaris” at the top of the sidebar.", sw(t, st.sidebar_artwork, |_| Msg::Toggle(Flag::SidebarArtwork))),
-                    setting_row(t, "Composer beam", "A moving border around the composer while the agent works.", sw(t, st.composer_beam, |_| Msg::Toggle(Flag::ComposerBeam))),
-                    setting_row(t, "Idle beam", "A faint beam even when nothing is running.", sw(t, st.idle_beam, |_| Msg::Toggle(Flag::IdleBeam))),
+                    setting_row(t, "Sidebar artwork", self.unless_paused("The blueprint artwork behind “Polaris” at the top of the sidebar."), sw(t, st.sidebar_artwork, |_| Msg::Toggle(Flag::SidebarArtwork))),
+                    setting_row(t, "Composer beam", self.unless_paused("A moving border around the composer while the agent works."), sw(t, st.composer_beam, |_| Msg::Toggle(Flag::ComposerBeam))),
+                    setting_row(t, "Idle beam", self.unless_paused("A faint beam even when nothing is running."), sw(t, st.idle_beam, |_| Msg::Toggle(Flag::IdleBeam))),
                     setting_row(t, "Usage meter in the composer", "Show the limits of the thread's agent as small rings beside the send button, with details on hover.", sw(t, st.usage_meter, |_| Msg::Toggle(Flag::UsageMeter))),
                     setting_row(
                         t,

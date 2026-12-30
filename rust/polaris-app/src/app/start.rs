@@ -180,6 +180,7 @@ impl App {
             usage_tab: crate::pages::UsageTab::Limits,
             usage_days: 30,
             usage_by_day: false,
+            usage_details: false,
             blocks: Default::default(),
             mention: None,
             mention_shut: None,

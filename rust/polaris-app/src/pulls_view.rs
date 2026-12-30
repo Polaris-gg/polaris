@@ -1,6 +1,7 @@
 //! Pull requests: a filtered list beside one request's summary and changes.
 
 use crate::app::*;
+use crate::fit::fit;
 use crate::icons::icon;
 use crate::theme::Tokens;
 use crate::uifont::{Wrapping, text};
@@ -232,15 +233,18 @@ impl App {
             Some(l) => {
                 for p in &l.pulls {
                     let on = self.prs.pick.as_deref() == Some(p.url.as_str());
-                    let name = p.repository.rsplit('/').next().unwrap_or(&p.repository);
-                    let mut meta = row![text(ellipsize(&format!("{name} #{} · {} · {}", p.number, p.author, ago(p.updated_at)), 44)).size(t.s(11.5)).color(t.muted_foreground).wrapping(Wrapping::None).width(Length::Fill)]
-                        .spacing(6)
-                        .align_y(Alignment::Center);
-                    if let Some(i) = check_icon(t, p.checks, 13.0) {
-                        meta = meta.push(i);
-                    }
-                    let line = row![state_icon(t, p, 15.0), column![text(ellipsize(&p.title, 44)).size(t.s(13.5)).wrapping(Wrapping::None), meta].spacing(4)].spacing(10);
-                    list = list.push(button(line).on_press(Msg::Pr(PrMsg::Open(p.url.clone()))).width(Length::Fill).padding([8, 10]).clip(true).flat(on.then_some(t.accent), t.accent, t.foreground, 8.0));
+                    let line = if self.calm() {
+                        // One line: the title and when it last changed. The rest is in the pull request.
+                        let age = text(ago(p.updated_at)).size(t.s(11.5)).color(t.muted_foreground).wrapping(Wrapping::None);
+                        row![state_icon(t, p, 15.0), fit(&p.title, t.s(13.5)).color(t.foreground).width(Length::Fill), age].align_y(Alignment::Center)
+                    } else {
+                        let name = p.repository.rsplit('/').next().unwrap_or(&p.repository);
+                        let meta = text(ellipsize(&format!("{name} #{} · {} · {}", p.number, p.author, ago(p.updated_at)), 44)).size(t.s(11.5)).color(t.muted_foreground);
+                        let meta = row![meta.wrapping(Wrapping::None).width(Length::Fill)].push(check_icon(t, p.checks, 13.0)).spacing(6).align_y(Alignment::Center);
+                        row![state_icon(t, p, 15.0), column![text(ellipsize(&p.title, 44)).size(t.s(13.5)).wrapping(Wrapping::None), meta].spacing(4)]
+                    };
+                    let open = Msg::Pr(PrMsg::Open(p.url.clone()));
+                    list = list.push(button(line.spacing(10)).on_press(open).width(Length::Fill).padding([8, 10]).clip(true).flat(on.then_some(t.accent), t.accent, t.foreground, 8.0));
                 }
                 if l.pulls.is_empty() {
                     list = list.push(hint(t, if self.prs.loading { "Reading pull requests…".into() } else { "No pull requests match.".into() }));
