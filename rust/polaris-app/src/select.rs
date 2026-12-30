@@ -166,6 +166,12 @@ pub fn unmark() {
     SPOT.with(|s| *s.borrow_mut() = None);
 }
 
+/// The list `key` is on screen now, or none: a mark in another one goes. The way to one in this
+/// list goes on.
+pub fn shown(key: Option<u64>) {
+    SPOT.with(|s| drop(s.borrow_mut().take_if(|spot| Some(spot.key) != key)));
+}
+
 /// How strong the mark on a quote is after `secs`; `None` once it is over.
 fn strength(secs: f32, still: bool) -> Option<f32> {
     let all = 1.5 * PULSE + HOLD + FADE;
@@ -262,7 +268,9 @@ impl Spot {
                 match top {
                     Some(top) if !told && track.key == self.key => {
                         go(top - track.top - BELOW_TOP.min(track.view / 3.0));
-                        self.stage = Stage::Going(since, true);
+                        // However long it took to show the list, it has its time to get there.
+                        self.stage = Stage::Going(Instant::now(), true);
+                        return (true, true);
                     }
                     Some(_) if told && (track.offset - track.to).abs() < 1.0 => {
                         self.stage = Stage::There(Instant::now());
@@ -270,7 +278,9 @@ impl Spot {
                     }
                     _ => {}
                 }
-                (since.elapsed() < PATIENCE, true)
+                // A long thread may take its time to be drawn first: found is soon gone to.
+                let patience = if told || self.found.is_empty() { PATIENCE } else { 4 * PATIENCE };
+                (since.elapsed() < patience, true)
             }
         }
     }

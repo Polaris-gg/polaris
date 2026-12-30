@@ -540,6 +540,8 @@ pub enum Msg {
     NavBack,
     /// Opens the next thread that waits for the user.
     ReviewNext,
+    /// To the words found in a message: the thread, its place there, and how they stand in it.
+    GoToSaid(String, usize, String),
     /// Puts away what a thread tells of the time the user was gone.
     GoneClose(String),
     NavForward,
@@ -1892,7 +1894,7 @@ impl App {
         // neither does a picture shown large.
         if self.page != page_before || self.active_thread != thread_before {
             (self.cite, self.viewer, self.comment) = (None, None, None);
-            crate::select::unmark();
+            crate::select::shown(self.active_thread.as_ref().filter(|_| self.page == Page::Chat).map(crate::view::key_of));
         }
         // A queued message is rewritten in its own thread's composer: elsewhere what was typed
         // stays behind as that thread's draft, and the message as it was.
@@ -2333,6 +2335,7 @@ impl App {
                 return Task::batch([front, open]);
             }
             Msg::ReviewNext => return self.review_next(),
+            Msg::GoToSaid(thread, at, words) => return self.go_to_said(thread, at, &words),
             Msg::GoneClose(id) => drop(self.gone.remove(&id)),
             Msg::GoHome => {
                 self.page = Page::Dashboard;
@@ -3626,7 +3629,7 @@ impl App {
             Msg::Selected(selected) => {
                 self.cite = None;
                 // Only a reply can be cited, and only when all that is selected is part of one.
-                if let Some((s, source)) = selected.filter(|s| !s.text.trim().is_empty()).and_then(|s| s.source.map(|source| (s, source))) {
+                if let Some((s, source)) = selected.filter(|s| !s.text.trim().is_empty()).and_then(|s| s.source.map(|source| (s, source))).filter(|(_, source)| source & crate::said::PROMPT == 0) {
                     self.cite_n += 1;
                     let n = self.cite_n;
                     self.cite = Some(CiteAt { text: s.text, source, at: s.at, n, shown: false });

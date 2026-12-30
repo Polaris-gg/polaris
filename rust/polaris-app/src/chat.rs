@@ -1080,7 +1080,7 @@ impl App {
                     col = col.push(row(quotes.iter().map(|q| crate::citations::chip(t, q, Place::Sent(thread_id, idx)))).spacing(6).wrap());
                 }
                 if !words.is_empty() {
-                    col = col.push(prose(t, words).size(t.s(BODY)).line_height(BODY_LINE).color(t.foreground));
+                    col = col.push(prose(t, words).size(t.s(BODY)).line_height(BODY_LINE).color(t.foreground).source(Some(crate::said::PROMPT | idx as u64)));
                 }
                 if !attachments.is_empty() {
                     col = col.push(row(attachment_chips(t, attachments, false)).spacing(6).wrap());

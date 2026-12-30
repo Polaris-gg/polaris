@@ -24,6 +24,7 @@ pub mod editors;
 pub mod file_links;
 pub mod files;
 pub mod find_file;
+pub mod find_said;
 pub mod find_text;
 pub mod font;
 pub mod forgejo;
