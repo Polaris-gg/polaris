@@ -507,9 +507,7 @@ struct Made {
 }
 
 pub struct Pipe {
-    /// Begun with the first look that glows.
-    made: Option<Later<Made>>,
-    format: wgpu::TextureFormat,
+    made: Later<Made>,
     /// One uniform buffer per look painted in a frame, kept from frame to frame.
     slots: Vec<(wgpu::Buffer, wgpu::BindGroup)>,
     /// How many of them this frame has handed out.
@@ -553,8 +551,9 @@ impl Made {
 }
 
 impl Pipeline for Pipe {
-    fn new(_: &wgpu::Device, _: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
-        Pipe { made: None, format, slots: vec![], used: 0, linear_target: format.is_srgb() }
+    fn new(device: &wgpu::Device, _: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
+        let device = device.clone();
+        Pipe { made: Later::new(move || Made::new(&device, format)), slots: vec![], used: 0, linear_target: format.is_srgb() }
     }
 
     fn trim(&mut self) {
@@ -577,14 +576,7 @@ impl Primitive for Prim {
     fn prepare(&self, pipe: &mut Pipe, device: &wgpu::Device, queue: &wgpu::Queue, bounds: &Rectangle, viewport: &Viewport) {
         GPU.store(true, std::sync::atomic::Ordering::Relaxed);
         self.first.store(usize::MAX, std::sync::atomic::Ordering::Relaxed);
-        if self.frames.is_empty() {
-            return;
-        }
-        let made = pipe.made.get_or_insert_with(|| {
-            let (device, format) = (device.clone(), pipe.format);
-            Later::new(move || Made::new(&device, format))
-        });
-        let Some((made, shows)) = made.get() else { return };
+        let Some((made, shows)) = pipe.made.get() else { return };
         // Should a frame ever end without `trim`, start over instead of growing for ever.
         if pipe.used > 64 {
             pipe.used = 0;
@@ -603,7 +595,7 @@ impl Primitive for Prim {
 
     fn draw(&self, pipe: &Pipe, pass: &mut wgpu::RenderPass<'_>) -> bool {
         let first = self.first.load(std::sync::atomic::Ordering::Relaxed);
-        let Some((made, _)) = pipe.made.as_ref().and_then(Later::get) else { return true };
+        let Some((made, _)) = pipe.made.get() else { return true };
         pass.set_pipeline(&made.pipeline);
         for i in 0..self.frames.len() {
             let Some((_, group)) = pipe.slots.get(first.saturating_add(i)) else { break };

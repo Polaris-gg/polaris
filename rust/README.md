@@ -580,7 +580,7 @@ The border of the composer (`fx::pick`, drawn by `beam.rs` and `beam.wgsl`) is t
 
 Every beam keeps time by one clock, so a change of look never restarts the lap. A beam fades in over 0.6 s and out over 0.5 s, and one look fades into the next. Light and dark themes have their own colours and strengths, as in the library. The corners are drawn the way the Electron app's browser engine draws them at 100 % scale (each of its clips with its own soft edge, a quarter turn as eight straight pieces), so the two apps match there too. Without a GPU a canvas draws the border line alone. On a dark theme the composer card has no shadow and a faint line of light inside its top edge; on a light one it keeps its shadow. Calm mode turns the beams off, and _Composer beam_ (Settings → Appearance) turns off all but the idle beam. For screenshots, `POLARIS_SHOT_GLOW=low|medium|high|xhigh|max|neutral|typing-<level>|flash|idle` forces a look and `POLARIS_SHOT_BEAM_AT=<seconds>` stops the clock at that moment.
 
-A graphics driver can need a second to make the beam's shader (on Windows it does), so it is made beside the window (`later.rs`), with the first look that glows: the window is there without it, and the glow comes up within 0.4 s once it is ready. The snow of _Winter_ does the same.
+A graphics driver can need a second to make the beam's shader (on Windows it does), so it is made beside the window (`later.rs`), from the first picture with a composer on: the window is there without it, and a glow that is due meanwhile comes up within 0.4 s once it is ready. The snow of _Winter_ does the same.
 
 ## Response streaming
 
