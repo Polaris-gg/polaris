@@ -56,7 +56,7 @@ static NAMES: Mutex<Option<HashMap<String, &'static str>>> = Mutex::new(None);
 /// iced wants `&'static str` names, so each distinct family is leaked once and reused.
 fn leaked(family: &str) -> &'static str {
     let mut names = NAMES.lock().unwrap();
-    *names.get_or_insert_with(HashMap::new).entry(family.to_owned()).or_insert_with(|| Box::leak(family.to_owned().into_boxed_str()))
+    names.get_or_insert_with(HashMap::new).entry(family.to_owned()).or_insert_with(|| Box::leak(family.to_owned().into_boxed_str()))
 }
 
 fn slot(family: Option<&str>) -> Option<&'static str> {

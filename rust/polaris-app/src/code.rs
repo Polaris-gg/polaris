@@ -568,9 +568,7 @@ fn words(lang: &Lang, line: &str, carry: &mut Carry, runs: &mut Runs) {
                 Kind::Function
             } else if !typed && carry.params.is_some() && carry.params == Some(carry.parens.saturating_sub(1)) {
                 Kind::Parameter
-            } else if binds {
-                Kind::Definition
-            } else if shouting && d != Dialect::Sql {
+            } else if binds || shouting && d != Dialect::Sql {
                 Kind::Definition
             } else if capital && !matches!(d, Dialect::Shell | Dialect::Sql | Dialect::Toml | Dialect::Yaml) {
                 Kind::Type
@@ -869,8 +867,6 @@ fn css(line: &str, carry: &mut Carry, runs: &mut Runs) {
                 Kind::Variable
             } else if i < n && b[i] == b'(' {
                 Kind::Function
-            } else if value && c == b'#' {
-                Kind::Constant
             } else if value {
                 Kind::Constant
             } else if selector {

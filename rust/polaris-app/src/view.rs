@@ -5,7 +5,7 @@ use crate::app::*;
 use crate::bot::{Mood, Tone};
 use crate::fx;
 use crate::icons::icon;
-use crate::theme::{Tokens, oklch};
+use crate::theme::Tokens;
 use iced::widget::{
     button, canvas, column, container, mouse_area, pick_list, row, space, stack, text_input,
 };
@@ -229,18 +229,6 @@ pub fn while_ago(ts: u64) -> String {
         "now" => "just now".to_owned(),
         age => format!("{age} ago"),
     }
-}
-
-/// Small square avatar with the project's initial and a color from its name.
-pub fn avatar<'a>(t: Tokens, name: &str, size: f32) -> El<'a> {
-    let hue = name.bytes().fold(7u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32)) % 360;
-    let bg = oklch(if t.dark { 0.55 } else { 0.6 }, 0.12, hue as f32);
-    let initial = name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default();
-    container(text(initial).size((size * 0.58).round()).color(Color::WHITE))
-        .center_x(size)
-        .center_y(size)
-        .style(move |_| surface(bg, Color::TRANSPARENT, 5.0))
-        .into()
 }
 
 /// Orbie, the assistant's own bot (a ball in the brand color).

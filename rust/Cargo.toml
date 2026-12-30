@@ -5,8 +5,18 @@ members = ["polaris-core", "polaris-frog", "polaris-link", "polaris-app"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.95"
 license = "MIT"
 publish = false
+
+# What clippy says beyond these is worth a look.
+[workspace.lints.clippy]
+field_reassign_with_default = "allow"
+large_enum_variant = "allow"
+result_large_err = "allow"
+single_range_in_vec_init = "allow"
+too_many_arguments = "allow"
+type_complexity = "allow"
 
 [workspace.dependencies]
 # Bundled: imports must work on machines without the `sqlite3` tool.

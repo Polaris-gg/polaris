@@ -2288,11 +2288,6 @@ impl App {
         thread.as_deref().is_none_or(|id| self.thread(id).is_some())
     }
 
-    /// Whether the back (or forward) arrow leads anywhere.
-    pub fn can_step(&self, forward: bool) -> bool {
-        if forward { self.nav.ahead().any(|p| self.place_lives(p)) } else { self.nav.behind().any(|p| self.place_lives(p)) }
-    }
-
     /// One step through the places opened before (or after) this one, past threads deleted since.
     fn step(&mut self, forward: bool) -> Task<Msg> {
         let hops = if forward { self.nav.ahead().position(|p| self.place_lives(p)) } else { self.nav.behind().position(|p| self.place_lives(p)) };
@@ -2532,15 +2527,13 @@ impl App {
             Msg::DocEditor(action) => {
                 let edit = action.is_edit();
                 self.doc_editor.perform(action);
-                if edit {
-                    if let Some(id) = self.active_doc.clone() {
-                        let text = self.doc_editor.text();
-                        if let Some(d) = self.store.doc_mut(&id) {
-                            d.text = text;
-                            d.updated_at = now_secs();
-                        }
-                        self.persist();
+                if edit && let Some(id) = self.active_doc.clone() {
+                    let text = self.doc_editor.text();
+                    if let Some(d) = self.store.doc_mut(&id) {
+                        d.text = text;
+                        d.updated_at = now_secs();
                     }
+                    self.persist();
                 }
             }
             Msg::DocTitle(title) => {
@@ -2756,18 +2749,16 @@ impl App {
             }
             Msg::NicknameSave => {
                 // A name with no words in it takes the nickname away, as Reset does.
-                if let Some(ModelMenu { model_id, naming: Some(name), .. }) = self.model_menu.take() {
-                    if self.store.state.settings.set_nickname(&model_id, &name) {
-                        self.persist();
-                    }
+                if let Some(ModelMenu { model_id, naming: Some(name), .. }) = self.model_menu.take()
+                    && self.store.state.settings.set_nickname(&model_id, &name)
+                {
+                    self.persist();
                 }
                 return iced::widget::operation::focus(crate::popups::MODEL_SEARCH_ID);
             }
             Msg::NicknameReset => {
-                if let Some(menu) = self.model_menu.take() {
-                    if self.store.state.settings.set_nickname(&menu.model_id, "") {
-                        self.persist();
-                    }
+                if let Some(menu) = self.model_menu.take() && self.store.state.settings.set_nickname(&menu.model_id, "") {
+                    self.persist();
                 }
                 return iced::widget::operation::focus(crate::popups::MODEL_SEARCH_ID);
             }
@@ -3118,21 +3109,15 @@ impl App {
                 }
             }
             Msg::RenameSubmit => {
-                if let Some(ProjectMenu { project_id, mode: Menu::Rename(name), .. }) = self.menu.take() {
-                    if !name.trim().is_empty() {
-                        let r = self.store.rename_project(&project_id, name.trim().to_owned()); self.report(r);
-                    }
+                if let Some(ProjectMenu { project_id, mode: Menu::Rename(name), .. }) = self.menu.take() && !name.trim().is_empty() {
+                    let r = self.store.rename_project(&project_id, name.trim().to_owned()); self.report(r);
                 }
             }
             Msg::SetHidden(id, hidden) => {
                 self.menu = None;
                 let r = self.store.set_hidden(&id, hidden); self.report(r);
-                if hidden {
-                    if let Some(t) = self.active_thread.clone() {
-                        if self.thread(&t).is_some_and(|t| t.project_id == id) {
-                            self.active_thread = None;
-                        }
-                    }
+                if hidden && let Some(t) = self.active_thread.clone() && self.thread(&t).is_some_and(|t| t.project_id == id) {
+                    self.active_thread = None;
                 }
             }
             Msg::DeleteProject(id) => {
@@ -3249,10 +3234,8 @@ impl App {
             Msg::Undo(msg) => return self.undo_update(msg),
             Msg::Terminal(id) => {
                 self.thread_menu = None;
-                if let Some(dir) = self.thread_dir(&id) {
-                    if let Err(e) = polaris_core::platform::open_terminal(&dir) {
-                        self.failed("Could not open a terminal", e);
-                    }
+                if let Some(dir) = self.thread_dir(&id) && let Err(e) = polaris_core::platform::open_terminal(&dir) {
+                    self.failed("Could not open a terminal", e);
                 }
             }
             Msg::CreateWorktree(id) => {
@@ -5730,10 +5713,10 @@ mod frost_tests {
     fn the_card_names_the_model_in_use() {
         let (c, st) = (ProviderKind::Claude, Settings::default());
         // A running turn: what the agent reported beats the pick.
-        assert_eq!(card_model(&st, c, Some("claude-opus-5-5"), Some("claude-sonnet-5-5"), None), "Claude Opus 5.5");
+        assert_eq!(card_model(&st, c, Some("claude-opus-5-6"), Some("claude-sonnet-5-6"), None), "Claude Opus 5.6");
         // Between turns: the pick, else what the agent last reported, else the default.
-        assert_eq!(card_model(&st, c, None, Some("claude-fable-5-2"), Some("claude-opus-5-5")), "Claude Fable 5.2");
-        assert_eq!(card_model(&st, c, None, None, Some("claude-opus-5-5")), "Claude Opus 5.5");
+        assert_eq!(card_model(&st, c, None, Some("claude-fable-5-2"), Some("claude-opus-5-6")), "Claude Fable 5.2");
+        assert_eq!(card_model(&st, c, None, None, Some("claude-opus-5-6")), "Claude Opus 5.6");
         assert_eq!(card_model(&st, c, None, None, None), catalog::model_name(c, None));
     }
 
@@ -5741,15 +5724,15 @@ mod frost_tests {
     fn the_card_names_a_model_by_its_nickname() {
         use polaris_core::discord::{Snapshot, Status, render};
         let (c, mut st) = (ProviderKind::Claude, Settings::default());
-        st.set_nickname("claude-opus-5-5", "Big O");
+        st.set_nickname("claude-opus-5-6", "Big O");
         // What the agent reports for the model (a context tag) is still the model with the nickname.
-        assert_eq!(card_model(&st, c, Some("claude-opus-5-5[1m]"), None, None), "Big O");
+        assert_eq!(card_model(&st, c, Some("claude-opus-5-6[1m]"), None, None), "Big O");
         assert_eq!(card_model(&st, c, None, Some("claude-fable-5-2"), None), "Claude Fable 5.2");
-        let card = render(&Snapshot { status: Some(Status::Working), model: card_model(&st, c, None, Some("claude-opus-5-5"), None), ..Default::default() });
+        let card = render(&Snapshot { status: Some(Status::Working), model: card_model(&st, c, None, Some("claude-opus-5-6"), None), ..Default::default() });
         assert_eq!(card.details, "Working with Big O");
         // Taken away again, the card is back to the model's own name.
-        st.set_nickname("claude-opus-5-5", "");
-        assert_eq!(card_model(&st, c, None, Some("claude-opus-5-5"), None), "Claude Opus 5.5");
+        st.set_nickname("claude-opus-5-6", "");
+        assert_eq!(card_model(&st, c, None, Some("claude-opus-5-6"), None), "Claude Opus 5.6");
     }
 
     #[test]
@@ -5760,12 +5743,12 @@ mod frost_tests {
 
     #[test]
     fn limits_follow_the_model() {
-        assert!(limit_applies("Weekly", "claude-sonnet-5-5"));
-        assert!(limit_applies("Weekly · Sonnet", "claude-sonnet-5-5"));
-        assert!(!limit_applies("Weekly · Opus", "claude-sonnet-5-5"));
-        assert!(limit_applies("Weekly · Opus", "claude-opus-5-5"));
-        assert!(limit_applies("Weekly · Fable", "claude-fable-5-2") && !limit_applies("Weekly · Fable", "claude-opus-5-5"), "a name this build never heard of");
-        assert!(limit_applies("Weekly · Opus 5.5", "claude-opus-5-5"));
+        assert!(limit_applies("Weekly", "claude-sonnet-5-6"));
+        assert!(limit_applies("Weekly · Sonnet", "claude-sonnet-5-6"));
+        assert!(!limit_applies("Weekly · Opus", "claude-sonnet-5-6"));
+        assert!(limit_applies("Weekly · Opus", "claude-opus-5-6"));
+        assert!(limit_applies("Weekly · Fable", "claude-fable-5-2") && !limit_applies("Weekly · Fable", "claude-opus-5-6"), "a name this build never heard of");
+        assert!(limit_applies("Weekly · Opus 5.6", "claude-opus-5-6"));
         assert!(is_limit_error("Claude AI usage limit reached|1765000000"));
         assert!(is_limit_error("You've hit your usage limit. Try again later."));
         assert!(!is_limit_error("command not found"));

@@ -219,10 +219,8 @@ pub async fn from_clipboard() -> Result<Pasted> {
                 if let Some(w) = &wayland {
                     cmd.env("WAYLAND_DISPLAY", w);
                 }
-                if let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(3), cmd.output()).await {
-                    if out.status.success() {
-                        return Some(out.stdout);
-                    }
+                if let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(3), cmd.output()).await && out.status.success() {
+                    return Some(out.stdout);
                 }
             }
             None
@@ -234,12 +232,10 @@ pub async fn from_clipboard() -> Result<Pasted> {
     let has = |t: &str| types.lines().any(|l| l.trim() == t);
 
     for t in ["text/uri-list", "x-special/gnome-copied-files"] {
-        if has(t) {
-            if let Some(bytes) = run(Some(t.into())).await {
-                let paths = parse_uri_list(&String::from_utf8_lossy(&bytes));
-                if !paths.is_empty() {
-                    return paths.iter().map(|p| import(p)).collect::<Result<Vec<_>>>().map(Pasted::Files);
-                }
+        if has(t) && let Some(bytes) = run(Some(t.into())).await {
+            let paths = parse_uri_list(&String::from_utf8_lossy(&bytes));
+            if !paths.is_empty() {
+                return paths.iter().map(|p| import(p)).collect::<Result<Vec<_>>>().map(Pasted::Files);
             }
         }
     }
@@ -252,12 +248,10 @@ pub async fn from_clipboard() -> Result<Pasted> {
     }
 
     let image = if has("image/png") { Some("image/png".to_owned()) } else { types.lines().map(str::trim).find(|l| l.starts_with("image/")).map(str::to_owned) };
-    if let Some(mime) = image {
-        if let Some(bytes) = run(Some(mime.clone())).await.filter(|b| !b.is_empty()) {
-            let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-            let name = format!("pasted-image-{secs}.{}", ext_for(&mime));
-            return Ok(Pasted::Files(vec![import_bytes(&name, &mime, &bytes, &dir())?]));
-        }
+    if let Some(mime) = image && let Some(bytes) = run(Some(mime.clone())).await.filter(|b| !b.is_empty()) {
+        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let name = format!("pasted-image-{secs}.{}", ext_for(&mime));
+        return Ok(Pasted::Files(vec![import_bytes(&name, &mime, &bytes, &dir())?]));
     }
     Ok(Pasted::Nothing)
 }

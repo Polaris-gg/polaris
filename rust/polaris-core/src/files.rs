@@ -254,17 +254,13 @@ pub(crate) fn here(path: &Path, folder: Option<&Path>) -> bool {
 /// desktop launchers, Windows programs and scripts, and anything executable.
 pub fn launches_something(path: &Path) -> bool {
     let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-    if ["desktop", "exe", "bat", "cmd", "com", "msi", "ps1", "vbs", "app", "command", "appimage", "sh", "jar"].contains(&ext.as_str()) {
-        return true;
-    }
+    let launches = ["desktop", "exe", "bat", "cmd", "com", "msi", "ps1", "vbs", "app", "command", "appimage", "sh", "jar"].contains(&ext.as_str());
     #[cfg(unix)]
-    {
+    let launches = launches || {
         use std::os::unix::fs::PermissionsExt;
-        if std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0) {
-            return true;
-        }
-    }
-    false
+        std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    };
+    launches
 }
 
 #[cfg(test)]

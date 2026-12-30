@@ -600,7 +600,7 @@ fn command_row<'a>(t: Tokens, c: Command, i: usize, lit: bool) -> El<'a> {
     if c.more {
         line = line.push(icon("chevron-right", t.s(16.0), fade(t.muted_foreground, 0.7)));
     }
-    button(line).on_press(Msg::Palette(PaletteMsg::Pick(i))).width(Length::Fill).padding([6, 8]).flat(lit.then_some(t.accent), fade(t.accent, 0.6), t.foreground, 6.0).into()
+    button(line).on_press(Msg::Palette(PaletteMsg::Pick(i))).width(Length::Fill).padding([6, 8]).flat(lit.then_some(t.accent), fade(t.accent, 0.6), t.foreground, 6.0)
 }
 
 #[cfg(test)]

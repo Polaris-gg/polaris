@@ -292,7 +292,6 @@ impl App {
             .width(Length::Fill)
             .padding([8, 10])
             .flat(None, t.accent, t.foreground, 10.0)
-            .into()
         };
         let label = |s: &str| -> El<'a> { text(s.to_owned()).size(t.s(11.0)).color(t.muted_foreground).into() };
 

@@ -555,12 +555,12 @@ pub(crate) fn raster(doc: &[u8], px: u32) -> Option<Vec<u8>> {
     let place = tiny_skia::Transform::from_scale(scale, scale).post_translate((side - wide * scale) / 2.0, (side - high * scale) / 2.0);
     resvg::render(&tree, place, &mut pixels.as_mut());
     let mut rgba = pixels.take();
-    rgba.chunks_exact_mut(4).for_each(straight);
+    rgba.as_chunks_mut::<4>().0.iter_mut().for_each(straight);
     Some(rgba)
 }
 
 /// Gives a pixel its own colour back: the rasterizer keeps colours multiplied by their opacity.
-pub(crate) fn straight(pixel: &mut [u8]) {
+pub(crate) fn straight(pixel: &mut [u8; 4]) {
     let opacity = u32::from(pixel[3]);
     if opacity > 0 && opacity < 255 {
         for colour in &mut pixel[..3] {
@@ -851,7 +851,7 @@ mod tests {
                 let rgba = raster(whole, px).unwrap();
                 assert_eq!(rgba.len(), (px * px * 4) as usize);
                 // A logo of thin lines has no pixel to itself at the small sizes.
-                let drawn = rgba.chunks_exact(4).filter(|p| p[3] > 0).count() as u32;
+                let drawn = rgba.as_chunks::<4>().0.iter().filter(|p| p[3] > 0).count() as u32;
                 assert!(drawn > px * px / 4 && drawn < px * px, "{drawn} of {} pixels", px * px);
             }
         }

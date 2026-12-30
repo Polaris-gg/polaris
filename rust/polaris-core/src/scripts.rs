@@ -279,7 +279,7 @@ pub(crate) fn powershell() -> PathBuf {
 
 /// Runs the command in the user's shell in a terminal, which then stays open with that shell.
 /// `$0` is the shell, then the folder, the project's folder, the worktree or nothing, the command.
-#[cfg(not(windows))]
+#[cfg(not(any(windows, all(target_os = "macos", not(test)))))]
 const IN_TERMINAL: &str = r#"trap : INT
 cd "$1" || exit
 T3CODE_PROJECT_ROOT=$2; export T3CODE_PROJECT_ROOT

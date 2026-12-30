@@ -870,7 +870,7 @@ impl App {
         // The marks overlap, three at most, then how many more there are (`-space-x-1.5`).
         // A stack is as wide as its first layer: that one is the room all of them take.
         let step = t.s(18.0);
-        let shown = group.len().min(4).max(1);
+        let shown = group.len().clamp(1, 4);
         let mut marks = iced::widget::Stack::new().push(space().width(step * (shown - 1) as f32 + t.s(24.0)).height(t.s(24.0)));
         for (k, s) in group.iter().take(3).enumerate() {
             marks = marks.push(container(sub_mark(t, thread.provider, (group.len() == 1).then_some(s.status))).padding(Padding { left: step * k as f32, ..Padding::ZERO }));
@@ -1302,10 +1302,10 @@ impl App {
                         _ => {}
                     }
                 }
-                if let Key::Character(c) = &kp.key {
-                    if c.as_str().eq_ignore_ascii_case("v") && kp.modifiers.command() && !kp.modifiers.shift() && matches!(kp.status, text_editor::Status::Focused { .. }) {
-                        return Some(text_editor::Binding::Custom(Msg::Paste));
-                    }
+                if let Key::Character(c) = &kp.key
+                    && c.as_str().eq_ignore_ascii_case("v") && kp.modifiers.command() && !kp.modifiers.shift() && matches!(kp.status, text_editor::Status::Focused { .. })
+                {
+                    return Some(text_editor::Binding::Custom(Msg::Paste));
                 }
                 // A shortcut must not also type its character (Alt+1, say) or begin a new line: the
                 // window's own listener does what it is for.

@@ -425,6 +425,7 @@ impl Animator {
         }
 
         // Flies: one while he works, a swarm when he is done.
+        #[allow(clippy::needless_range_loop)] // One line of three is about `fly_last`.
         for i in 0..5 {
             let working = if i == 0 { p.fly } else { 0.0 };
             let pop = clamp(p.swarm * 1.4 - i as f32 * 0.08, 0.0, 1.0);

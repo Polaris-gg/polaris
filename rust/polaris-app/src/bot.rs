@@ -133,7 +133,7 @@ fn sheets() -> &'static Vec<Vec<Clip>> {
 pub(crate) fn recolour(rgba: &mut [u8], tone: u8, small: bool) {
     let at = (usize::from(small) * TONES + usize::from(tone).min(TONES - 1)) * 768;
     let Some(table) = RAMPS.get(at..at + 768) else { return };
-    for p in rgba.chunks_exact_mut(4) {
+    for p in rgba.as_chunks_mut::<4>().0 {
         if p[3] == 0 {
             continue;
         }
@@ -215,10 +215,8 @@ pub(crate) fn shrink(mut rgba: ::image::RgbaImage, px: u32) -> ::image::RgbaImag
     let mut out = ::image::imageops::resize(&rgba, px, px, ::image::imageops::FilterType::CatmullRom);
     for p in out.pixels_mut() {
         let a = p[3] as u32;
-        if a > 0 {
-            for c in 0..3 {
-                p[c] = ((p[c] as u32 * 255 + a / 2) / a).min(255) as u8;
-            }
+        for c in &mut p.0[..3] {
+            *c = (*c as u32 * 255 + a / 2).checked_div(a).unwrap_or(0).min(255) as u8;
         }
     }
     out

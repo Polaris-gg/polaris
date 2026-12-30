@@ -81,7 +81,7 @@ impl App {
         let state = &mut self.licenses;
         match msg {
             LicenseMsg::Search(query) => *state = Licenses { query, open: None },
-            LicenseMsg::Press(at) => state.open = Some(at).filter(|_| state.open != Some(at)),
+            LicenseMsg::Press(at) => state.open = (state.open != Some(at)).then_some(at),
         }
     }
 

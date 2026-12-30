@@ -20,14 +20,12 @@ pub fn on_new_line(line: &str) -> NewLine {
         }
     }
     let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-    if !digits.is_empty() {
-        if let Some(after) = rest[digits.len()..].strip_prefix(". ") {
-            if after.trim().is_empty() {
-                return NewLine::EndList;
-            }
-            let n: u64 = digits.parse().unwrap_or(0);
-            return NewLine::Continue(format!("{indent}{}. ", n + 1));
+    if !digits.is_empty() && let Some(after) = rest[digits.len()..].strip_prefix(". ") {
+        if after.trim().is_empty() {
+            return NewLine::EndList;
         }
+        let n: u64 = digits.parse().unwrap_or(0);
+        return NewLine::Continue(format!("{indent}{}. ", n + 1));
     }
     NewLine::Plain
 }

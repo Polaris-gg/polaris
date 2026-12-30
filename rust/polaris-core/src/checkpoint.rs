@@ -402,7 +402,7 @@ mod tests {
         assert!(restore(&dir, &before, &refs().1).unwrap());
         assert!(dir.join("a.txt").exists());
         assert!(!restore(&dir, &turn_ref("t", 9), &refs().1).unwrap(), "no such checkpoint");
-        delete(&dir, &[before.clone()]);
+        delete(&dir, std::slice::from_ref(&before));
         assert!(!exists(&dir, &before));
         fs::remove_dir_all(&dir).unwrap();
     }

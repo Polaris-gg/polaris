@@ -3,8 +3,12 @@ name = "polaris-link"
 description = "Polaris Link: other devices of yours see and steer the agents on this computer"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
+
+[lints]
+workspace = true
 
 [dependencies]
 anyhow.workspace = true

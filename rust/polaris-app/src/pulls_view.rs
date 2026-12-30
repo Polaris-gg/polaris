@@ -136,12 +136,12 @@ impl App {
                 }
                 // Screenshot hook: open the first request.
                 let shot = std::env::var("POLARIS_SHOT_PAGE").unwrap_or_default();
-                if shot.starts_with("pr") && shot != "projects" && self.prs.pick.is_none() {
-                    if let Some(url) = self.prs.list.as_ref().and_then(|l| l.pulls.first()).map(|p| p.url.clone()) {
-                        self.prs.changes = shot == "prdiff";
-                        self.prs.pick = Some(url);
-                        return self.fetch_detail();
-                    }
+                if shot.starts_with("pr") && shot != "projects" && self.prs.pick.is_none()
+                    && let Some(url) = self.prs.list.as_ref().and_then(|l| l.pulls.first()).map(|p| p.url.clone())
+                {
+                    self.prs.changes = shot == "prdiff";
+                    self.prs.pick = Some(url);
+                    return self.fetch_detail();
                 }
             }
             PrMsg::Open(url) => {
@@ -213,7 +213,7 @@ impl App {
             }
             PrMsg::Browser => {
                 if let Some(url) = self.prs.pick.as_deref().filter(|u| u.starts_with("https://")) {
-                    polaris_core::platform::open_url(&url);
+                    polaris_core::platform::open_url(url);
                 }
             }
         }

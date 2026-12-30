@@ -976,12 +976,12 @@ pub fn listeners() -> Vec<crate::ports::Listener> {
     };
     // State, own address, own port, other address, other port, process.
     let four = table(2);
-    for row in four[1..].chunks_exact(6).take(four[0] as usize) {
+    for row in four[1..].as_chunks::<6>().0.iter().take(four[0] as usize) {
         add(Ipv4Addr::from(row[1].to_ne_bytes()).into(), row[2], row[5]);
     }
     // Own address (4), its scope, own port, other address (4), its scope, other port, state, process.
     let six = table(23);
-    for row in six[1..].chunks_exact(14).take(six[0] as usize) {
+    for row in six[1..].as_chunks::<14>().0.iter().take(six[0] as usize) {
         let mut address = [0; 16];
         for (to, from) in address.chunks_mut(4).zip(row) {
             to.copy_from_slice(&from.to_ne_bytes());

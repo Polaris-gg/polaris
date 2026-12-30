@@ -98,7 +98,8 @@ fn by_name(a: &str, b: &str) -> Ordering {
             let (x, y) = (number(&mut a), number(&mut b));
             x.len().cmp(&y.len()).then_with(|| x.cmp(&y))
         } else {
-            (a.next(), b.next());
+            a.next();
+            b.next();
             x.to_lowercase().cmp(y.to_lowercase())
         };
         if order != Ordering::Equal {

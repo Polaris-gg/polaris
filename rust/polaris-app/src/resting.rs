@@ -310,7 +310,7 @@ mod tests {
         heard.insert(1, says("the door too", 12, true));
         heard.extend(over);
         let before = read(&heard);
-        assert!(!said_late(&mut heard, 14) && !said_late(&mut vec![], 14));
+        assert!(!said_late(&mut heard, 14) && !said_late(&mut [], 14));
         assert_eq!(read(&heard), before);
     }
 

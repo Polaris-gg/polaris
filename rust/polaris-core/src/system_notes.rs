@@ -224,7 +224,7 @@ mod system {
         if rgba.len() != side * side * 4 {
             return None;
         }
-        let bgra: Vec<u8> = rgba.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0], p[3]]).collect();
+        let bgra: Vec<u8> = rgba.as_chunks::<4>().0.iter().flat_map(|p| [p[2], p[1], p[0], p[3]]).collect();
         // A bit for each dot; the opacity counts instead.
         let mask = vec![0u8; side * side / 8];
         // SAFETY: both hold as much as a picture of this size takes.

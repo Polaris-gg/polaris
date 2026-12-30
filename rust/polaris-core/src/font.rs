@@ -38,7 +38,7 @@ pub fn family_name(b: &[u8]) -> Option<String> {
         let (len, off) = (u16_at(b, r + 8)?, u16_at(b, r + 10)?);
         let raw = b.get(strings + off..strings + off + len)?;
         let text = match platform {
-            0 | 3 => String::from_utf16(&raw.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect::<Vec<_>>()).ok()?,
+            0 | 3 => String::from_utf16(&raw.as_chunks::<2>().0.iter().map(|c| u16::from_be_bytes([c[0], c[1]])).collect::<Vec<_>>()).ok()?,
             1 => raw.iter().map(|&c| c as char).collect(),
             _ => continue,
         };

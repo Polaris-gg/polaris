@@ -657,7 +657,7 @@ impl App {
         let (room, bar) = (self.web_room(), self.tokens().s(DEVICE_BAR));
         let Web { tabs, engine, .. } = &mut self.web;
         let Some(tab) = tabs.iter_mut().find(|tab| tab.id == id) else { return Task::none() };
-        let running = if let Engine::On(browser) = engine { Some(&*browser).filter(|_| tab.there) } else { None };
+        let running = if let Engine::On(browser) = engine { tab.there.then_some(&*browser) } else { None };
         match deed {
             Deed::Back | Deed::Forward => {
                 if let Some(browser) = running {
