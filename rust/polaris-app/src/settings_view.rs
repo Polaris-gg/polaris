@@ -429,6 +429,9 @@ impl App {
         let stepper = row![seg("−", false, Msg::Scale(-0.05)), container(text(pct).size(t.s(12.0))).center_x(48), seg("+", false, Msg::Scale(0.05))]
             .spacing(6)
             .align_y(Alignment::Center);
+        // A click with Ctrl brings it back to 100 percent.
+        let contrast = iced::widget::slider(50..=200, st.contrast, |v| Msg::Set(Set::Contrast(v))).step(5u32).default(100u32).width(180);
+        let contrast = row![text(format!("{}%", st.contrast)).size(t.s(12.0)).color(t.muted_foreground), contrast].spacing(10).align_y(Alignment::Center);
         let mut winter: Vec<El<'_>> = self.paused_note(t).into_iter().collect();
         winter.push(setting_row(t, "Snow", "Snow falls behind the pages and piles up on the composer, messages and cards. Keeps the window redrawing, so it uses some graphics power.", sw(t, st.snow, |_| Msg::Toggle(Flag::Snow))));
         winter.push(setting_row(t, "Ice", "Frost creeps in from the edges of cards, messages, menus and buttons.", sw(t, st.ice, |_| Msg::Toggle(Flag::Ice))));
@@ -449,6 +452,7 @@ impl App {
                 vec![
                     setting_row(t, "Chat width", "Set how wide messages and the composer can grow on large screens.", ghost_pick(t, ChatWidth::ALL.to_vec(), Some(st.chat_width), Msg::SetChatWidth).into()),
                     setting_row(t, "Word wrap", "Wrap long lines in code blocks, diffs, and file previews by default.", sw(t, st.wraps(), |_| Msg::Toggle(Flag::WordWrap))),
+                    setting_row(t, "Contrast", "Adjust the contrast of colors and borders across the interface.", contrast.into()),
                     setting_row(t, "Diff colors", "Choose colors for additions and deletions, including change counts.", ghost_pick(t, DiffColors::ALL.to_vec(), Some(st.diff_colors), |to| Msg::Set(Set::DiffColors(to))).into()),
                     setting_row(t, "Sidebar artwork", self.unless_paused("The blueprint artwork behind “Polaris” at the top of the sidebar."), sw(t, st.sidebar_artwork, |_| Msg::Toggle(Flag::SidebarArtwork))),
                     setting_row(t, "Composer beam", self.unless_paused("A moving border around the composer while the agent works."), sw(t, st.composer_beam, |_| Msg::Toggle(Flag::ComposerBeam))),
@@ -771,6 +775,7 @@ pub const SEARCHABLE: &[(&str, Section)] = &[
     ("Orbs", Section::Appearance),
     ("Chat width", Section::Appearance),
     ("Word wrap", Section::Appearance),
+    ("Contrast", Section::Appearance),
     ("Diff colors", Section::Appearance),
     ("Sidebar artwork", Section::Appearance),
     ("Composer beam", Section::Appearance),

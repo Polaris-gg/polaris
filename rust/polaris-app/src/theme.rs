@@ -165,6 +165,36 @@ impl Tokens {
         self.glass(solid.max(OVER_TEXT))
     }
 
+    /// These tokens with words and lines that stand out less (under 100 percent) or more
+    /// (`appearanceContrast.ts`). Less brings them nearer to what they are on, more nearer to white or
+    /// black; lines go there a quarter as far.
+    pub fn contrast(self, percent: u32) -> Self {
+        let percent = percent.clamp(50, 200);
+        if percent == 100 {
+            return self;
+        }
+        let (base, boost) = (percent.min(100) as f32 / 100.0, percent.saturating_sub(100) as f32 / 100.0);
+        let far = if self.dark { Color::WHITE } else { Color::BLACK };
+        let word = |c: Color, on: Color| alpha(mix(mix(on, c, base), far, boost), c.a);
+        // Most lines are a thin veil of a color, so more of the words' color also makes them thicker.
+        let line = |c: Color, words: Color| {
+            let (old, new) = (c.a * base * (1.0 - boost / 4.0), boost / 4.0);
+            alpha(mix(c, words, new / (old + new).max(f32::EPSILON)), old + new)
+        };
+        Self {
+            foreground: word(self.foreground, self.background),
+            muted_foreground: word(self.muted_foreground, self.background),
+            meta: word(self.meta, self.background),
+            border: line(self.border, self.foreground),
+            input: line(self.input, self.foreground),
+            sidebar_foreground: word(self.sidebar_foreground, self.sidebar),
+            sidebar_muted: word(self.sidebar_muted, self.sidebar),
+            sidebar_icon: word(self.sidebar_icon, self.sidebar),
+            sidebar_line: line(self.sidebar_line, self.sidebar_foreground),
+            ..self
+        }
+    }
+
     /// These tokens under ice: lines and tints turn a cold blue and surfaces take a breath of it.
     /// Words keep their colors.
     pub fn icy(self) -> Self {
@@ -502,6 +532,23 @@ mod tests {
         assert_eq!((g.foreground, g.background, g.sidebar), (t.foreground, t.background, t.sidebar));
         // Already translucent colors get thinner, never more solid.
         assert!(Tokens::dark().glass(0.5).muted.a < Tokens::dark().muted.a);
+    }
+
+    #[test]
+    fn contrast_moves_words_and_lines() {
+        for t in [Tokens::light(), Tokens::dark()] {
+            // How far a color is from the page it is on.
+            let far = |c: Color, on: Color| (c.r - on.r).abs() + (c.g - on.g).abs() + (c.b - on.b).abs();
+            let (less, more, all) = (t.contrast(50), t.contrast(130), t.contrast(200));
+            for word in [|t: &Tokens| (t.foreground, t.background), |t: &Tokens| (t.muted_foreground, t.background), |t: &Tokens| (t.meta, t.background), |t: &Tokens| (t.sidebar_muted, t.sidebar)] {
+                let [a, b, c] = [&less, &t, &more].map(|t| word(t)).map(|(c, on)| far(c, on));
+                assert!(a < b && b <= c, "{a} {b} {c}");
+                assert_eq!(word(&all).0, if t.dark { Color::WHITE } else { Color::BLACK });
+            }
+            assert!(less.border.a < t.border.a && t.border.a < more.border.a && more.border.a < all.border.a && all.border.a <= 1.0);
+            assert_eq!((t.contrast(100).foreground, t.contrast(100).border), (t.foreground, t.border));
+            assert_eq!((all.background, all.primary, all.error), (t.background, t.primary, t.error), "surfaces and states stay");
+        }
     }
 
     #[test]

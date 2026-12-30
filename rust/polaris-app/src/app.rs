@@ -437,6 +437,7 @@ impl App {
         if settings.calm {
             t = Tokens::calm(t.dark);
         }
+        t = t.contrast(settings.contrast);
         (t.scale, t.changes) = (settings.text_scale, settings.diff_colors);
         if settings.ice && !settings.calm { t.icy() } else { t }
     }

@@ -330,6 +330,9 @@ pub struct Settings {
     /// Text drawn slightly heavier, as macOS font smoothing (and the Electron app) draws it.
     #[serde(default = "yes")]
     pub font_smoothing: bool,
+    /// How strongly words and lines stand out, in percent: 50 to 200.
+    #[serde(default = "hundred")]
+    pub contrast: u32,
     /// At or under this many percent left usage is low, of which the composer warns. 0: never.
     #[serde(default = "twenty")]
     pub usage_low: u32,
@@ -549,6 +552,10 @@ pub struct CustomFont {
 
 pub(super) fn polaris_theme() -> String {
     "polaris".into()
+}
+
+pub(super) fn hundred() -> u32 {
+    100
 }
 
 pub(super) fn sixty() -> u32 {

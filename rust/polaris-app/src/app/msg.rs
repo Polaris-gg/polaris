@@ -99,6 +99,7 @@ pub enum Set {
     StartPage(StartPage),
     UsageLow(u32),
     DiffColors(DiffColors),
+    Contrast(u32),
     Submodules(Submodules),
     /// Nothing: the font of code.
     TerminalFont(Option<String>),
