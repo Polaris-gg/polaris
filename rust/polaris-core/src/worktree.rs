@@ -54,13 +54,11 @@ pub fn current_branch(repo: &Path) -> Option<String> {
 /// The branch that a folder is on, read from git's own files, for asking git about many of them starts
 /// as many programs. `None` for a commit without a branch, or outside of any repository.
 pub fn on_branch(path: &Path) -> Option<String> {
-    let mut git = path.ancestors().map(|dir| dir.join(".git")).find(|git| git.exists())?;
-    if git.is_file() {
-        // A worktree's, which leads to its part of the repository.
-        let link = std::fs::read_to_string(&git).ok()?;
-        git = git.parent()?.join(link.strip_prefix("gitdir:")?.trim());
+    // What an isolated agent can have written there is for git in its sandbox to read.
+    if crate::sandbox::is_isolated(path) {
+        return current_branch(path);
     }
-    let head = std::fs::read_to_string(git.join("HEAD")).ok()?;
+    let head = std::fs::read_to_string(crate::git::git_folder(path)?.1.join("HEAD")).ok()?;
     match head.trim().strip_prefix("ref: refs/heads/")? {
         // Git's newer way to keep its branches has them elsewhere.
         ".invalid" => current_branch(path),

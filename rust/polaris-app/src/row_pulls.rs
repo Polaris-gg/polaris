@@ -278,7 +278,7 @@ mod tests {
         let mut hand = crate::alone::Hand::new().await;
         hand.look(app);
         drop(app.update(Msg::Pr(PrMsg::Show(Box::new(over("merged").pull)))));
-        assert_eq!((app.page.clone(), app.picked_pull().map(|p| p.number)), (crate::app::Page::PullRequests, Some(7)), "no list has it");
+        assert_eq!((app.page, app.picked_pull().map(|p| p.number)), (crate::app::Page::PullRequests, Some(7)), "no list has it");
         hand.look(app);
 
         // One that has none any more loses its mark, and without an answer they stay.
