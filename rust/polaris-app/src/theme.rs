@@ -541,7 +541,7 @@ mod tests {
             let far = |c: Color, on: Color| (c.r - on.r).abs() + (c.g - on.g).abs() + (c.b - on.b).abs();
             let (less, more, all) = (t.contrast(50), t.contrast(130), t.contrast(200));
             for word in [|t: &Tokens| (t.foreground, t.background), |t: &Tokens| (t.muted_foreground, t.background), |t: &Tokens| (t.meta, t.background), |t: &Tokens| (t.sidebar_muted, t.sidebar)] {
-                let [a, b, c] = [&less, &t, &more].map(|t| word(t)).map(|(c, on)| far(c, on));
+                let [a, b, c] = [&less, &t, &more].map(word).map(|(c, on)| far(c, on));
                 assert!(a < b && b <= c, "{a} {b} {c}");
                 assert_eq!(word(&all).0, if t.dark { Color::WHITE } else { Color::BLACK });
             }
