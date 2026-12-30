@@ -88,6 +88,10 @@ jobs:
       - name: Test with a real browser
         run: cargo test -p polaris-core --locked -- --ignored a_browser_of_this_computer
 
+      - name: Test with the notifications of Windows
+        if: runner.os == 'Windows'
+        run: cargo test -p polaris-core --locked -- --ignored windows_shows_them
+
       - name: Build and package (Linux)
         if: matrix.os == 'linux'
         run: |
