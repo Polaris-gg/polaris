@@ -315,7 +315,8 @@ mod tests {
     #[test]
     fn the_embers_run_from_corner_to_corner() {
         let (from, to) = slant(Size::new(736.0, 132.0));
-        assert!(from.x < 60.0 && from.y < 0.0 && to.x > 676.0 && to.y > 132.0, "{from:?} {to:?}");
-        assert!((from.x + to.x - 736.0).abs() < 0.01 && (from.y + to.y - 132.0).abs() < 0.01);
+        let along = to - from;
+        let at = |x: f32, y: f32| ((x - from.x) * along.x + (y - from.y) * along.y) / (along.x * along.x + along.y * along.y);
+        assert!(at(0.0, 0.0).abs() < 1e-4 && (at(736.0, 132.0) - 1.0).abs() < 1e-4 && (at(368.0, 66.0) - 0.5).abs() < 1e-4, "{from:?} {to:?}");
     }
 }
