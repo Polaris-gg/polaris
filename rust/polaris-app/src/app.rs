@@ -186,6 +186,8 @@ pub struct App {
     pub keywords: crate::keywords::Keywords,
     /// The page with the shortcuts (`keys_view.rs`).
     pub(crate) keys: crate::keys_view::KeysPage,
+    /// The dialog for a thread's icon.
+    pub(crate) choosing: Option<crate::own_icons::Choosing>,
     /// The dashboard's arrangement.
     pub(crate) bench: crate::dashboard::Bench,
     /// The thread last gone to with the keys, whose row is to be in sight, and how many there were.
@@ -762,6 +764,7 @@ impl App {
             Msg::Name(msg) => return self.name_update(msg),
             Msg::Undo(msg) => return self.undo_update(msg),
             Msg::Board(msg) => return self.board_update(msg),
+            Msg::Icon(msg) => return self.icon_update(msg),
             Msg::Terminal(id) => {
                 self.thread_menu = None;
                 if let Some(dir) = self.thread_dir(&id) && let Err(e) = polaris_core::platform::open_terminal(&dir) {

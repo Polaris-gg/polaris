@@ -9,6 +9,9 @@ use iced::widget::{Column, button, column, container, row, text_editor};
 use crate::uifont::{Wrapping, text};
 use iced::{Alignment, Background, Border, Color, Length, Padding};
 
+/// The field with a document's text.
+pub const DOC: &str = "doc-text";
+
 impl App {
     pub fn workspace_page(&self, t: Tokens) -> El<'_> {
         let mut docs = Column::new().spacing(4);
@@ -49,7 +52,7 @@ impl App {
                     button(icon("trash", t.s(15.0), t.muted_foreground)).on_press(Msg::DeleteDoc(d.id.clone())).padding(6).flat(None, t.error_surface, t.muted_foreground, 6.0),
                 ]
                 .align_y(Alignment::Center),
-                crate::fields::editor(text_editor(&self.doc_editor).font(crate::uifont::current())
+                crate::fields::editor(text_editor(&self.doc_editor).id(DOC).font(crate::uifont::current())
                     .placeholder("Write here…")
                     .on_action(Msg::DocEditor)
                     .size(t.s(14.0))

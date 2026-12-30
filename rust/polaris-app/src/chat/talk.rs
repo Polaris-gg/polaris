@@ -835,7 +835,7 @@ impl App {
                     None => prose(t, s.as_str()).size(t.s(BODY)).line_height(BODY_LINE).color(fade(t.foreground, 0.8)).source(Some(idx as u64)).into(),
                 };
                 let bot = match self.project(&thread.project_id) {
-                    Some(p) => project_bot(t, &p.name, t.s(19.0), Mood::Idle, false),
+                    Some(p) => tinted_bot(t, &p.name, t.s(19.0), Mood::Idle, false, None),
                     None => orbie(t, t.s(19.0), Mood::Idle, false),
                 };
                 let label = row![bot, text("Orbie").size(t.s(12.0)).font(uifont::medium()).color(t.muted_foreground)].spacing(6).align_y(Alignment::Center).height(t.s(18.0));

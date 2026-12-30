@@ -4,6 +4,7 @@ use crate::app::*;
 use crate::browser_tab::{DEVICES, WebMsg, ZOOMS};
 use crate::diff_tab::DiffMsg;
 use crate::icons::icon;
+use crate::own_icons::{IconMsg, Of};
 use crate::theme::Tokens;
 use crate::thread_menu::{MenuMsg, MenuPage};
 use crate::view::*;
@@ -603,6 +604,8 @@ impl App {
             let ctl = row![
                 text("Isolated").size(t.s(12.0)).color(t.muted_foreground),
                 sw(t, p.isolated, move |on| Msg::Isolate(id.clone(), on)),
+                project_bot(t, p, t.s(20.0), crate::bot::Mood::Idle, false),
+                small_button(t, "Choose icon", Msg::Icon(IconMsg::Open(Of::Project(p.id.clone()))), false),
                 small_button(t, "Hide", Msg::SetHidden(p.id.clone(), true), false),
                 small_button(t, "Remove", Msg::DeleteProject(p.id.clone()), true),
             ]

@@ -42,6 +42,7 @@ mod link;
 mod notes;
 mod orb;
 mod own_commands;
+mod own_icons;
 mod orb_view;
 mod outside;
 mod pace;

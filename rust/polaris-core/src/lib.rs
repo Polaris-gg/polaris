@@ -46,6 +46,7 @@ pub mod marks;
 pub mod instance;
 pub mod model;
 pub mod notify;
+pub mod own_icon;
 pub mod own_pull;
 pub mod platform;
 #[cfg(target_os = "linux")]

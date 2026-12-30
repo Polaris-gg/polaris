@@ -5,6 +5,7 @@ use crate::app::*;
 use crate::bot::{Mood, Tone};
 use crate::fx;
 use crate::icons::icon;
+use crate::own_icons::{IconMsg, Of};
 use crate::theme::Tokens;
 use iced::widget::{
     button, canvas, column, container, mouse_area, pick_list, row, space, stack, text_input,
@@ -236,9 +237,14 @@ pub fn orbie<'a>(t: Tokens, size: f32, mood: Mood, live: bool) -> El<'a> {
     crate::mascot::face(crate::bot::ORBIE_SHAPE, Tone::orbie(t.dark), size, mood, live, 0x0b1e)
 }
 
-/// A project's own bot: shape (`botLook.ts`) and color (`projectIdentity.ts`) from its name.
-pub fn project_bot<'a>(t: Tokens, name: &str, size: f32, mood: Mood, live: bool) -> El<'a> {
-    tinted_bot(t, name, size, mood, live, None)
+/// A project's sign: the icon the user gave it, else its own bot with a shape (`botLook.ts`) and a
+/// color (`projectIdentity.ts`) from its name.
+pub fn project_bot<'a, 'b>(t: Tokens, project: impl Into<Option<&'b Project>>, size: f32, mood: Mood, live: bool) -> El<'a> {
+    let project = project.into();
+    match project.and_then(|p| p.icon.as_ref()) {
+        Some(icon) => crate::own_icons::own(t, icon, size),
+        None => tinted_bot(t, project.map_or("?", |p| &p.name), size, mood, live, None),
+    }
 }
 
 /// A project's bot that takes the running turn's effort colour while it works.
@@ -261,7 +267,12 @@ pub(crate) fn effort_tone(t: Tokens, effort: Option<&str>) -> Option<Tone> {
 }
 
 /// A project's bot gray and thinned out: for threads that are put away.
-pub fn faded_bot<'a>(name: &str, size: f32) -> El<'a> {
+pub fn faded_bot<'a, 'b>(t: Tokens, project: impl Into<Option<&'b Project>>, size: f32) -> El<'a> {
+    let project = project.into();
+    if let Some(icon) = project.and_then(|p| p.icon.as_ref()) {
+        return crate::own_icons::faded(t, icon, size);
+    }
+    let name = project.map_or("?", |p| &p.name);
     crate::mascot::face(crate::beam::shape_for(name) as usize, Tone::Faded, size, Mood::Idle, false, crate::bot::seed_of(name))
 }
 
@@ -463,6 +474,9 @@ impl App {
         if let Some(r) = self.rewind.as_ref().filter(|_| !capturing) {
             layers = layers.push(self.rewind_overlay(t, r));
         }
+        if let Some(choosing) = self.choosing.as_ref().filter(|_| !capturing) {
+            layers = layers.push(self.icon_overlay(t, choosing));
+        }
         if let Some(closing) = self.terms.asked.as_ref().filter(|_| !capturing) {
             layers = layers.push(self.term_close_overlay(t, closing));
         }
@@ -662,11 +676,16 @@ impl App {
                     it(if p.hidden { "eye" } else { "eye-off" }, if p.hidden { "Show" } else { "Hide" }, Msg::SetHidden(id.clone(), !p.hidden)).el(t),
                     it("trash", "Delete…", delete).danger().el(t),
                 ];
-                let mut lines = 10.0;
+                let mut lines = 11.0;
                 if p.roblox {
                     rows.insert(3, it("box", "Roblox Studio setup", Msg::Roblox(crate::roblox_view::RobloxMsg::Open(id.clone()))).el(t));
                     lines += 1.0;
                 }
+                if p.icon.is_some() {
+                    rows.insert(3, it("circle-off", "Remove icon", Msg::Icon(IconMsg::Remove(Of::Project(id.clone())))).el(t));
+                    lines += 1.0;
+                }
+                rows.insert(3, it("shapes", "Choose icon…", Msg::Icon(IconMsg::Open(Of::Project(id.clone())))).el(t));
                 (rows, lines * 28.0 + 2.0 * 9.0 + 8.0)
             }
             Menu::ConfirmDelete => {

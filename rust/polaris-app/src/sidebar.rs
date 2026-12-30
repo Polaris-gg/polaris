@@ -378,7 +378,7 @@ impl App {
             shelves = shelves.push(4, shelf(t, "Hidden projects", Tone::Quiet, hidden.len(), self.show_hidden, Msg::ToggleHiddenSection));
             if self.show_hidden {
                 for p in hidden {
-                    let line = row![faded_bot(&p.name, t.s(BOT)), fit(&p.name, t.s(14.0)).color(ui::fade(t.muted_foreground, 0.7)).width(Length::Fill)].spacing(10).align_y(Alignment::Center);
+                    let line = row![faded_bot(t, p, t.s(BOT)), fit(&p.name, t.s(14.0)).color(ui::fade(t.muted_foreground, 0.7)).width(Length::Fill)].spacing(10).align_y(Alignment::Center);
                     shelves = shelves.push(key_of(&("hidden", &p.id)), mouse_area(container(line).center_y(t.s(36.0)).padding([0, 10]).width(Length::Fill)).on_right_press(Msg::OpenMenu(p.id.clone())));
                 }
             }
@@ -525,7 +525,8 @@ impl App {
     /// A thread in the inbox or on the Working shelf: project and state, title, branch and agents
     /// (the web's `sidebar-row-card`, 78 px). `keys`: those that lead to it, while they are sought.
     fn thread_row<'a>(&'a self, t: Tokens, th: &'a Thread, keys: Option<&'static str>) -> El<'a> {
-        let pname = self.project(&th.project_id).map(|p| p.name.as_str()).unwrap_or("?");
+        let project = self.project(&th.project_id);
+        let pname = project.map_or("?", |p| p.name.as_str());
         let active = self.page == Page::Chat && self.active_lead() == Some(th.id.as_str());
         let beside = self.beside_lead() == Some(th.id.as_str());
         let crew = self.store.state.crew(&th.id);
@@ -564,9 +565,10 @@ impl App {
         let field = self.name_field(t, &th.id, false);
         let naming = field.is_some();
         let title = field.unwrap_or_else(|| fit(&th.title, t.s(14.0)).line(t.s(20.0)).font(weight).color(ink).into());
+        let title = crate::own_icons::before(t, th, title, t.s(14.0), 6.0);
         let head = row![]
             .push(mark)
-            .push(project_bot(t, pname, t.s(BOT), mood_for(busy, th.updated_at), busy && !self.settings().calm))
+            .push(project_bot(t, project, t.s(BOT), mood_for(busy, th.updated_at), busy && !self.settings().calm))
             .push(fit(pname, t.s(12.0)).font(weight).color(t.meta).width(Length::Fill))
             .push(self.pin_mark(t, &th.id))
             .push(corner);
@@ -591,7 +593,7 @@ impl App {
 
     /// A one-line row for a snoozed or settled thread (36 px): a grayed bot, the title, its age.
     fn thread_line<'a>(&'a self, t: Tokens, th: &'a Thread, place: Place, now: u64, keys: Option<&'static str>) -> El<'a> {
-        let pname = self.project(&th.project_id).map(|p| p.name.as_str()).unwrap_or("?");
+        let project = self.project(&th.project_id);
         let hovered = self.hover_thread.as_deref() == Some(th.id.as_str());
         let snoozed = place == Place::Snoozed;
         let active = self.page == Page::Chat && self.active_lead() == Some(th.id.as_str());
@@ -615,12 +617,13 @@ impl App {
             };
             text(label).size(t.s(12.0)).color(quiet).wrapping(uifont::Wrapping::None).into()
         };
-        let bot: El<'a> = if lit { project_bot(t, pname, t.s(BOT), mood_for(false, th.updated_at), false) } else { faded_bot(pname, t.s(BOT)) };
+        let bot: El<'a> = if lit { project_bot(t, project, t.s(BOT), mood_for(false, th.updated_at), false) } else { faded_bot(t, project, t.s(BOT)) };
         let field = self.name_field(t, &th.id, false);
         let naming = field.is_some();
         let ink = if lit { ui::fade(t.sidebar_foreground, 0.9) } else { quiet };
         let ink = if self.names.wanted(&th.id) { ui::fade(ink, 0.55) } else { ink };
         let title = field.unwrap_or_else(|| fit(&th.title, t.s(14.0)).line(t.s(20.0)).color(ink).width(Length::Fill).into());
+        let title = crate::own_icons::before(t, th, title, t.s(14.0), 6.0);
         let line = row![bot].push(mark).push(title).push(self.pin_mark(t, &th.id)).push(self.terminal_mark(t, &th.id)).push(self.pull_mark(t, th)).push(corner).spacing(10).align_y(Alignment::Center);
         let face = button(container(line).center_y(t.s(36.0)).padding(Padding { left: 10.0, right: if hovered { 4.0 } else { 10.0 }, ..Padding::ZERO }).width(Length::Fill)).padding(0).on_press(Msg::Name(NameMsg::Row(th.id.clone()))).width(Length::Fill).style(|_, _| button::Style::default());
         let line = mouse_area(stack![row_face(t, face, active, beside, picked, drafted)].push(keys.map(|keys| keys_pill(t, keys))))
@@ -654,7 +657,7 @@ impl App {
         let line = |mark: El<'a>, words: String, ink: Color| row![slot(mark), fit(words, t.s(12.0)).color(ink)].spacing(8).align_y(Alignment::Center);
         let mut facts = Column::new().spacing(6).padding(Padding { left: 2.0, ..Padding::ZERO });
         if let Some(p) = self.project(&th.project_id) {
-            facts = facts.push(line(project_bot(t, &p.name, t.s(12.0), crate::bot::Mood::Idle, false), p.name.clone(), quiet));
+            facts = facts.push(line(project_bot(t, p, t.s(12.0), crate::bot::Mood::Idle, false), p.name.clone(), quiet));
         }
         if let Some(branch) = self.branch_of(th) {
             let mark = if th.worktree.is_some() { "git-fork" } else { "git-branch" };
@@ -689,7 +692,7 @@ impl App {
         for p in &projects {
             rows.push(
                 ui::item(p.name.as_str())
-                    .lead(project_bot(t, &p.name, t.s(BOT), crate::bot::Mood::Idle, false))
+                    .lead(project_bot(t, *p, t.s(BOT), crate::bot::Mood::Idle, false))
                     .trail(ui::icon_btn_small(t, "settings", "Project settings", Msg::ProjectMenuFromThread(p.id.clone())))
                     .selected(self.project_filter.as_deref() == Some(p.id.as_str()))
                     .on(Msg::FilterProject(Some(p.id.clone())))

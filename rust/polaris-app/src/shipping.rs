@@ -16,7 +16,7 @@ use crate::uifont::{self, Wrapping, text};
 use crate::view::*;
 use iced::futures::channel::mpsc::Sender;
 use iced::futures::SinkExt;
-use iced::widget::{Column, button, column, container, row, space, stack, text_editor};
+use iced::widget::{Column, button, column, container, row, space, text_editor};
 use iced::{Alignment, Border, Color, Length, Padding, Task};
 use polaris_core::catalog;
 use polaris_core::git::GitInfo;
@@ -985,7 +985,7 @@ fn names(push: bool, s: Option<&Standing>) -> (String, &'static str) {
 
 /// A dialog over the window. A click beside it closes it.
 fn over<'a>(t: Tokens, card: impl Into<El<'a>>) -> El<'a> {
-    stack![ui::behind(on(ShipMsg::Close)), container(crate::anim::reveal(solid(card), t.card, ui::DIALOG_RADIUS).pop()).center(Length::Fill)].into()
+    ui::over(t, card, on(ShipMsg::Close))
 }
 
 /// The branch and the files that go into the commit.
