@@ -4,7 +4,7 @@
 use crate::app::*;
 use crate::fit::fit;
 use crate::icons::icon;
-use crate::keyed::keyed;
+use crate::landing::{self, Landing, zones};
 use crate::naming::NameMsg;
 use crate::theme::Tokens;
 use crate::thread_menu::{MenuMsg, MenuPage};
@@ -122,10 +122,26 @@ pub fn elapsed(secs: u64) -> String {
     }
 }
 
+/// How the header of a part looks.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Tone {
+    Quiet,
+    /// In blue.
+    Info,
+    /// A thread is dragged that can be dropped here, and here it is.
+    Strong,
+    Accent,
+}
+
 /// The header of a part of a list that folds: its name, a hairline, what there is to say of it
-/// (`accessory`), and which way it opens (`collapsible-section-header.tsx`). `info`: in blue.
-pub(crate) fn section_head<'a>(t: Tokens, label: impl iced::widget::text::IntoFragment<'a>, info: bool, accessory: Option<El<'a>>, open: bool, msg: Msg) -> El<'a> {
-    let (ink, rule) = if info { (t.info_text, ui::fade(t.info_text, 0.15)) } else { (ui::fade(t.sidebar_muted, 0.6), ui::fade(t.sidebar_line, 0.6)) };
+/// (`accessory`), and which way it opens (`collapsible-section-header.tsx`).
+pub(crate) fn section_head<'a>(t: Tokens, label: impl iced::widget::text::IntoFragment<'a>, tone: Tone, accessory: Option<El<'a>>, open: bool, msg: Msg) -> El<'a> {
+    let (ink, rule) = match tone {
+        Tone::Quiet => (ui::fade(t.sidebar_muted, 0.6), ui::fade(t.sidebar_line, 0.6)),
+        Tone::Info => (t.info_text, ui::fade(t.info_text, 0.15)),
+        Tone::Strong => (ui::fade(t.sidebar_foreground, 0.8), ui::fade(t.sidebar_foreground, 0.25)),
+        Tone::Accent => (t.primary_text, ui::fade(t.primary, 0.5)),
+    };
     let line = row![
         text(label).size(t.s(12.0)).font(uifont::medium()).color(ink).wrapping(uifont::Wrapping::None),
         container(space().height(1)).width(Length::Fill).style(move |_| surface(rule, Color::TRANSPARENT, 0.0)),
@@ -137,11 +153,10 @@ pub(crate) fn section_head<'a>(t: Tokens, label: impl iced::widget::text::IntoFr
     button(container(line).center_y(t.s(32.0)).padding([0, 8]).width(Length::Fill)).padding(0).width(Length::Fill).on_press(msg).style(|_, _| button::Style::default()).into()
 }
 
-/// The header of a shelf of the sidebar, with how much is on it while it is folded. The snoozed one
-/// is the blue one.
-fn shelf<'a>(t: Tokens, label: &'static str, many: usize, open: bool, msg: Msg) -> El<'a> {
-    let says = if open { label.to_owned() } else { format!("{label} ({many})") };
-    container(section_head(t, says, label == "Snoozed", None, open, msg)).padding([0, 2]).into()
+/// The header of a shelf of the sidebar, with how much is on it while it is folded.
+fn shelf<'a>(t: Tokens, label: &'static str, tone: Tone, many: usize, open: bool, msg: Msg) -> El<'a> {
+    let says = if open || many == 0 { label.to_owned() } else { format!("{label} ({many})") };
+    container(section_head(t, says, tone, None, open, msg)).padding([0, 2]).into()
 }
 
 /// A word button among the actions of a row: gray, and lit under the pointer.
@@ -256,8 +271,13 @@ impl App {
         // Cards are 2 px apart from each other and 1 px from what follows, as the web's list. The
         // rows go by their thread: one that moves takes along what the pointer lit.
         let key = |th: &Thread| key_of(&("row", &th.id));
-        let rows = || keyed([]).spacing(1.0).padding(Padding { top: 0.0, right: 8.0, bottom: 8.0, left: 8.0 });
-        let mut list = rows();
+        // While a thread is dragged the parts have names, and take it. What is over the pinned ones
+        // counts as the place of the first.
+        let flight = self.flight(t);
+        let lands = flight.and_then(|flight| flight.lands);
+        let first = Some((Landing::Pinned(0), Landing::Pinned(0)));
+        let active = Some((Landing::Active, Landing::Active));
+        let mut list = zones(flight);
         if self.path_open {
             list = list.push(1, crate::fields::input("Project folder path, then Enter", &self.path_input, Msg::PathInput, |i| {
                 i.font(uifont::current()).on_submit(Msg::AddProject).size(t.s(13.0)).padding(8).style(move |_, s| input_style(t, s))
@@ -265,13 +285,22 @@ impl App {
         }
         let drafted = !drafts.is_empty();
         for (th, says) in drafts {
-            list = list.push(key(th), self.draft_row(t, th, says));
+            list = list.taking(key(th), first, self.draft_row(t, th, says));
         }
         if drafted {
-            list = list.push(2, divider(t));
+            list = list.taking(2, first, divider(t));
         }
-        for th in pinned.iter().chain(&inbox) {
-            list = list.push(key(th), self.thread_row(t, th));
+        if flight.is_some() {
+            list = list.taking(6, first, landing::label(t, "Pinned", matches!(lands, Some(Landing::Pinned(_)))));
+        }
+        for (at, th) in pinned.iter().enumerate() {
+            list = list.taking(key(th), Some((Landing::Pinned(at), Landing::Pinned(at + 1))), self.thread_row(t, th));
+        }
+        if flight.is_some() {
+            list = list.taking(7, active, landing::label(t, "Active", lands == Some(Landing::Active)));
+        }
+        for th in &inbox {
+            list = list.taking(key(th), active, self.thread_row(t, th));
         }
         let none = !drafted && pinned.is_empty() && inbox.is_empty() && snoozed.is_empty() && settled.is_empty();
         // A search looks through everything.
@@ -308,10 +337,10 @@ impl App {
             list = list.push(5, container(words).padding([24, 8]));
         }
 
-        let mut shelves = rows();
+        let mut shelves = zones(flight);
         if !searching {
             if !working.is_empty() {
-                shelves = shelves.push(1, shelf(t, "Working", working.len(), !self.hide_working, Msg::ToggleWorking));
+                shelves = shelves.push(1, shelf(t, "Working", Tone::Quiet, working.len(), !self.hide_working, Msg::ToggleWorking));
                 if !self.hide_working {
                     for th in &working {
                         shelves = shelves.push(key(th), self.thread_row(t, th));
@@ -319,25 +348,31 @@ impl App {
                 }
             }
             if !snoozed.is_empty() {
-                shelves = shelves.push(2, shelf(t, "Snoozed", snoozed.len(), self.show_snoozed, Msg::ToggleSnoozed));
+                shelves = shelves.push(2, shelf(t, "Snoozed", Tone::Info, snoozed.len(), self.show_snoozed, Msg::ToggleSnoozed));
                 if self.show_snoozed {
                     for th in &snoozed {
                         shelves = shelves.push(key(th), self.thread_line(t, th, Place::Snoozed, now));
                     }
                 }
             }
-            if !settled.is_empty() {
-                shelves = shelves.push(3, shelf(t, "Settled", settled.len(), self.show_settled, Msg::ToggleSettled));
+            if !settled.is_empty() || flight.is_some() {
+                let here = Some((Landing::Settled, Landing::Settled));
+                let tone = match flight {
+                    None => Tone::Quiet,
+                    Some(_) if lands == Some(Landing::Settled) => Tone::Accent,
+                    Some(_) => Tone::Strong,
+                };
+                shelves = shelves.taking(3, here, shelf(t, "Settled", tone, settled.len(), self.show_settled, Msg::ToggleSettled));
                 if self.show_settled {
                     for th in &settled {
-                        shelves = shelves.push(key(th), self.thread_line(t, th, Place::Settled, now));
+                        shelves = shelves.taking(key(th), here, self.thread_line(t, th, Place::Settled, now));
                     }
                 }
             }
         }
         let hidden: Vec<&Project> = self.store.state.projects.iter().filter(|p| p.hidden).collect();
         if !hidden.is_empty() {
-            shelves = shelves.push(4, shelf(t, "Hidden projects", hidden.len(), self.show_hidden, Msg::ToggleHiddenSection));
+            shelves = shelves.push(4, shelf(t, "Hidden projects", Tone::Quiet, hidden.len(), self.show_hidden, Msg::ToggleHiddenSection));
             if self.show_hidden {
                 for p in hidden {
                     let line = row![faded_bot(&p.name, t.s(BOT)), fit(&p.name, t.s(14.0)).color(ui::fade(t.muted_foreground, 0.7)).width(Length::Fill)].spacing(10).align_y(Alignment::Center);
@@ -374,7 +409,8 @@ impl App {
 
         // The shelves keep to the lower half, so the inbox always has room.
         let room = (self.window.height * 0.5).max(180.0);
-        let body = column![container(smooth(t, list, 7, false)).height(Length::Fill), container(smooth_fit(t, shelves, 8)).max_height(room), bottom];
+        let (list, shelves) = (smooth_pulled(t, list, 7, false, flight.is_some()), smooth_pulled(t, shelves, 8, true, flight.is_some()));
+        let body = column![container(list).height(Length::Fill), container(shelves).max_height(room), bottom];
         sidebar_frame(self, t, head, column![search, body].into())
     }
 
@@ -542,8 +578,8 @@ impl App {
         // Only the open thread's row has a face for frost and snow to hold on to.
         let hold = if active { 1.0 } else { 0.0 };
         let card = crate::winter::frost(card, 8.0).ice(0.9 * hold).snow(5.0 * hold).key(crate::view::key_of(&("row", &th.id)));
-        let row = container(crate::peek::peek(card, self.window, !naming && !self.covered(), move || self.thread_card(t, th))).padding([2, 0]);
-        crate::split::draggable(row, &th.id, !naming && self.takes_beside())
+        let row = container(crate::peek::peek(card, self.window, !naming && !self.covered(), move || self.thread_card(t, th))).id(row_name(&th.id)).padding([2, 0]);
+        crate::split::draggable(row, &th.id, !naming)
     }
 
     /// A one-line row for a snoozed or settled thread (36 px): a grayed bot, the title, its age.
@@ -583,7 +619,8 @@ impl App {
             .on_enter(Msg::Hover(th.id.clone()))
             .on_exit(Msg::Unhover(th.id.clone()))
             .on_right_press(Msg::ThreadMenu(MenuMsg::Open(th.id.clone(), MenuPage::Main)));
-        crate::split::draggable(crate::peek::peek(line, self.window, !naming && !self.covered(), move || self.thread_card(t, th)), &th.id, !naming && self.takes_beside())
+        let line = container(crate::peek::peek(line, self.window, !naming && !self.covered(), move || self.thread_card(t, th))).id(row_name(&th.id));
+        crate::split::draggable(line, &th.id, !naming)
     }
 
     /// The pin of a pinned thread, which a click takes off.
@@ -646,6 +683,11 @@ impl App {
         let height = 8.0 + (projects.len() + 1) as f32 * 33.0;
         ui::floating(t, self.window, ui::menu(t, 224.0, rows), Point::new(8.0, t.s(82.0)), iced::Size::new(t.s(224.0), t.s(height)), Msg::FilterMenu(false))
     }
+}
+
+/// What the row of a thread is called among the widgets.
+pub(crate) fn row_name(thread: &str) -> iced::widget::Id {
+    iced::widget::Id::from(format!("row-{thread}"))
 }
 
 /// The face of a thread's row: lit while the thread is open, and quieter while it is only beside

@@ -170,6 +170,25 @@ pub struct SmoothScroll<'a, M, T, R> {
     /// this where more of it follows.
     paper: Option<Color>,
     seek: Option<Seek>,
+    /// Something is dragged over it: near its upper and its lower edge it moves by itself.
+    pulls: bool,
+}
+
+impl<'a, M, T, R> SmoothScroll<'a, M, T, R> {
+    fn new(content: impl Into<Element<'a, M, T, R>>, key: u64, bar: Color) -> Self {
+        Self { content: content.into(), key, bottom: false, bar, fit: false, show: None, keeps: false, paper: None, seek: None, pulls: false }
+    }
+}
+
+/// So near to its edge a list is pulled along, and this fast at the edge itself, in px a second.
+const EDGE: f32 = 44.0;
+const PULLED: f32 = 720.0;
+
+/// How fast a list in `bounds` moves while something is dragged over it at the height `y`.
+fn pull(y: f32, bounds: Rectangle) -> f32 {
+    let edge = EDGE.min(bounds.height / 4.0);
+    let near = |gap: f32| ((edge - gap) / edge).clamp(0.0, 1.0);
+    PULLED * (near(bounds.y + bounds.height - y) - near(y - bounds.y))
 }
 
 /// How far the text fades there.
@@ -283,6 +302,8 @@ struct ScrollState {
     /// The last [`Seek`] that was answered, and what it found, with the time the ring began.
     sought: u64,
     ring: Option<(Rectangle, Instant)>,
+    /// When something that is dragged moved it last.
+    pulled: Option<Instant>,
 }
 
 impl Default for ScrollState {
@@ -302,6 +323,7 @@ impl Default for ScrollState {
             keeps: false,
             sought: 0,
             ring: None,
+            pulled: None,
         }
     }
 }
@@ -391,47 +413,55 @@ pub fn smooth_scroll<'a, M: 'a, T: 'a, R: iced::advanced::Renderer + 'a>(
     bottom: bool,
     bar: Color,
 ) -> Element<'a, M, T, R> {
-    Element::new(SmoothScroll { content: content.into(), key, bottom, bar, fit: false, show: None, keeps: false, paper: None, seek: None })
+    Element::new(SmoothScroll { bottom, ..SmoothScroll::new(content, key, bar) })
 }
 
 /// [`smooth_scroll`] over a page that is shown at a part of it.
 pub fn smooth_scroll_seek<'a, M: 'a, T: 'a, R: iced::advanced::Renderer + 'a>(content: impl Into<Element<'a, M, T, R>>, key: u64, bar: Color, seek: Option<Seek>) -> Element<'a, M, T, R> {
-    Element::new(SmoothScroll { content: content.into(), key, bottom: false, bar, fit: false, show: None, keeps: false, paper: None, seek })
+    Element::new(SmoothScroll { seek, ..SmoothScroll::new(content, key, bar) })
 }
 
 /// [`smooth_scroll`] that is only as tall as its content and scrolls once it runs out of room.
 pub fn smooth_scroll_fit<'a, M: 'a, T: 'a, R: iced::advanced::Renderer + 'a>(content: impl Into<Element<'a, M, T, R>>, key: u64, bar: Color) -> Element<'a, M, T, R> {
-    Element::new(SmoothScroll { content: content.into(), key, bottom: false, bar, fit: true, show: None, keeps: false, paper: None, seek: None })
+    Element::new(SmoothScroll { fit: true, ..SmoothScroll::new(content, key, bar) })
+}
+
+/// [`smooth_scroll`], or [`smooth_scroll_fit`], over which something is dragged (`pulls`).
+pub fn smooth_scroll_pulled<'a, M: 'a, T: 'a, R: iced::advanced::Renderer + 'a>(content: impl Into<Element<'a, M, T, R>>, key: u64, bar: Color, fit: bool, pulls: bool) -> Element<'a, M, T, R> {
+    Element::new(SmoothScroll { fit, pulls, ..SmoothScroll::new(content, key, bar) })
 }
 
 /// [`smooth_scroll_fit`] over a text that is to be read to its end: that there is more of it can be
 /// seen without a try. `paper`: the color it stands on.
 pub fn smooth_scroll_whole<'a, M: 'a, T: 'a, R: iced::advanced::Renderer + 'a>(content: impl Into<Element<'a, M, T, R>>, key: u64, bar: Color, paper: Color) -> Element<'a, M, T, R> {
-    Element::new(SmoothScroll { content: content.into(), key, bottom: false, bar, fit: true, show: None, keeps: false, paper: Some(paper), seek: None })
+    Element::new(SmoothScroll { fit: true, paper: Some(paper), ..SmoothScroll::new(content, key, bar) })
 }
 
 /// [`smooth_scroll`] over boxes laid out by `content` itself (`stacked.rs`): a new number in
 /// `show` glides to the box at that place.
 pub fn smooth_scroll_to<'a, M: 'a, T: 'a, R: iced::advanced::Renderer + 'a>(content: impl Into<Element<'a, M, T, R>>, key: u64, bar: Color, show: (u64, usize)) -> Element<'a, M, T, R> {
-    Element::new(SmoothScroll { content: content.into(), key, bottom: false, bar, fit: false, show: Some(Show::sight(show)), keeps: false, paper: None, seek: None })
+    Element::new(SmoothScroll { show: Some(Show::sight(show)), ..SmoothScroll::new(content, key, bar) })
 }
 
 /// [`smooth_scroll`] over a list that is laid out as several boxes, which goes to one of them. It
 /// starts there when it comes into sight, and is where it was when it does so once more. `fit`: it
 /// is only as tall as its content.
 pub fn smooth_scroll_show<'a, M: 'a, T: 'a, R: iced::advanced::Renderer + 'a>(content: impl Into<Element<'a, M, T, R>>, key: u64, bar: Color, show: Option<Show>, fit: bool) -> Element<'a, M, T, R> {
-    Element::new(SmoothScroll { content: content.into(), key, bottom: false, bar, fit, show, keeps: true, paper: None, seek: None })
+    Element::new(SmoothScroll { fit, show, keeps: true, ..SmoothScroll::new(content, key, bar) })
 }
 
 /// [`smooth_scroll_fit`] over a list of rows: a new number in `show` brings the row at that place
 /// into sight.
 pub fn smooth_scroll_fit_to<'a, M: 'a, T: 'a, R: iced::advanced::Renderer + 'a>(content: impl Into<Element<'a, M, T, R>>, key: u64, bar: Color, show: (u64, usize)) -> Element<'a, M, T, R> {
-    Element::new(SmoothScroll { content: content.into(), key, bottom: false, bar, fit: true, show: Some(Show::sight(show)), keeps: false, paper: None, seek: None })
+    Element::new(SmoothScroll { fit: true, show: Some(Show::sight(show)), ..SmoothScroll::new(content, key, bar) })
 }
 
 fn shift(cursor: mouse::Cursor, bounds: Rectangle, offset: f32) -> mouse::Cursor {
+    let moved = |p: Point| Point::new(p.x, p.y + offset);
     match cursor {
-        mouse::Cursor::Available(p) if bounds.contains(p) => mouse::Cursor::Available(Point::new(p.x, p.y + offset)),
+        mouse::Cursor::Available(p) if bounds.contains(p) => mouse::Cursor::Available(moved(p)),
+        // What lies over the list has the pointer: it is still told where that is.
+        mouse::Cursor::Levitating(p) if bounds.contains(p) => mouse::Cursor::Levitating(moved(p)),
         _ => mouse::Cursor::Unavailable,
     }
 }
@@ -609,8 +639,10 @@ impl<M, T, R: iced::advanced::Renderer> Widget<M, T, R> for SmoothScroll<'_, M, 
             let now = Track { key: self.key, top: bounds.y, offset: st.offset(), view: st.view_h, to: st.target, goal: None };
             TRACKS.with_borrow_mut(|tracks| tracks.insert(self.key, now));
         }
+        // With something dragged over it the layer that shows this has the pointer.
+        let over = if self.pulls { cursor.land() } else { cursor };
         match event {
-            Event::Mouse(mouse::Event::WheelScrolled { delta }) if cursor.is_over(bounds) && !shell.is_event_captured() => {
+            Event::Mouse(mouse::Event::WheelScrolled { delta }) if over.is_over(bounds) && !shell.is_event_captured() => {
                 let by = match delta {
                     mouse::ScrollDelta::Lines { y, .. } | mouse::ScrollDelta::Pixels { y, .. } => -y,
                 };
@@ -636,7 +668,17 @@ impl<M, T, R: iced::advanced::Renderer> Widget<M, T, R> for SmoothScroll<'_, M, 
             e if is_redraw(e) => {
                 let still = self.seek.as_ref().is_some_and(|seek| seek.still);
                 st.ring = st.ring.filter(|(_, since)| ring(since.elapsed().as_secs_f32(), still).is_some());
-                if st.glide.running() || st.ring.is_some() {
+                let pull = over.position_over(bounds).filter(|_| self.pulls).map_or(0.0, |p| pull(p.y, bounds));
+                let pulled = pull != 0.0 && turns(st.target, st.max(), pull);
+                if pulled {
+                    let now = Instant::now();
+                    let secs = st.pulled.replace(now).map_or(0.0, |last| now.duration_since(last).as_secs_f32().min(0.05));
+                    st.jump(st.target + pull * secs);
+                    st.last_scroll = Some(now);
+                } else {
+                    st.pulled = None;
+                }
+                if st.glide.running() || st.ring.is_some() || pulled {
                     shell.request_redraw();
                 } else if st.last_scroll.is_some_and(|s| s.elapsed() < Duration::from_millis(1500)) || st.drag.is_some() {
                     // The scrollbar fades out; a slower redraw is enough for that.

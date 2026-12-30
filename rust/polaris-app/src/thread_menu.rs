@@ -127,11 +127,8 @@ impl App {
             }
             MenuMsg::Archive(id, on) => return self.archive(&id, on),
             MenuMsg::Pin(id, true) => {
-                // It is in sight from now on, wherever it was put away before.
-                let now = now_secs();
-                let away = self.thread(&id).is_some_and(|th| self.place(th, now) != Place::Active);
-                self.store.state.pin(&id, 0);
-                return self.file(&id, None, |th| if away { th.revive() });
+                let first = self.store.state.pins.first().cloned();
+                return self.pin(&id, first.as_deref());
             }
             MenuMsg::Pin(id, false) => return self.file(&id, Some(Deed::Unpinned), |_| {}),
             MenuMsg::Discard(id) => return self.discard_draft(&id),

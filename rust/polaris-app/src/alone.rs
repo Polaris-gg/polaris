@@ -108,6 +108,12 @@ impl Hand {
         self.does(app, at, Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)));
     }
 
+    /// The app hears of it, too.
+    pub fn moves(&mut self, app: &mut App, to: Point) {
+        drop(app.update(Msg::CursorMoved(to)));
+        self.does(app, to, Event::Mouse(mouse::Event::CursorMoved { position: to }));
+    }
+
     pub fn release(&mut self, app: &mut App, at: Point) {
         self.does(app, at, Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)));
     }

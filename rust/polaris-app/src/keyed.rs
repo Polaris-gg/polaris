@@ -34,6 +34,10 @@ impl<'a, M: 'a> Keyed<'a, M> {
         self
     }
 
+    pub fn len(&self) -> usize {
+        self.keys.len()
+    }
+
     pub fn spacing(mut self, px: f32) -> Self {
         self.rows = self.rows.spacing(px);
         self

@@ -999,9 +999,12 @@ pub struct App {
     /// Empty threads turned into computer threads, and the project each came from.
     pub computer_from: HashMap<String, String>,
     pub drop_hover: bool,
-    /// The thread beside the one with the focus (`split.rs`), and the one that is dragged there.
+    /// The thread beside the one with the focus (`split.rs`), and the one that is dragged.
     pub(crate) beside: Option<crate::split::Beside>,
     pub(crate) dragged: Option<String>,
+    /// Which part of the sidebar it is over (`landing.rs`), and where it was picked up.
+    pub(crate) landing: Option<crate::landing::Landing>,
+    pub(crate) picked_up: Point,
     /// Counts how often the chat came in anew, with none of the threads that were on screen.
     pub(crate) scene: u32,
     pub menu: Option<ProjectMenu>,
@@ -1281,6 +1284,8 @@ impl App {
             drop_hover: false,
             beside: None,
             dragged: None,
+            landing: None,
+            picked_up: Point::ORIGIN,
             scene: 0,
             menu: None,
             thread_menu: None,
@@ -3215,7 +3220,10 @@ impl App {
                     (t.snoozed_at, t.snoozed_until) = (Some(now_secs().max(t.updated_at)), Some(until));
                 });
             }
-            Msg::Wake(id) => return self.file(&id, None, |t| (t.snoozed_at, t.snoozed_until) = (None, None)),
+            Msg::Wake(id) => {
+                let (now, days) = (now_secs(), self.settings().auto_settle_days);
+                return self.file(&id, None, |t| polaris_core::settle::wake(t, now, days));
+            }
             Msg::ProjectMenuFromThread(project_id) => {
                 let at = self.thread_menu.take().map(|m| m.at).unwrap_or(self.cursor);
                 self.menu = Some(ProjectMenu { project_id, at, mode: Menu::Main });

@@ -14,6 +14,16 @@ impl State {
         self.pins.insert(at.min(self.pins.len()), id.to_owned());
     }
 
+    /// The same in front of another pinned one, or with `None` after the last of them.
+    pub fn pin_before(&mut self, id: &str, next: Option<&str>) {
+        if next == Some(id) {
+            return;
+        }
+        self.unpin(id);
+        let at = next.and_then(|next| self.pins.iter().position(|pin| pin == next));
+        self.pin(id, at.unwrap_or(self.pins.len()));
+    }
+
     /// Takes a thread's pin off, and tells which number it had.
     pub fn unpin(&mut self, id: &str) -> Option<usize> {
         let at = self.pins.iter().position(|pin| pin == id)?;
@@ -50,6 +60,16 @@ mod tests {
         assert!(state.is_pinned("c") && !state.is_pinned("a"));
         // Back where it was.
         state.pin("a", 1);
+        assert_eq!(state.pins, ["c", "a", "b"]);
+
+        // In front of another one, wherever it was itself.
+        state.pin_before("b", Some("a"));
+        assert_eq!(state.pins, ["c", "b", "a"]);
+        state.pin_before("c", Some("a"));
+        assert_eq!(state.pins, ["b", "c", "a"]);
+        state.pin_before("c", Some("c"));
+        assert_eq!(state.pins, ["b", "c", "a"], "in front of itself it stays");
+        state.pin_before("b", None);
         assert_eq!(state.pins, ["c", "a", "b"]);
 
         state.threads.retain(|t| t.id != "a");

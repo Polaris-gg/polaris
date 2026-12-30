@@ -41,6 +41,15 @@ pub fn place(t: &Thread, now: u64, auto_days: u32, running: bool) -> Place {
     }
 }
 
+/// Ends a thread's snooze. The user wants it back now: one that is old enough to be settled stays
+/// in sight all the same.
+pub fn wake(t: &mut Thread, now: u64, auto_days: u32) {
+    (t.snoozed_at, t.snoozed_until) = (None, None);
+    if place(t, now, auto_days, false) == Place::Settled {
+        t.settled = Some(false);
+    }
+}
+
 /// When something happened to the thread last. That it came back from a snooze counts, too: one put
 /// off for a week would else be put away as an old one on the day it is wanted.
 fn stirred(t: &Thread, now: u64) -> u64 {
@@ -281,6 +290,14 @@ mod tests {
         assert!(!is(|t| t.updated_at = t.snoozed_until.unwrap() + 5), "the user wrote to it");
         assert!(!is(|t| t.updated_at = t.snoozed_at.unwrap() + 5), "it came back before, with something to say");
         assert!(!is(|t| t.settled = Some(true)) && !is(|t| t.archived = Some(1)) && !is(Thread::revive));
+        // Woken by hand it has no word to say, and it is not settled for its age.
+        let day_10 = then + 3 * DAY;
+        wake(&mut t, day_10, 3);
+        assert_eq!((woke(&t, day_10), t.settled, place(&t, day_10, 3, false)), (false, Some(false), Place::Active));
+        let mut young = thread(day_10);
+        young.snoozed_until = Some(day_10 + HOUR);
+        wake(&mut young, day_10, 3);
+        assert_eq!((young.settled, young.snoozed_until), (None, None));
     }
 
     #[test]
