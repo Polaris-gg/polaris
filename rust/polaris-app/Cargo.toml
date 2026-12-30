@@ -40,3 +40,7 @@ resvg = { version = "0.45", default-features = false, features = ["text", "syste
 tokio.workspace = true
 anyhow.workspace = true
 serde_json.workspace = true
+
+# The window's own library, for bringing it to the front on Wayland (outside.rs; patched in vendor/).
+[target.'cfg(target_os = "linux")'.dependencies]
+winit = { version = "0.30", default-features = false, features = ["wayland"] }

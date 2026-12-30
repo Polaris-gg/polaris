@@ -796,6 +796,8 @@ pub enum Msg {
     WindowFocus(bool),
     /// The notes in the window's corner (`notes.rs`).
     Note(crate::notes::NoteMsg),
+    /// The system's notifications (`outside.rs`).
+    Outside(crate::outside::OutsideMsg),
     /// "Edit from here": a thread goes back to before one of its prompts (`rewind.rs`).
     Rewind(crate::rewind::RewindMsg),
     Roblox(crate::roblox_view::RobloxMsg),
@@ -1039,6 +1041,8 @@ pub struct App {
     /// The notes in the window's corner, and what the threads were last told to wait for
     /// (`notes.rs`).
     pub notes: crate::notes::Notes,
+    /// The system's notifications, and the number on the app's icon.
+    pub outside: polaris_core::system_notes::Desk,
     /// The dialog of "Edit from here", while it is open.
     pub rewind: Option<crate::rewind::Rewind>,
     /// The open guide to connecting Roblox Studio, and how many checks it has made.
@@ -1332,6 +1336,7 @@ impl App {
             recall: None,
             keywords: Default::default(),
             notes: Default::default(),
+            outside: Default::default(),
             rewind: None,
             roblox: None,
             roblox_runs: 0,
@@ -2495,7 +2500,12 @@ impl App {
                     np.writing = None;
                 }
                 let hide = iced::window::latest().and_then(|id| iced::window::set_mode(id, iced::window::Mode::Hidden));
-                let leave = Task::perform(polaris_core::provider::left(LEAVE_LIMIT), |_| Msg::Closed);
+                // A press on a notification would open nothing any more.
+                let told = self.outside.clear();
+                let leave = async move {
+                    let _ = tokio::join!(polaris_core::provider::left(LEAVE_LIMIT), tokio::time::timeout(std::time::Duration::from_secs(1), told));
+                };
+                let leave = Task::perform(leave, |()| Msg::Closed);
                 return Task::batch([hide, leave]);
             }
             Msg::Closed => {
@@ -3375,18 +3385,23 @@ impl App {
             Msg::SkillSource(source) => self.skill_source = source,
             Msg::SetNotificationMode(mode) => {
                 self.store.state.settings.notification_mode = mode;
+                if !mode.alerts() {
+                    drop(self.outside.clear());
+                }
                 self.persist();
             }
             Msg::WindowFocus(focused) => {
                 self.focused = focused;
-                // Who comes back may have changed files elsewhere.
+                // Who comes back has seen what was told outside, and may have changed files elsewhere.
                 if focused {
+                    drop(self.outside.clear());
                     self.diffs.stale = true;
                     self.combined.stale_all();
                     self.files.stale();
                 }
             }
             Msg::Note(msg) => return self.note_update(msg),
+            Msg::Outside(msg) => return self.outside_update(msg),
             Msg::Rewind(msg) => return self.rewind_update(msg),
             Msg::Roblox(msg) => return self.roblox_update(msg),
             Msg::Script(msg) => return self.script_update(msg),

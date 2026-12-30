@@ -483,9 +483,15 @@ As in the Electron app (`ThreadNotificationCoordinator.tsx`), and off until you 
 
 - A **sound** plays whenever sounds are on, also for the thread you are looking at: the Electron app's two, one for a turn that is done and one for everything that needs you (`assets/sounds`, see `assets/sounds-NOTICE.md`). Windows plays them from memory; macOS uses `afplay`, Linux `pw-play`, `paplay` or `aplay`, whichever is there, from `sounds/` in Polaris's folder.
 - A **toast** shows in the window's top right corner while the window has the keyboard and the thread is not the one on screen: the news with its icon, the thread's title and **Open thread**. A thread has one, its latest news.
-- While the window does not have the keyboard, _Notifications_ make the **taskbar's button flash** (the dock's icon jump on a Mac), until the window is used again.
+- While the window does not have the keyboard, _Notifications_ show as the **system's own** (`outside.rs`, `polaris-core/src/system_notes.rs`): the news, with the thread's title under it. A thread has one, its latest news, and a click on it brings the window to the front with that thread. The app's icon shows **how many threads** have news, and the taskbar's button flashes (the dock's icon jumps on a Mac). All of that is taken back once the window is used again, and when Polaris is closed.
 
-Not ported yet: the system's own notification with a click that opens the thread, and the count on the taskbar's or the dock's icon. The mode and the switch are optional fields of the settings, so older builds read the file as before.
+The system is asked on a thread of its own, and what it does not have or refuses is left out:
+
+- **Windows** takes a notification only from an app it knows. Polaris tells it its name and icon at the first one, under `HKCU\Software\Classes\AppUserModelId\polaris-rust` (not with `POLARIS_NO_DESKTOP_ENTRY=1`); the installer takes that away again. The number lies over the taskbar's icon, drawn as in the Electron app.
+- **Linux**: the desktop's notification service (`org.freedesktop.Notifications`), without which there is none. On Wayland a window comes to the front only with a token of the desktop's, which comes with the click where the desktop sends one (`vendor/winit`). The number shows in docks that take Unity's `LauncherEntry`, such as Ubuntu's and KDE's.
+- **macOS**: through `osascript`, so a click on it does not open the thread: a notification of the app's own takes a signed app. The number is the dock's.
+
+The mode and the switch are optional fields of the settings, so older builds read the file as before.
 
 ## The next thread that needs you
 

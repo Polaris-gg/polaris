@@ -35,6 +35,7 @@ mod notes;
 mod orb;
 mod own_commands;
 mod orb_view;
+mod outside;
 mod pace;
 mod page_keys;
 mod page_view;

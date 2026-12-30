@@ -56,5 +56,9 @@ Source: "..\..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Name: "{autoprograms}\Polaris Rust"; Filename: "{app}\polaris.exe"
 Name: "{autodesktop}\Polaris Rust"; Filename: "{app}\polaris.exe"; Tasks: desktopicon
 
+; What Polaris tells Windows of itself for its notifications (`system_notes.rs`) goes with it.
+[Registry]
+Root: HKCU; Subkey: "Software\Classes\AppUserModelId\polaris-rust"; Flags: dontcreatekey uninsdeletekey
+
 [Run]
 Filename: "{app}\polaris.exe"; Description: "{cm:LaunchProgram,Polaris Rust}"; Flags: nowait postinstall skipifsilent

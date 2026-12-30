@@ -49,10 +49,11 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v6
 
-      # bubblewrap is for the tests of isolated projects, which are left out where it does not run.
+      # bubblewrap is for the tests of isolated projects, dbus for the one of notifications; both are
+      # left out where these do not run.
       - name: System libraries
         if: matrix.os == 'linux'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libfontconfig1-dev libwayland-dev libxkbcommon-dev bubblewrap
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libfontconfig1-dev libwayland-dev libxkbcommon-dev bubblewrap dbus
 
       - name: Rust toolchain
         run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable

@@ -232,12 +232,10 @@ impl App {
             play(news.sound());
         }
         if route.note {
-            self.notes.put(What::Thread { news, thread: lead, title }, "", Some(STAYS), Instant::now());
+            self.notes.put(What::Thread { news, thread: lead.clone(), title: title.clone() }, "", Some(STAYS), Instant::now());
         }
         if route.system {
-            // The taskbar's button flashes, the dock's icon jumps.
-            let calls = iced::window::latest().and_then(|id| iced::window::request_user_attention(id, Some(iced::window::UserAttention::Informational)));
-            return Task::batch([phones, calls]);
+            return Task::batch([phones, self.tell_outside(lead, news, title)]);
         }
         phones
     }

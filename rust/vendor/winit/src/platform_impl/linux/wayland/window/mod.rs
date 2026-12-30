@@ -626,7 +626,12 @@ impl Window {
     }
 
     #[inline]
-    pub fn focus_window(&self) {}
+    pub fn focus_window(&self) {
+        let token = crate::platform::wayland::take_activation_token();
+        if let (Some(xdg_activation), Some(token)) = (self.xdg_activation.as_ref(), token) {
+            xdg_activation.activate(token, self.surface());
+        }
+    }
 
     #[inline]
     pub fn surface(&self) -> &WlSurface {

@@ -75,6 +75,7 @@ pub mod storage;
 pub mod store;
 pub mod streaming;
 pub mod subagent;
+pub mod system_notes;
 pub mod table;
 pub mod takeover;
 pub mod team;
