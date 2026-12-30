@@ -363,8 +363,7 @@ impl App {
             container(zone).padding(8).width(Length::Fill).height(Length::Fill).into()
         };
         let zones = self.takes(&thread.id).then(|| container(container(row![side(true), side(false)]).width(width).height(Length::Fill)).padding(Padding { left: x, top: 1.0, bottom: 1.0, ..Padding::ZERO }));
-        let name = self.project(&thread.project_id).map_or("?", |p| p.name.as_str());
-        let mut held: Vec<El<'_>> = vec![project_bot(t, name, t.s(18.0), crate::bot::Mood::Idle, false), crate::fit::fit(&thread.title, t.s(13.0)).font(uifont::medium()).color(t.foreground).into()];
+        let mut held: Vec<El<'_>> = vec![project_bot(t, self.project(&thread.project_id), t.s(18.0), crate::bot::Mood::Idle, false), crate::fit::fit(&thread.title, t.s(13.0)).font(uifont::medium()).color(t.foreground).into()];
         held.extend(self.lands().and_then(|(_, verb)| crate::landing::badge(t, verb)));
         let held = container(crate::fit::giving(held, 1, 8.0)).padding([8, 10]).max_width(t.s(260.0)).style(ui::popover(t, 10.0));
         // Beside the pointer, and all of it in the window.

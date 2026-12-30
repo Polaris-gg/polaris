@@ -187,7 +187,7 @@ pub struct App {
     /// The page with the shortcuts (`keys_view.rs`).
     pub(crate) keys: crate::keys_view::KeysPage,
     /// The dialog for a thread's icon.
-    pub(crate) choosing: Option<crate::thread_icon::Choosing>,
+    pub(crate) choosing: Option<crate::own_icons::Choosing>,
     /// The dashboard's arrangement.
     pub(crate) bench: crate::dashboard::Bench,
     /// The thread last gone to with the keys, whose row is to be in sight, and how many there were.

@@ -1,6 +1,7 @@
-//! An icon of one's own for a thread (`polaris/threadIcons/` in the Electron app, with the dialog
-//! `ProjectIconPickerDialog.tsx`): one of Lucide's, an emoji, or one or two letters. It stands
-//! before the thread's title in the sidebar and on the dashboard.
+//! An icon of one's own for a thread or a project (`polaris/threadIcons/` and
+//! `ProjectIconPickerDialog.tsx` in the Electron app): one of Lucide's, an emoji, or one or two
+//! letters. A thread's stands before its title in the sidebar and on the dashboard, a project's
+//! wherever its star would be.
 
 use crate::app::*;
 use crate::chat::quiet;
@@ -16,7 +17,7 @@ use polaris_core::own_icon::{self, Hue, OwnIcon};
 use std::borrow::Cow;
 
 /// The search field, which has the keyboard when the dialog opens.
-const SEARCH: &str = "thread-icon-search";
+const SEARCH: &str = "own-icon-search";
 const EMOJIS: [&str; 30] = [
     "💻", "🛠️", "🚀", "🤖", "✨", "⚡", "🌐", "📱", "🖥️", "⌨️", "⚙️", "🗄️", "☁️", "📦", "📚", "🧪", "🔒", "🎮", "🎵", "🎬", "🖼️", "🛍️", "🔥", "💡", "🧩", "📊", "🧠", "🦄", "🐙", "🌱",
 ];
@@ -28,10 +29,16 @@ pub enum Mode {
     Letters,
 }
 
+/// What has an icon.
+#[derive(Clone, Debug)]
+pub enum Of {
+    Thread(String),
+    Project(String),
+}
+
 #[derive(Clone, Debug)]
 pub enum IconMsg {
-    /// Opens the dialog for this thread.
-    Open(String),
+    Open(Of),
     Close,
     Mode(Mode),
     Color(Hue),
@@ -41,12 +48,12 @@ pub enum IconMsg {
     Paste(String),
     Letters(String),
     Save,
-    Remove(String),
+    Remove(Of),
 }
 
 /// The dialog, and what is picked in it.
 pub struct Choosing {
-    thread: String,
+    of: Of,
     mode: Mode,
     name: String,
     color: Hue,
@@ -57,9 +64,10 @@ pub struct Choosing {
 }
 
 impl Choosing {
-    fn of(thread: &str, title: &str, now: Option<&OwnIcon>) -> Choosing {
-        let (color, letters) = own_icon::suggested(title);
-        let mut choosing = Choosing { thread: thread.into(), mode: Mode::Icons, name: "folder-code".into(), color, query: String::new(), emoji: EMOJIS[0].into(), pasted: String::new(), letters };
+    /// `name`: of the thread or project, which suggests a color and letters.
+    fn new(of: Of, name: &str, now: Option<&OwnIcon>) -> Choosing {
+        let (color, letters) = own_icon::suggested(name);
+        let mut choosing = Choosing { of, mode: Mode::Icons, name: "folder-code".into(), color, query: String::new(), emoji: EMOJIS[0].into(), pasted: String::new(), letters };
         match now.cloned() {
             None => {}
             Some(OwnIcon::Lucide { name, color }) => (choosing.name, choosing.color) = (name, color),
@@ -110,13 +118,22 @@ fn ink(t: Tokens, hue: Hue) -> Color {
     if t.dark { dark } else { light }
 }
 
-/// A thread's own icon, `size` px large.
+/// Such an icon, `size` px large.
 pub fn own<'a>(t: Tokens, own: &OwnIcon, size: f32) -> El<'a> {
+    drawn(own, size, |hue| ink(t, hue))
+}
+
+/// The same without its color, in a row that steps back. An emoji keeps its own.
+pub fn faded<'a>(t: Tokens, own: &OwnIcon, size: f32) -> El<'a> {
+    drawn(own, size, |_| ui::fade(t.muted_foreground, 0.7))
+}
+
+fn drawn<'a>(own: &OwnIcon, size: f32, ink: impl Fn(Hue) -> Color) -> El<'a> {
     match own {
-        OwnIcon::Lucide { name, color } => icon(name, size, ink(t, *color)).into(),
+        OwnIcon::Lucide { name, color } => icon(name, size, ink(*color)).into(),
         OwnIcon::Emoji { emoji } => container(text(emoji.clone()).size(size * 0.8).line_height(1.0)).center(size).into(),
         OwnIcon::Monogram { text: letters, color } => {
-            let ink = ink(t, *color);
+            let ink = ink(*color);
             let font = iced::Font { weight: iced::font::Weight::Bold, ..uifont::code_font() };
             container(text(letters.clone()).size(size * 0.52).line_height(1.0).font(font).color(ink)).center(size).style(move |_| surface(ui::fade(ink, 0.14), Color::TRANSPARENT, size * 0.25)).into()
         }
@@ -124,18 +141,30 @@ pub fn own<'a>(t: Tokens, own: &OwnIcon, size: f32) -> El<'a> {
 }
 
 impl App {
+    fn set_icon(&mut self, of: &Of, icon: Option<OwnIcon>) {
+        let place = match of {
+            Of::Thread(id) => self.store.thread_mut(id).map(|th| &mut th.icon),
+            Of::Project(id) => self.store.project_mut(id).map(|p| &mut p.icon),
+        };
+        if let Some(place) = place {
+            *place = icon;
+            self.persist();
+        }
+    }
+
     pub(crate) fn icon_update(&mut self, msg: IconMsg) -> Task<Msg> {
-        self.thread_menu = None;
+        (self.thread_menu, self.menu) = (None, None);
         match msg {
-            IconMsg::Open(id) => {
-                self.choosing = self.thread(&id).map(|th| Choosing::of(&id, &th.title, th.icon.as_ref()));
+            IconMsg::Open(of) => {
+                let now = match &of {
+                    Of::Thread(id) => self.thread(id).map(|th| (&th.title, &th.icon)),
+                    Of::Project(id) => self.project(id).map(|p| (&p.name, &p.icon)),
+                };
+                self.choosing = now.map(|(name, icon)| Choosing::new(of.clone(), name, icon.as_ref()));
                 return Task::none();
             }
-            IconMsg::Remove(id) => {
-                if let Some(th) = self.store.thread_mut(&id) {
-                    th.icon = None;
-                }
-                self.persist();
+            IconMsg::Remove(of) => {
+                self.set_icon(&of, None);
                 return Task::none();
             }
             _ => {}
@@ -156,12 +185,9 @@ impl App {
             IconMsg::Letters(letters) => choosing.letters = letters,
             IconMsg::Save => {
                 if let Some(icon) = choosing.icon() {
-                    let id = std::mem::take(&mut choosing.thread);
+                    let of = choosing.of.clone();
                     self.choosing = None;
-                    if let Some(th) = self.store.thread_mut(&id) {
-                        th.icon = Some(icon);
-                    }
-                    self.persist();
+                    self.set_icon(&of, Some(icon));
                 }
             }
             IconMsg::Close | IconMsg::Open(_) | IconMsg::Remove(_) => self.choosing = None,
@@ -214,7 +240,11 @@ impl App {
             ui::btn("Cancel").on(say(IconMsg::Close)).el(t),
             ui::btn("Save icon").primary().on_maybe(c.icon().map(|_| say(IconMsg::Save))).el(t),
         ];
-        let card = ui::dialog(t, 512.0, "Choose thread icon", "Shown before the thread's title in the sidebar and on the dashboard.", Some(body.into()), buttons);
+        let (title, note) = match &c.of {
+            Of::Thread(_) => ("Choose thread icon", "Shown before the thread's title in the sidebar and on the dashboard."),
+            Of::Project(_) => ("Choose project icon", "Shown in place of the project's star."),
+        };
+        let card = ui::dialog(t, 512.0, title, note, Some(body.into()), buttons);
         ui::over(t, card, say(IconMsg::Close))
     }
 }
@@ -241,7 +271,7 @@ mod tests {
 
     #[test]
     fn a_thread_gets_an_icon_of_its_own() {
-        crate::alone::run("thread_icon::tests::in_the_app");
+        crate::alone::run("own_icons::tests::in_the_app");
     }
 
     #[ignore = "a_thread_gets_an_icon_of_its_own runs it, as a process of its own"]
@@ -258,20 +288,20 @@ mod tests {
         let icon = |app: &App| app.thread(&id).unwrap().icon.clone();
 
         // Escape leaves the thread as it was.
-        tell(&mut app, IconMsg::Open(id.clone()));
+        tell(&mut app, IconMsg::Open(Of::Thread(id.clone())));
         assert!(app.modal_open());
         tell(&mut app, IconMsg::Name("anchor"));
         drop(app.update(Msg::Escape));
         assert_eq!((icon(&app), app.choosing.is_none()), (None, true));
 
-        tell(&mut app, IconMsg::Open(id.clone()));
+        tell(&mut app, IconMsg::Open(Of::Thread(id.clone())));
         tell(&mut app, IconMsg::Name("anchor"));
         tell(&mut app, IconMsg::Color(Hue::Teal));
         tell(&mut app, IconMsg::Save);
         assert_eq!(icon(&app), Some(OwnIcon::Lucide { name: "anchor".into(), color: Hue::Teal }));
 
         // It opens with what the thread has. The title says which letters are there at first.
-        tell(&mut app, IconMsg::Open(id.clone()));
+        tell(&mut app, IconMsg::Open(Of::Thread(id.clone())));
         let now = app.choosing.as_ref().unwrap();
         assert_eq!((now.name.as_str(), now.color, now.letters.as_str()), ("anchor", Hue::Teal, "SE"));
         tell(&mut app, IconMsg::Mode(Mode::Letters));
@@ -286,7 +316,22 @@ mod tests {
         app.store.save().unwrap();
         let (mut again, _) = App::new();
         assert_eq!(icon(&again), icon(&app), "after a restart");
-        tell(&mut again, IconMsg::Remove(id.clone()));
+        tell(&mut again, IconMsg::Remove(Of::Thread(id.clone())));
         assert_eq!(icon(&again), None);
+
+        // A project's stands in place of its star.
+        let of = |app: &App| app.project(&project).unwrap().icon.clone();
+        drop(again.update(Msg::OpenMenu(project.clone())));
+        tell(&mut again, IconMsg::Open(Of::Project(project.clone())));
+        assert!(again.menu.is_none() && again.modal_open());
+        tell(&mut again, IconMsg::Name("anchor"));
+        tell(&mut again, IconMsg::Save);
+        assert!(matches!(of(&again), Some(OwnIcon::Lucide { name, .. }) if name == "anchor"));
+        assert_eq!(icon(&again), None, "the thread's is its own");
+        again.store.save().unwrap();
+        let (mut later, _) = App::new();
+        assert_eq!(of(&later), of(&again), "after a restart");
+        tell(&mut later, IconMsg::Remove(Of::Project(project.clone())));
+        assert_eq!(of(&later), None);
     }
 }

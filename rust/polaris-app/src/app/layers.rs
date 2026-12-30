@@ -154,7 +154,7 @@ impl App {
             Layer::PlanSave => Msg::Plan(PlanMsg::SaveClose),
             Layer::Rewind if self.rewind.as_ref().is_some_and(|r| r.busy) => return None,
             Layer::Rewind => Msg::Rewind(crate::rewind::RewindMsg::Close),
-            Layer::Icon => Msg::Icon(crate::thread_icon::IconMsg::Close),
+            Layer::Icon => Msg::Icon(crate::own_icons::IconMsg::Close),
             Layer::TermClose => Msg::Term(TermMsg::Answer(false)),
             Layer::Roblox => Msg::Roblox(crate::roblox_view::RobloxMsg::Close),
             Layer::ScriptListen => Msg::Script(crate::scripts::ScriptMsg::Listen(false)),
@@ -196,7 +196,7 @@ impl App {
             return crate::scripts::focus_name();
         }
         if self.choosing.is_some() {
-            return crate::thread_icon::focus_search();
+            return crate::own_icons::focus_search();
         }
         if matches!(self.ship.dialog, Some(crate::shipping::Dialog::Commit(_))) {
             return iced::widget::operation::focus(crate::shipping::MESSAGE);

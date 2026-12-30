@@ -182,6 +182,7 @@ impl Store {
             roblox: false,
             scripts: vec![],
             last_script: None,
+            icon: None,
             pages: vec![],
         });
         Ok(id)
@@ -313,6 +314,7 @@ impl Store {
             roblox: false,
             scripts: vec![],
             last_script: None,
+            icon: None,
             pages: vec![],
         });
         self.save()?;
@@ -375,6 +377,7 @@ impl Store {
             roblox: false,
             scripts: vec![],
             last_script: None,
+            icon: None,
             pages: vec![],
         });
         self.save()?;

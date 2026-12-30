@@ -216,12 +216,13 @@ impl App {
 
     /// The row of a new thread that was not sent, as high as that of a thread.
     pub(crate) fn draft_row<'a>(&'a self, t: Tokens, th: &'a Thread, says: String) -> El<'a> {
-        let pname = self.project(&th.project_id).map_or("?", |p| p.name.as_str());
+        let project = self.project(&th.project_id);
+        let pname = project.map_or("?", |p| p.name.as_str());
         let active = self.page == Page::Chat && self.active_thread.as_deref() == Some(th.id.as_str());
         let discard = (self.hover_thread.as_deref() == Some(th.id.as_str())).then(|| discard(t, &th.id, 12.0));
         let head = row![
             pen(t),
-            project_bot(t, pname, t.s(16.0), crate::bot::Mood::Idle, false),
+            project_bot(t, project, t.s(16.0), crate::bot::Mood::Idle, false),
             fit(pname, t.s(12.0)).font(uifont::medium()).color(t.meta).width(Length::Fill),
         ];
         let head = head.push(discard).spacing(6).height(t.s(20.0)).align_y(Alignment::Center);

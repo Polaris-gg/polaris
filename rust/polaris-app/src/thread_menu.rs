@@ -10,7 +10,7 @@ use crate::naming::{NameMsg, twice};
 use crate::picked::All;
 use crate::split::SplitMsg;
 use crate::theme::Tokens;
-use crate::thread_icon::IconMsg;
+use crate::own_icons::{IconMsg, Of};
 use crate::ui::{self, Item};
 use crate::uifont::{self, text};
 use crate::undo::Deed;
@@ -355,9 +355,9 @@ impl App {
         rows.push(ui::menu_rule(t));
 
         rows.push(item("pencil", "Rename thread", Msg::Name(NameMsg::Begin { thread: id(), over_chat: menu.title.is_some() })).el(t));
-        rows.push(item("shapes", "Choose icon…", Msg::Icon(IconMsg::Open(lead.to_owned()))).el(t));
+        rows.push(item("shapes", "Choose icon…", Msg::Icon(IconMsg::Open(Of::Thread(lead.to_owned())))).el(t));
         if self.thread(lead).is_some_and(|th| th.icon.is_some()) {
-            rows.push(item("circle-off", "Remove icon", Msg::Icon(IconMsg::Remove(lead.to_owned()))).el(t));
+            rows.push(item("circle-off", "Remove icon", Msg::Icon(IconMsg::Remove(Of::Thread(lead.to_owned())))).el(t));
         }
         let writing = self.names.wanted(lead);
         rows.push(ui::item(if writing { "Regenerating…" } else { "Regenerate title" }).icon("refresh-cw").on((!writing && !th.messages.is_empty()).then(|| Msg::Name(NameMsg::Ask(id())))).el(t));

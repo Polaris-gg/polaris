@@ -287,7 +287,7 @@ impl App {
             col = col.push(
                 container(
                     row![
-                        project_bot(t, &p.name, t.s(18.0), crate::bot::Mood::Idle, false),
+                        project_bot(t, p, t.s(18.0), crate::bot::Mood::Idle, false),
                         text(p.name.clone()).size(t.s(13.0)).width(Length::FillPortion(3)).wrapping(Wrapping::None),
                         container(chips).width(Length::FillPortion(5)).clip(true),
                         text(if *cost > 0.0 { polaris_core::discord::fmt_cost(*cost) } else { "–".into() }).size(t.s(12.0)).color(t.muted_foreground),
@@ -421,7 +421,7 @@ impl App {
         }
         let title = if th.title.is_empty() { "Untitled" } else { th.title.as_str() };
         let words = column![fit(title, t.s(14.0)).color(t.foreground), sub].width(Length::Fill);
-        let words = crate::thread_icon::before(t, th, words.into(), t.s(16.0), 10.0);
+        let words = crate::own_icons::before(t, th, words.into(), t.s(16.0), 10.0);
         let age = ago(th.updated_at);
         let age = if age == "now" { age } else { format!("{age} ago") };
         let mut line = iced::widget::Row::new().spacing(12).align_y(Alignment::Center);

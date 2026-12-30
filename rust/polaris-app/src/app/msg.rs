@@ -404,7 +404,7 @@ pub enum Msg {
     /// The dashboard is arranged, or something is written on it.
     Board(crate::dashboard::BoardMsg),
     /// A thread gets an icon of its own.
-    Icon(crate::thread_icon::IconMsg),
+    Icon(crate::own_icons::IconMsg),
     Terminal(String),
     CreateWorktree(String),
     Checkpoint(crate::checkpoints::CheckpointMsg),

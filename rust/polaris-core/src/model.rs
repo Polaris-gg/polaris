@@ -102,6 +102,9 @@ pub struct Project {
     /// The one that ran last.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_script: Option<String>,
+    /// The one the user picked for it, in place of its star.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<crate::own_icon::OwnIcon>,
     /// The pages that were open beside its chats, the newest first ([`crate::browser::remember`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pages: Vec<crate::browser::Visit>,

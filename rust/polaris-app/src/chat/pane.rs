@@ -197,7 +197,7 @@ impl App {
         let crumb = |face: El<'a>, msg: Msg, hint: String| -> El<'a> { ui::tip(t, quiet(container(face).center_y(t.s(24.0)).padding([0, 4]), msg, t.accent, 6.0), hint, None, Position::Bottom) };
         let project_crumb: El<'a> = match project {
             Some(p) => crumb(
-                row![project_bot(t, &p.name, t.s(15.0), Mood::Idle, false), fit(p.name.as_str(), size).font(uifont::medium()).color(t.muted_foreground)].spacing(6).align_y(Alignment::Center).into(),
+                row![project_bot(t, p, t.s(15.0), Mood::Idle, false), fit(p.name.as_str(), size).font(uifont::medium()).color(t.muted_foreground)].spacing(6).align_y(Alignment::Center).into(),
                 Msg::NewThread(p.id.clone()),
                 format!("New thread in {}", p.name),
             ),
