@@ -465,6 +465,18 @@ mod tests {
     }
 
     #[test]
+    fn changes_can_be_told_apart_without_red_and_green() {
+        for mut t in [Tokens::light(), Tokens::dark()] {
+            assert_eq!((t.added(), t.removed()), (t.success, t.error));
+            t.changes = DiffColors::BlueOrange;
+            for (name, c) in [("added", t.added()), ("removed", t.removed())] {
+                assert!(contrast(c, t.background) >= 3.0, "{name} in dark {}: {}", t.dark, contrast(c, t.background));
+            }
+            assert!(t.added().b > t.removed().b + 0.5, "one is blue, the other is not");
+        }
+    }
+
+    #[test]
     fn a_button_never_has_words_in_its_own_color() {
         let base = Tokens::dark();
         let with = |fill: u32, ink: u32| base.with_colors(&Colors::from([("messageAction".to_owned(), fill), ("messageActionForeground".to_owned(), ink)])).primary_foreground;

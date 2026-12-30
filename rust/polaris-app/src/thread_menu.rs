@@ -465,3 +465,65 @@ fn doubt<'a>(t: Tokens, what: String, note: String, does: Item<'a>) -> Vec<El<'a
 fn to_field(page: MenuPage) -> Task<Msg> {
     if page == MenuPage::Snooze { operation::focus(UNTIL) } else { Task::none() }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use polaris_core::model::{Message, ProviderKind};
+
+    #[test]
+    fn unpinning_and_archiving_can_ask_first() {
+        crate::alone::run("thread_menu::tests::in_the_app");
+    }
+
+    #[ignore = "`unpinning_and_archiving_can_ask_first` runs it, as a process of its own"]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn in_the_app() {
+        let Some(dir) = crate::alone::folder() else { return };
+        let work = dir.join("harbor");
+        std::fs::create_dir_all(&work).unwrap();
+        let (mut app, _) = App::new();
+        app.window = Size::new(1200.0, 800.0);
+        let project = app.store.add_project(&work).unwrap();
+        let id = app.store.add_thread(&project, ProviderKind::Claude).unwrap();
+        let t = app.store.thread_mut(&id).unwrap();
+        t.title = "Count the piers".into();
+        t.messages.push(Message::User { text: "how many?".into(), attachments: vec![], at: None, steer: false });
+        let tell = |app: &mut App, msg: MenuMsg| {
+            drop(app.update(Msg::ThreadMenu(msg)));
+            drop(app.view());
+        };
+        let asks = |app: &App| app.thread_menu.as_ref().map(|menu| menu.page);
+        let pinned = |app: &App| app.store.state.is_pinned(&id);
+        let pin = |on| MenuMsg::Pin(id.clone(), on);
+        let archive = || MenuMsg::Archive(id.clone(), true);
+
+        // Unless it was asked for, there is no question.
+        tell(&mut app, pin(true));
+        assert!(pinned(&app));
+        tell(&mut app, pin(false));
+        assert_eq!((pinned(&app), asks(&app)), (false, None));
+
+        // With it the menu opens and asks. The same again from there is the answer.
+        for flag in [Flag::ConfirmUnpin, Flag::ConfirmArchive] {
+            drop(app.update(Msg::Toggle(flag)));
+        }
+        tell(&mut app, pin(true));
+        assert_eq!((pinned(&app), asks(&app)), (true, None), "a pin is set without a question");
+        tell(&mut app, pin(false));
+        assert_eq!((pinned(&app), asks(&app)), (true, Some(MenuPage::Unpin)));
+        tell(&mut app, MenuMsg::Close);
+        assert_eq!((pinned(&app), asks(&app)), (true, None));
+        tell(&mut app, pin(false));
+        tell(&mut app, pin(false));
+        assert_eq!((pinned(&app), asks(&app)), (false, None));
+
+        // An open question about one thing does not answer that about another.
+        tell(&mut app, pin(true));
+        tell(&mut app, pin(false));
+        tell(&mut app, archive());
+        assert_eq!((app.thread(&id).unwrap().archived.is_some(), asks(&app)), (false, Some(MenuPage::Archive)));
+        tell(&mut app, archive());
+        assert_eq!((app.thread(&id).unwrap().archived.is_some(), asks(&app)), (true, None));
+    }
+}

@@ -947,7 +947,7 @@ mod tests {
     #[test]
     fn the_search_finds_settings_by_their_words() {
         assert!(search_settings("  ").is_empty(), "nothing typed, nothing listed");
-        assert_eq!(search_settings("font"), vec![("Interface font", Section::Appearance), ("Code font", Section::Appearance), ("Font smoothing", Section::Appearance)]);
+        assert_eq!(search_settings("font").iter().map(|x| x.0).collect::<Vec<_>>(), ["Interface font", "Code font", "Terminal font", "Prompt font", "Font smoothing"]);
         // Every word must be there, in the name or in the section's.
         assert_eq!(search_settings("discord thread"), vec![("Show the thread on Discord", Section::Integrations)]);
         assert_eq!(search_settings("storage import"), vec![("Import projects and threads", Section::Storage)]);
@@ -998,8 +998,8 @@ mod tests {
         };
         drop(app.update(Msg::GoHome));
         let before = app.settings().clone();
-        press(&mut app, "Open last thread on launch").await;
-        assert_ne!(app.settings().open_last_thread, before.open_last_thread);
+        press(&mut app, "Confirm before unpinning a thread").await;
+        assert_ne!(app.settings().confirm_unpin, before.confirm_unpin);
         press(&mut app, "In-app notifications").await;
         assert_ne!(app.settings().in_app_notifications, before.in_app_notifications);
         // Opened by its name in the sidebar, the page starts at its top.

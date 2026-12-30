@@ -73,6 +73,13 @@ pub struct Blocks {
     pub diagrams: crate::diagrams::Diagrams,
 }
 
+impl Blocks {
+    /// Whether long lines of a block of code go on in the next row.
+    pub(crate) fn wraps(&self, key: u64) -> bool {
+        self.turned.contains(&key) == self.straight
+    }
+}
+
 /// What tells one block of a reply from the others: its text.
 pub(crate) fn block_key(text: &str) -> u64 {
     use std::hash::{Hash, Hasher};
@@ -413,7 +420,7 @@ impl<'a, 'b: 'a> markdown::Viewer<'a, Msg> for CopyViewer<'b> {
         let t = self.t;
         let source = code.trim_end_matches('\n');
         let key = block_key(source);
-        let wraps = self.blocks.is_none_or(|b| b.turned.contains(&key) == b.straight);
+        let wraps = self.blocks.is_none_or(|b| b.wraps(key));
         let (language, file) = crate::code::fence(language.unwrap_or_default());
         let mut tools = Row::new().spacing(2).align_y(Alignment::Center);
         if let Some(blocks) = self.blocks.filter(|_| !self.writing && language.eq_ignore_ascii_case("mermaid") && !source.trim().is_empty()) {

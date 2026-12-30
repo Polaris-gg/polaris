@@ -80,7 +80,7 @@ mod tests {
     use super::*;
     use crate::app::Page;
     use crate::thread_menu::MenuMsg;
-    use polaris_core::model::{Message, ProviderKind, Queued};
+    use polaris_core::model::{Message, ProviderKind, Queued, Submodules};
     use polaris_core::queue::Mode;
     use std::path::Path;
 
@@ -161,5 +161,31 @@ mod tests {
         }
         assert_eq!((git(&repo, &["branch", "--list", "polaris/never-mind"]).as_str(), app.thread(&other).unwrap().worktree.is_none()), ("", true));
         assert_eq!(git(&repo, &["worktree", "list"]).lines().count(), 2);
+
+        // A new one begins at what the remote has meanwhile. A submodule that cannot be had is told,
+        // and the thread has its worktree all the same.
+        git(&dir, &["clone", "-q", "--bare", "harbor", "server"]);
+        git(&repo, &["remote", "add", "origin", "../server"]);
+        git(&repo, &["fetch", "-q"]);
+        git(&repo, &["branch", "-q", "--set-upstream-to=origin/main"]);
+        git(&dir, &["clone", "-q", "server", "other"]);
+        let theirs = dir.join("other");
+        std::fs::write(theirs.join("boats.txt"), "two\n").unwrap();
+        std::fs::write(theirs.join(".gitmodules"), "[submodule \"cranes\"]\n\tpath = cranes\n\turl = ../nowhere\n").unwrap();
+        let head = git(&theirs, &["rev-parse", "HEAD"]);
+        git(&theirs, &["update-index", "--add", "--cacheinfo", &format!("160000,{head},cranes")]);
+        git(&theirs, &["add", "boats.txt", ".gitmodules"]);
+        git(&theirs, &["commit", "-q", "-m", "boats"]);
+        git(&theirs, &["push", "-q"]);
+        for (title, which, told) in [("With cranes", Submodules::Recursive, "The worktree lacks its submodules"), ("Without them", Submodules::None, "Worktree created")] {
+            drop(app.update(Msg::Set(crate::app::Set::Submodules(which))));
+            let id = app.store.add_thread(&project, ProviderKind::Claude).unwrap();
+            app.store.thread_mut(&id).unwrap().title = title.into();
+            let (before, task) = (app.notes.latest(), app.update(Msg::CreateWorktree(id.clone())));
+            crate::alone::see_through(&mut app, task).await;
+            assert_eq!(app.notes.title_after(before), Some(told), "{title}");
+            let made = app.thread(&id).unwrap().worktree.clone().unwrap();
+            assert!(made.path.join("boats.txt").is_file(), "{title}");
+        }
     }
 }

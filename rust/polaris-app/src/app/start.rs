@@ -536,7 +536,6 @@ impl App {
         (app, boot)
     }
 
-    /// Puts a saved arrangement back (at startup).
     /// Turns from the dashboard to the page that Polaris is to open on, where there is something to
     /// show there.
     fn open_start_page(&mut self, page: StartPage) {
@@ -561,6 +560,7 @@ impl App {
         latest.or_else(|| shown.last().map(|p| p.id.clone()))
     }
 
+    /// Puts a saved arrangement back (at startup).
     pub(super) fn restore_layout(&mut self, l: &Layout) {
         use crate::pages::{ImportTab, UsageTab};
         use crate::panel::Surface;
@@ -618,5 +618,65 @@ mod tests {
         assert_eq!(size(None, Some((200.0, 900.0))), (1280.0, 820.0), "too small to be right");
         assert_eq!(size(Some("1366x768"), Some((1600.0, 900.0))), (1366.0, 768.0));
         assert_eq!(size(Some("wide"), Some((1600.0, 900.0))), (1600.0, 900.0));
+    }
+
+    #[test]
+    fn it_opens_on_the_page_that_was_picked() {
+        crate::alone::run("app::start::tests::the_first_page");
+    }
+
+    #[ignore = "`it_opens_on_the_page_that_was_picked` runs it, as a process of its own"]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_first_page() {
+        let Some(dir) = crate::alone::folder() else { return };
+        // The app as it starts with a page, and with what the state is changed to before.
+        let opened = |page: StartPage, change: &dyn Fn(&mut Store)| {
+            let mut store = Store::open_default().unwrap();
+            store.state.settings.start_page = page;
+            change(&mut store);
+            store.save_now().unwrap();
+            App::new().0
+        };
+        let nothing = |_: &mut Store| {};
+        for page in StartPage::ALL {
+            assert!(opened(page, &nothing).page == Page::Dashboard, "{page}: there is nothing to show yet");
+        }
+
+        let project = |store: &mut Store, name: &str| {
+            let at = dir.join(name);
+            std::fs::create_dir_all(&at).unwrap();
+            store.add_project(&at).unwrap()
+        };
+        let app = opened(StartPage::Dashboard, &|store| {
+            for (name, title, minutes) in [("harbor", "Count the piers", 5), ("tides", "Sketch the tide table", 90)] {
+                let project = project(store, name);
+                let id = store.add_thread(&project, ProviderKind::Claude).unwrap();
+                let t = store.thread_mut(&id).unwrap();
+                t.title = title.into();
+                t.messages.push(Message::User { text: title.into(), attachments: vec![], at: None, steer: false });
+                t.updated_at = now_secs() - minutes * 60;
+            }
+        });
+        let title = |app: &App| app.active_thread.as_deref().and_then(|id| app.thread(id)).map(|t| t.title.clone());
+        let of = |app: &App| app.active_thread.as_deref().and_then(|id| app.thread(id)).and_then(|t| app.project(&t.project_id)).map(|p| p.name.clone());
+        // The thread that was used last stands behind the dashboard.
+        assert_eq!((app.page == Page::Dashboard, title(&app).as_deref()), (true, Some("Count the piers")));
+        let app = opened(StartPage::LastThread, &nothing);
+        assert_eq!((app.page == Page::Chat, title(&app).as_deref()), (true, Some("Count the piers")));
+
+        // A new thread is in the project that was used last. Those of earlier starts, in which
+        // nothing was written, do not pile up.
+        for _ in 0..2 {
+            let app = opened(StartPage::NewThread, &nothing);
+            assert_eq!((app.page == Page::Chat, of(&app).as_deref(), app.store.state.threads.len()), (true, Some("harbor"), 3));
+            assert!(app.thread(app.active_thread.as_deref().unwrap()).is_some_and(|t| app.unsent(t)));
+        }
+        // Not in a project that is out of the sidebar.
+        let app = opened(StartPage::NewThread, &|store| {
+            for p in store.state.projects.iter_mut().filter(|p| p.name == "harbor") {
+                p.hidden = true;
+            }
+        });
+        assert_eq!((app.page == Page::Chat, of(&app).as_deref()), (true, Some("tides")));
     }
 }

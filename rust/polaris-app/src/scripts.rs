@@ -326,15 +326,15 @@ impl App {
                     // One that is there again is as good as new: it is set up as one, and then what
                     // was sent goes.
                     Ok(made) if waited.is_some() => {
-                        if let Some(why) = made.lacks {
-                            self.say(crate::notes::Tone::Warn, "The worktree lacks its submodules", why);
-                        }
                         if let Some(w) = made.new {
                             self.say(crate::notes::Tone::Good, "Worktree created", format!("The thread works on {} now.", w.branch));
                             if let Some(t) = self.store.thread_mut(&thread) {
                                 t.worktree = Some(w);
                             }
                             self.persist();
+                        }
+                        if let Some(why) = made.lacks {
+                            self.say(crate::notes::Tone::Warn, "The worktree lacks its submodules", why);
                         }
                         return Task::batch([self.set_up_worktree(&thread), self.refresh_git(), self.queue_next(&thread)]);
                     }
