@@ -52,6 +52,7 @@ pub mod portal;
 pub mod ports;
 pub mod processes;
 pub mod provider;
+pub mod publish;
 pub mod pulls;
 mod pins;
 pub mod plan;

@@ -99,6 +99,7 @@ pub enum Set {
     StartPage(StartPage),
     UsageLow(u32),
     DiffColors(DiffColors),
+    Contrast(u32),
     Submodules(Submodules),
     /// Nothing: the font of code.
     TerminalFont(Option<String>),
@@ -117,7 +118,9 @@ pub enum Flag {
     ConfirmUnpin,
     ConfirmArchive,
     WriteTitles,
+    SettleMerged,
     WorktreeFromRemote,
+    ProactivePanels,
     WordWrap,
     AutoResume,
     SnoozeLimited,
@@ -547,7 +550,8 @@ pub enum Msg {
     ToggleLegacy,
     Scale(f32),
     Toggle(Flag),
-    GitLoaded(String, Option<GitInfo>),
+    /// Also the branch of the project's own folder.
+    GitLoaded(String, Option<(GitInfo, Option<String>)>),
     ProvidersLoaded(ProviderInfo),
     WindowResized(iced::Size),
     Search(String),
@@ -575,6 +579,8 @@ pub enum Msg {
     Combined(CombinedMsg),
     Storage(crate::storage::StorageMsg),
     Source(crate::source_control::SourceMsg),
+    /// The pull requests of these worktrees of a project.
+    RowPulls(String, Vec<PathBuf>, Result<crate::row_pulls::Marks, String>),
     Diag(crate::diagnostics::DiagMsg),
     License(crate::licenses::LicenseMsg),
     /// Two threads side by side (`split.rs`).

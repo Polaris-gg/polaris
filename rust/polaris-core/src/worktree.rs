@@ -51,6 +51,21 @@ pub fn current_branch(repo: &Path) -> Option<String> {
     git(repo, &["rev-parse", "--abbrev-ref", "HEAD"]).ok().filter(|b| b != "HEAD")
 }
 
+/// The branch that a folder is on, read from git's own files, for asking git about many of them starts
+/// as many programs. `None` for a commit without a branch, or outside of any repository.
+pub fn on_branch(path: &Path) -> Option<String> {
+    // What an isolated agent can have written there is for git in its sandbox to read.
+    if crate::sandbox::is_isolated(path) {
+        return current_branch(path);
+    }
+    let head = std::fs::read_to_string(crate::git::git_folder(path)?.1.join("HEAD")).ok()?;
+    match head.trim().strip_prefix("ref: refs/heads/")? {
+        // Git's newer way to keep its branches has them elsewhere.
+        ".invalid" => current_branch(path),
+        branch => Some(branch.to_owned()),
+    }
+}
+
 /// A folder name for a project: its own name and a short hash of its path, so two projects with the
 /// same name do not share a folder.
 fn project_folder(repo: &Path) -> String {
@@ -170,8 +185,8 @@ pub fn bring_back(repo: &Path, path: &Path, branch: &str) -> Result<()> {
 /// A path as the system names it, so that two can be compared. A folder that is not there goes by
 /// the one it was in.
 pub fn real(path: &Path) -> PathBuf {
-    let whole = path.canonicalize().ok();
-    whole.or_else(|| Some(path.parent()?.canonicalize().ok()?.join(path.file_name()?))).unwrap_or_else(|| path.to_owned())
+    let whole = crate::platform::real_path(path).ok();
+    whole.or_else(|| Some(crate::platform::real_path(path.parent()?).ok()?.join(path.file_name()?))).unwrap_or_else(|| path.to_owned())
 }
 
 /// Whether a worktree has uncommitted changes (including new files).
@@ -243,12 +258,20 @@ mod tests {
         assert!(wt.path.starts_with(&root) && wt.path.join("a.txt").exists());
         assert_eq!(current_branch(&wt.path).as_deref(), Some("polaris/add-search"));
         assert_eq!(current_branch(&repo).as_deref(), Some("main"), "the main checkout stays put");
+        assert_eq!((on_branch(&wt.path).as_deref(), on_branch(&repo.join("src")).as_deref(), on_branch(&root)), (Some("polaris/add-search"), Some("main"), None), "without asking git");
 
         // Work in the worktree does not show in the main folder.
         fs::write(wt.path.join("b.txt"), "new\n").unwrap();
         assert!(dirty(&wt.path) && !dirty(&repo));
         assert!(!repo.join("b.txt").exists());
         assert!(remove(&repo, &wt.path, false).is_err(), "uncommitted work is protected");
+
+        // An agent can go on to another branch there, or to none.
+        git(&wt.path, &["switch", "-q", "-c", "tidy/up"]).unwrap();
+        assert_eq!(on_branch(&wt.path).as_deref(), Some("tidy/up"));
+        git(&wt.path, &["switch", "-q", "--detach"]).unwrap();
+        assert_eq!(on_branch(&wt.path), None);
+        git(&wt.path, &["switch", "-q", "polaris/add-search"]).unwrap();
 
         // A second one with the same name gets its own branch and folder.
         let again = create(&repo, &root, "polaris", "Add search", None).unwrap();

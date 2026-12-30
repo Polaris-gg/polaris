@@ -6,6 +6,27 @@ fn tmp(name: &str) -> PathBuf {
     d
 }
 
+/// Builds up to 0.1 saved the folders of projects on Windows as `\\?\C:\work`.
+#[test]
+fn folders_are_kept_in_the_short_form() {
+    let dir = tmp("short");
+    let long = |path: &str| PathBuf::from(format!(r"\\?\{path}"));
+    let mut s = Store::open(dir.join("s.json")).unwrap();
+    let id = s.add_project(&dir).unwrap();
+    assert!(!s.state.projects[0].path.to_string_lossy().starts_with(r"\\?\"));
+    let t = s.add_thread(&id, ProviderKind::Claude).unwrap();
+    s.state.projects[0].path = long(r"C:\work\harbor");
+    s.thread_mut(&t).unwrap().worktree = Some(WorktreeRef { path: long(r"C:\trees\one"), branch: "b".into(), base: None });
+    s.state.layout.open_dirs = vec![long(r"C:\work\harbor\src")];
+    s.state.layout.panel_files = vec![crate::model::PanelFile { dir: long(r"C:\work\harbor"), path: long(r"C:\work\harbor\a.rs") }];
+    s.save_now().unwrap();
+    let s = Store::open(dir.join("s.json")).unwrap().state;
+    assert_eq!(s.projects[0].path, Path::new(r"C:\work\harbor"));
+    assert_eq!(s.threads[0].worktree.as_ref().unwrap().path, Path::new(r"C:\trees\one"));
+    assert_eq!(s.layout.open_dirs, [Path::new(r"C:\work\harbor\src")]);
+    assert_eq!((&*s.layout.panel_files[0].dir, &*s.layout.panel_files[0].path), (Path::new(r"C:\work\harbor"), Path::new(r"C:\work\harbor\a.rs")));
+}
+
 #[test]
 fn hide_delete_and_persist() {
     let dir = tmp("store");
@@ -355,7 +376,7 @@ fn projects_move_into_the_projects_folder() {
     let wt = work.join("app/.wt");
     s.thread_mut(&t).unwrap().worktree = Some(WorktreeRef { path: wt, branch: "b".into(), base: None });
     let dest = s.move_project_into(&app, &root).unwrap();
-    let root = root.canonicalize().unwrap();
+    let root = platform::real_path(&root).unwrap();
     assert_eq!(dest, root.join("app-#1"));
     assert!(dest.join("inner/f.txt").exists() && !work.join("app").exists());
     let path = |id: &str| s.state.projects.iter().find(|p| p.id == id).unwrap().path.clone();
@@ -370,7 +391,7 @@ fn projects_move_into_the_projects_folder() {
 fn a_place_is_found_under_another_spelling() {
     let dir = tmp("real");
     std::fs::create_dir_all(dir.join("a/b")).unwrap();
-    let b = dir.join("a/b").canonicalize().unwrap();
+    let b = platform::real_path(&dir.join("a/b")).unwrap();
     // The parts that are gone are attached as written.
     assert_eq!(real(&dir.join("a/b/gone/file.txt")), b.join("gone").join("file.txt"));
     assert_eq!(real(&dir.join("a").join("..").join("a").join("b")), b);

@@ -361,7 +361,28 @@ impl Terminal {
         let busy = crate::platform::shell_is_busy(self.shell);
         #[cfg(not(windows))]
         let busy = self.line.as_ref().is_some_and(|line| crate::platform::shell_is_busy(self.shell, line));
-        busy || self.ear.0.sent.load(Ordering::Relaxed) && self.screen.lock().grid().cursor.point.column == Column(0)
+        busy || self.between_lines()
+    }
+
+    /// The same as a question for another thread than the window's: on Windows it goes through all
+    /// processes.
+    pub fn whether_it_runs(&self) -> impl FnOnce() -> bool + Send + 'static {
+        #[cfg(windows)]
+        let look = {
+            let (shell, begun) = (self.shell, self.between_lines());
+            move || begun || crate::platform::shell_is_busy(shell)
+        };
+        #[cfg(not(windows))]
+        let look = {
+            let busy = self.runs();
+            move || busy
+        };
+        look
+    }
+
+    /// Something was entered, and no prompt has come since.
+    fn between_lines(&self) -> bool {
+        self.ear.0.sent.load(Ordering::Relaxed) && self.screen.lock().grid().cursor.point.column == Column(0)
     }
 
     /// Whether the shell waits for a command, with none half typed.
@@ -734,7 +755,7 @@ mod tests {
         // PowerShell waits by itself, the others leave that to a program.
         for (command, after) in if cfg!(windows) { &[("ping -n 100 127.0.0.1", "one"), ("Start-Sleep 100", "two")][..] } else { &[("sleep 100", "one")] } {
             terminal.enter(command);
-            becomes("the program runs", &|| terminal.runs() && !terminal.waits());
+            becomes("the program runs", &|| terminal.runs() && !terminal.waits() && terminal.whether_it_runs()());
             terminal.write(&b"yes\r"[..]);
             // One that comes while the program is being started can be lost too.
             let ended = (0..60).any(|_| {

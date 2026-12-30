@@ -140,6 +140,24 @@ pub fn home() -> PathBuf {
         .unwrap_or_default()
 }
 
+/// Where a path leads, with links followed and each name as the system has it
+/// ([`Path::canonicalize`]), and on Windows in the form that everybody there writes.
+pub fn real_path(path: &Path) -> std::io::Result<PathBuf> {
+    path.canonicalize().map(short_form)
+}
+
+/// `\\?\C:\work` as `C:\work`. Windows itself says the long form for a real path, but `cmd`, and so
+/// every npm script, refuses to work in a folder of that name, PowerShell shows it in every prompt,
+/// and an agent is told it as its own.
+pub fn short_form(path: PathBuf) -> PathBuf {
+    let short = match path.to_str().and_then(|p| p.strip_prefix(r"\\?\")) {
+        Some(shared) if shared.starts_with(r"UNC\") => format!(r"\\{}", &shared[4..]),
+        Some(disk) if matches!(disk.as_bytes(), [letter, b':', b'\\', ..] if letter.is_ascii_alphabetic()) => disk.to_owned(),
+        _ => return path,
+    };
+    short.into()
+}
+
 /// The Forgejo CLI's (`fj`) sign-ins, where its `directories` crate puts them: the data folder
 /// for `forgejo-cli` (`$XDG_DATA_HOME`, else `~/.local/share`, on Linux).
 pub fn fj_keys_path() -> PathBuf {
@@ -1186,6 +1204,23 @@ fn signal_targets(pid: u32, inspect: &dyn Fn(u32) -> (bool, Vec<u32>)) -> Vec<u3
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_folder_of_windows_is_written_as_everybody_does() {
+        let short = |path: &str| short_form(path.into()).into_os_string().into_string().unwrap();
+        assert_eq!(short(r"\\?\C:\work\harbor"), r"C:\work\harbor");
+        assert_eq!(short(r"\\?\d:\"), r"d:\");
+        assert_eq!(short(r"\\?\UNC\server\share\harbor"), r"\\server\share\harbor");
+        for path in [r"C:\work", r"\\server\share", r"\\.\pipe\polaris", r"\\?\Volume{4c1b}\work", r"\\?\pipe\polaris", "/home/ann/harbor", "harbor", ""] {
+            assert_eq!(short(path), path);
+        }
+        // It is the same folder.
+        let here = std::env::temp_dir();
+        let real = real_path(&here).unwrap();
+        assert!(!real.to_string_lossy().starts_with(r"\\?\"), "{}", real.display());
+        assert_eq!(real.canonicalize().unwrap(), here.canonicalize().unwrap());
+        assert!(real_path(&here.join("polaris-is-not-there")).is_err());
+    }
 
     #[test]
     fn the_file_manager_has_the_systems_name() {

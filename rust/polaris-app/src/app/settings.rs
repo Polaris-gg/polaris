@@ -52,8 +52,10 @@ impl App {
                     Flag::ConfirmDelete => s.confirm_delete = !s.confirm_delete,
                     Flag::ConfirmDeleteThread => s.confirm_delete_thread = !s.confirm_delete_thread,
                     Flag::WriteTitles => s.write_titles = !s.write_titles,
+                    Flag::SettleMerged => s.settle_merged = !s.settle_merged,
                     Flag::ConfirmUnpin => s.confirm_unpin = !s.confirm_unpin,
                     Flag::ConfirmArchive => s.confirm_archive = !s.confirm_archive,
+                    Flag::ProactivePanels => s.proactive_panels = !s.proactive_panels,
                     Flag::WorktreeFromRemote => s.worktree_from_remote = !s.worktree_from_remote,
                     Flag::WordWrap => {
                         s.set_wraps(!s.wraps());
@@ -145,6 +147,7 @@ impl App {
                     }
                     Set::UsageLow(left) => s.usage_low = left,
                     Set::DiffColors(colors) => s.diff_colors = colors,
+                    Set::Contrast(percent) => s.contrast = percent,
                     Set::Submodules(which) => s.worktree_submodules = which,
                     Set::TerminalFont(family) => s.terminal_font_family = family,
                     Set::TerminalSize(size) => s.terminal_font_size = size,

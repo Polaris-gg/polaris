@@ -193,6 +193,7 @@ impl App {
                 .into_iter()
                 // Says what the chosen way does, as in the Electron app.
                 .chain([setting_row(t, "Response streaming", st.response_streaming.description(), ghost_pick(t, polaris_core::streaming::Mode::ALL.to_vec(), Some(st.response_streaming), Msg::SetResponseStreaming).into())])
+                .chain([toggle("Proactive panels", "Open the changes beside the chat when a turn edits at least 3 files or 50 lines, unless you open something else there meanwhile.", st.proactive_panels, Flag::ProactivePanels)])
                 .chain(cfg!(target_os = "linux").then(|| {
                     let pick = ghost_pick(t, TestWindows::ALL.to_vec(), Some(st.test_windows), |to| Msg::Tests(crate::testwin::TestMsg::Set(to)));
                     setting_row(t, "Test windows", "Where the windows go that agents open while they test an app. Inside Polaris they show in the panel's Tests tab. Needs Xwayland; counts from the next message.", pick.into())
@@ -231,6 +232,7 @@ impl App {
                         "Threads with nothing new move under Settled in the sidebar. You can always settle, un-settle or snooze one by right-clicking it.",
                         ghost_pick(t, days, Some(Days(st.auto_settle_days)), |d: Days| Msg::SetAutoSettle(d.0)).into(),
                     ),
+                    toggle("Settle merged threads", "A thread settles once its pull request is merged, unless something still goes on in it. One whose pull request was closed always settles.", st.settle_merged, Flag::SettleMerged),
                     toggle("Auto-resume limited threads", "Threads that stop at a usage limit go on once it is reset. Each one can be kept from it over its composer.", st.auto_resume, Flag::AutoResume),
                     toggle("Snooze limited threads", "Threads that stop at a usage limit are snoozed until it is reset. With auto-resume they go on when they wake.", st.snooze_limited, Flag::SnoozeLimited),
                     toggle("Continue threads after restarts", "Threads that were cut off by an update, a crash or a restart of the computer go on when Polaris starts.", st.continue_after_restart, Flag::ContinueAfterRestart),
@@ -428,6 +430,9 @@ impl App {
         let stepper = row![seg("−", false, Msg::Scale(-0.05)), container(text(pct).size(t.s(12.0))).center_x(48), seg("+", false, Msg::Scale(0.05))]
             .spacing(6)
             .align_y(Alignment::Center);
+        // A click with Ctrl brings it back to 100 percent.
+        let contrast = iced::widget::slider(50..=200, st.contrast, |v| Msg::Set(Set::Contrast(v))).step(5u32).default(100u32).width(180);
+        let contrast = row![text(format!("{}%", st.contrast)).size(t.s(12.0)).color(t.muted_foreground), contrast].spacing(10).align_y(Alignment::Center);
         let mut winter: Vec<El<'_>> = self.paused_note(t).into_iter().collect();
         winter.push(setting_row(t, "Snow", "Snow falls behind the pages and piles up on the composer, messages and cards. Keeps the window redrawing, so it uses some graphics power.", sw(t, st.snow, |_| Msg::Toggle(Flag::Snow))));
         winter.push(setting_row(t, "Ice", "Frost creeps in from the edges of cards, messages, menus and buttons.", sw(t, st.ice, |_| Msg::Toggle(Flag::Ice))));
@@ -448,6 +453,7 @@ impl App {
                 vec![
                     setting_row(t, "Chat width", "Set how wide messages and the composer can grow on large screens.", ghost_pick(t, ChatWidth::ALL.to_vec(), Some(st.chat_width), Msg::SetChatWidth).into()),
                     setting_row(t, "Word wrap", "Wrap long lines in code blocks, diffs, and file previews by default.", sw(t, st.wraps(), |_| Msg::Toggle(Flag::WordWrap))),
+                    setting_row(t, "Contrast", "Adjust the contrast of colors and borders across the interface.", contrast.into()),
                     setting_row(t, "Diff colors", "Choose colors for additions and deletions, including change counts.", ghost_pick(t, DiffColors::ALL.to_vec(), Some(st.diff_colors), |to| Msg::Set(Set::DiffColors(to))).into()),
                     setting_row(t, "Sidebar artwork", self.unless_paused("The blueprint artwork behind “Polaris” at the top of the sidebar."), sw(t, st.sidebar_artwork, |_| Msg::Toggle(Flag::SidebarArtwork))),
                     setting_row(t, "Composer beam", self.unless_paused("A moving border around the composer while the agent works."), sw(t, st.composer_beam, |_| Msg::Toggle(Flag::ComposerBeam))),
@@ -728,6 +734,7 @@ pub const SEARCHABLE: &[(&str, Section)] = &[
     ("Send shortcut", Section::General),
     ("Follow-up behavior", Section::General),
     ("Response streaming", Section::General),
+    ("Proactive panels", Section::General),
     #[cfg(target_os = "linux")]
     ("Test windows", Section::General),
     ("Keywords", Section::General),
@@ -743,6 +750,7 @@ pub const SEARCHABLE: &[(&str, Section)] = &[
     ("Text generation model", Section::General),
     ("Write thread titles", Section::General),
     ("Settle quiet threads", Section::General),
+    ("Settle merged threads", Section::General),
     ("Auto-resume limited threads", Section::General),
     ("Snooze limited threads", Section::General),
     ("Continue threads after restarts", Section::General),
@@ -769,6 +777,7 @@ pub const SEARCHABLE: &[(&str, Section)] = &[
     ("Orbs", Section::Appearance),
     ("Chat width", Section::Appearance),
     ("Word wrap", Section::Appearance),
+    ("Contrast", Section::Appearance),
     ("Diff colors", Section::Appearance),
     ("Sidebar artwork", Section::Appearance),
     ("Composer beam", Section::Appearance),

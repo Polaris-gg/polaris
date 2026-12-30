@@ -431,6 +431,11 @@ impl App {
         if self.beside.is_some() && self.main_row() - MIN_WIDTH >= two { two } else { CHAT_MIN }
     }
 
+    /// It can open without taking that from the chat.
+    pub(crate) fn panel_has_room(&self) -> bool {
+        self.main_row() - self.panel_width() >= self.chat_least()
+    }
+
     /// How wide a surface is: the panel without its own line and the strip along the window's edge.
     /// A card of several has room around it.
     pub(crate) fn surface_room(&self) -> f32 {
@@ -591,11 +596,7 @@ impl App {
 
     pub(crate) fn panel_refresh(&self, id: &str) -> Task<Msg> {
         let Some(p) = self.project(id) else { return Task::none() };
-        let (pid, dir) = (p.id.clone(), self.checkout_path(p).clone());
-        Task::batch([
-            self.panel_load(p),
-            Task::perform(async move { tokio::task::spawn_blocking(move || polaris_core::git::info(&dir)).await.ok().flatten() }, move |g| Msg::GitLoaded(pid.clone(), g)),
-        ])
+        Task::batch([self.panel_load(p), self.read_git(p)])
     }
 
     /// Agents working in a project now (any thread).

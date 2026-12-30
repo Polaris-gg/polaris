@@ -69,6 +69,37 @@ fn anchor(hash: &str) -> Option<(usize, Option<usize>)> {
     }
 }
 
+/// What a step says of its files, with those in `folder` named from there: an agent says the whole
+/// path, `C:\work\harbor\src\a.ts`. `None`: it names none that is in there. With slashes between the
+/// parts, as the Electron app has them (`formatWorkspaceRelativePath`, which puts the folder's own
+/// name in front).
+pub fn from_folder(said: &str, folder: &Path) -> Option<String> {
+    let folder = folder.to_str()?.trim_end_matches(['/', '\\']);
+    // A whole drive or system is nobody's project.
+    if !folder.contains(['/', '\\']) {
+        return None;
+    }
+    let drive = windows(folder);
+    let same = |(a, b): (&u8, &u8)| a == b || drive && (a.eq_ignore_ascii_case(b) || matches!((a, b), (b'/' | b'\\', b'/' | b'\\')));
+    let bytes = said.as_bytes();
+    let (mut short, mut from, mut at) = (String::new(), 0, 0);
+    while let Some(rest) = bytes.get(at..).filter(|rest| rest.len() > folder.len() + 1) {
+        let begins = at == 0 || bytes[at - 1].is_ascii() && !bytes[at - 1].is_ascii_alphanumeric() && !b"/\\._-~".contains(&bytes[at - 1]);
+        if begins && same((&rest[folder.len()], &b'/')) && rest.iter().zip(folder.as_bytes()).all(same) {
+            short.push_str(&said[from..at]);
+            from = at + folder.len() + 1;
+            at = from;
+        } else {
+            at += 1;
+        }
+    }
+    if from == 0 {
+        return None;
+    }
+    short.push_str(&said[from..]);
+    Some(if drive { short.replace('\\', "/") } else { short })
+}
+
 /// The last part of a path.
 pub fn name(path: &str) -> &str {
     let whole = path.trim_end_matches(['/', '\\']);
@@ -260,6 +291,26 @@ mod tests {
 
     fn at(path: &str, line: usize, column: impl Into<Option<usize>>) -> Option<Named> {
         Some(Named { path: path.into(), line: Some(line), column: column.into() })
+    }
+
+    #[test]
+    fn a_step_names_its_files_from_the_folder_on() {
+        let short = |said: &str, folder: &str| from_folder(said, Path::new(folder));
+        let harbor = r"C:\work\harbor";
+        for said in [r"C:\work\harbor\src\a.ts", "C:/work/harbor/src/a.ts", r"c:\Work\Harbor\src/a.ts"] {
+            assert_eq!(short(said, harbor).as_deref(), Some("src/a.ts"), "{said}");
+            assert_eq!(short(said, r"C:\work\harbor\").as_deref(), Some("src/a.ts"), "{said}");
+        }
+        assert_eq!(short(r"C:\work\harbor\a.ts:12, C:\work\harbor\b ü.ts", harbor).as_deref(), Some("a.ts:12, b ü.ts"));
+        assert_eq!(short("/home/ann/harbor/src/a.ts", "/home/ann/harbor").as_deref(), Some("src/a.ts"));
+        assert_eq!(short("`/home/ann/harbor/ü/a.ts`", "/home/ann/harbor/ü").as_deref(), Some("`a.ts`"));
+        // Another folder, the folder itself, one that only begins like it, and a whole system.
+        for said in [r"C:\work\other\a.ts", harbor, r"C:\work\harbor\", r"C:\work\harbor-api\a.ts", r"D:\C:\work\harbor\a.ts", "src/a.ts", ""] {
+            assert_eq!(short(said, harbor), None, "{said}");
+        }
+        assert_eq!(short("/home/ann/Harbor/a.ts", "/home/ann/harbor"), None);
+        assert_eq!(short("/etc/hosts", "/"), None);
+        assert_eq!(short(r"C:\a.ts", r"C:\"), None);
     }
 
     // Mostly the Electron app's own cases (`markdownLinks.test.ts`, `markdown-links.test.ts`).

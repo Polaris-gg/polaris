@@ -164,6 +164,7 @@ impl App {
         self.md.entry(thread_id.to_owned()).or_default().resize_with(all, || None);
         self.touch_lead(thread_id, false);
         self.share_folder(thread_id);
+        self.note_panel(thread_id);
         self.save_soon = true;
         self.goes_on(thread_id, rest, began, None)
     }

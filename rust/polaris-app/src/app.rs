@@ -249,6 +249,8 @@ pub struct App {
     pub wipe_keep: bool,
     pub wipe_armed: bool,
     pub git: HashMap<String, GitInfo>,
+    /// The branch of each project's own folder, where `git` can be about a worktree of it.
+    pub homes: HashMap<String, Option<String>>,
     pub providers: ProviderInfo,
     /// When the agents were last asked what there is of them ([`App::look_for_agents`]).
     agents_asked: Instant,
@@ -305,6 +307,7 @@ pub struct App {
     pub link: crate::link::Link,
     pub storage: crate::storage::Storage,
     pub source: crate::source_control::Source,
+    pub row_pulls: crate::row_pulls::RowPulls,
     pub diagnostics: crate::diagnostics::Diagnostics,
     pub licenses: crate::licenses::Licenses,
     pub acp: crate::acp_view::AcpUi,
@@ -367,6 +370,8 @@ pub struct App {
     pub quota_low: crate::fx::QuotaLow,
     /// Running turns that shared their project folder with another running agent.
     pub shared_turns: HashSet<String>,
+    /// By running thread: whether the right panel was open when its turn began, and on what.
+    pub panel_before: HashMap<String, (bool, Option<crate::panel::Surface>)>,
     pub presence: polaris_core::discord::Presence,
     pub started_at: u64,
     ticks: u64,
@@ -375,13 +380,18 @@ pub struct App {
 impl App {
     /// Reads every project's branch and changes again.
     pub fn git_all(&self) -> Task<Msg> {
-        Task::batch(self.store.state.projects.iter().map(|p| {
-            let (id, dir) = (p.id.clone(), self.checkout_path(p).clone());
-            Task::perform(
-                async move { tokio::task::spawn_blocking(move || polaris_core::git::info(&dir)).await.ok().flatten() },
-                move |g| Msg::GitLoaded(id.clone(), g),
-            )
-        }))
+        Task::batch(self.store.state.projects.iter().map(|p| self.read_git(p)))
+    }
+
+    /// The branch and the changes of a project's folder, or of the open thread's worktree of it.
+    pub(crate) fn read_git(&self, p: &Project) -> Task<Msg> {
+        let (id, dir, root) = (p.id.clone(), self.checkout_path(p).clone(), p.path.clone());
+        let look = move || {
+            let git = polaris_core::git::info(&dir)?;
+            let home = if dir == root { git.branch.clone() } else { polaris_core::worktree::on_branch(&root) };
+            Some((git, home))
+        };
+        Task::perform(async move { tokio::task::spawn_blocking(look).await.ok().flatten() }, move |git| Msg::GitLoaded(id.clone(), git))
     }
 
     /// Copies `words`. Whatever offers them says "Copied" for a moment (`useCopyToClipboard`).
@@ -414,14 +424,10 @@ impl App {
     pub(crate) fn refresh_git(&self) -> Task<Msg> {
         let Some(t) = self.active_thread.as_deref().and_then(|id| self.thread(id)) else { return Task::none() };
         let Some(p) = self.project(&t.project_id) else { return Task::none() };
-        let (id, dir) = (p.id.clone(), self.checkout_path(p).clone());
-        let offers = if p.remote.is_none() { crate::scripts::look(id.clone(), dir.clone()) } else { Task::none() };
+        let offers = if p.remote.is_none() { crate::scripts::look(p.id.clone(), self.checkout_path(p).clone()) } else { Task::none() };
         Task::batch([
             offers,
-            Task::perform(
-                async move { tokio::task::spawn_blocking(move || polaris_core::git::info(&dir)).await.ok().flatten() },
-                move |g| Msg::GitLoaded(id.clone(), g),
-            ),
+            self.read_git(p),
             self.panel_load(p),
         ])
     }
@@ -433,6 +439,7 @@ impl App {
         if settings.calm {
             t = Tokens::calm(t.dark);
         }
+        t = t.contrast(settings.contrast);
         (t.scale, t.changes) = (settings.text_scale, settings.diff_colors);
         if settings.ice && !settings.calm { t.icy() } else { t }
     }
@@ -685,6 +692,7 @@ impl App {
             Msg::Combined(msg) => return self.combined_update(msg),
             Msg::Storage(msg) => return self.storage_update(msg),
             Msg::Source(msg) => return self.source_update(msg),
+            Msg::RowPulls(project, trees, marks) => self.row_pulls_read(&project, &trees, marks),
             Msg::Diag(msg) => return self.diag_update(msg),
             Msg::Keys(msg) => return self.keys_update(msg),
             Msg::License(msg) => self.license_update(msg),
@@ -705,13 +713,15 @@ impl App {
             Msg::NewPull(m) => return self.new_pull_update(m),
             Msg::Many(m) => return self.many_update(m),
             Msg::Search(q) => self.search = q,
-            Msg::GitLoaded(id, g) => {
+            Msg::GitLoaded(id, git) => {
                 self.diff_stale(&id);
                 self.files.stale();
-                match g {
-                    Some(g) => self.git.insert(id, g),
-                    None => self.git.remove(&id),
-                };
+                self.git.remove(&id);
+                self.homes.remove(&id);
+                if let Some((git, home)) = git {
+                    self.homes.insert(id.clone(), home);
+                    self.git.insert(id, git);
+                }
             }
             Msg::StartThread => return self.update_inner(self.new_thread_msg(crate::keys::shift_held())),
             Msg::NewThread(project_id) => {
@@ -946,7 +956,7 @@ impl App {
                 let signing_in = if self.setup.tick() { self.setup_update(crate::providers_view::SetupMsg::Check) } else { Task::none() };
                 // Scheduled tasks are checked every 15 s.
                 let tasks = if self.ticks % 3 == 0 { self.run_due_tasks() } else { Task::none() };
-                let tasks = Task::batch([tasks, self.link_missed(), self.pull_beat(), self.fetch_beat(), self.storage_tick(), self.sends_on()]);
+                let tasks = Task::batch([tasks, self.link_missed(), self.pull_beat(), self.row_pulls_beat(), self.term_beat(), self.fetch_beat(), self.storage_tick(), self.sends_on()]);
                 // The composer glow and usage button need fresh limits without opening the popup.
                 if self.ticks % 60 == 0 {
                     return Task::batch([tasks, signing_in, self.fetch_usage(), self.fetch_quota(false), self.load_history()]);
@@ -1042,6 +1052,16 @@ impl App {
         let project = self.project(&th.project_id)?;
         if project.remote.is_some() { return None }
         Some(th.worktree.as_ref().map_or_else(|| project.path.clone(), |w| w.path.clone()))
+    }
+
+    /// The folder that a thread's agent works in, as the agent knows it: on another machine it is
+    /// one there.
+    pub(crate) fn workplace<'a>(&'a self, th: &'a Thread) -> Option<&'a Path> {
+        if let Some(tree) = &th.worktree {
+            return Some(&tree.path);
+        }
+        let project = self.project(&th.project_id)?;
+        Some(project.remote.as_ref().map_or(project.path.as_path(), |there| Path::new(&there.dir)))
     }
 
     /// Light, dark, or as the system has it.

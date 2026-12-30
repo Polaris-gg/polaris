@@ -373,7 +373,7 @@ impl App {
     /// moves goes along with it, so it is not listed itself.
     pub fn import_candidates(&self) -> Vec<&Project> {
         let root = self.projects_root();
-        let root = root.canonicalize().unwrap_or(root);
+        let root = polaris_core::platform::real_path(&root).unwrap_or(root);
         let now = now_secs();
         let active = |p: &Project| self.store.state.threads.iter().any(|t| t.project_id == p.id && self.place(t, now) != polaris_core::settle::Place::Settled);
         let picked: Vec<&Project> = self

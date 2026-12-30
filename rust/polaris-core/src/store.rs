@@ -1,7 +1,7 @@
 use crate::left_out::{self, LeftOut};
 use crate::lineage::{Handoff, Who};
 use crate::model::*;
-use crate::saving;
+use crate::{platform, saving};
 use anyhow::{Context, Result};
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -79,11 +79,12 @@ impl Store {
     pub fn open(path: PathBuf) -> Result<Self> {
         // What this program is still writing there. Whoever saved hears what went wrong.
         saving::idle(&path);
-        let (state, left_out) = match std::fs::read_to_string(&path) {
+        let (mut state, left_out) = match std::fs::read_to_string(&path) {
             Ok(text) => left_out::read(&text).with_context(|| format!("{} is not valid state", path.display()))?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
             Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
         };
+        shorten(&mut state);
         let store = Self { path: Place(path), state, left_out: Arc::new(left_out), held: Cell::default() };
         store.note_isolation();
         Ok(store)
@@ -159,7 +160,7 @@ impl Store {
 
     /// `add_project` without saving, for adding several.
     pub(crate) fn put_project(&mut self, path: &Path) -> Result<String> {
-        let path = path.canonicalize().with_context(|| format!("{}", path.display()))?;
+        let path = platform::real_path(path).with_context(|| format!("{}", path.display()))?;
         if let Some(existing) = self.state.projects.iter_mut().find(|p| p.path == path) {
             existing.hidden = false;
             return Ok(existing.id.clone());
@@ -196,7 +197,7 @@ impl Store {
         let old = p.path.clone();
         anyhow::ensure!(old.is_dir(), "{} is gone", old.display());
         std::fs::create_dir_all(root).with_context(|| format!("cannot create {}", root.display()))?;
-        let root = root.canonicalize()?;
+        let root = platform::real_path(root)?;
         let place = real(&old);
         anyhow::ensure!(!place.starts_with(&root), "{} is already in {}", p.name, root.display());
         anyhow::ensure!(!root.starts_with(&place), "{} holds the projects folder", p.name);
@@ -365,7 +366,7 @@ impl Store {
         self.state.projects.push(Project {
             id: id.clone(),
             name: "Computer".into(),
-            path: home.canonicalize().unwrap_or(home),
+            path: platform::real_path(&home).unwrap_or(home),
             hidden: false,
             isolated: self.state.settings.isolate_new_projects,
             remote: None,
@@ -531,6 +532,18 @@ pub struct Rewound {
     pub sent: Vec<u64>,
 }
 
+/// Folders in the short form, which builds up to 0.1 did not save on Windows ([`platform::short_form`]).
+fn shorten(state: &mut State) {
+    let short = |path: &mut PathBuf| *path = platform::short_form(std::mem::take(path));
+    state.projects.iter_mut().for_each(|p| short(&mut p.path));
+    state.threads.iter_mut().filter_map(|t| t.worktree.as_mut()).for_each(|w| short(&mut w.path));
+    state.layout.open_dirs.iter_mut().for_each(short);
+    for file in &mut state.layout.panel_files {
+        short(&mut file.dir);
+        short(&mut file.path);
+    }
+}
+
 /// `path` as the file system spells it: the deepest part of it that exists is resolved
 /// (links followed, and on Windows the long names), and the rest is attached as written.
 /// Two spellings of one place then compare equal, also for a path that is gone.
@@ -538,7 +551,7 @@ pub(crate) fn real(path: &Path) -> PathBuf {
     let mut rest = Vec::new();
     let mut at = path;
     loop {
-        if let Ok(found) = at.canonicalize() {
+        if let Ok(found) = platform::real_path(at) {
             return rest.iter().rev().fold(found, |p, part| p.join(part));
         }
         match (at.parent(), at.file_name()) {

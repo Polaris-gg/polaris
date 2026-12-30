@@ -29,7 +29,7 @@ use iced::{Alignment, Border, Color, Length, Padding, Point, Shadow, Size, Task,
 use polaris_core::model::Thread;
 use polaris_core::scripts::moves;
 use polaris_core::terminal::{News, Palette, Program, Target, Terminal};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -74,6 +74,8 @@ pub enum Choice {
 
 #[derive(Clone, Debug)]
 pub enum TermMsg {
+    /// Something runs in these terminals, and in no other.
+    Busy(HashSet<u32>),
     /// Shows the drawer, or hides it.
     Flip,
     /// One more terminal: a tab of the panel, or in the drawer.
@@ -298,6 +300,8 @@ struct Menu {
 pub struct Terms {
     places: Places,
     shells: HashMap<u32, Shell>,
+    /// Those in which something ran at the last look.
+    busy: HashSet<u32>,
     /// The thread whose terminals have their tabs in the panel, and the tabs of the others.
     thread: Option<String>,
     away: HashMap<String, Away>,
@@ -318,6 +322,11 @@ pub struct Terms {
 }
 
 impl Terms {
+    /// Something runs in a terminal of this thread.
+    pub(crate) fn at_work(&self, lead: &str) -> bool {
+        self.places.groups.iter().any(|g| g.thread == lead && g.panes.iter().any(|p| self.busy.contains(&p.id)))
+    }
+
     pub fn menu_open(&self) -> bool {
         self.menu.is_some()
     }
@@ -455,6 +464,17 @@ impl App {
         self.term_thread()?;
         let p = self.project(&self.active_project_id()?).filter(|p| p.remote.is_none())?;
         Some(self.script_place(p).dir().to_owned())
+    }
+
+    /// Every few seconds: in which terminals something runs, for the rows of their threads.
+    pub(crate) fn term_beat(&mut self) -> Task<Msg> {
+        if self.terms.shells.is_empty() {
+            self.terms.busy.clear();
+            return Task::none();
+        }
+        let asked: Vec<(u32, _)> = self.terms.shells.iter().map(|(id, s)| (*id, s.terminal.whether_it_runs())).collect();
+        let look = async move { tokio::task::spawn_blocking(move || asked.into_iter().filter_map(|(id, runs)| runs().then_some(id)).collect()).await.unwrap_or_default() };
+        Task::perform(look, |busy| Msg::Term(TermMsg::Busy(busy)))
     }
 
     /// Whether a click runs the commands in a thread's replies. An isolated agent's are for where
@@ -604,6 +624,7 @@ impl App {
             },
             // The window is drawn anew after this, and that is all there is to do.
             TermMsg::News(_, News::Fresh) => {}
+            TermMsg::Busy(busy) => self.terms.busy = busy,
             // What it said last can still be read.
             TermMsg::News(id, News::Ended) if self.terms.alone == Some(id) => return self.setup_update(SetupMsg::SignInEnded),
             TermMsg::News(id, News::Ended) => {
@@ -991,6 +1012,18 @@ mod tests {
             runtime.block_on(iced_runtime::task::into_stream(task).unwrap().collect::<Vec<_>>()).into_iter().filter_map(|action| if let iced_runtime::Action::Output(Msg::Term(TermMsg::News(7, what))) = action { Some(what) } else { None }).collect::<Vec<_>>()
         };
         assert_eq!((told(true), told(false)), (vec![News::Fresh, News::Ended], vec![News::Ended]));
+    }
+
+    #[test]
+    fn a_thread_is_marked_while_one_of_its_terminals_is_at_work() {
+        let mut terms = Terms::default();
+        let mut open = |thread: &str| terms.places.add(thread, To::Drawer).unwrap();
+        let (first, second, other) = (open("a"), open("a"), open("b"));
+        assert!(!terms.at_work("a") && !terms.at_work("b"));
+        terms.busy = [second].into();
+        assert!(terms.at_work("a") && !terms.at_work("b"));
+        terms.busy = [other].into();
+        assert!(!terms.at_work("a") && terms.at_work("b") && first != second);
     }
 
     #[test]

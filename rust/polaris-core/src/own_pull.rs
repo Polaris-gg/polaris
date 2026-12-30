@@ -8,6 +8,10 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Mutex;
 
+mod marks;
+
+pub use marks::{Mark, of_branches};
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct OwnPull {
     pub pull: Pull,
@@ -108,24 +112,24 @@ pub async fn of_branch(dir: &Path, project_id: &str, branch: &str, repo: &(Forge
 
 /// The open one, else the first: they come with the latest change first.
 fn pick<T: Listed>(mut all: Vec<T>) -> Option<T> {
-    let at = all.iter().position(|p| p.own().is_open()).unwrap_or(0);
+    let at = all.iter().position(Listed::is_open).unwrap_or(0);
     (at < all.len()).then(|| all.swap_remove(at))
 }
 
 trait Listed {
-    fn own(&self) -> &OwnPull;
+    fn is_open(&self) -> bool;
 }
 
 impl Listed for OwnPull {
-    fn own(&self) -> &OwnPull {
-        self
+    fn is_open(&self) -> bool {
+        self.pull.state == "open"
     }
 }
 
 /// With its last commit.
 impl Listed for (OwnPull, String) {
-    fn own(&self) -> &OwnPull {
-        &self.0
+    fn is_open(&self) -> bool {
+        self.0.is_open()
     }
 }
 
@@ -148,14 +152,18 @@ fn github(json: &str, project_id: &str, branch: &str, owner: &str) -> Result<Vec
     Ok(all)
 }
 
+/// Whether a pull request in a Forgejo server's list comes from `branch` of `owner`.
+fn from_branch(p: &Value, branch: &str, owner: &str) -> bool {
+    p["head"]["ref"].as_str() == Some(branch) && p["head"]["repo"]["owner"]["login"].as_str().is_none_or(|l| l.eq_ignore_ascii_case(owner))
+}
+
 /// The same from a Forgejo server's list, each with its last commit.
 fn forgejo(list: &Value, project_id: &str, branch: &str, owner: &str, repo: &str) -> Vec<(OwnPull, String)> {
-    let ours = |p: &&Value| p["head"]["ref"].as_str() == Some(branch) && p["head"]["repo"]["owner"]["login"].as_str().is_none_or(|l| l.eq_ignore_ascii_case(owner));
     let one = |p: &Value| {
         let own = OwnPull { pull: parse_forgejo_pull(p, project_id, repo), checks: vec![], files: p["changed_files"].as_u64(), conflicts: p["mergeable"].as_bool() == Some(false), next: None };
         (own, text(&p["head"]["sha"]))
     };
-    list.as_array().into_iter().flatten().filter(ours).map(one).collect()
+    list.as_array().into_iter().flatten().filter(|p| from_branch(p, branch, owner)).map(one).collect()
 }
 
 /// Whether you may merge into a repository with a merge commit, squashed, and rebased.

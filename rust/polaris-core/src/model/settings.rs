@@ -330,6 +330,9 @@ pub struct Settings {
     /// Text drawn slightly heavier, as macOS font smoothing (and the Electron app) draws it.
     #[serde(default = "yes")]
     pub font_smoothing: bool,
+    /// How strongly words and lines stand out, in percent: 50 to 200.
+    #[serde(default = "hundred")]
+    pub contrast: u32,
     /// At or under this many percent left usage is low, of which the composer warns. 0: never.
     #[serde(default = "twenty")]
     pub usage_low: u32,
@@ -362,6 +365,9 @@ pub struct Settings {
     /// Quiet days after which a thread settles by itself; 0 never.
     #[serde(default = "three")]
     pub auto_settle_days: u32,
+    /// A thread settles once its pull request is merged. A closed one always settles it.
+    #[serde(default = "yes")]
+    pub settle_merged: bool,
     /// The composer of a thread folds up while its messages are scrolled.
     #[serde(default = "yes")]
     pub fold_composer: bool,
@@ -463,6 +469,9 @@ pub struct Settings {
     /// Nothing: one of the thread's agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text_model: Option<String>,
+    /// The changes of a turn that did much open beside the chat.
+    #[serde(default)]
+    pub proactive_panels: bool,
     /// A new worktree begins at what the remote has of the branch, not at what is here of it.
     #[serde(default = "yes")]
     pub worktree_from_remote: bool,
@@ -546,6 +555,10 @@ pub struct CustomFont {
 
 pub(super) fn polaris_theme() -> String {
     "polaris".into()
+}
+
+pub(super) fn hundred() -> u32 {
+    100
 }
 
 pub(super) fn sixty() -> u32 {

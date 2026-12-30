@@ -3,10 +3,12 @@
 //! (`CheckpointCaptureService.ts` in the Electron app, which records a stopped turn too).
 
 use crate::app::*;
+use crate::panel::Surface;
 use iced::Task;
 use polaris_core::git;
 use polaris_core::model::*;
 use polaris_core::provider::GateKey;
+use polaris_core::queue::{Ended, ended};
 use polaris_core::rewind;
 use std::collections::HashMap;
 use std::ops::Range;
@@ -18,6 +20,9 @@ pub type Picture = HashMap<String, (usize, usize)>;
 
 /// How long a turn waits for that.
 const PICTURE_LIMIT: Duration = Duration::from_secs(5);
+
+/// So many files or lines are much for a turn: its changes may open by themselves.
+const MANY: (usize, usize) = (3, 50);
 
 /// What a turn changed, once somebody looked.
 #[derive(Clone, Debug)]
@@ -125,6 +130,7 @@ impl App {
     pub(crate) fn turn_changed(&mut self, changed: Changed) -> Task<Msg> {
         let Changed { thread, sent, shared, files } = changed;
         self.ending.remove(&(thread.clone(), sent));
+        let mut much = false;
         // Its card tells whose the files are in a folder that threads share.
         if let Some(project) = self.thread(&thread).map(|t| t.project_id.clone()) {
             self.combined.stale(&project);
@@ -135,6 +141,7 @@ impl App {
             // With other agents in the folder at the same time, keep the files this turn's own tool calls touched.
             let summaries: Vec<&str> = t.messages[turn].iter().filter_map(|m| if let Message::Tool { summary, .. } = m { Some(summary.as_str()) } else { None }).collect();
             let files = polaris_core::team::own_changes(files, &summaries, shared);
+            much = files.len() >= MANY.0 || files.iter().map(|f| f.added + f.removed).sum::<usize>() >= MANY.1;
             if !files.is_empty() {
                 if put(&mut t.messages, sent, files) == Some(true) {
                     self.md.entry(thread.clone()).or_default().push(None);
@@ -142,14 +149,36 @@ impl App {
                 self.persist();
             }
         }
+        self.open_changes(&thread, much);
         // The turn is whole now: what waited behind it goes.
         self.queue_next(&thread)
+    }
+
+    fn panel_now(&self) -> (bool, Option<Surface>) {
+        (self.settings().show_right_panel, self.panel.active)
+    }
+
+    /// What the panel shows as a turn begins: what is picked there later stands when it ends.
+    pub(crate) fn note_panel(&mut self, thread_id: &str) {
+        self.panel_before.insert(thread_id.to_owned(), self.panel_now());
+    }
+
+    /// "Proactive panels": the changes open beside the chat on screen after a turn that did `much`.
+    fn open_changes(&mut self, thread_id: &str, much: bool) {
+        let untouched = self.panel_before.remove(thread_id) == Some(self.panel_now());
+        let in_sight = self.page == Page::Chat && self.popup.is_none() && self.active_thread.as_deref() == Some(thread_id);
+        let well = self.thread(thread_id).is_some_and(|t| ended(&t.messages) == Ended::Done);
+        if much && self.settings().proactive_panels && untouched && in_sight && well && self.panel_has_room() {
+            self.diff_opened();
+            self.show_surface(Surface::Diff);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use polaris_core::provider::AgentEvent;
 
     fn prompt(at: u64, steer: bool) -> Message {
         Message::User { text: "do it".into(), attachments: vec![], at: Some(at), steer }
@@ -157,6 +186,53 @@ mod tests {
 
     fn say() -> Message {
         Message::Assistant { text: "done".into(), at: None }
+    }
+
+    #[test]
+    fn much_that_was_changed_opens_by_itself() {
+        crate::alone::run("turn_files::tests::in_the_app");
+    }
+
+    #[ignore = "`much_that_was_changed_opens_by_itself` runs it, as a process of its own"]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn in_the_app() {
+        let Some(dir) = crate::alone::folder() else { return };
+        let work = dir.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let (mut app, _) = App::new();
+        let project = app.store.add_project(&work).unwrap();
+        let id = app.store.add_thread(&project, ProviderKind::Claude).unwrap();
+        (app.page, app.active_thread, app.window) = (Page::Chat, Some(id.clone()), iced::Size::new(1600.0, 900.0));
+        app.store.state.settings.show_right_panel = false;
+        let turns = std::cell::Cell::new(0);
+        // A turn that changes `count` files; `meanwhile` is what you do while it runs.
+        let turn = |app: &mut App, lines: usize, count: usize, last: AgentEvent, meanwhile: fn(&mut App)| {
+            drop(app.start_turn(id.clone(), "do it".into(), vec![]));
+            turns.set(turns.get() + 1);
+            let n = turns.get();
+            drop(app.update(Msg::Agent(id.clone(), n, last)));
+            meanwhile(app);
+            drop(app.update(Msg::Agent(id.clone(), n, AgentEvent::Done)));
+            let sent = last_sent(&app.thread(&id).unwrap().messages).unwrap();
+            let files = (0..count).map(|i| FileChange { path: format!("{i}.txt"), added: lines, removed: 0 }).collect();
+            drop(app.update(Msg::TurnChanges(Changed { thread: id.clone(), sent, shared: false, files })));
+            let open = app.settings().show_right_panel && app.panel.active == Some(Surface::Diff);
+            app.store.state.settings.show_right_panel = false;
+            (app.panel.tabs, app.panel.active) = (vec![], None);
+            open
+        };
+        let said = || AgentEvent::Text("Done.".into());
+        let nothing = |_: &mut App| {};
+        assert!(!turn(&mut app, 60, 4, said(), nothing), "it is off at first");
+        drop(app.update(Msg::Toggle(Flag::ProactivePanels)));
+        assert!(!turn(&mut app, 10, 2, said(), nothing), "that is not much");
+        assert!(turn(&mut app, 1, 3, said(), nothing) && turn(&mut app, 50, 1, said(), nothing));
+        assert!(!turn(&mut app, 60, 4, AgentEvent::Error("no".into()), nothing), "it failed");
+        assert!(!turn(&mut app, 60, 4, said(), |app| app.panel.open(Surface::Files)), "something else was picked meanwhile");
+        assert!(!turn(&mut app, 60, 4, said(), |app| app.page = Page::Dashboard), "it is not on screen");
+        app.page = Page::Chat;
+        app.window.width = 700.0;
+        assert!(!turn(&mut app, 60, 4, said(), nothing), "there is no room");
     }
 
     fn files(path: &str) -> Vec<FileChange> {

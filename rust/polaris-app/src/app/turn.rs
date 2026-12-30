@@ -86,6 +86,7 @@ impl App {
         // Other agents in this folder: a briefing goes ahead of the prompt so they keep out of each other's way.
         let briefing = if self.settings().team_briefing && !compacts { polaris_core::team::briefing(&self.teammates(&thread)) } else { None };
         self.share_folder(&thread_id);
+        self.note_panel(&thread_id);
         // What the agent's session does not know of the talk before it goes ahead of the prompt,
         // and again with the next one until the agent answered (`apply_event`): a turn that fails
         // before that never took it in. After "Edit from here" and in a fork, it goes on from an
@@ -361,6 +362,9 @@ impl App {
         // Its agent can have pushed, or made a pull request.
         if let Some(dir) = self.thread_dir(thread_id) {
             self.ship.stale(&dir);
+        }
+        if let Some(project) = self.thread(thread_id).map(|th| th.project_id.clone()) {
+            self.row_pulls.stale(&project);
         }
         self.stream_end(thread_id);
         self.task_turn_ended(thread_id);

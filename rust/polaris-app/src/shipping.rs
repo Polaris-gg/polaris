@@ -8,7 +8,7 @@ use crate::fit::fit;
 use crate::icons::{icon, spinner};
 use crate::new_pull::{NewPullMsg, plural, writing_turn};
 use crate::notes::Tone;
-use crate::pulls_view::{PrMsg, check_icon, state_icon};
+use crate::pulls_view::{PrMsg, check_icon, state_face, state_icon};
 use crate::tasks::Choice;
 use crate::theme::Tokens;
 use crate::ui::{self, Position, fade};
@@ -29,6 +29,9 @@ use polaris_core::writing::{self, What, Writing};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+
+mod publish;
+pub use publish::{PublishMsg, focus as focus_repository};
 
 /// So long the row tells how a step ended.
 const TOLD: Duration = Duration::from_secs(10);
@@ -61,6 +64,8 @@ pub struct Shipping {
     told: HashMap<PathBuf, Told>,
     /// By folder: a commit that is not made yet. After a failure it is offered again as it was.
     drafts: HashMap<PathBuf, Draft>,
+    /// By folder: the repository that was to be made for it.
+    wishes: HashMap<PathBuf, publish::Wish>,
     /// By folder: the pull request of the branch there.
     pulls: HashMap<PathBuf, Found>,
     count: u64,
@@ -100,6 +105,8 @@ pub enum Dialog {
     Commit(Committing),
     /// "Push to default branch?", or where a push of an isolated project goes.
     Push(Pushing),
+    /// "Publish repository"
+    Publish(publish::Publishing),
     /// "Merge pull request?"
     Merge { project_id: String, own: Box<OwnPull>, method: Method },
 }
@@ -151,6 +158,7 @@ enum Job {
     /// `off`: from a new branch.
     Push { to: Option<String>, off: bool },
     Pull { branch: String },
+    Publish { place: polaris_core::publish::Place, repo: String, private: bool },
 }
 
 #[derive(Clone, Debug)]
@@ -181,6 +189,7 @@ pub enum ShipMsg {
     /// On a new branch, or on the one that is checked out.
     Commit(bool),
     Push(bool),
+    Publish(PublishMsg),
 
     /// The branch's pull request was looked up.
     Found(PathBuf, String, Result<Option<OwnPull>, String>),
@@ -257,6 +266,7 @@ async fn carry_out(dir: &Path, job: Job, row: &mut Teller) -> Result<(String, St
             let at = ship::push(dir, to.as_deref()).await.map_err(failed("Push failed"))?;
             Ok((format!("Pushed {hash} to {at}"), words))
         }
+        Job::Publish { place, repo, private } => publish::carry_out(dir, &place, repo, private, row).await,
         Job::Pull { branch } => {
             row.say("Pulling latest changes...").await;
             let (from, new) = ship::pull(dir).await.map_err(failed("Pull failed"))?;
@@ -416,6 +426,7 @@ impl App {
                 return self.set_off(p.project_id, p.dir, Job::Push { to: p.to, off });
             }
             ShipMsg::Commit(off) => return self.commit(off),
+            ShipMsg::Publish(msg) => return self.publish_update(msg),
 
             ShipMsg::Found(dir, branch, r) => {
                 if let Some(f) = self.ship.pulls.get_mut(&dir).filter(|f| f.branch == branch) {
@@ -443,6 +454,7 @@ impl App {
                     _ => {}
                 }
                 if let Some((id, _)) = name {
+                    self.row_pulls.stale(&id);
                     return self.panel_refresh(&id);
                 }
             }
@@ -456,7 +468,7 @@ impl App {
         let Some(p) = self.project(&id).filter(|p| p.remote.is_none()) else { return Task::none() };
         let (dir, isolated) = (self.checkout_path(p).clone(), p.isolated);
         let Some(standing) = self.standing(p).cloned().filter(|_| !self.ship.works.contains_key(&dir)) else { return Task::none() };
-        if self.folder_busy(&dir) && !matches!(step, Step::Push | Step::Propose) {
+        if self.folder_busy(&dir) && !matches!(step, Step::Push | Step::Propose | Step::Publish) {
             self.say(Tone::Info, "An agent is working here", "Wait for it to finish before committing or pulling.");
             return Task::none();
         }
@@ -470,6 +482,7 @@ impl App {
                 Task::none()
             }
             Step::Push => self.set_off(id, dir, Job::Push { to: None, off: false }),
+            Step::Publish => self.begin_publish(id, dir),
             Step::Commit | Step::Send => {
                 let draft = self.ship.drafts.get(&dir);
                 self.ship.dialog = Some(Dialog::Commit(Committing {
@@ -575,6 +588,7 @@ impl App {
 
     fn step_ended(&mut self, project_id: &str, dir: PathBuf, end: Result<(String, String), Trouble>) -> Task<Msg> {
         self.ship.works.remove(&dir);
+        self.row_pulls.stale(project_id);
         let mut then = Task::none();
         match end {
             Ok((title, note)) => {
@@ -592,6 +606,9 @@ impl App {
                 match (trouble.message, self.ship.drafts.get_mut(&dir)) {
                     (Some(message), Some(draft)) => (draft.message, draft.why) = (message, Some(trouble.why.clone())),
                     _ => drop(self.ship.drafts.remove(&dir)),
+                }
+                if let Some(wish) = self.ship.wishes.get_mut(&dir).filter(|_| trouble.title == publish::FAILED) {
+                    wish.why = Some(trouble.why.clone());
                 }
                 self.failed(trouble.title, trouble.why);
             }
@@ -663,7 +680,7 @@ fn step_icon(o: &Offer) -> &'static str {
         // It only tells that nothing here can bring the two together.
         Step::Pull if o.label != "Pull" => "info",
         Step::Commit => "git-commit-horizontal",
-        Step::Send | Step::Push => "cloud-upload",
+        Step::Send | Step::Push | Step::Publish => "cloud-upload",
         Step::Pull => "cloud-download",
         Step::Propose => "git-pull-request",
     }
@@ -695,7 +712,13 @@ impl App {
         };
         let own = self.found_pull(p).and_then(|f| f.own.as_ref());
         let (changes, busy) = (g.files > 0, self.folder_busy(dir));
-        let hold = |o: Offer| if busy && o.no.is_none() && !matches!(o.step, Step::Push | Step::Propose) { Offer { no: Some(AT_WORK), ..o } } else { o };
+        let hold = |o: Offer| match o.step {
+            _ if o.no.is_some() => o,
+            Step::Publish if p.isolated => Offer { no: Some("This project is isolated. Publish it in a terminal."), ..o },
+            Step::Push | Step::Propose | Step::Publish => o,
+            _ if busy => Offer { no: Some(AT_WORK), ..o },
+            _ => o,
+        };
         let take = |step| on(ShipMsg::Take(p.id.clone(), step));
 
         let offer = hold(ship::next(s, changes, settled(own, s, changes)));
@@ -756,7 +779,7 @@ impl App {
     pub(crate) fn own_pull_row<'a>(&'a self, t: Tokens, p: &'a Project) -> Option<(El<'a>, bool)> {
         let found = self.found_pull(p)?;
         let own = found.own.as_ref()?;
-        let open = || Msg::Pr(PrMsg::Open(own.pull.url.clone()));
+        let open = || Msg::Pr(PrMsg::Show(Box::new(own.pull.clone())));
         let name = press(t, row![container(state_icon(t, &own.pull, 16.0)).center_x(t.s(16.0)), label(t, pull_name(own), 1.0)], Some(open()));
         let mut all = row![ui::tip_of(t, name, pull_tip(t, own), 320.0, Position::Bottom)].align_y(Alignment::Center);
         if own.is_open() && !own.pull.draft && !own.conflicts && let Some(mark) = check_icon(t, own.verdict(), 14.0) {
@@ -811,12 +834,7 @@ fn pull_tip<'a>(t: Tokens, own: &'a OwnPull) -> El<'a> {
     let words = |s: String, ink: Color| -> El<'a> { text(s).size(size).color(ink).into() };
     let entry = |lead: El<'a>, about: El<'a>| row![container(lead).center_x(t.s(14.0)), about].spacing(8).align_y(Alignment::Center);
     let title = text(pull.title.as_str()).size(size).font(uifont::medium()).color(t.foreground);
-    let state = match (pull.state.as_str(), pull.draft) {
-        ("merged", _) => "Merged",
-        ("closed", _) => "Closed",
-        (_, true) => "Draft",
-        _ => "Open",
-    };
+    let (_, _, state) = state_face(t, pull);
     let mut all = column![
         row![title, text(format!("#{}", pull.number)).size(size).color(t.muted_foreground)].spacing(6),
         entry(state_icon(t, pull, 12.0), words(state.into(), ink)),
@@ -856,6 +874,7 @@ impl App {
         match d {
             Dialog::Commit(c) => self.commit_dialog(t, c),
             Dialog::Push(p) => push_dialog(t, p),
+            Dialog::Publish(p) => publish::dialog(t, p),
             Dialog::Merge { own, method, .. } => {
                 let title = text("Merge pull request?").size(t.s(20.0)).line_height(1.0).font(uifont::semibold()).color(t.foreground);
                 let note = text(format!("This merges #{} into {} with {}.", own.pull.number, own.pull.base, way(*method))).size(t.s(14.0)).line_height(20.0 / 14.0).color(t.muted_foreground);

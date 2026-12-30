@@ -21,6 +21,8 @@ pub enum PrMsg {
     Refresh,
     Loaded(State, Who, Listing),
     Open(String),
+    /// The same for one that the lists here need not have.
+    Show(Box<Pull>),
     Detail(String, Result<Detail, String>),
     Changes(bool),
     Comment(String),
@@ -50,6 +52,8 @@ pub struct Pulls {
     pub list: Option<Listing>,
     /// Open requests from everyone, for the dashboard.
     pub open: Option<Listing>,
+    /// One that was opened from elsewhere.
+    apart: Option<Pull>,
     pub loading: bool,
     pub pick: Option<String>,
     pub shown: Option<Result<Shown, String>>,
@@ -70,13 +74,18 @@ pub(crate) fn check_icon<'a>(t: Tokens, c: Checks, size: f32) -> Option<El<'a>> 
     Some(icon(name, t.s(size), color).into())
 }
 
+/// How a pull request stands: a mark, its color, and a word.
+pub(crate) fn state_face(t: Tokens, p: &Pull) -> (&'static str, Color, &'static str) {
+    match (p.state.as_str(), p.draft) {
+        ("merged", _) => ("git-merge", t.plan, "Merged"),
+        ("closed", _) => ("git-pull-request-closed", t.error_text, "Closed"),
+        (_, true) => ("git-pull-request-draft", t.muted_foreground, "Draft"),
+        _ => ("git-pull-request", t.primary_text, "Open"),
+    }
+}
+
 pub(crate) fn state_icon<'a>(t: Tokens, p: &Pull, size: f32) -> El<'a> {
-    let (name, color) = match (p.state.as_str(), p.draft) {
-        ("merged", _) => ("git-merge", Color::from_rgb8(0xa7, 0x8b, 0xfa)),
-        ("closed", _) => ("git-pull-request-closed", t.error),
-        (_, true) => ("git-pull-request-draft", t.muted_foreground),
-        _ => ("git-pull-request", t.primary_text),
-    };
+    let (name, color, _) = state_face(t, p);
     icon(name, t.s(size), color).into()
 }
 
@@ -97,7 +106,7 @@ impl App {
 
     pub(crate) fn picked_pull(&self) -> Option<&Pull> {
         let url = self.prs.pick.as_deref()?;
-        [&self.prs.list, &self.prs.open].into_iter().flatten().flat_map(|l| &l.pulls).find(|p| p.url == url)
+        [&self.prs.list, &self.prs.open].into_iter().flatten().flat_map(|l| &l.pulls).chain(&self.prs.apart).find(|p| p.url == url)
     }
 
     fn pull_dir(&self) -> Option<PathBuf> {
@@ -155,6 +164,11 @@ impl App {
                 }
                 return fetch;
             }
+            PrMsg::Show(pull) => {
+                let url = pull.url.clone();
+                self.prs.apart = Some(*pull);
+                return self.pr_update(PrMsg::Open(url));
+            }
             PrMsg::Detail(url, result) => {
                 if self.prs.pick.as_deref() == Some(&url) {
                     self.prs.shown = Some(result.map(|detail| Shown {
@@ -190,6 +204,19 @@ impl App {
             }
             PrMsg::Done(url, result) => {
                 self.prs.busy = false;
+                if let Some(id) = self.picked_pull().map(|p| p.project_id.clone()) {
+                    self.row_pulls.stale(&id);
+                }
+                // The lists are read anew. What they need not have is as it was left.
+                if let Some(p) = self.prs.apart.as_mut().filter(|p| p.url == url) {
+                    match result {
+                        Ok("Merged.") => p.state = "merged".into(),
+                        Ok("Closed.") => p.state = "closed".into(),
+                        Ok("Reopened.") => p.state = "open".into(),
+                        Ok("Ready for review.") => p.draft = false,
+                        _ => {}
+                    }
+                }
                 if self.prs.pick.as_deref() != Some(&url) {
                     return Task::none();
                 }

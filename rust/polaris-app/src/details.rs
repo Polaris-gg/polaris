@@ -16,6 +16,7 @@ use iced::widget::{Column, Row, button, column, container, row, space};
 use iced::{Alignment, Background, Border, Color, Length, Padding};
 use polaris_core::git::GitInfo;
 use polaris_core::model::*;
+use polaris_core::ship::Standing;
 use std::borrow::Cow;
 
 /// Every row of the card is this high, and a line of a list that opens under one.
@@ -63,6 +64,12 @@ pub(crate) fn tail<'a>(t: Tokens, content: impl Into<El<'a>>, msg: Option<Msg>) 
 /// The narrow one with an icon.
 pub(crate) fn more<'a>(t: Tokens, name: &str, hint: &'a str, msg: impl Into<Option<Msg>>) -> El<'a> {
     ui::tip(t, tail(t, container(icon(name, t.s(16.0), t.muted_foreground)).center(t.s(ROW)), msg.into()), hint, None, Position::Bottom)
+}
+
+/// Whether there is a row for a new pull request: not under one that is open, and not before the
+/// repository is on a server. Until git has told how the branch stands, it is there.
+fn offers_pull(open: Option<bool>, standing: Option<&Standing>) -> bool {
+    open != Some(true) && standing.is_none_or(|s| s.remote.is_some())
 }
 
 /// The way to the dialog for a new pull request. It asks which repository, when the folder holds some.
@@ -159,8 +166,7 @@ impl App {
         git = git.push(steps);
         let (own, open) = self.own_pull_row(t, p).unzip();
         git = git.push(own);
-        // Not twice: neither under the same step, nor under the pull request that is there.
-        if !proposes && open != Some(true) {
+        if !proposes && offers_pull(open, self.standing(p)) {
             git = git.push(new_pull(t, p));
         }
         let k = if g.files == 0 { 0.64 } else { 1.0 };
@@ -268,6 +274,15 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_pull_request_needs_a_server() {
+        let at = |remote: Option<&str>| Standing { remote: remote.map(Into::into), ..Standing::default() };
+        assert!(offers_pull(None, Some(&at(Some("origin")))) && offers_pull(Some(false), Some(&at(Some("origin")))));
+        assert!(!offers_pull(Some(true), Some(&at(Some("origin")))), "it is open already");
+        assert!(!offers_pull(None, Some(&at(None))), "there is no server");
+        assert!(offers_pull(None, None), "git has not told yet");
+    }
 
     #[test]
     fn a_level_branch_says_nothing() {
