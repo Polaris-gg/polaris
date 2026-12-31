@@ -3,10 +3,11 @@
 //! and how it is shown, the file, and the project's files at its right. What is open and what is
 //! read of it is `file_tab.rs`'s business, and the path in the bar is `file_crumbs.rs`'s.
 
-use crate::anim::{Show, To, smooth_scroll_show};
+use crate::anim::{Seek, Show, To, smooth_scroll_show, smooth_scroll_written};
 use crate::app::*;
 use crate::chat::{CopyViewer, md_settings};
 use crate::diff_view::file_view;
+use crate::doc_view::{CARET, Tell};
 use crate::file_menu::reveal_label;
 use crate::file_tab::{FilesMsg, OpenFile, Shown, Way};
 use crate::file_table::table_view;
@@ -47,7 +48,7 @@ fn separated(n: u64) -> String {
 /// What there is to say about a file of which not everything is shown.
 fn limits(file: &OpenFile, look: FileLook) -> Vec<String> {
     let Some(Ok(Shown::Text { bytes, cut, table, .. })) = &file.shown else { return vec![] };
-    let mut out = vec![];
+    let mut out: Vec<String> = file.fixed.map(str::to_owned).into_iter().collect();
     if *cut {
         out.push(format!("Preview limited to the first 1 MB of a {} byte file.", separated(*bytes)));
     }
@@ -80,14 +81,26 @@ impl App {
         let look = self.settings().file;
         let whole = self.surface_room();
         let beside = (file.inside() && !look.alone && !self.panel.stacked()).then(|| (whole * BESIDE).min(t.s(BESIDE_MOST)).max(t.s(BESIDE_LEAST)).round());
-        let mut page = column![crate::panel::bar(t, self.file_bar(t, file, p))];
-        for words in limits(file, look) {
-            // `bg-warning-surface border-warning/20`
-            let words = text(words).size(t.s(11.0)).color(t.warning_text).wrapping(Wrapping::WordOrGlyph);
-            let strip = container(words).padding([6, 12]).width(Length::Fill).style(move |_| surface(fade(t.warning, if t.dark { 0.1 } else { 0.08 }), Color::TRANSPARENT, 0.0));
-            page = page.push(strip).push(ui::rule_of(fade(t.warning, 0.2)));
+        let mut strips: Vec<El<'_>> = limits(file, look).into_iter().map(|words| warning(t, words)).collect();
+        if file.writing.as_ref().is_some_and(|writing| writing.clash) {
+            let words = warning(t, "Something else changed this file while you were writing.".into());
+            let button = |words: &'static str, msg: FilesMsg| ui::btn(words).small().on(Msg::Files(msg)).el(t);
+            let buttons = row![button("Use what I wrote", FilesMsg::Mine(id)), button("Use the file", FilesMsg::Theirs(id))].spacing(6);
+            strips.push(row![container(words).width(Length::Fill), buttons].spacing(12).align_y(Alignment::Center).wrap().vertical_spacing(6).into());
         }
-        let body = self.file_body(t, file, look, whole - beside.unwrap_or(0.0), fits);
+        let bare = strips.is_empty();
+        let strip = |strip: El<'a>| {
+            // `bg-warning-surface border-warning/20`
+            let strip = container(strip).padding([6, 12]).width(Length::Fill).style(move |_| surface(fade(t.warning, if t.dark { 0.1 } else { 0.08 }), Color::TRANSPARENT, 0.0));
+            column![strip, ui::rule_of(fade(t.warning, 0.2))].into()
+        };
+        // (All of them are one block: a strip that comes while something is typed below must not
+        // take the focus from it.)
+        let strips = container(Column::with_children(strips.into_iter().map(strip)));
+        let page = column![crate::panel::bar(t, self.file_bar(t, file, p)), strips];
+        // How high the file has it, where it stands alone and is not scrolled as a whole.
+        let high = if fits || !bare { 0.0 } else { self.window.height - 2.0 - t.s(BAR) - t.s(36.0) - 1.0 };
+        let body = self.file_body(t, file, look, (whole - beside.unwrap_or(0.0), high), fits);
         let Some(width) = beside else { return page.push(body).into() };
         let line = container(space().width(1)).height(Length::Fill).style(move |_| surface(fade(t.border, 0.6), Color::TRANSPARENT, 0.0));
         page.push(row![container(body).width(Length::Fill), line, container(self.files_view(t, p, false)).width(width - 1.0)].height(Length::Fill)).into()
@@ -151,10 +164,11 @@ impl App {
         Column::with_children(offered.iter().copied().map(item)).into()
     }
 
-    fn file_body<'a>(&'a self, t: Tokens, file: &'a OpenFile, look: FileLook, room: f32, fits: bool) -> El<'a> {
+    fn file_body<'a>(&'a self, t: Tokens, file: &'a OpenFile, look: FileLook, (room, tall): (f32, f32), fits: bool) -> El<'a> {
         let list = |way: Way| key_of(&("file", file.id, way as u8));
         let thumb = Color { a: 0.5, ..t.muted_foreground };
         let height = if fits { Length::Shrink } else { Length::Fill };
+        let id = file.id;
         let lines = match &file.shown {
             None if file.slow() => return middle(vec![icons::spinner("loader-circle", t.s(20.0), t.muted_foreground, true)], fits),
             None => return space().width(Length::Fill).height(height).into(),
@@ -186,7 +200,8 @@ impl App {
                 }
                 (Way::Markdown, _, Some(reply)) => {
                     let width = room.min(t.s(READING)) - 48.0;
-                    let viewer = CopyViewer::new(t, self.copied.as_deref()).card(&self.blocks, reply, width).within(file.path.parent().map(Path::to_owned));
+                    let ticks = file.writing.is_some().then_some(move |n| Msg::Files(FilesMsg::Tick(id, n)));
+                    let viewer = CopyViewer::new(t, self.copied.as_deref()).card(&self.blocks, reply, width).within(file.path.parent().map(Path::to_owned)).ticks(ticks);
                     let words = markdown::view_with(reply.content.items(), md_settings(t), &viewer);
                     let page = container(container(words).padding([20, 24]).max_width(t.s(READING))).center_x(Length::Fill);
                     return smooth_scroll_show(page, list(Way::Markdown), thumb, None, fits);
@@ -196,7 +211,6 @@ impl App {
                 _ => lines,
             },
         };
-        let id = file.id;
         let field = Field { thread: self.active_thread.clone().unwrap_or_default(), section: format!("file:{}", file.known_as()) };
         let notes = self.remark_notes(t, &field, lines, &[true], |_| Some(0));
         // What was asked for last: a comment, which comes after the file and the marked line, or that line.
@@ -208,8 +222,28 @@ impl App {
         let view = view.wrap(!look.straight).notes(notes.notes).picked(notes.picked).remarks(notes.free);
         // `--code-background`
         let code = Color { a: 0.9 * t.card.a, ..t.card };
-        container(smooth_scroll_show(view, list(Way::Source), thumb, show, fits)).height(height).style(move |_| surface(code, Color::TRANSPARENT, 0.0)).into()
+        let page = match &file.writing {
+            Some(writing) => {
+                let tell = move |tell: Tell| match tell {
+                    Tell::Act(act) => Msg::Files(FilesMsg::Write(id, act)),
+                    Tell::Save => Msg::Files(FilesMsg::Save(id)),
+                    // (These are asked for in documents only.)
+                    Tell::Choose(_) | Tell::Pick | Tell::Above | Tell::Open(_) => Msg::Nothing,
+                };
+                // The caret stays in sight, once there is one.
+                let n = writing.sheet.moves();
+                let seek = (n > 0).then(|| Seek { n, names: vec![CARET], ring: None, still: true });
+                smooth_scroll_written(view.writes(&writing.sheet, tell).least(tall), list(Way::Source), thumb, show, fits, seek)
+            }
+            None => smooth_scroll_show(view, list(Way::Source), thumb, show, fits),
+        };
+        container(page).height(height).style(move |_| surface(code, Color::TRANSPARENT, 0.0)).into()
     }
+}
+
+/// Something to know about the file, over it.
+fn warning<'a>(t: Tokens, words: String) -> El<'a> {
+    text(words).size(t.s(11.0)).color(t.warning_text).wrapping(Wrapping::WordOrGlyph).into()
 }
 
 /// Something in the middle of the page.

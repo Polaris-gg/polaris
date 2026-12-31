@@ -172,6 +172,8 @@ impl App {
                 Surface::Activity => self.running.contains_key(&thread.id),
                 Surface::Tests => self.tests_open(&thread.id),
                 Surface::Subagent => self.sub_shown().is_some_and(|(_, sub)| sub.status == polaris_core::model::SubStatus::Running),
+                // (What was typed goes into it in a moment.)
+                Surface::File(id) => self.files.get(*id).is_some_and(crate::file_tab::OpenFile::unsaved),
                 _ => false,
             };
             let tab = container(self.tab(t, *s, live));

@@ -18,7 +18,9 @@ use iced::widget::{Column, column, container, row, space, stack, text_editor};
 use iced::{Alignment, Color, Length, Padding, Task};
 use polaris_core::context::Quote;
 use polaris_core::diff::{FileDiff, Side};
-use polaris_core::remark::{self, Spot};
+use polaris_core::remark::{self, Shift, Spot};
+use std::collections::HashSet;
+use std::path::Path;
 
 /// How much of the code the details of a comment show, and those of an excerpt (`max-h-80`).
 const CODE_LINES: usize = 12;
@@ -199,6 +201,30 @@ impl App {
             }
         }
         Task::none()
+    }
+
+    /// A file was edited: the comments on it go along with their lines, and say what is in those
+    /// now. `dir`: the folder it was opened from, `path`: its path there.
+    pub(crate) fn remarks_follow(&mut self, dir: &Path, path: &str, file: &FileDiff, shift: Shift) {
+        let section = format!("file:{path}");
+        let of = |quote: &Quote| quote.lines.as_ref().filter(|lines| lines.section == section).map(|lines| (shift.moved(lines.from) + 1, shift.moved(lines.to) + 1));
+        let follow = |quote: &mut Quote| {
+            if let Some((first, last)) = of(quote) {
+                *quote = remark::on_file(path, file, first, last, &quote.comment.clone());
+            }
+        };
+        // (Another project can have a file of that name.)
+        let threads: HashSet<String> = self.store.state.threads.iter().filter(|t| self.workplace(t) == Some(dir)).map(|t| t.id.clone()).collect();
+        if self.active_thread.as_ref().is_some_and(|id| threads.contains(id)) {
+            self.quotes.iter_mut().for_each(follow);
+        }
+        self.quotes_of.iter_mut().filter(|(id, _)| threads.contains(*id)).for_each(|(_, quotes)| quotes.iter_mut().for_each(follow));
+        for form in self.remarks.iter_mut().filter(|form| threads.contains(&form.field.thread)) {
+            if let Some((first, last)) = of(&form.about) {
+                (form.ends.0.1, form.ends.1.1) = (first, last);
+                follow(&mut form.about);
+            }
+        }
     }
 
     /// What stands between the lines of `files`: the field of the comment being written there, then

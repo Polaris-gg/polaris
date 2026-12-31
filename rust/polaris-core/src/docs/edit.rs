@@ -1,6 +1,7 @@
 //! What the keys and the mouse do to a page.
 
 use super::{Block, Kind, Look, Mark, Run, bars, counted, markdown, menu, numbers};
+use crate::remark::Shift;
 use std::borrow::Borrow;
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -11,6 +12,28 @@ use unicode_segmentation::UnicodeSegmentation;
 const STEPS: usize = 200;
 /// How far in Tab goes in a plain text.
 const INDENT: &str = "  ";
+
+/// How the lines of a text go in, by those that do: with tabs, or so many blanks at a time.
+fn indent_of(text: &str) -> &'static str {
+    let (mut tabs, mut all, mut twos, mut fours) = (0, 0, 0, 0);
+    for line in text.lines().take(5000) {
+        let blanks = line.len() - line.trim_start_matches(' ').len();
+        tabs += usize::from(line.starts_with('\t'));
+        if blanks > 1 && blanks < line.len() {
+            (all, twos, fours) = (all + 1, twos + usize::from(blanks % 4 == 2), fours + usize::from(blanks % 8 == 4));
+        }
+    }
+    // (A few lines may stand under a word of the one above.)
+    if tabs > all {
+        "\t"
+    } else if 10 * twos >= all {
+        INDENT
+    } else if 10 * fours >= all {
+        "    "
+    } else {
+        "        "
+    }
+}
 /// A pause this long begins a new step, as in the other fields.
 const PAUSE: Duration = Duration::from_millis(1000);
 
@@ -91,6 +114,8 @@ pub struct Sheet {
     now: Stand,
     /// The lines of the plain text end as Windows ends them.
     returns: bool,
+    /// What Tab puts before a line of it.
+    indent: &'static str,
     /// How the next letter looks, when that was chosen.
     next: Option<Look>,
     past: Vec<Stand>,
@@ -128,13 +153,22 @@ impl Sheet {
     pub fn plain(text: &str) -> Sheet {
         let mut sheet = Sheet::of(true, lines(text));
         sheet.returns = 2 * text.matches("\r\n").count() > text.matches('\n').count();
+        sheet.indent = indent_of(text);
         sheet
+    }
+
+    /// The caret goes to where it was in the text that was here before, by the lines they share.
+    pub fn stand_as(&mut self, before: &Sheet) {
+        let At { block, byte } = before.now.to;
+        let block = Shift::between(&before.now.blocks, &self.now.blocks).moved(block);
+        self.act(Act::To { at: At { block, byte }, mark: false }, Instant::now());
+        self.moves = before.moves;
     }
 
     fn of(plain: bool, blocks: Vec<Block>) -> Sheet {
         let mut now = Stand { plain, blocks: blocks.into_iter().map(Arc::new).collect(), from: At::default(), to: At::default() };
         now.settle();
-        Sheet { now, returns: false, next: None, past: vec![], future: vec![], flow: None, formed: false, slash: None, moves: 0, edits: 0 }
+        Sheet { now, returns: false, indent: INDENT, next: None, past: vec![], future: vec![], flow: None, formed: false, slash: None, moves: 0, edits: 0 }
     }
 
     pub fn is_plain(&self) -> bool {
@@ -210,8 +244,14 @@ impl Sheet {
             // In a plain text nothing has a look or is of a kind.
             Act::Dress(_) | Act::Make(_) | Act::Quote | Act::Tick(_) | Act::Pick(_) if self.now.plain => {}
             Act::Enter | Act::Break if self.now.plain => _ = self.change(None, now, Stand::new_line),
-            Act::Deeper if self.now.plain => _ = self.change(None, now, Stand::indent),
-            Act::Higher if self.now.plain => _ = self.change(None, now, Stand::outdent),
+            Act::Deeper if self.now.plain => {
+                let by = self.indent;
+                self.change(None, now, |s| s.indent(by));
+            }
+            Act::Higher if self.now.plain => {
+                let by = self.indent;
+                self.change(None, now, |s| s.outdent(by));
+            }
             Act::Type(words) => self.type_in(&words, now),
             Act::Enter => self.enter(now),
             Act::Break => {
@@ -921,24 +961,25 @@ impl Stand {
     }
 
     /// The marked lines go further in. Without any, blanks come where the caret is.
-    fn indent(&mut self) {
+    fn indent(&mut self, by: &str) {
         let ((a, b), (from, to)) = (self.meant(), self.ends());
         if from.block == to.block {
-            self.type_in(&INDENT[..INDENT.len() - self.here().text()[..from.byte].chars().count() % INDENT.len()], None);
+            self.type_in(&by[..by.len() - self.here().text()[..from.byte].chars().count() % by.len()], None);
             return;
         }
         for block in self.blocks[a..=b].iter_mut().filter(|block| !block.is_empty()) {
-            Arc::make_mut(block).put(0, vec![Run::new(INDENT, Look::default())]);
+            Arc::make_mut(block).put(0, vec![Run::new(by, Look::default())]);
         }
-        self.shift(a, b, |byte| byte + INDENT.len());
+        self.shift(a, b, |byte| byte + by.len());
     }
 
-    /// And back out: at most as far as [`INDENT`], or one tab.
-    fn outdent(&mut self) {
+    /// And back out: at most as far as that, or one tab.
+    fn outdent(&mut self, by: &str) {
         let (a, b) = self.meant();
+        let most = if by == "\t" { 4 } else { by.len() };
         for i in a..=b {
             let text = self.blocks[i].text();
-            let blanks = if text.starts_with('\t') { 1 } else { text.bytes().take(INDENT.len()).take_while(|b| *b == b' ').count() };
+            let blanks = if text.starts_with('\t') { 1 } else { text.bytes().take(most).take_while(|b| *b == b' ').count() };
             if blanks > 0 {
                 Arc::make_mut(&mut self.blocks[i]).cut(0, blanks);
                 self.shift(i, i, |byte| byte.saturating_sub(blanks));

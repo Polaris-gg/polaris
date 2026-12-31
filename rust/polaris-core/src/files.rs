@@ -1,7 +1,9 @@
 //! The files of a project: what is in a folder, a search by name, and what is in a file.
 
 use crate::attachment::percent_decode;
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
@@ -152,7 +154,13 @@ pub struct Content {
     pub bytes: u64,
     /// There is more in it than [`SHOWN`].
     pub cut: bool,
+    /// What stands before the text in the file: nothing, or [`MARK`]. `None`: the text is not all
+    /// that is there, letter by letter, so another one cannot take its place.
+    pub start: Option<&'static str>,
 }
+
+/// What some programs begin a text with, to say how it is written.
+pub const MARK: &str = "\u{feff}";
 
 /// Why the text of a file is not shown.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -203,7 +211,31 @@ pub fn read(path: &Path, root: &Path) -> Result<Content, Unread> {
         return Err(Unread::Binary(bytes));
     }
     let text = String::from_utf8_lossy(&held);
-    Ok(Content { text: text.strip_prefix('\u{feff}').unwrap_or(&text).to_owned(), bytes, cut })
+    let (start, words) = text.strip_prefix(MARK).map_or(("", &*text), |rest| (MARK, rest));
+    // (It is borrowed as long as every letter in it could be read.)
+    let exact = !cut && matches!(text, Cow::Borrowed(_));
+    Ok(Content { text: words.to_owned(), bytes, cut, start: exact.then_some(start) })
+}
+
+/// What became of a file that was to be saved.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Saved {
+    Done,
+    /// Something else is in it by now than what was edited: nothing was written.
+    Changed,
+    Failed(String),
+}
+
+/// Writes what was edited into a file that held `before`. With `anyway`, also over something else
+/// that is in it by now.
+pub fn save(path: &Path, before: &str, text: &str, anyway: bool) -> Saved {
+    // One after the other: what is written last is what was edited last.
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock();
+    if !anyway && std::fs::read_to_string(path).map_or(true, |now| now != before) {
+        return Saved::Changed;
+    }
+    std::fs::write(path, text).map_or_else(|why| Saved::Failed(why.to_string()), |()| Saved::Done)
 }
 
 /// Where the last letter that is all there ends.
@@ -314,22 +346,22 @@ mod tests {
             std::fs::write(project.join(name), bytes).unwrap();
             read(&project.join(name), &project)
         };
-        let text = |text: &str, bytes: u64, cut: bool| Ok(Content { text: text.into(), bytes, cut });
-        assert_eq!(read_of("empty", b""), text("", 0, false));
-        assert_eq!(read_of("a.txt", "\u{feff}caf\u{e9}\r\n".as_bytes()), text("caf\u{e9}\r\n", 10, false), "without the mark in front");
-        assert_eq!(read_of("latin", b"caf\xe9 ol\xe9"), text("caf\u{fffd} ol\u{fffd}", 8, false), "what is no letter is shown as one that is not known");
+        let text = |text: &str, bytes: u64, start: Option<&'static str>| Ok(Content { text: text.into(), bytes, cut: false, start });
+        assert_eq!(read_of("empty", b""), text("", 0, Some("")));
+        assert_eq!(read_of("a.txt", "\u{feff}caf\u{e9}\r\n".as_bytes()), text("caf\u{e9}\r\n", 10, Some(MARK)), "without the mark in front");
+        assert_eq!(read_of("latin", b"caf\xe9 ol\xe9"), text("caf\u{fffd} ol\u{fffd}", 8, None), "what is no letter is shown as one that is not known");
         assert_eq!(read_of("image", b"\x89PNG\x00"), Err(Unread::Binary(5)));
         // A letter that the end of the first part cuts in two is left out.
         let long = "a".repeat(SHOWN - 1) + "\u{e9} and so on";
         let shown = read_of("long", long.as_bytes()).unwrap();
-        assert_eq!((shown.text.len(), shown.bytes, shown.cut), (SHOWN - 1, long.len() as u64, true));
+        assert_eq!((shown.text.len(), shown.bytes, shown.cut, shown.start), (SHOWN - 1, long.len() as u64, true, None));
         assert!(!read_of("just", &vec![b'a'; SHOWN]).unwrap().cut);
         assert_eq!(read(&project.join("src"), &project), Err(Unread::NotAFile));
         assert_eq!(read(&project.join("not-there"), &project), Err(Unread::Gone));
         assert_eq!(bytes(&project.join("image"), &project, 4), Ok((b"\x89PNG".to_vec(), 5)), "a picture, as far as wanted");
         // Elsewhere, by its own name.
         std::fs::write(dir.join("report"), "done").unwrap();
-        assert_eq!(read(&dir.join("report"), &project), text("done", 4, false));
+        assert_eq!(read(&dir.join("report"), &project), text("done", 4, Some("")));
         assert_eq!(read(&project.join("../report"), &project), Err(Unread::Outside), "but not by a name inside");
         #[cfg(unix)]
         {

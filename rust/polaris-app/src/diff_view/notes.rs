@@ -145,7 +145,7 @@ impl<'a, M> DiffView<'a, M> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn tell_notes(&mut self, tree: &mut Tree, event: &Event, layout: Layout<'_>, cursor: mouse::Cursor, renderer: &iced::Renderer, clipboard: &mut dyn Clipboard, shell: &mut Shell<'_, M>, seen: Rectangle) -> bool {
         let before = shell.is_event_captured();
-        let state = tree.state.downcast_ref::<State>();
+        let state = &tree.state.downcast_ref::<Kept>().state;
         let origin = layout.bounds().position() - Point::ORIGIN;
         let places: Vec<_> = self.note_nodes(state, layout).collect();
         let sights: Vec<_> = (0..places.len()).map(|note| state.notes.get(note).copied().flatten().map(|_| self.note_in_sight(state, note, seen, origin))).collect();
@@ -166,7 +166,7 @@ impl<'a, M> DiffView<'a, M> {
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn draw_notes(&self, tree: &Tree, renderer: &mut iced::Renderer, theme: &iced::Theme, style: &renderer::Style, layout: Layout<'_>, cursor: mouse::Cursor, seen: Rectangle) {
-        let state = tree.state.downcast_ref::<State>();
+        let state = &tree.state.downcast_ref::<Kept>().state;
         let origin = layout.bounds().position() - Point::ORIGIN;
         for (note, ((face, child), place)) in self.faces.iter().zip(&tree.children).zip(self.note_nodes(state, layout)).enumerate() {
             let Some(sight) = self.note_in_sight(state, note, seen, origin) else { continue };
@@ -177,7 +177,7 @@ impl<'a, M> DiffView<'a, M> {
     }
 
     pub(super) fn note_interaction(&self, tree: &Tree, layout: Layout<'_>, cursor: mouse::Cursor, seen: Rectangle, renderer: &iced::Renderer) -> Option<mouse::Interaction> {
-        let state = tree.state.downcast_ref::<State>();
+        let state = &tree.state.downcast_ref::<Kept>().state;
         let origin = layout.bounds().position() - Point::ORIGIN;
         self.faces.iter().zip(&tree.children).zip(self.note_nodes(state, layout)).enumerate().find_map(|(note, ((face, child), place))| {
             let sight = self.note_in_sight(state, note, seen, origin).filter(|sight| cursor.is_over(*sight))?;
@@ -186,7 +186,7 @@ impl<'a, M> DiffView<'a, M> {
     }
 
     pub(super) fn ask_notes(&mut self, tree: &mut Tree, layout: Layout<'_>, renderer: &iced::Renderer, op: &mut dyn Operation) {
-        let state = tree.state.downcast_ref::<State>();
+        let state = &tree.state.downcast_ref::<Kept>().state;
         let places: Vec<_> = self.note_nodes(state, layout).zip(state.notes.clone()).collect();
         for ((face, child), (place, there)) in self.faces.iter_mut().zip(&mut tree.children).zip(places) {
             if there.is_some() {
@@ -196,7 +196,7 @@ impl<'a, M> DiffView<'a, M> {
     }
 
     pub(super) fn over_notes<'b>(&'b mut self, tree: &'b mut Tree, layout: Layout<'b>, renderer: &iced::Renderer, viewport: &Rectangle, translation: Vector) -> Option<overlay::Element<'b, M, iced::Theme, iced::Renderer>> {
-        let state = tree.state.downcast_ref::<State>();
+        let state = &tree.state.downcast_ref::<Kept>().state;
         let places: Vec<_> = self.note_nodes(state, layout).zip(state.notes.clone()).collect();
         let over = self.faces.iter_mut().zip(&mut tree.children).zip(places).filter(|(_, (_, there))| there.is_some());
         let over: Vec<_> = over.filter_map(|((face, child), (place, _))| face.as_widget_mut().overlay(child, place, renderer, viewport, translation)).collect();
@@ -214,10 +214,12 @@ impl<'a, M> DiffView<'a, M> {
         (0..=row).rev().find(has).or_else(|| (row..placed.rows.len()).find(has))
     }
 
-    /// The "+" at a row: over the end of its number.
+    /// The "+" at a row: over the end of its number. Where one writes, it leaves the place before the
+    /// first letter to the caret.
     pub(super) fn plus(&self, state: &State, (file, column, row): (usize, usize, usize)) -> Rectangle {
         let placed = &state.placed[file];
-        let x = self.columns(state, file).0[column].numbers - state.sizes.cell;
+        let (numbers, cell) = (self.columns(state, file).0[column].numbers, state.sizes.cell);
+        let x = if self.writes.is_some() { numbers + SEAM + cell / 2.0 - state.sizes.row } else { numbers - cell };
         Rectangle { x, y: placed.top + state.sizes.head + placed.tops[row], width: state.sizes.row, height: state.sizes.row }
     }
 

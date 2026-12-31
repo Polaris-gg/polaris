@@ -7,7 +7,8 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 mod file;
-pub use file::{Head, NEW, Saved, body, create, document, head, is_inside, new_file, save, slug};
+pub use crate::files::{Saved, save};
+pub use file::{Head, NEW, body, create, document, head, is_inside, new_file, slug};
 
 /// A folder of skills, and the agents that look for it: in the home folder, in the project, and
 /// also in the folders above that, as far as its repository goes.

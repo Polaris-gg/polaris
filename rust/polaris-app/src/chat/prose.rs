@@ -190,6 +190,24 @@ pub(super) fn tick<'a>(t: Tokens, done: bool) -> El<'a> {
     }
 }
 
+/// Where the signs in the boxes of a page's tasks are in its text, in the order they are drawn in.
+pub(crate) fn boxes(text: &str) -> Vec<usize> {
+    crate::html::events(text).filter_map(|(event, at)| matches!(event, pulldown_cmark::Event::TaskListMarker(_)).then_some(at.start + 1)).collect()
+}
+
+/// How many of them are drawn.
+pub(crate) fn drawn_boxes(items: &[markdown::Item]) -> usize {
+    let of = |item: &markdown::Item| match item {
+        markdown::Item::List { bullets, .. } => bullets.iter().map(|bullet| match bullet {
+            markdown::Bullet::Point { items } => drawn_boxes(items),
+            markdown::Bullet::Task { items, .. } => 1 + drawn_boxes(items),
+        }).sum(),
+        markdown::Item::Quote(items) => drawn_boxes(items),
+        _ => 0,
+    };
+    items.iter().map(of).sum()
+}
+
 /// Markdown in replies as the web draws it: links open, inline code and code blocks copy.
 pub(crate) struct CopyViewer<'b> {
     pub t: Tokens,
@@ -218,11 +236,14 @@ pub(crate) struct CopyViewer<'b> {
     /// The folder that the text names files from, if they are on this computer.
     pub(super) folder: Option<std::path::PathBuf>,
     pub(super) apart: Option<&'b Apart>,
+    /// Who hears of a click on a task's box: its place among all of them. And how many are drawn.
+    pub(super) ticks: Option<Box<dyn Fn(usize) -> Msg + 'b>>,
+    pub(super) boxes: Cell<usize>,
 }
 
 impl<'b> CopyViewer<'b> {
     pub(crate) fn new(t: Tokens, copied: Option<&'b str>) -> Self {
-        Self { t, copied, blocks: None, writing: false, runs: false, tables: &[], drawn: Cell::new(0), width: LANE - 8.0, indent: Cell::new(0.0), depth: Cell::new((0, 0)), cell: Cell::new(None), quoted: Cell::new(false), source: None, folder: None, apart: None }
+        Self { t, copied, blocks: None, writing: false, runs: false, tables: &[], drawn: Cell::new(0), width: LANE - 8.0, indent: Cell::new(0.0), depth: Cell::new((0, 0)), cell: Cell::new(None), quoted: Cell::new(false), source: None, folder: None, apart: None, ticks: None, boxes: Cell::new(0) }
     }
 
     /// For a reply in the chat: its blocks can be switched, its tables are laid out to `width`.
@@ -248,6 +269,12 @@ impl<'b> CopyViewer<'b> {
     /// Its commands can be run in a terminal under the chat.
     pub(crate) fn runs(mut self, runs: bool) -> Self {
         self.runs = runs;
+        self
+    }
+
+    /// Its tasks can be ticked.
+    pub(crate) fn ticks(mut self, on: Option<impl Fn(usize) -> Msg + 'b>) -> Self {
+        self.ticks = on.map(|on| Box::new(on) as _);
         self
     }
 
@@ -301,9 +328,9 @@ impl<'b> CopyViewer<'b> {
             .into()
     }
 
-    /// The items of a list, each behind its mark in a gutter (`mark` gets the item's place, and
-    /// whether it is a task that is done).
-    fn list<'a>(&self, settings: markdown::Settings, gutter: f32, bullets: &'a [markdown::Bullet], mark: impl Fn(usize, Option<bool>) -> El<'a>) -> El<'a>
+    /// The items of a list, each behind its mark in a gutter. `mark` gets the item's place, and of
+    /// a task the place of its box among all of them, and whether it is done.
+    fn list<'a>(&self, settings: markdown::Settings, gutter: f32, bullets: &'a [markdown::Bullet], mark: impl Fn(usize, Option<(usize, bool)>) -> El<'a>) -> El<'a>
     where
         'b: 'a,
     {
@@ -314,7 +341,7 @@ impl<'b> CopyViewer<'b> {
         for (k, bullet) in bullets.iter().enumerate() {
             let (items, done) = match bullet {
                 markdown::Bullet::Point { items } => (items, None),
-                markdown::Bullet::Task { items, done } => (items, Some(*done)),
+                markdown::Bullet::Task { items, done } => (items, Some((self.boxes.replace(self.boxes.get() + 1), *done))),
             };
             let lead = container(mark(k, done)).width(gutter).height(line).align_y(Alignment::Center);
             let item = row![lead, markdown::view_with(items, settings, self)];
@@ -478,9 +505,13 @@ impl<'a, 'b: 'a> markdown::Viewer<'a, Msg> for CopyViewer<'b> {
         let t = self.t;
         let (bulleted, numbered) = self.depth.get();
         self.depth.set((bulleted + 1, numbered));
-        let list = self.list(settings, t.s(20.0), bullets, |_, done| match done {
-            Some(done) => tick(t, done),
-            None => dot(t, bulleted),
+        let list = self.list(settings, t.s(20.0), bullets, |_, task| match (task, &self.ticks) {
+            (Some((n, done)), Some(on)) => {
+                let room = container(tick(t, done)).width(t.s(20.0)).height(Length::Fill).align_y(Alignment::Center);
+                mouse_area(room).on_press(on(n)).interaction(iced::mouse::Interaction::Pointer).into()
+            }
+            (Some((_, done)), None) => tick(t, done),
+            (None, _) => dot(t, bulleted),
         });
         self.depth.set((bulleted, numbered));
         list

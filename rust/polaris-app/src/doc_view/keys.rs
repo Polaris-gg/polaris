@@ -7,7 +7,7 @@ use polaris_core::docs::{Act, Kind, Mark, Reach};
 
 /// What the keys are pressed in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Paper {
+pub enum Paper {
     /// A document, with looks and lists.
     Document,
     /// The text of a file, as it stands there.

@@ -685,3 +685,37 @@ fn lines_of_a_plain_text_go_in_and_out() {
     sheet.act(Act::Erase { back: true, reach: Reach::Letter }, now);
     assert_eq!((sheet.text().as_str(), sheet.caret()), ("a   :b\n\nc\nd", at(0, 5)));
 }
+
+#[test]
+fn tab_goes_in_as_the_text_does() {
+    let tab = |text: &str| {
+        let mut sheet = Sheet::plain(text);
+        sheet.act(Act::Deeper, Instant::now());
+        let begins = sheet.text().replace(text, "");
+        sheet.act(Act::Higher, Instant::now());
+        assert_eq!(sheet.text(), text);
+        begins
+    };
+    assert_eq!(tab("a\n  b\n    c\n  d"), "  ");
+    assert_eq!(tab("a\n    b\n        c\n    d"), "    ");
+    assert_eq!(tab("a\n\tb\n\t\tc\n  d"), "\t");
+    assert_eq!(tab("a\n        b\n                c"), "        ");
+    assert_eq!(tab("nothing goes in\nhere"), "  ");
+}
+
+#[test]
+fn the_caret_stays_with_its_line_when_the_text_is_read_again() {
+    let at = |block, byte| At { block, byte };
+    let mut before = Sheet::plain("one\ntwo\nthree");
+    before.act(Act::To { at: at(1, 2), mark: false }, Instant::now());
+    let stands = |text: &str| {
+        let mut now = Sheet::plain(text);
+        now.stand_as(&before);
+        assert_eq!((now.moves(), now.edits()), (before.moves(), 0));
+        now.caret()
+    };
+    assert_eq!(stands("zero\none\ntwo\nthree"), at(2, 2));
+    assert_eq!(stands("one\nt\nthree"), at(1, 1));
+    assert_eq!(stands("one"), at(0, 2));
+    assert_eq!(stands(""), at(0, 0));
+}

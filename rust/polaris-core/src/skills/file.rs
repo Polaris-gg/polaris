@@ -214,23 +214,6 @@ pub fn create(project: &Path, file: &Path, text: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
-/// What became of a file that was to be saved.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Saved {
-    Done,
-    /// Something else is in it by now than what was edited: nothing was written.
-    Changed,
-    Failed(String),
-}
-
-/// Writes what was edited into a file that held `before`. With `anyway`, also over something else
-/// that is in it by now.
-pub fn save(path: &Path, before: &str, text: &str, anyway: bool) -> Saved {
-    if !anyway && std::fs::read_to_string(path).map_or(true, |now| now != before) {
-        return Saved::Changed;
-    }
-    std::fs::write(path, text).map_or_else(|why| Saved::Failed(why.to_string()), |()| Saved::Done)
-}
 
 #[cfg(test)]
 mod tests {
@@ -279,6 +262,7 @@ mod tests {
 
     #[test]
     fn it_is_written_into_the_project_and_nowhere_else() {
+        use crate::files::{Saved, save};
         let dir = std::env::temp_dir().join(format!("polaris-skill-file-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let project = dir.join("harbor");

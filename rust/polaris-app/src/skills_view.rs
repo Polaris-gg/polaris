@@ -358,6 +358,7 @@ impl App {
             SkillMsg::Close => self.studio.dialog = None,
             SkillMsg::Leave => {
                 self.studio = Studio::default();
+                self.files.let_go();
                 return self.update_inner(Msg::CloseWindow);
             }
             SkillMsg::From(..) | SkillMsg::Name(..) | SkillMsg::When(..) | SkillMsg::Folder(..) | SkillMsg::Create => return self.new_skill(msg),

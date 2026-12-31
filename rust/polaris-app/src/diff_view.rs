@@ -33,9 +33,11 @@ pub use notes::{Lines, Note};
 
 mod lines;
 mod rows;
+mod writing;
 
 use lines::*;
 use rows::*;
+use writing::{Kept, Writes};
 
 /// What was done in the view.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -193,13 +195,16 @@ pub struct DiffView<'a, M> {
     notes: Vec<(usize, remark::Spot)>,
     remarks: bool,
     lit: Option<Lines>,
+    /// The one file can be written in.
+    writes: Option<Writes<'a, M>>,
+    least: f32,
 }
 
 /// The files, each `open` or only its head. `list` is another number for another list of them, of
 /// which nothing stays as it was; `version` for the same list whenever the files or which of them
 /// are open changed.
 pub fn diff_view<'a, M>(t: Tokens, files: &'a [FileDiff], open: &'a [bool], (list, version): (u64, u64), on: impl Fn(Act) -> M + 'a) -> DiffView<'a, M> {
-    DiffView { t, files, open, list, version, split: false, wrap: true, reveals: false, bare: false, mark: None, on: Box::new(on), faces: vec![], notes: vec![], remarks: false, lit: None }
+    DiffView { t, files, open, list, version, split: false, wrap: true, reveals: false, bare: false, mark: None, on: Box::new(on), faces: vec![], notes: vec![], remarks: false, lit: None, writes: None, least: 0.0 }
 }
 
 /// One file as it is ([`FileDiff::whole`]), without a head. The line with the number `mark` stands
@@ -715,7 +720,10 @@ impl<M> DiffView<'_, M> {
         };
         pen.words(&number, Point::new(at.x + column.numbers - s.cell - number.min_bounds().width, at.y), ink);
         let breaks = self.breaks(state, shaped, file, row, c, line);
-        let picked = state.picked.and_then(|p| p.within(file, row, c, line.text.len()));
+        let picked = match &self.writes {
+            Some(_) => self.chosen(state.placed[file].rows[row]),
+            None => state.picked.and_then(|p| p.within(file, row, c, line.text.len())),
+        };
         let room = Rectangle { x: at.x + column.numbers + SEAM, y: at.y, width: column.x + column.width - column.numbers - SEAM, height: (breaks.len() + 1) as f32 * s.row };
         let Some(mut pen) = pen.within(room) else { return };
         let first = ((pen.clip.y - at.y) / s.row).floor().max(0.0) as usize;
@@ -744,11 +752,11 @@ impl<M> DiffView<'_, M> {
 
 impl<M> Widget<M, iced::Theme, iced::Renderer> for DiffView<'_, M> {
     fn tag(&self) -> tree::Tag {
-        tree::Tag::of::<State>()
+        tree::Tag::of::<Kept>()
     }
 
     fn state(&self) -> tree::State {
-        tree::State::new(State::default())
+        tree::State::new(Kept::default())
     }
 
     fn children(&self) -> Vec<Tree> {
@@ -764,7 +772,7 @@ impl<M> Widget<M, iced::Theme, iced::Renderer> for DiffView<'_, M> {
     }
 
     fn layout(&mut self, tree: &mut Tree, renderer: &iced::Renderer, limits: &layout::Limits) -> layout::Node {
-        let state = tree.state.downcast_mut::<State>();
+        let state = &mut tree.state.downcast_mut::<Kept>().state;
         let (width, scale, font) = (limits.max().width, self.t.scale, uifont::code_font());
         if state.made.is_none_or(|b| (b.scale, b.font, b.bare) != (scale, font, self.bare)) {
             state.sizes = Sizes::new(self.t, font, self.bare);
@@ -798,11 +806,14 @@ impl<M> Widget<M, iced::Theme, iced::Renderer> for DiffView<'_, M> {
         self.place_notes(state, &mut notes);
         let files = state.placed.iter().map(|f| Rectangle { x: 0.0, y: f.top, width: now.width, height: f.bottom - f.top });
         let nodes = files.chain(self.marked(state).map(|(_, row)| row)).map(|b| layout::Node::new(b.size()).move_to(b.position())).chain(notes).collect();
-        layout::Node::with_children(Size::new(now.width, state.placed.last().map_or(0.0, |f| f.bottom)), nodes)
+        let size = Size::new(now.width, state.placed.last().map_or(0.0, |f| f.bottom).max(self.least));
+        self.follow(tree.state.downcast_mut::<Kept>());
+        layout::Node::with_children(size, nodes)
     }
 
     fn operate(&mut self, tree: &mut Tree, layout: Layout<'_>, renderer: &iced::Renderer, op: &mut dyn Operation) {
         self.ask_notes(tree, layout, renderer, op);
+        self.ask_writer(tree.state.downcast_mut::<Kept>(), layout.bounds(), op);
     }
 
     fn overlay<'b>(&'b mut self, tree: &'b mut Tree, layout: Layout<'b>, renderer: &iced::Renderer, viewport: &Rectangle, translation: Vector) -> Option<overlay::Element<'b, M, iced::Theme, iced::Renderer>> {
@@ -812,8 +823,10 @@ impl<M> Widget<M, iced::Theme, iced::Renderer> for DiffView<'_, M> {
     fn draw(&self, tree: &Tree, renderer: &mut iced::Renderer, theme: &iced::Theme, style: &renderer::Style, layout: Layout<'_>, cursor: mouse::Cursor, viewport: &Rectangle) {
         let bounds = layout.bounds();
         let Some(seen) = bounds.intersection(viewport) else { return };
-        let state = tree.state.downcast_ref::<State>();
-        let shaped = &mut *state.shaped.borrow_mut();
+        let kept = tree.state.downcast_ref::<Kept>();
+        let state = &kept.state;
+        let mut held = state.shaped.borrow_mut();
+        let shaped = &mut *held;
         shaped.frame += 1;
         let look = (self.t.dark, self.t.foreground, uifont::code_font());
         if shaped.look.replace(look) != Some(look) {
@@ -840,6 +853,8 @@ impl<M> Widget<M, iced::Theme, iced::Renderer> for DiffView<'_, M> {
             }
         }
         shaped.sweep();
+        drop(held);
+        self.draw_caret(renderer, kept, origin, seen);
         self.draw_notes(tree, renderer, theme, style, layout, cursor, seen);
     }
 
@@ -849,7 +864,8 @@ impl<M> Widget<M, iced::Theme, iced::Renderer> for DiffView<'_, M> {
         let (origin, top) = (bounds.position() - Point::ORIGIN, seen.y - bounds.y);
         // A press in a note is not one on the lines around it.
         let taken = self.tell_notes(tree, event, layout, cursor, renderer, clipboard, shell, seen);
-        let state = tree.state.downcast_mut::<State>();
+        let kept = tree.state.downcast_mut::<Kept>();
+        let state = &mut kept.state;
         if taken && !matches!(event, Event::Mouse(_)) {
             return;
         }
@@ -862,6 +878,8 @@ impl<M> Widget<M, iced::Theme, iced::Renderer> for DiffView<'_, M> {
                 shell.request_redraw();
             }
         }
+        self.tell_writer(kept, event, cursor, bounds, seen, clipboard, shell, viewport);
+        let state = &mut kept.state;
         match event {
             Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => state.modifiers = *modifiers,
             Event::Mouse(mouse::Event::CursorMoved { position }) => {
@@ -1011,7 +1029,7 @@ impl<M> Widget<M, iced::Theme, iced::Renderer> for DiffView<'_, M> {
     }
 
     fn mouse_interaction(&self, tree: &Tree, layout: Layout<'_>, cursor: mouse::Cursor, viewport: &Rectangle, renderer: &iced::Renderer) -> mouse::Interaction {
-        let state = tree.state.downcast_ref::<State>();
+        let state = &tree.state.downcast_ref::<Kept>().state;
         match state.held {
             Some(Held::Code) => return mouse::Interaction::Text,
             Some(Held::Lines { .. }) => return mouse::Interaction::Pointer,
@@ -1023,6 +1041,7 @@ impl<M> Widget<M, iced::Theme, iced::Renderer> for DiffView<'_, M> {
         match state.over.filter(|_| cursor.is_over(layout.bounds())) {
             Some(Hit::Head(_) | Hit::Name(_) | Hit::Copy(_) | Hit::Gap { .. } | Hit::Number { .. }) => mouse::Interaction::Pointer,
             Some(Hit::Code { .. }) => mouse::Interaction::Text,
+            Some(Hit::Page) if self.writes.is_some() => mouse::Interaction::Text,
             _ => mouse::Interaction::None,
         }
     }
