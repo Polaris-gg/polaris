@@ -160,8 +160,11 @@ jobs:
           mkdir -p ../dist/Polaris
           cp target/release/polaris.exe ../LICENSE ../dist/Polaris/
           (cd ../dist && 7z a -tzip "Polaris-windows-$arch.zip" Polaris >/dev/null && rm -rf Polaris)
-          # The installer: Inno Setup is preinstalled on the x64 image; install it when absent.
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          # Its icon, name and version are in it (`polaris-app/build/windows.rs`), or Windows shows a blank one.
+          said=$(powershell -NoProfile -Command '$v = (Get-Item target/release/polaris.exe).VersionInfo; "$($v.FileDescription) $($v.ProductVersion)"' | tr -d '\r')
+          [ "$said" = "Polaris Rust $version" ] || { echo "polaris.exe calls itself '$said'" >&2; exit 1; }
+          # The installer: Inno Setup is preinstalled on the x64 image; install it when absent.
           case "$arch" in
             x86_64) inno_arch=x64compatible ;;
             aarch64) inno_arch=arm64 ;;

@@ -11,7 +11,7 @@ use crate::app::Msg;
 use crate::theme::Tokens;
 use crate::view::El;
 use iced::widget::canvas::{self, Path, Stroke, gradient};
-use iced::{Color, Length, Point, Rectangle, Size, mouse};
+use iced::{Color, Point, Rectangle, Size, mouse};
 use std::f32::consts::TAU;
 use std::time::{Duration, Instant};
 
@@ -227,6 +227,20 @@ struct Motion {
 impl Face {
     fn over(&self, bounds: Rectangle, cursor: mouse::Cursor) -> bool {
         self.on && cursor.position_in(bounds).is_some_and(|p| (p.x - bounds.width / 2.0).hypot(p.y - bounds.height / 2.0) <= bounds.width / 2.0)
+    }
+}
+
+impl crate::still::Shape for Face {
+    fn look(&self, st: &Motion, _: bool) -> u64 {
+        use crate::still::{ink, look_of};
+        // The stars take a step at each beat of theirs, however often the window is drawn.
+        let step = if self.lively { (crate::beam::beam_secs() / TWINKLE.as_secs_f32()) as u32 } else { 0 };
+        let other = self.other.filter(|_| st.other).map(|(what, base, hover)| (what as u8, ink(base), ink(hover)));
+        look_of((self.what as u8, self.on, self.lively, self.dark, [self.base, self.hover, self.ink, self.gold].map(ink), other, [st.hover, st.press].map(f32::to_bits), step))
+    }
+
+    fn spill(&self, size: Size) -> f32 {
+        SPILL * size.width / SIDE
     }
 }
 
@@ -446,7 +460,7 @@ pub fn button<'a>(t: Tokens, what: Primary, ready: bool, calm: bool) -> El<'a> {
             (o, base, hover)
         }),
     };
-    iced::widget::canvas(face).width(Length::Fixed(t.s(SIDE))).height(Length::Fixed(t.s(SIDE))).into()
+    crate::still::still(face).width(t.s(SIDE)).height(t.s(SIDE)).into()
 }
 
 #[cfg(test)]

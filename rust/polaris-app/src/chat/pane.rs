@@ -42,6 +42,12 @@ impl canvas::Program<Msg> for ProjectUnderline {
     }
 }
 
+impl crate::still::Shape for ProjectUnderline {
+    fn look(&self, _: &(), over: bool) -> u64 {
+        crate::still::look_of((crate::still::ink(self.0), self.1 || over))
+    }
+}
+
 impl App {
     pub(crate) fn chat_pane<'a>(&'a self, t: Tokens) -> El<'a> {
         let Some(thread) = self.active_thread.as_deref().and_then(|id| self.thread(id)) else {
@@ -282,7 +288,7 @@ impl App {
         let size = t.s(if width < 620.0 { 24.0 } else { 30.0 });
         let picker = |label: String, font_size: f32, font: iced::Font| -> El<'a> {
             let open = self.popup.as_ref().is_some_and(|p| p.kind == PopupKind::DraftProject);
-            let underline = canvas(ProjectUnderline(t.foreground, open)).width(Length::Fill).height(Length::Fill);
+            let underline = crate::still::still(ProjectUnderline(t.foreground, open));
             let title = text(label).size(font_size).font(font).wrapping(Wrapping::None);
             let trigger = button(stack![title, underline]).padding(0).on_press(Msg::OpenPopup(PopupKind::DraftProject)).flat(None, Color::TRANSPARENT, t.foreground, 4.0);
             crate::anim::probe(trigger, |r| Msg::PillAt(PopupKind::DraftProject, r))

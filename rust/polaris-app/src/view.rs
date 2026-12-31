@@ -60,8 +60,15 @@ impl canvas::Program<Msg> for CaptionGlyph {
                 p.line_to(iced::Point::new(x - 5.0, y + 5.0));
             }),
         };
-        frame.stroke(&path, canvas::Stroke::default().with_color(ink).with_width(1.0));
+        // Slanted lines of just 1 px come out thin.
+        frame.stroke(&path, canvas::Stroke::default().with_color(ink).with_width(if close { 1.1 } else { 1.0 }));
         vec![frame.into_geometry()]
+    }
+}
+
+impl crate::still::Shape for CaptionGlyph {
+    fn look(&self, _: &(), over: bool) -> u64 {
+        crate::still::look_of((self.0 as u8, self.1.dark, crate::still::ink(self.1.foreground), over))
     }
 }
 
@@ -96,7 +103,7 @@ pub(crate) fn caption_buttons<'a>(t: Tokens) -> El<'a> {
     if FRAMED {
         return space().into();
     }
-    let one = |kind: Caption, msg: Msg| -> El<'a> { mouse_area(canvas(CaptionGlyph(kind, t)).width(CAPTION).height(t.s(BAR))).on_press(msg).into() };
+    let one = |kind: Caption, msg: Msg| -> El<'a> { mouse_area(crate::still::still(CaptionGlyph(kind, t)).width(CAPTION).height(t.s(BAR))).on_press(msg).into() };
     row![one(Caption::Minimize, Msg::Minimize), one(Caption::Maximize, Msg::ToggleMaximize), one(Caption::Close, Msg::CloseWindow)].into()
 }
 
@@ -344,7 +351,7 @@ impl App {
         let t = self.tokens();
         crate::mascot::set(self.settings().mascot);
         let st = self.settings();
-        crate::winter::set(crate::winter::Season { snow: st.snow && !st.calm, ice: st.ice && !st.calm, dark: t.dark });
+        crate::winter::set(crate::winter::Season { snow: st.snow && !self.stands_still(), ice: st.ice && !st.calm, dark: t.dark });
         if self.companion.studio { return self.star_view(t); }
         // Transparent mode: the page, the sidebar and what opens over them let what is behind through.
         let glass = self.glass();

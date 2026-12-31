@@ -73,6 +73,10 @@ The first start of `polaris` writes `~/.local/share/applications/polaris-rust.de
 
 `polaris-core/src/platform.rs` holds what differs: home folder, finding programs (`.exe`, `.cmd`), opening links, file dialogs (`osascript`, PowerShell), font list and time zone. Folders on Windows are kept as `C:\work`: for a real path the system itself answers `\\?\C:\work`, a form that `cmd`, and so every npm script, refuses (`platform::real_path`). Discord uses a named pipe on Windows. Agent setup uses each maker's PowerShell installer on Windows (OpenCode: `npm`). SnapShots use `screencapture` on macOS and PowerShell on Windows (whole screen). Isolation (bubblewrap), the app-menu entry and clipboard attachments are Linux only. Packaging is in `packaging/`: `linux.sh` builds the `.AppImage` (with `appimagetool`, downloaded at a pinned version and checked by SHA-256), `.deb` and `.tar.gz`; `macos.sh` the universal `.dmg` and `.zip`; `windows.iss` the Inno Setup `-setup.exe`; and `install.sh` is the Linux one-line installer shown above. CI builds Linux (x86_64, ARM64), a universal macOS app and Windows (x64, ARM64), refreshes the rolling `rust-latest` release on every push to `main`, and a `rust-v*` tag collects them into a draft release. Sections below describe Linux unless they say otherwise.
 
+The window opens at the size it had last, 1280 × 820 at first, but no larger than the room beside the taskbar or the Dock (`platform::room`, `within` in `app/start.rs`): on a laptop's screen at 150 percent the message box at its foot would be out of sight otherwise. On Windows it is told its place as well, unless there is plenty of room around it. The desktops on Linux see to both themselves.
+
+`polaris.exe` carries its icon, its name and its version, which Windows shows in the taskbar, the Start menu, the Explorer and the Task Manager. `polaris-app/build/windows.rs` writes them as the linker takes them, without a resource compiler; the build checks that they are in it.
+
 ## Run from a checkout
 
 ```sh
@@ -409,6 +413,15 @@ Settings → Appearance → **Calm mode** (or Ctrl+K) is a quieter look after th
 - **Less on a page**: the dashboard has the star in place of Orbie, no charts, the day's spend without its tokens, three pull requests, and of the first steps only those that are left. The page Usage shows the total, the agents and their trend; "Show details" opens the rest.
 - **Nothing moves** that only decorates: beams, orbs, bots, snow, the ring around a setting that was looked for.
 
+### Without a graphics card
+
+On a virtual machine or over a remote desktop there may be none, and then the processor paints the window. Two things keep it from being busy with that:
+
+- **Small shapes are pictures** (`still.rs`): the window's buttons, the line under a project's name, the light on the composer's edge, the send button, the orbs in the chat. iced smooths shapes in a pass of its own over the whole window, once for every layer that has any. A picture is painted when it first shows, and again only when it changes its look or size. That is so with a graphics card, too.
+- **What decorates stands still** (`no_card.rs`), as in Calm mode, and what moves by itself moves four times a second. For 0.6 seconds after a key or the pointer everything is as fast as the processor can paint. Polaris asks two seconds after the start: all cards that DirectX 12 (on Linux: Vulkan) names have to be painters in software. A Mac always has a card.
+
+Measured on four cores, 940 × 640: a picture of a new thread took 270 ms before and takes 34, one of a chat with an agent at work 281 and 56.
+
 ### Matugen wallpaper colors
 
 Add the [Matugen template](packaging/matugen/polaris.json) to your Matugen configuration and set its output path to `~/.cache/matugen/polaris-theme.json` (use `$XDG_CACHE_HOME/matugen/polaris-theme.json` if you set a different cache directory). Run Matugen once, then select **Matugen (live)** under **Settings → Appearance → Themes**. Polaris checks the file at startup and every five seconds. It keeps both light and dark palettes in sync with Matugen and keeps the previous colors if the file temporarily disappears or contains invalid JSON.
@@ -513,6 +526,7 @@ All three are off at first, because what goes on by itself uses your limits. The
 - Turns fold (`timeline.rs`, the rules of the Electron app's `deriveMessagesTimelineRows`): a finished one shows "Worked for …", a hairline and only its last answer; a click on "Worked for" opens every in-between message and step group (one line each, "Ran 5 commands and read 1 file", which a click lists; a single step is its own line). The files it changed and errors always show, and a turn you stopped does not fold.
 - Nothing folds while a turn runs. Under its prompt stands "Working for 12s" with the activity orb; each finished group of steps is one line (a thought with no step around it shows by its own words, and opens to all of them); the last line says what is happening now, with a band of light crossing it: the step that runs ("Running npm"), the latest thought, or "Thinking" while there is nothing else to tell (also while the answer is written). Calm mode shows the words alone, at rest.
 - A step opens to what it was given and what came back (the first 40 lines); a failed one has a faint red icon. What it was given is all of it: every line of a command, or the arguments of a tool Polaris has no words for (its line shows the tool's name alone). A command longer than 8,000 characters is cut there and says how many are missing. Characters that nobody sees are written out there too (see _Approvals_).
+- A thread that opens has the caret in its composer, and so has one that is in sight when the window comes to the front, unless something else is being typed in or its terminal is open (`App::awaits_words`; the Electron app's `focusComposer`).
 - Printable keys that no focused widget takes, in an open chat with no dialog or pop-up, focus the composer and are typed at the end of the draft (`Msg::TypeAhead`).
 
 ## Sidebar and dialogs
@@ -775,7 +789,7 @@ Pi and OpenCode 1.x do not ask yet: with them Supervised still means that what n
 
 ## Questions
 
-When Claude has a question of its own (its `AskUserQuestion` tool), it stands on the composer's top edge until it is answered, as in the Electron app (`ComposerPendingUserInputPanel`): a word for the question, the question, and its options, each with what it means. Click an option, or press its digit (1 to 9) while no field has the focus. An option that is the only one to pick goes on to the next question by itself; where several may be picked ("Select one or more options.") a click picks or takes back, and the composer's button goes on. Of several questions one shows at a time ("2/3"), with **Previous** to go back; the header folds the question away to read the thread, and the next question unfolds it.
+When Claude has a question of its own (its `AskUserQuestion` tool), it stands on the composer's top edge until it is answered, as in the Electron app (`ComposerPendingUserInputPanel`): a word for the question, the question, and its options, each with what it means. Click an option, or press its digit (1 to 9) while nothing is written yet. An option that is the only one to pick goes on to the next question by itself; where several may be picked ("Select one or more options.") a click picks or takes back, and the composer's button goes on. Of several questions one shows at a time ("2/3"), with **Previous** to go back; the header folds the question away to read the thread, and the next question unfolds it.
 
 The composer takes an answer in your own words ("Type your own answer, or leave this blank to use the selected option"): what is typed counts in place of the options, and Enter or the button goes on (**Next question**, then **Submit answer** or **Submit answers**; in a narrow window **Next** and **Submit**). What stood in the composer when the question came is put by (with the thread, so closing Polaris does not lose it) and comes back when the questions are over, and so do words that gave way to a clicked option. A request for leave that comes meanwhile goes first; the answer you had begun is there again after it. The turn can still be stopped. Meanwhile the thread's row in the sidebar says "Input" (the dashboard: "Awaiting Input").
 

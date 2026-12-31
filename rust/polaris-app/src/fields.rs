@@ -480,6 +480,7 @@ impl<M, R: iced::advanced::Renderer> Widget<M, Theme, R> for Root<'_, M, R> {
         }
         let mut clipboard = SystemClipboard { inner: clipboard };
         self.content.as_widget_mut().update(&mut tree.children[0], event, layout, cursor, renderer, &mut clipboard, shell, viewport);
+        crate::no_card::hold(event, shell);
     }
     fn mouse_interaction(&self, tree: &Tree, layout: Layout<'_>, cursor: mouse::Cursor, viewport: &Rectangle, renderer: &R) -> mouse::Interaction {
         self.content.as_widget().mouse_interaction(&tree.children[0], layout, cursor, viewport, renderer)

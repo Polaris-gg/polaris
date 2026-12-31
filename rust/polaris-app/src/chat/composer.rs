@@ -37,6 +37,12 @@ impl canvas::Program<Msg> for Sheen {
     }
 }
 
+impl crate::still::Shape for Sheen {
+    fn look(&self, _: &(), _: bool) -> u64 {
+        crate::still::look_of((crate::still::ink(self.0), self.1.to_bits()))
+    }
+}
+
 /// What Enter does in the composer. `held`: with Ctrl or ⌘, which send the other way while a turn
 /// runs (`alternateModifier`). `breaks`: alone it begins a new line, and it takes those to send at
 /// all. `first`: nothing was sent in the thread yet.
@@ -385,7 +391,7 @@ impl App {
             (true, true) => "⌘+Enter",
             (true, false) => "Ctrl+Enter",
         };
-        let send = ui::tip(t, crate::send::button(t, what, ready, self.settings().calm), says, (what != crate::send::Primary::Stop && crate::send::other(what).is_none()).then_some(enter), Position::Top);
+        let send = ui::tip(t, crate::send::button(t, what, ready, self.stands_still()), says, (what != crate::send::Primary::Stop && crate::send::other(what).is_none()).then_some(enter), Position::Top);
         let mut right = Row::new().spacing(8).align_y(Alignment::Center);
         if self.settings().snapshots {
             right = right.push(IconBtn::new("camera").on(Msg::Snap(crate::snapshots::SnapMsg::Take(polaris_core::snapshot::Mode::Region))).el(t, "Take a snapshot", None, Position::Top));
@@ -409,7 +415,7 @@ impl App {
                 // Words in the composer answer the question on show, or an option picked for it.
                 let answered = !typed.text().trim().is_empty() || q.draft.can_advance(&ask.questions);
                 if running {
-                    right = right.push(ui::tip(t, crate::send::button(t, crate::send::Primary::Stop, false, self.settings().calm), crate::send::Primary::Stop.label(), None, Position::Top));
+                    right = right.push(ui::tip(t, crate::send::button(t, crate::send::Primary::Stop, false, self.stands_still()), crate::send::Primary::Stop.label(), None, Position::Top));
                 }
                 if at > 0 {
                     let back = (!resting).then_some(Msg::Question(QuestionMsg::Previous));
@@ -474,7 +480,7 @@ impl App {
             })
             .into();
         if t.dark {
-            card = stack![card, canvas(Sheen(Color { a: 0.031, ..Color::WHITE }, COMPOSER_RADIUS)).width(Length::Fill).height(Length::Fill)].into();
+            card = stack![card, crate::still::still(Sheen(Color { a: 0.031, ..Color::WHITE }, COMPOSER_RADIUS)).height(COMPOSER_RADIUS + 2.0)].into();
         }
         // The border's beam (`ComposerFx.tsx`): the running turn's reasoning level, a quieter
         // preview of it while a message is written, the low-usage flash, or the idle beam.
@@ -496,7 +502,7 @@ impl App {
                 let words = asked.map_or_else(|| std::borrow::Cow::Owned(typed.text()), std::borrow::Cow::Borrowed);
                 fx::keyword(thread.provider, thread.level(), &words)
             };
-            fx::pick(fx::Scene { calm: st.calm, beam: st.composer_beam, idle_beam: st.idle_beam, flashing: flash.is_some(), running, typing: ready, tier: fx::tier_for(Some(thread.level())), keyword })
+            fx::pick(fx::Scene { calm: self.stands_still(), beam: st.composer_beam, idle_beam: st.idle_beam, flashing: flash.is_some(), running, typing: ready, tier: fx::tier_for(Some(thread.level())), keyword })
         });
         // A flash forced for a screenshot is shown at the moment the beams' clock is stopped at.
         let since = flash.unwrap_or_else(|| now.checked_sub(std::time::Duration::from_secs_f32(crate::shot::beam_at().unwrap_or(0.0))).unwrap_or(now));

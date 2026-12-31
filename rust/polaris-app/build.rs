@@ -1,7 +1,11 @@
 //! Gathers the licenses of what is built into Polaris, for Settings → Open-source licenses
 //! (`src/licenses.rs` reads them): the crates that Cargo names for this system, with the files that
 //! came with each, and what others made in this repository. Most of the texts differ by one line,
-//! so every paragraph is written once.
+//! so every paragraph is written once. A program for Windows also gets its icon and its version
+//! (`build/windows.rs`).
+
+#[path = "build/windows.rs"]
+mod windows;
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -39,8 +43,15 @@ fn main() {
         Ok(all) => all.iter().for_each(|c| list.add([&c.name, &c.version, &c.license, &c.source], &texts_of(c, &all))),
         Err(why) => println!("cargo:warning=the list of licenses lacks the crates: {why}"),
     }
-    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo names it")).join("licenses.txt");
-    std::fs::write(out, list.written()).expect("Cargo made the folder");
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo names it"));
+    std::fs::write(out.join("licenses.txt"), list.written()).expect("Cargo made the folder");
+    println!("cargo:rerun-if-changed=build/windows.rs");
+    println!("cargo:rerun-if-changed=assets/polaris.ico");
+    if std::env::var("CARGO_CFG_TARGET_ENV").is_ok_and(|env| env == "msvc") {
+        let (ico, file) = (std::fs::read("assets/polaris.ico").expect("the icon is there"), out.join("polaris.res"));
+        std::fs::write(&file, windows::resources(&ico, env!("CARGO_PKG_VERSION"))).expect("Cargo made the folder");
+        println!("cargo:rustc-link-arg-bins={}", file.display());
+    }
 }
 
 #[derive(Default)]

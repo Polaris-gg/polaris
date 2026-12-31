@@ -29,6 +29,11 @@ impl App {
         self.settings().calm
     }
 
+    /// Whether what only decorates stands still: in Calm mode, and without a graphics card (`no_card.rs`).
+    pub fn stands_still(&self) -> bool {
+        self.calm() || crate::no_card::known()
+    }
+
     /// The first row of a card whose settings rest while Calm mode is on (`CalmPausedNote`).
     pub fn paused_note(&self, t: Tokens) -> Option<El<'_>> {
         self.calm().then(|| container(text(PAUSED).size(t.s(14.0)).color(t.muted_foreground)).padding([12, 16]).into())

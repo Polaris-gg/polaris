@@ -82,6 +82,12 @@ impl App {
                     self.diffs.stale = true;
                     self.combined.stale_all();
                     self.files.stale();
+                    // What is typed in keeps the keys. Without them the message box has them, or a
+                    // first letter could open one of the right panel's tabs instead.
+                    if self.awaits_words() {
+                        use iced::advanced::widget::{operate, operation::focusable::count};
+                        return operate(count()).then(|fields| if fields.focused.is_none() { iced::widget::operation::focus(COMPOSER_ID) } else { Task::none() });
+                    }
                 }
             }
             _ => {}

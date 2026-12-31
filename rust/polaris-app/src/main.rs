@@ -41,6 +41,7 @@ mod keywords;
 mod later;
 mod leave;
 mod link;
+mod no_card;
 mod notes;
 mod orb;
 mod own_commands;
@@ -71,6 +72,7 @@ mod split;
 mod stacked;
 mod streamed;
 mod star;
+mod still;
 mod stash;
 mod storage;
 mod companion;
@@ -212,6 +214,7 @@ fn main() -> iced::Result {
     prefer_x11_for_file_drops();
     desktop_entry::ensure();
     driver::watch();
+    no_card::ask();
     // The system's fonts are read beside the rest of the start: the more of them there are, the
     // longer it takes.
     std::thread::spawn(iced::advanced::graphics::text::font_system);

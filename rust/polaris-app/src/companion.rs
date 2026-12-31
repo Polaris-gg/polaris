@@ -492,7 +492,7 @@ impl App {
             mode,
             shot,
             params: a.params,
-            power: if self.settings().calm {
+            power: if self.stands_still() {
                 0.
             } else {
                 power as f32 * 0.5
@@ -597,7 +597,7 @@ impl App {
             mode,
             shot,
             params: a.params,
-            power: if self.settings().calm { 0. } else { power as f32 * 0.5 },
+            power: if self.stands_still() { 0. } else { power as f32 * 0.5 },
             ambient: ambient == 1,
             particles: particles == 1,
             metrics: &a.metrics,
