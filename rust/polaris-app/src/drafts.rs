@@ -393,6 +393,39 @@ mod tests {
         assert!(next.note_held() && next.thread(&two).unwrap().held.is_empty() && !next.thread(&one).unwrap().held.is_empty());
     }
 
+    #[test]
+    fn what_could_not_be_saved_is_tried_again() {
+        crate::alone::run("drafts::tests::no_room");
+    }
+
+    #[ignore = "what_could_not_be_saved_is_tried_again runs it, as a process of its own"]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_room() {
+        let Some(dir) = crate::alone::folder() else { return };
+        let work = dir.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let (mut app, _) = App::new();
+        app.store.add_project(&work).unwrap();
+        polaris_core::saving::all_written();
+        // Something is in the way of the file it is written to first.
+        let way = polaris_core::store::home_dir().join("rust-state.json.tmp");
+        std::fs::create_dir_all(&way).unwrap();
+        app.store.state.settings.calm = true;
+        app.persist();
+        let beat = |app: &mut App, times: usize| (0..times).for_each(|_| {
+            drop(app.update(Msg::Tick));
+            polaris_core::saving::all_written();
+        });
+        polaris_core::saving::all_written();
+        beat(&mut app, 7);
+        assert!(app.unsaved && app.store.behind());
+        std::fs::remove_dir(&way).unwrap();
+        beat(&mut app, 7);
+        assert!(!app.unsaved && !app.store.behind(), "nothing else had to change for it");
+        let (next, _) = App::new();
+        assert!(next.settings().calm);
+    }
+
     #[ignore = "what_was_not_sent_waits_in_the_sidebar runs it, as a process of its own"]
     #[tokio::test(flavor = "multi_thread")]
     async fn in_the_app() {

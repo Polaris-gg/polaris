@@ -151,6 +151,7 @@ impl App {
             sub_md: Vec::new(),
             quotes_of: HashMap::new(),
             save_soon: false,
+            unsaved: false,
             computer_from: HashMap::new(),
             drop_hover: false,
             beside: None,

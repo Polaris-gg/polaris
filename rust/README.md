@@ -85,7 +85,7 @@ cargo run -p polaris-core --example turn -- claude /path/to/repo 1 "your prompt"
 
 State is one JSON file, `$POLARIS_HOME/rust-state.json` (default `~/.polaris`). What a newer Polaris wrote there that this one cannot read, such as the threads of an agent it does not know, is left out, and Polaris says so at its start. It stays in the file (`polaris-core/src/left_out.rs`).
 
-It is written in the background (`polaris-core/src/saving.rs`), so the window does not stop for it however much there is: one thread writes the newest state beside the file and then puts it in the file's place. A copy of the state costs little, because a thread's messages are shared until one of the two changes (`model::Talk`). What must be on the disk before the next step waits for it (`Store::save_now`: wiping, moving a project, stashing a prompt), and so do the end of the program and the start of another one. What could not be written is said within five seconds.
+It is written in the background (`polaris-core/src/saving.rs`), so the window does not stop for it however much there is: one thread writes the newest state beside the file and then puts it in the file's place. A copy of the state costs little, because a thread's messages are shared until one of the two changes (`model::Talk`). What must be on the disk before the next step waits for it (`Store::save_now`: wiping, moving a project, stashing a prompt), and so do the end of the program and the start of another one. What cannot be written, on a full disk say, is told and tried again every half minute. What could not be written is said within five seconds.
 
 ## Layout
 
