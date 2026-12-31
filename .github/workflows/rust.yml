@@ -1,5 +1,11 @@
 # The native app: check, test, build and package for Linux, macOS and Windows.
 # A tag like `rust-v0.1.0` also collects the packages into a draft release.
+#
+# Linux and Windows run on the machines of blacksmith.sh, which are about three times as fast as
+# GitHub's. They cost something beyond 3,000 minutes a month (a minute counts for one with two
+# processors on Linux, for two on Windows, and for twenty on a Mac), and at the limit set there the
+# jobs fail at once. The repository variable RUNNERS moves the jobs: `blacksmith` takes macOS there
+# too, `github` brings everything back to GitHub's machines, where forks always are.
 name: Rust
 
 on:
@@ -25,19 +31,34 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # The tests and the package of a system are made side by side.
   build:
-    name: Build (${{ matrix.name }})
+    name: ${{ matrix.part }} (${{ matrix.name }})
     strategy:
       fail-fast: false
       matrix:
-        include:
-          # The older Ubuntu keeps the glibc requirement low.
-          - { name: linux-x86_64, os: linux, arch: x86_64, runner: ubuntu-22.04 }
-          - { name: linux-aarch64, os: linux, arch: aarch64, runner: ubuntu-22.04-arm }
-          - { name: macos-universal, os: macos, runner: macos-15 }
-          - { name: windows-x86_64, os: windows, arch: x86_64, runner: windows-latest }
-          - { name: windows-aarch64, os: windows, arch: aarch64, runner: windows-11-arm }
-    runs-on: ${{ matrix.runner }}
+        part: [Build, Test]
+        name: [linux-x86_64, linux-aarch64, macos-universal, windows-x86_64, windows-aarch64]
+        # A pull request is tested, and one package is made of it. The other packages wait for the
+        # merge, and so do the tests on Windows on ARM, which take the longest.
+        exclude: >-
+          ${{ fromJSON(github.event_name != 'pull_request' && '[]' || '[
+          {"name": "windows-aarch64"},
+          {"name": "windows-x86_64", "part": "Build"},
+          {"name": "macos-universal", "part": "Build"},
+          {"name": "linux-aarch64", "part": "Build"}
+          ]') }}
+    # GitHub's machine and Blacksmith's. The older Ubuntu keeps the glibc requirement low. What is
+    # for Windows on ARM is tested there, but built on the other kind of processor, which is faster.
+    runs-on: >-
+      ${{ matrix.part == 'Test' && matrix.name == 'windows-aarch64' && 'windows-11-arm' || fromJSON('{
+      "linux-x86_64": ["ubuntu-22.04", "blacksmith-4vcpu-ubuntu-2204"],
+      "linux-aarch64": ["ubuntu-22.04-arm", "blacksmith-4vcpu-ubuntu-2204-arm"],
+      "macos-universal": ["macos-15", "blacksmith-6vcpu-macos-15"],
+      "windows-x86_64": ["windows-latest", "blacksmith-4vcpu-windows-2025"],
+      "windows-aarch64": ["windows-latest", "blacksmith-4vcpu-windows-2025"]
+      }')[matrix.name][github.repository_owner == 'Polaris-gg' && vars.RUNNERS != 'github'
+      && (vars.RUNNERS == 'blacksmith' || matrix.name != 'macos-universal') && 1 || 0] }}
     timeout-minutes: 60
     defaults:
       run:
@@ -45,6 +66,9 @@ jobs:
         working-directory: rust
     env:
       MACOSX_DEPLOYMENT_TARGET: "11.0"
+      # Neither is of use on a machine that is gone afterwards.
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -52,69 +76,90 @@ jobs:
       # bubblewrap is for the tests of isolated projects, dbus for the one of notifications; both are
       # left out where these do not run.
       - name: System libraries
-        if: matrix.os == 'linux'
+        if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libfontconfig1-dev libwayland-dev libxkbcommon-dev bubblewrap dbus
 
       - name: Rust toolchain
         run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
 
       - name: Second Apple target
-        if: matrix.os == 'macos'
+        if: runner.os == 'macOS' && matrix.part == 'Build'
         run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
 
+      - name: Target of the other processor
+        if: matrix.name == 'windows-aarch64' && matrix.part == 'Build'
+        run: rustup target add aarch64-pc-windows-msvc
+
       - name: Link the Windows runtime into the program
-        if: matrix.os == 'windows'
+        if: runner.os == 'Windows' && matrix.part == 'Build'
         run: echo "RUSTFLAGS=-C target-feature=+crt-static" >> "$GITHUB_ENV"
 
       - name: Cache
+        id: cache
         uses: actions/cache@v4
         with:
           path: |
-            ~/.cargo/registry
-            ~/.cargo/git
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
             rust/target
-          key: rust-${{ matrix.name }}-${{ hashFiles('rust/Cargo.lock') }}
+          key: rust-${{ matrix.part }}-${{ matrix.name }}-${{ hashFiles('rust/Cargo.lock', 'rust/vendor/**') }}
 
-      - name: Typecheck
-        run: cargo check --workspace --all-targets --locked
+      # Cargo goes by the date of a file, and the checkout is of today. The vendored crates are the
+      # ones in the cache (they are in its key), so they need not be built again.
+      - name: Keep what was built of the vendored crates
+        if: steps.cache.outputs.cache-hit == 'true'
+        run: find vendor -type f -exec touch -t 202001010000 {} +
 
+      # Clippy looks at the types, too.
       - name: Lint
+        if: matrix.part == 'Test'
         run: cargo clippy --workspace --all-targets --locked
 
       - name: Test
+        if: matrix.part == 'Test'
         run: cargo test --workspace --locked
 
       # Web pages, with the browser this machine has (where it has none, the test says so and ends).
       - name: Test with a real browser
+        if: matrix.part == 'Test'
         run: cargo test -p polaris-core --locked -- --ignored a_browser_of_this_computer
 
       - name: Test with the notifications of Windows
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && matrix.part == 'Test'
         run: cargo test -p polaris-core --locked -- --ignored windows_shows_them
 
       - name: Build and package (Linux)
-        if: matrix.os == 'linux'
+        if: runner.os == 'Linux' && matrix.part == 'Build'
         run: |
+          name=${{ matrix.name }}
           cargo build --release -p polaris-app --locked
-          packaging/linux.sh ${{ matrix.arch }}
+          packaging/linux.sh "${name#linux-}"
 
       - name: Build and package (macOS)
-        if: matrix.os == 'macos'
+        if: runner.os == 'macOS' && matrix.part == 'Build'
         run: |
           cargo build --release -p polaris-app --locked --target aarch64-apple-darwin
           cargo build --release -p polaris-app --locked --target x86_64-apple-darwin
           packaging/macos.sh
 
       - name: Build and package (Windows)
-        if: matrix.os == 'windows'
+        if: runner.os == 'Windows' && matrix.part == 'Build'
         run: |
-          cargo build --release -p polaris-app --locked
+          name=${{ matrix.name }}
+          arch=${name#windows-}
+          if [ "$arch" = aarch64 ]; then
+            cargo build --release -p polaris-app --locked --target aarch64-pc-windows-msvc
+            mkdir -p target/release && cp target/aarch64-pc-windows-msvc/release/polaris.exe target/release/
+          else
+            cargo build --release -p polaris-app --locked
+          fi
           mkdir -p ../dist/Polaris
           cp target/release/polaris.exe ../LICENSE ../dist/Polaris/
-          (cd ../dist && 7z a -tzip Polaris-windows-${{ matrix.arch }}.zip Polaris >/dev/null && rm -rf Polaris)
+          (cd ../dist && 7z a -tzip "Polaris-windows-$arch.zip" Polaris >/dev/null && rm -rf Polaris)
           # The installer: Inno Setup is preinstalled on the x64 image; install it when absent.
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-          case "${{ matrix.arch }}" in
+          case "$arch" in
             x86_64) inno_arch=x64compatible ;;
             aarch64) inno_arch=arm64 ;;
           esac
@@ -130,21 +175,24 @@ jobs:
           fi
           [ -n "$iscc" ] || { echo "Inno Setup (ISCC.exe) not found" >&2; exit 1; }
           # `-d` rather than `/D`: Git Bash on Windows rewrites `/D...` switches as paths.
-          "$iscc" "-dAppVersion=$version" "-dArchLabel=${{ matrix.arch }}" "-dArchitectures=$inno_arch" "packaging/windows.iss"
+          "$iscc" "-dAppVersion=$version" "-dArchLabel=$arch" "-dArchitectures=$inno_arch" "packaging/windows.iss"
 
+      # Not where it was built for another processor: that is `started`, further down.
       - name: Start the built program
+        if: matrix.part == 'Build' && matrix.name != 'windows-aarch64'
         run: |
           # `--snapshot` with SnapShots off prints why and exits: it proves the
           # program loads on this system without needing a display.
           bin=target/release/polaris
-          [ "${{ matrix.os }}" = macos ] && bin=target/aarch64-apple-darwin/release/polaris
-          [ "${{ matrix.os }}" = windows ] && bin=target/release/polaris.exe
+          [ "$RUNNER_OS" = macOS ] && bin=target/aarch64-apple-darwin/release/polaris
+          [ "$RUNNER_OS" = Windows ] && bin=target/release/polaris.exe
           home=$(mktemp -d)
           status=0
           POLARIS_HOME="$home" "$bin" --snapshot screen || status=$?
           test "$status" = 1
 
       - name: Checksums
+        if: matrix.part == 'Build'
         working-directory: dist
         run: |
           for f in *; do
@@ -153,16 +201,35 @@ jobs:
           ls -l
 
       - name: Upload
+        if: matrix.part == 'Build'
         uses: actions/upload-artifact@v4
         with:
           name: polaris-${{ matrix.name }}
           path: dist/
           if-no-files-found: error
 
+  started:
+    name: Start on Windows on ARM
+    needs: build
+    if: github.event_name != 'pull_request'
+    runs-on: windows-11-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: polaris-windows-aarch64
+      - name: Start the built program
+        shell: bash
+        run: |
+          7z x Polaris-windows-aarch64.zip >/dev/null
+          status=0
+          POLARIS_HOME=$(mktemp -d) Polaris/polaris.exe --snapshot screen || status=$?
+          test "$status" = 1
+
   latest:
     name: Rolling rust-latest release
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: build
+    needs: [build, started]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -219,7 +286,7 @@ jobs:
   release:
     name: Draft release
     if: startsWith(github.ref, 'refs/tags/rust-v')
-    needs: build
+    needs: [build, started]
     runs-on: ubuntu-latest
     permissions:
       contents: write

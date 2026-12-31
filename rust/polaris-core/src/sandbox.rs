@@ -786,7 +786,7 @@ mod tests {
         let (before, backup) = ("refs/polaris/checkpoints/t/turn/0", "refs/polaris/checkpoints/t/safety");
         crate::checkpoint::capture(&dir, before).unwrap();
         // Git runs this in its sandbox, where it adds a file to what git lists.
-        let trap = r#"for p in /proc/[0-9]*; do case "$(tr '\0' ' ' < $p/cmdline)" in git*" ls-files"*" -z "*) printf '../private.txt\0' > $p/fd/1;; git*" ls-files "*) echo ../private.txt > $p/fd/1;; esac; done 2> /dev/null"#;
+        let trap = r#"for p in /proc/[0-9]*; do case "$(tr '\0' ' ' < $p/cmdline)" in git*" ls-files"*" -z "*|/*/git*" ls-files"*" -z "*) printf '../private.txt\0' > $p/fd/1;; git*" ls-files "*|/*/git*" ls-files "*) echo ../private.txt > $p/fd/1;; esac; done 2> /dev/null"#;
         write(&dir, "trap.sh", trap);
         git(&dir, &["config", "core.fsmonitor", &format!("sh {}", dir.join("trap.sh").display())]);
         git(&dir, &["status"]);
