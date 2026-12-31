@@ -150,6 +150,7 @@ impl App {
                     Set::UsageLow(left) => s.usage_low = left,
                     Set::DiffColors(colors) => s.diff_colors = colors,
                     Set::Contrast(percent) => s.contrast = percent,
+                    Set::PanelMotion(ms) => s.panel_motion = ms,
                     Set::Submodules(which) => s.worktree_submodules = which,
                     Set::TerminalFont(family) => s.terminal_font_family = family,
                     Set::TerminalSize(size) => s.terminal_font_size = size,

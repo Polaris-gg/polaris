@@ -71,15 +71,22 @@ impl App {
     }
 }
 
-/// The "+" of the composer. `out`: what it offers is to be seen.
-pub fn plus<'a>(t: Tokens, out: bool) -> El<'a> {
+/// The user has told the system that things should move less. Not known at once everywhere: until
+/// then they move.
+pub(crate) fn less_motion() -> bool {
     static STILL: OnceLock<bool> = OnceLock::new();
     static ASKED: OnceLock<()> = OnceLock::new();
-    // Whether the user wants things to move less is not known at once everywhere.
-    ASKED.get_or_init(|| drop(std::thread::spawn(|| STILL.set(polaris_core::platform::less_motion()))));
+    // Tests and scripted pictures do not depend on what the computer they are made on is set to.
+    let asks = || !cfg!(test) && std::env::var_os("POLARIS_SHOT").is_none() && polaris_core::platform::less_motion();
+    ASKED.get_or_init(|| drop(std::thread::spawn(move || STILL.set(asks()))));
+    STILL.get().copied().unwrap_or_default()
+}
+
+/// The "+" of the composer. `out`: what it offers is to be seen.
+pub fn plus<'a>(t: Tokens, out: bool) -> El<'a> {
     let one = |icon, words, on| Choice { icon, words, on };
     let choices = [one("paperclip", "Attach files", Msg::PickAttachments), one("slash", "Commands & skills", Msg::PutSign(Put::Command)), one("at-sign", "Mention a file", Msg::PutSign(Put::Mention))];
-    Element::new(Plus { t, out, choices, still: STILL.get().copied().unwrap_or_default() })
+    Element::new(Plus { t, out, choices, still: less_motion() })
 }
 
 struct Choice {

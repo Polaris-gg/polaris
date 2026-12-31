@@ -66,25 +66,37 @@ impl App {
         if let Some(other) = self.beside_thread() {
             sides.insert(if self.beside.as_ref().is_some_and(|b| b.left) { 0 } else { 1 }, other);
         }
-        let last = sides.len() - 1;
+        let (last, slides) = (sides.len() - 1, self.slides());
         let sides = sides.into_iter().enumerate().map(|(i, th)| (key_of(&th.id), self.has_focus(th), self.chat_side(t, th, i == 0, i == last, docked.is_some()))).collect();
         let look = crate::split::Look { paper: t.background, line: t.border, mark: t.primary, bar: t.s(BAR), fades: self.backdrop().is_none() && self.glass().is_none() };
         // The window's own buttons lie over the title bars of two: they belong to neither.
         let corners: El<'a> = match last {
             0 => space().into(),
             _ => {
-                let all = Row::new().push(self.sidebar_hidden().then(|| self.sidebar_switch(t))).push(space::horizontal()).push(docked.is_none().then(|| caption_buttons(t)));
+                let all = Row::new().push(self.sidebar_hidden().then(|| self.sidebar_switch(t))).push(space::horizontal()).push((docked.is_none() && !slides).then(|| caption_buttons(t)));
                 container(all.align_y(Alignment::Center)).center_y(t.s(BAR)).width(Length::Fill).into()
             }
         };
         let line = row![stack![crate::split::panes(sides, look), corners]];
+        let width = self.panel_width() + EDGE + 1.0;
+        let panel = |p| container(panel(p)).width(width).height(Length::Fill);
+        // When panels slide the window's buttons keep their corner: they lie over everything.
+        // While it moves they have a ground: its switches pass under them.
+        let ground = if self.moves(Side::Right) && self.glass().is_none() && self.backdrop().is_none() { t.background } else { Color::TRANSPARENT };
+        let corner = iced::border::Radius::default().top_right(crate::cover::WINDOW_RADIUS - 1.0);
+        let buttons = slides.then(|| {
+            let buttons = container(caption_buttons(t)).style(move |_| container::Style { background: Some(ground.into()), border: Border { radius: corner, ..Default::default() }, ..Default::default() });
+            container(buttons).center_y(t.s(BAR)).width(Length::Fill).align_x(Alignment::End)
+        });
         // The right panel is as tall as the window: the end of the title bar is its own, with its
         // tabs, the layout switches and the window's buttons.
-        let Some(p) = docked else { return stack![line].into() };
-        let width = self.panel_width() + EDGE + 1.0;
+        let Some(p) = docked else {
+            let going = project.filter(|_| self.leaving(Side::Right)).map(|p| container(self.going(t, Side::Right, panel(p))).width(Length::Fill).align_x(Alignment::End));
+            return stack![line, going, buttons].into();
+        };
         // The handle lies over the panel's left line, 4 px to each side of it.
         let handle = container(self.panel_handle(t)).width(Length::Fill).height(Length::Fill).align_x(Alignment::End).padding(Padding { right: width - 4.0, ..Padding::ZERO });
-        stack![line.push(container(panel(p)).width(width).height(Length::Fill)), handle].into()
+        stack![line.push(self.coming(Side::Right, true, panel(p))), handle, buttons].into()
     }
 
     /// One thread's chat: its title bar, the messages over the composer, and its terminals.
@@ -116,14 +128,17 @@ impl App {
         };
         // The window's corners over these bars: with two, their buttons lie on top (`chat_pane`).
         let alone = first && last;
-        let corner = |at: bool| if !at { Corner::Else } else if alone { Corner::Here } else { Corner::Kept };
-        let bar = self.bar_line(t, self.crumbs(t, thread, project, running), self.chat_switches(t, thread, project, docked, last, !alone), corner(first), corner(last && !docked));
+        let corner = |at: bool, here: bool| if !at { Corner::Else } else if here { Corner::Here } else { Corner::Kept };
+        let bar = self.bar_line(t, self.crumbs(t, thread, project, running), self.chat_switches(t, thread, project, docked, last, !alone), corner(first, alone), corner(last && !docked, alone && !self.slides()));
         // The terminals are under the chat, over its whole width.
-        column![bar, self.under_details(t, project, main)].push(self.drawer(t, lead)).width(Length::Fill).into()
+        let focused = self.has_focus(thread);
+        let going = Some(()).filter(|()| focused && self.leaving(Side::Drawer)).and_then(|()| self.drawer(t, lead, true)).map(|d| container(self.going(t, Side::Drawer, d)).height(Length::Fill).align_y(Alignment::End));
+        let main = stack![self.under_details(t, project, main), going];
+        column![bar, main].push(self.drawer(t, lead, false).map(|d| self.coming(Side::Drawer, focused, d))).width(Length::Fill).into()
     }
 
     /// The right panel is docked beside the chat.
-    pub(super) fn docked(&self) -> bool {
+    pub(crate) fn docked(&self) -> bool {
         self.settings().show_right_panel && self.active_thread.as_deref().and_then(|id| self.thread(id)).is_some_and(|th| self.project(&th.project_id).is_some())
     }
 

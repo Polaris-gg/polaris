@@ -65,6 +65,7 @@ mod browser_tab;
 mod reorder;
 mod resting;
 mod shipping;
+mod slides;
 mod split;
 mod stacked;
 mod streamed;

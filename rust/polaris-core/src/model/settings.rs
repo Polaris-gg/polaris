@@ -334,6 +334,10 @@ pub struct Settings {
     /// How strongly words and lines stand out, in percent: 50 to 200.
     #[serde(default = "hundred")]
     pub contrast: u32,
+    /// How many milliseconds the sidebar, the right panel and the terminals take to slide in and
+    /// out, up to 400. 0: they are there at once.
+    #[serde(default)]
+    pub panel_motion: u32,
     /// At or under this many percent left usage is low, of which the composer warns. 0: never.
     #[serde(default = "twenty")]
     pub usage_low: u32,

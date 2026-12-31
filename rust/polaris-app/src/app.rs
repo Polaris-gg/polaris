@@ -168,6 +168,7 @@ pub struct App {
     /// The pages and threads opened, for the back and forward arrows.
     pub nav: crate::nav::Nav<(Page, Option<String>)>,
     pub sidebar_closed: bool,
+    pub(crate) sliding: crate::slides::Slides,
     /// The Working shelf is folded.
     pub hide_working: bool,
     /// The sidebar's filter menu is open.
@@ -517,9 +518,10 @@ impl App {
         let wrote = matches!(&msg, Msg::Editor(action) if !matches!(action, text_editor::Action::Scroll { .. }));
         let stepping = matches!(msg, Msg::NavBack | Msg::NavForward | Msg::Shortcut(crate::keys::Action::Back | crate::keys::Action::Forward));
         let (page_before, thread_before, text_before) = (self.page, self.active_thread.clone(), self.editor.text());
-        let sight_before = self.sight();
+        let (sight_before, out_before) = (self.sight(), self.panels_out());
         let task = self.update_inner(msg);
         let task = Task::batch([task, self.split_sync(thread_before.as_deref())]);
+        self.slides_sync(out_before, self.page != page_before || self.active_thread != thread_before);
         let sight = self.sight();
         if sight != sight_before {
             let here = self.active_lead().map(str::to_owned);
