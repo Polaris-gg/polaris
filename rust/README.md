@@ -135,6 +135,31 @@ Settings → Storage has rules by which Polaris removes what no thread needs any
 - **The branch and the thread stay.** The composer says that the worktree was removed, and your next message makes it again in the same place, runs the project's setup action and is sent once that is done. If that fails (the branch is gone, or checked out elsewhere), a strip says why and the message waits in the queue. The same happens when you deleted the folder yourself.
 - **Screenshots** that were taken in the [browser](#web-pages) and are older than some days.
 
+## Docs in the Workspace
+
+Plans, specs and notes, as in the Electron app (`apps/web/src/polaris/workspace/`) but without its Excalidraw whiteboards, which are left out on purpose. The Workspace (the notebook at the foot of the sidebar, or Ctrl+K) shows your docs as cards, the newest first, with a search over their titles; **+ Doc**, or **New doc** in Ctrl+K, begins one. A doc is kept half a second after the last change, when you leave the page and when Polaris closes, and the line at the top says how that stands. Docs are in the state file as Markdown, so an older Polaris still shows their text.
+
+A doc is blocks one under another: text, headings of three levels, bulleted, numbered and to-do lists (also inside each other), quotes, code and dividers. There are three ways to make one:
+
+- type `/` and pick it from the list, by name if you like (`/h2`, `/todo`);
+- type its Markdown sign at the beginning of a line: `#` to `###`, `-`, `1.`, `[ ]`, `>` and a blank, ```` ``` ````, `---`. Signs around words work too (`**bold**`, `*italic*`, `~~struck out~~`, `` `code` ``). Backspace right after it gives you the signs back;
+- press its keys.
+
+| Keys (⌘ and ⌥ on a Mac)                      |                                                      |
+| -------------------------------------------- | ---------------------------------------------------- |
+| Ctrl+B, Ctrl+I, Ctrl+E, Ctrl+Shift+S         | bold, italic, code, struck out                       |
+| Ctrl+Alt+0, 1, 2, 3                          | text, headings                                       |
+| Ctrl+Shift+7, 8, 9                           | numbered, bulleted, to-do list                       |
+| Ctrl+Shift+B, Ctrl+Alt+C                     | quote, code                                          |
+| Tab, Shift+Tab                               | an item goes under the one above, and out again      |
+| Shift+Enter                                  | a new line in the same block                         |
+| Ctrl+Z, Ctrl+Shift+Z (Ctrl+Y)                | undo, redo                                           |
+| Ctrl+Shift+V                                 | paste as plain words                                 |
+
+While a doc has the caret, these keys are its own: Ctrl+B is bold there and the sidebar everywhere else. A web address becomes a link as you type on, or when it is pasted over marked words; Ctrl+click opens a link. Markdown that is pasted becomes blocks. The **…** at the top copies the doc as Markdown or saves it as an `.md` file. Deleting a doc asks first, because there is no way back.
+
+What a doc is and what each key does to it is `polaris-core/src/docs.rs` with `docs/edit.rs`; `docs/markdown.rs` reads and writes it, and a test with random edits checks that a doc reads back as it was written. (Markdown cannot say every change of looks in the middle of a word; there the words stay and the look may go.) `polaris-app/src/doc_view.rs` draws it: `doc_view/lay.rs` lays out only the blocks that changed, `doc_view/keys.rs` is the table of keys. The page around it is `workspace.rs`.
+
 ## Agent setup
 
 Settings → Providers (`polaris-core/src/setup.rs`) shows each CLI's version and sign-in state from its own status command, never an address or key. **Install** shows the maker's installer command (`claude.ai/install.sh`, `chatgpt.com/codex/install.sh`, `opencode.ai/install`) and runs it only after a second click, with the output on the card and a ten-minute limit. **Update** runs the CLI's own updater. **Sign in** runs the CLI's own sign-in in a terminal on its card, which goes away once it has worked. CLIs are found on `PATH` and in the usual per-user folders, including nvm, fnm, Volta, pnpm, asdf and mise; the program's folder is added to the agent's `PATH`.
@@ -428,7 +453,7 @@ All three are off at first, because what goes on by itself uses your limits. The
 - **New thread in…** (the palette's second view, as in the Electron app): with several projects the sidebar's **New thread** and Ctrl+N (or Ctrl+Shift+O) ask for the project, the one in use first, found by name or path; _No project_ at the end is a computer thread. Shift+click and Ctrl+Shift+N start the thread in the project in use without asking, Ctrl+Alt+N starts a computer thread. While the thread list is narrowed to one project, new threads go there. Backspace in the empty field goes back to the commands.
 - **Dashboard** (home): Orbie's greeting with a line on what goes on ("2 threads need you, 1 thread is working.") and, while a thread waits for leave, an answer or a word on its plan, **Review next**, which opens the one that wants you most (`next_up.rs`; [everywhere](#the-next-thread-that-needs-you) by a shortcut); Start and Threads, today's spend with each agent's limits, models used, _Last 30 days_, and models by project. Spend and models come from the agent CLIs' own history on this computer (`history.rs`: Claude Code and Codex transcripts and OpenCode's database, read only), priced with LiteLLM's public list (fetched with `curl`, cached a day); models not on it are named and left unpriced. Until that has loaded, only turns run in this app are shown. Also First steps and pull request tiles.
 - **A dashboard of your own**: _Customize_ at the right of its title bar lets you drag its tiles to another place (or move them by one with their arrows), pick a width (_Small_, _Medium_, _Large_ and _Full width_ are two, three, four and all of six columns; _Auto_ is what suits the tile), take them away and put them back, and add as many notes and lists of links as you like. A tile takes the place of the one it is let go on, and tiles fill the gaps from the top. _Undo_ takes back the last change, _Reset layout_ all of them; Escape ends a drag, then the arranging. A note is kept while you type. A link is a web address, which opens where _Open links in_ says, or a page of Polaris by its path, such as `/usage`, `/pull-requests`, `/skills` or `/settings/providers`; nothing is fetched for it. All of it is kept with the window's arrangement (`board.rs` in `polaris-core`; `dashboard/board.rs`, `bento.rs`), and a tile that a later Polaris brings is added at the end.
-- **Workspace**: plain-text documents, autosaved in the state file. **Tools** hub and **Skills** list (`~/.claude/skills`, `~/.codex/skills`, project skills).
+- **Workspace**: your docs (see _Docs in the Workspace_). **Tools** hub and **Skills** list (`~/.claude/skills`, `~/.codex/skills`, project skills).
 - **Effects**: effort beam (`fx.rs` ports `composerFx.css`/`beamLooks.ts`; `beam.rs` and `beam.wgsl` draw it), flames at Ultracode and Ultrathink (`flames.rs`, `flames.wgsl`), idle beam, Orbie and per-project bots (shape from the same FNV-1a hash as `botLook.ts`, 8 silhouettes for 18 shapes), activity orb. Calm mode turns them off.
 
 ## Also in
@@ -468,7 +493,7 @@ All three are off at first, because what goes on by itself uses your limits. The
 
 ## Not ported yet
 
-Excalidraw boards and rich-text docs, skills studio (editing), voice, video backgrounds, liquid-gooey, T3 Connect (_Polaris Link_ is this app's own way to use other devices), SnapShot accessibility text, forges other than GitHub, Forgejo and Gitea, picking a part of a web page for the agent and recording one, writing in an open file.
+Skills studio (editing), voice, video backgrounds, liquid-gooey, T3 Connect (_Polaris Link_ is this app's own way to use other devices), SnapShot accessibility text, forges other than GitHub, Forgejo and Gitea, picking a part of a web page for the agent and recording one, writing in an open file.
 
 ## Terminals
 

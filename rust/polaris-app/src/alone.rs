@@ -84,20 +84,55 @@ pub fn keys(app: &mut App, words: &str, taken: bool) {
 pub struct Hand {
     renderer: iced::Renderer,
     cache: Cache,
+    /// What was copied.
+    pub board: Board,
+}
+
+/// A clipboard of its own, so that a test leaves the computer's alone.
+#[derive(Default)]
+pub struct Board(pub Option<String>);
+
+impl iced::advanced::Clipboard for Board {
+    fn read(&self, _kind: clipboard::Kind) -> Option<String> {
+        self.0.clone()
+    }
+
+    fn write(&mut self, _kind: clipboard::Kind, words: String) {
+        self.0 = Some(words);
+    }
 }
 
 impl Hand {
     pub async fn new() -> Self {
         let renderer = <iced::Renderer as Headless>::new(iced::Font::DEFAULT, 16.0.into(), Some("tiny-skia")).await;
-        Self { renderer: renderer.expect("tiny-skia needs no window"), cache: Cache::new() }
+        Self { renderer: renderer.expect("tiny-skia needs no window"), cache: Cache::new(), board: Board::default() }
     }
 
-    fn does(&mut self, app: &mut App, at: Point, event: Event) {
+    /// Whether something in the window took it for itself.
+    fn does(&mut self, app: &mut App, at: Point, event: Event) -> iced::event::Status {
         let mut said = vec![];
         let mut ui = UserInterface::build(app.view(), app.window, std::mem::take(&mut self.cache), &mut self.renderer);
-        let _ = ui.update(&[event], mouse::Cursor::Available(at), &mut self.renderer, &mut clipboard::Null, &mut said);
+        let (_, taken) = ui.update(&[event], mouse::Cursor::Available(at), &mut self.renderer, &mut self.board, &mut said);
         self.cache = ui.into_cache();
         said.into_iter().for_each(|msg| drop(app.update(msg)));
+        taken[0]
+    }
+
+    /// These keys are pressed ("ctrl+b"): what has the focus hears of them first, then the app.
+    pub fn keys(&mut self, app: &mut App, words: &str) {
+        for event in crate::shot::told(words) {
+            let status = self.does(app, Point::new(-1.0, -1.0), event.clone());
+            for hear in [crate::app::hear_keys, crate::app::hear_rest] {
+                hear(event.clone(), status, window::Id::unique()).into_iter().for_each(|msg| drop(app.update(msg)));
+            }
+        }
+    }
+
+    /// This field gets the focus.
+    pub fn focus(&mut self, app: &App, field: iced::widget::Id) {
+        let mut ui = UserInterface::build(app.view(), app.window, std::mem::take(&mut self.cache), &mut self.renderer);
+        ui.operate(&self.renderer, &mut iced::advanced::widget::operation::focusable::focus::<()>(field));
+        self.cache = ui.into_cache();
     }
 
     /// Where the window has the first of these containers. In a list that scrolls, it is told as

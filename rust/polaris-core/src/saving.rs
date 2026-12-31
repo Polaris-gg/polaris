@@ -168,9 +168,11 @@ mod tests {
         store.save().unwrap();
         super::all_written();
         assert!(store.trouble().is_err());
-        assert!(store.trouble().is_ok());
+        // It is told once, but known for as long as the file is behind.
+        assert!(store.trouble().is_ok() && store.behind());
         std::fs::remove_dir_all(&file).unwrap();
         store.save_now().unwrap();
+        assert!(!store.behind());
         assert_eq!(read(&file), 3);
         drop(store);
         std::fs::remove_dir_all(&dir).unwrap();

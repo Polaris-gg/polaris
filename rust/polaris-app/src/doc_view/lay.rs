@@ -317,7 +317,8 @@ impl Laid {
         for run in self.words.buffer().layout_runs().filter(|run| run.line_i == at.line) {
             let ends = run.glyphs.iter().map(|g| (g.start, g.end)).reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)));
             let Some((start, end)) = ends else { return place(&run, 0.0) };
-            if let Some(last) = last.filter(|_| back && at.index <= start) {
+            // (The blank a line ends with is not laid out.)
+            if let Some(last) = last.filter(|_| at.index < start || (back && at.index == start)) {
                 return last;
             }
             if at.index < end || (at.index == end && back) {
@@ -380,7 +381,8 @@ mod tests {
         (sheet, page)
     }
 
-    /// Where the words of each block begin, and how far it is from the one before.
+    /// Where the words of each block begin, and how far it is from the one before. The empty
+    /// paragraph that is always at the end is left out.
     fn corners(text: &str) -> Vec<(f32, f32)> {
         let (_, page) = page(text, 672.0);
         let mut end = 0.0;
@@ -389,7 +391,8 @@ mod tests {
             *end = laid.area.y + laid.area.height;
             ((laid.corner.x * 100.0).round() / 100.0, (gap * 100.0).round() / 100.0)
         };
-        page.blocks.iter().map(|laid| gap(laid, &mut end)).collect()
+        let last = page.blocks.last().is_some_and(|laid| laid.text.is_empty());
+        page.blocks[..page.blocks.len() - usize::from(last)].iter().map(|laid| gap(laid, &mut end)).collect()
     }
 
     #[test]
@@ -414,7 +417,7 @@ mod tests {
         let Sign::Box(side) = signs[3] else { panic!("no box: {:?}", signs[3]) };
         // In the middle of its line of 27.2 px, 2 px in.
         assert!((side.x - 2.0).abs() < 0.01 && (side.y - lists.blocks[3].area.y - 5.6).abs() < 0.01 && side.width == 16.0, "{side:?}");
-        assert_eq!(lists.blocks.iter().map(|laid| laid.done).collect::<Vec<_>>(), [false, false, false, true, true, false]);
+        assert_eq!(lists.blocks.iter().map(|laid| laid.done).collect::<Vec<_>>(), [false, false, false, true, true, false, false]);
         assert_eq!(lists.tick(side.center()), Some(3));
         assert_eq!([lists.tick(Point::new(60.0, side.center_y())), lists.tick(Point::new(8.0, 10.0))], [None, None]);
 
@@ -473,16 +476,22 @@ mod tests {
 
     #[test]
     fn a_line_has_two_ends_of_its_own() {
-        let (_, page) = page("one two three four five six seven eight nine ten", 120.0);
         let at = At { block: 0, byte: 1 };
-        let (end, back) = page.edge(at, false, true);
-        // The end of the first line is the beginning of the second one: which is meant is told.
-        assert!(back && end.byte > 4 && page.caret(end, true).y == 0.0 && page.caret(end, false).y > 0.0, "{end:?}");
-        assert_eq!(page.edge(end, true, false).0.byte, 0);
-        let (start, _) = page.edge(end, false, false);
-        assert_eq!(start, end);
+        // Before the blank it is the first line's end, and behind it the second one's beginning.
+        let (_, words) = page("one two three four five six seven eight nine ten", 120.0);
+        let (end, back) = words.edge(at, false, true);
+        assert!(end.byte > 4 && words.caret(end, back).y == 0.0 && words.caret(end, false).y == 0.0, "{end:?}");
+        assert_eq!(words.edge(end, back, false).0.byte, 0);
+        let next = At { byte: end.byte + 1, ..end };
+        assert!(words.blocks[0].text[..next.byte].ends_with(' ') && words.caret(next, false).y > 0.0 && words.caret(next, false).x == 0.0);
+        assert_eq!(words.edge(next, false, false).0, next);
+        // In a word that is broken it is the same place: which is meant is told.
+        let (_, long) = page(&"harbor".repeat(12), 120.0);
+        let (end, back) = long.edge(at, false, true);
+        assert!(back && long.caret(end, true).y == 0.0 && long.caret(end, false).y > 0.0, "{end:?}");
+        assert_eq!([long.edge(end, true, false).0.byte, long.edge(end, false, false).0.byte], [0, end.byte]);
         // A double click on either half of a letter has the same word.
-        assert_eq!([page.word(At { block: 0, byte: 5 }, false), page.word(At { block: 0, byte: 7 }, true)], [(At { block: 0, byte: 4 }, At { block: 0, byte: 7 }); 2]);
+        assert_eq!([words.word(At { block: 0, byte: 5 }, false), words.word(At { block: 0, byte: 7 }, true)], [(At { block: 0, byte: 4 }, At { block: 0, byte: 7 }); 2]);
     }
 
     #[test]

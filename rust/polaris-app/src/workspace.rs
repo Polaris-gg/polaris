@@ -265,6 +265,7 @@ impl App {
     fn doc_written(&mut self, msg: DocMsg) -> Task<Msg> {
         let Some(open) = &mut self.workspace.open else { return Task::none() };
         let before = open.sheet.edits();
+        let mut titled = false;
         let mut task = Task::none();
         match msg {
             DocMsg::Act(act) => {
@@ -286,12 +287,11 @@ impl App {
                 open.row = 0;
             }
             DocMsg::Title(action) => {
-                let edit = action.is_edit();
+                titled = action.is_edit();
                 open.title.perform(action);
-                if !edit {
-                    return task;
+                if titled {
+                    open.tidy_title();
                 }
-                open.tidy_title();
             }
             DocMsg::Into => {
                 open.sheet.act(Act::To { at: At::default(), mark: false }, Instant::now());
@@ -319,7 +319,7 @@ impl App {
             }
             _ => return task,
         }
-        if before == open.sheet.edits() && open.is_kept() {
+        if before == open.sheet.edits() && !titled {
             return task;
         }
         open.changes += 1;
@@ -556,5 +556,126 @@ fn sign(label: &str) -> &'static str {
         "Code" => "square-code",
         "Divider" => "minus",
         _ => "pilcrow",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::alone::Hand;
+
+    #[test]
+    fn as_many_cards_as_there_is_room_for() {
+        assert_eq!([976.0, 492.0, 491.0, 240.0, 100.0].map(|room| across(room, 240.0)), [3, 2, 1, 1, 1]);
+    }
+
+    #[test]
+    fn a_document_is_written_and_kept() {
+        crate::alone::run("workspace::tests::a_document_from_its_first_letter_on");
+    }
+
+    fn types(hand: &mut Hand, app: &mut App, words: &str) {
+        for c in words.chars() {
+            let key = match c {
+                ' ' => "space".to_owned(),
+                '\n' => "enter".to_owned(),
+                c if c.is_uppercase() => format!("shift+{}", c.to_lowercase()),
+                c => c.to_string(),
+            };
+            hand.keys(app, &key);
+        }
+    }
+
+    #[ignore = "a_document_is_written_and_kept runs it, as a process of its own"]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_document_from_its_first_letter_on() {
+        if crate::alone::folder().is_none() {
+            return;
+        }
+        let (mut app, _) = App::new();
+        app.window = Size::new(1366.0, 768.0);
+        let mut hand = Hand::new().await;
+        // With Ctrl held, or ⌘ on a Mac.
+        let with = |key: &str| format!("{}+{key}", crate::keys::COMMAND);
+        drop(app.update(Msg::NewDoc));
+        let id = app.doc_in_sight().expect("the new one").to_owned();
+        assert_eq!(app.store.state.docs[0].title, "");
+
+        // The title first. Enter goes on into the text.
+        hand.focus(&app, TITLE);
+        types(&mut hand, &mut app, "Harbor plan\n");
+        assert_eq!(app.workspace.open.as_ref().unwrap().title(), "Harbor plan");
+        hand.focus(&app, doc_view::ID);
+        types(&mut hand, &mut app, "# Berths\nby ");
+        hand.keys(&mut app, &with("b"));
+        assert!(!app.sidebar_hidden(), "in a document that is bold");
+        types(&mut hand, &mut app, "the");
+        hand.keys(&mut app, &with("b"));
+        types(&mut hand, &mut app, " hour\n");
+
+        // It is kept a moment after the last change, not after each.
+        let changes = app.workspace.open.as_ref().unwrap().changes;
+        drop(app.update(Msg::Doc(DocMsg::Keep(changes - 1))));
+        assert_eq!(app.store.state.docs[0].text, "");
+        drop(app.update(Msg::Doc(DocMsg::Keep(changes))));
+        assert_eq!((app.store.state.docs[0].title.as_str(), app.store.state.docs[0].text.trim_end()), ("Harbor plan", "# Berths\n\nby **the** hour"));
+
+        // The list of blocks: the third row, a heading of the second level.
+        types(&mut hand, &mut app, "/");
+        hand.look(&mut app);
+        hand.keys(&mut app, "down");
+        hand.keys(&mut app, "down");
+        assert_eq!(app.workspace.open.as_ref().map(|open| (open.row, open.found().unwrap().len())), Some((2, 10)));
+        types(&mut hand, &mut app, "\nWinter");
+        // What is copied keeps its looks here, and is plain words elsewhere.
+        hand.keys(&mut app, &with("a"));
+        hand.keys(&mut app, &with("c"));
+        assert_eq!(hand.board.0.as_deref().map(|words| words.contains("by the hour") && !words.contains('*')), Some(true));
+        hand.keys(&mut app, &with("end"));
+        hand.keys(&mut app, "enter");
+        hand.keys(&mut app, &with("v"));
+
+        // Leaving it keeps it at once, and the way back leads to it.
+        drop(app.update(Msg::GoHome));
+        let text = app.store.state.docs[0].text.clone();
+        assert!(text.starts_with("# Berths\n\nby **the** hour\n\n## Winter\n\n# Berths\n\nby **the** hour"), "{text}");
+        assert_eq!(app.doc_in_sight(), None);
+        drop(app.update(Msg::NavBack));
+        assert_eq!(app.doc_in_sight(), Some(id.as_str()));
+
+        // A press puts the caret where it is, and a double click takes a word.
+        hand.look(&mut app);
+        hand.keys(&mut app, &with("home"));
+        let first = hand.find(&app, &[doc_view::CARET]).expect("the caret");
+        let at = Point::new(first.x + 8.0, first.center_y());
+        for _ in 0..2 {
+            hand.moves(&mut app, at);
+            hand.press(&mut app, at);
+            hand.release(&mut app, at);
+        }
+        let marked = app.workspace.open.as_ref().unwrap().sheet.marked();
+        assert_eq!(marked, Some((At { block: 0, byte: 0 }, At { block: 0, byte: 6 })));
+        // A press beside the text gives up the focus: Ctrl+B is the sidebar's again.
+        hand.press(&mut app, Point::new(1300.0, 20.0));
+        hand.keys(&mut app, &with("b"));
+        assert!(app.sidebar_hidden());
+
+        // Deleting it asks first, and Escape is a no.
+        drop(app.update(Msg::Doc(DocMsg::AskDelete(id.clone()))));
+        assert!(app.modal_open());
+        hand.keys(&mut app, "escape");
+        assert!(!app.modal_open() && app.store.state.docs.len() == 1);
+        drop(app.update(Msg::GoWorkspace));
+        drop(app.update(Msg::Doc(DocMsg::AskRename(id.clone()))));
+        drop(app.update(Msg::Doc(DocMsg::Rename("Berths".into()))));
+        drop(app.update(Msg::Doc(DocMsg::Done)));
+        assert_eq!((app.store.state.docs[0].title.as_str(), &app.store.state.docs[0].text), ("Berths", &text));
+        drop(app.update(Msg::Doc(DocMsg::AskDelete(id))));
+        drop(app.update(Msg::Doc(DocMsg::Done)));
+        assert!(app.store.state.docs.is_empty() && app.page == Page::Workspace);
+        // The way back steps over it.
+        drop(app.update(Msg::GoHome));
+        drop(app.update(Msg::NavBack));
+        assert_eq!((app.page == Page::Workspace, app.doc_in_sight()), (true, None));
     }
 }

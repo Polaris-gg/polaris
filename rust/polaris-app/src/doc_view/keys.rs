@@ -83,7 +83,7 @@ fn on(mac: bool, key: &Key, physical: Physical, held: Modifiers, text: Option<&s
         }
     }
     if command && alt && !mark {
-        let kind = match (digit(physical), letter) {
+        let kind = match (digit(letter, physical), letter) {
             (Some(0), _) => Kind::Text,
             (Some(level @ 1..=3), _) => Kind::Heading(level),
             (None, Some('c')) => Kind::Code(String::new()),
@@ -99,9 +99,9 @@ fn on(mac: bool, key: &Key, physical: Physical, held: Modifiers, text: Option<&s
 /// What Ctrl (⌘) and a letter do, also with Shift.
 fn shortcut(letter: Option<char>, physical: Physical, shift: bool) -> Option<Does> {
     let act = match (letter.map(|c| c.to_ascii_lowercase()), shift) {
-        _ if shift && digit(physical) == Some(7) => Act::Make(Kind::Number(1)),
-        _ if shift && digit(physical) == Some(8) => Act::Make(Kind::Bullet),
-        _ if shift && digit(physical) == Some(9) => Act::Make(Kind::Todo(false)),
+        _ if shift && digit(letter, physical) == Some(7) => Act::Make(Kind::Number(1)),
+        _ if shift && digit(letter, physical) == Some(8) => Act::Make(Kind::Bullet),
+        _ if shift && digit(letter, physical) == Some(9) => Act::Make(Kind::Todo(false)),
         (Some('b'), false) => Act::Dress(Mark::Bold),
         (Some('i'), false) => Act::Dress(Mark::Italic),
         (Some('e'), false) => Act::Dress(Mark::Code),
@@ -119,10 +119,12 @@ fn shortcut(letter: Option<char>, physical: Physical, shift: bool) -> Option<Doe
 }
 
 /// The digit on a key of the row above the letters, whatever else is on it.
-fn digit(physical: Physical) -> Option<u8> {
+fn digit(letter: Option<char>, physical: Physical) -> Option<u8> {
     use Code::*;
-    let Physical::Code(code) = physical else { return None };
-    [Digit0, Digit1, Digit2, Digit3, Digit4, Digit5, Digit6, Digit7, Digit8, Digit9].iter().position(|digit| *digit == code).map(|n| n as u8)
+    match physical {
+        Physical::Code(code) => [Digit0, Digit1, Digit2, Digit3, Digit4, Digit5, Digit6, Digit7, Digit8, Digit9].iter().position(|digit| *digit == code).map(|n| n as u8),
+        Physical::Unidentified(_) => letter?.to_digit(10).map(|n| n as u8),
+    }
 }
 
 #[cfg(test)]

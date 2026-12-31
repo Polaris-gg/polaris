@@ -10,7 +10,7 @@ Polaris is an open-source hard fork of [T3 Code](https://github.com/pingdotgg/t3
 > **This native rewrite does not have all the features of the Electron app.** Missing here:
 >
 > - **Agents:** Claude Code, Codex, Antigravity, OpenCode, Grok Build, Cursor, Pi and configurable ACP agents. You pick an access level per thread, and where it says so the agent asks before a tool call; Pi and OpenCode 1.x cannot ask.
-> - **Workspace:** plain-text documents only. No Excalidraw whiteboards, rich-text docs or skill editing.
+> - **Workspace:** docs with headings, lists, to-dos, quotes and code. No Excalidraw whiteboards or skill editing.
 > - **Coding tools:** terminals under the chat or beside it, web pages in a tab beside the chat (with a Chrome, Edge, Brave, Chromium or Vivaldi of yours; no element picker or recording), _Open in_ your editor (VS Code, Cursor, Zed, JetBrains and more), Git worktrees, a _Diff_ tab beside the chat (the branch, what is not committed, a turn or a commit), _Edit from here_ on a prompt (the files go back only in a thread's own worktree), manual checkpoint restore, and commit, push and pull beside the chat, with messages an agent writes if you like. Pull requests work on GitHub and on Forgejo servers ([setup](docs/forgejo.md)); Forgejo support is new and lightly tested.
 > - **Remote:** SSH projects, with no git panel or attachments. No T3 Connect; instead, other devices of yours can be paired to follow and steer threads over your own network (off by default). The [app for iPhone and iPad](ios/README.md) is new, has to be built with Xcode, and has not run on a real device yet.
 > - **Look and extras:** no voice input, video backgrounds or gooey effects. SnapShots carry no app text.
