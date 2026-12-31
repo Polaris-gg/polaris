@@ -156,6 +156,7 @@ impl App {
             drop_hover: false,
             beside: None,
             dragged: None,
+            sweep: None,
             landing: None,
             picked_up: Point::ORIGIN,
             chosen: Default::default(),

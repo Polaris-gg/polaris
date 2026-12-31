@@ -353,6 +353,7 @@ pub struct QueueEdit {
 pub enum Msg {
     Star(crate::companion::Control),
     SelectThread(String),
+    Sweep(crate::sweep::SweepMsg),
     NewThread(String),
     /// The New thread button: it asks for the project when there are several, unless Shift is held.
     StartThread,

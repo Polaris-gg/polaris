@@ -196,7 +196,7 @@ impl App {
                 (self.landing, self.picked_up) = (None, self.cursor);
             }
             SplitMsg::Over(landing) => self.landing = landing,
-            SplitMsg::Cancel => self.dragged = None,
+            SplitMsg::Cancel => (self.dragged, self.sweep) = (None, None),
             SplitMsg::Open(id) => {
                 self.thread_menu = None;
                 // The one with the focus stays where it is.
@@ -239,7 +239,7 @@ impl App {
     /// The mouse button is let go of, wherever the pointer is.
     pub(crate) fn split_drop(&mut self) -> Task<Msg> {
         let lands = self.lands();
-        let Some(id) = self.dragged.take() else { return Task::none() };
+        let Some(id) = self.dragged.take() else { return self.sweep_end() };
         if let Some(lands) = lands {
             return self.land(&id, lands);
         }
@@ -349,6 +349,9 @@ impl App {
     /// While a thread is dragged: the two halves of the chat it can go to, and at the pointer its
     /// name and what the sidebar would do to it there.
     pub(crate) fn split_layer(&self, t: Tokens) -> Option<El<'_>> {
+        if self.sweep.is_some() {
+            return Some(mouse_area(iced::widget::space().width(Length::Fill).height(Length::Fill)).interaction(mouse::Interaction::Pointer).into());
+        }
         let thread = self.thread(self.dragged.as_deref()?)?;
         let (x, width) = self.chat_span();
         let aimed = aim(self.cursor, x, width);
@@ -625,14 +628,18 @@ impl Widget<Msg, iced::Theme, iced::Renderer> for Resting<'_> {
 
 /// A thread's row in the sidebar: dragged further than a click moves, it is on its way to a pane,
 /// or to another part of the sidebar.
-pub fn draggable<'a>(content: impl Into<El<'a>>, thread: &'a str, on: bool) -> El<'a> {
-    El::new(Draggable { content: content.into(), thread, on })
+pub fn draggable<'a>(content: impl Into<El<'a>>, thread: &str, on: bool) -> El<'a> {
+    pulled(content, on.then(|| Msg::Split(SplitMsg::Drag(thread.to_owned()))))
+}
+
+/// Pressed and pulled further than a click moves, it says so.
+pub fn pulled<'a>(content: impl Into<El<'a>>, says: Option<Msg>) -> El<'a> {
+    El::new(Draggable { content: content.into(), says })
 }
 
 struct Draggable<'a> {
     content: El<'a>,
-    thread: &'a str,
-    on: bool,
+    says: Option<Msg>,
 }
 
 /// Where it was pressed.
@@ -667,7 +674,7 @@ impl Widget<Msg, iced::Theme, iced::Renderer> for Draggable<'_> {
     fn update(&mut self, tree: &mut Tree, event: &Event, layout: Layout<'_>, cursor: mouse::Cursor, renderer: &iced::Renderer, clipboard: &mut dyn Clipboard, shell: &mut Shell<'_, Msg>, viewport: &Rectangle) {
         let press = tree.state.downcast_mut::<Press>();
         match event {
-            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => press.0 = cursor.position_over(layout.bounds()).filter(|_| self.on),
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => press.0 = cursor.position_over(layout.bounds()).filter(|_| self.says.is_some()),
             Event::Mouse(mouse::Event::ButtonReleased(_)) => press.0 = None,
             Event::Mouse(mouse::Event::CursorMoved { .. }) => {
                 if let (Some(from), Some(now)) = (press.0, cursor.land().position())
@@ -675,7 +682,7 @@ impl Widget<Msg, iced::Theme, iced::Renderer> for Draggable<'_> {
                 {
                     // From here on the layer over the window has the pointer: letting go is no click.
                     press.0 = None;
-                    shell.publish(Msg::Split(SplitMsg::Drag(self.thread.to_owned())));
+                    self.says.iter().for_each(|msg| shell.publish(msg.clone()));
                 }
             }
             _ => {}

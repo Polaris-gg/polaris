@@ -148,6 +148,7 @@ pub struct App {
     /// The thread beside the one with the focus (`split.rs`), and the one that is dragged.
     pub(crate) beside: Option<crate::split::Beside>,
     pub(crate) dragged: Option<String>,
+    pub(crate) sweep: Option<crate::sweep::Sweep>,
     /// Which part of the sidebar it is over (`landing.rs`), and where it was picked up.
     pub(crate) landing: Option<crate::landing::Landing>,
     pub(crate) picked_up: Point,
@@ -785,6 +786,7 @@ impl App {
                 return self.new_worktree(&id);
             }
             Msg::Checkpoint(m) => return self.checkpoint_update(m),
+            Msg::Sweep(m) => self.sweep_update(m),
             Msg::Settle(id, settled) => {
                 if settled {
                     // Questions that nobody waits for an answer to are done with, too, and so is

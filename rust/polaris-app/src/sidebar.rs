@@ -4,8 +4,9 @@
 use crate::app::*;
 use crate::fit::fit;
 use crate::icons::icon;
-use crate::landing::{self, Landing, zones};
+use crate::landing::{self, Landing, Verb, zones};
 use crate::naming::NameMsg;
+use crate::sweep::SweepMsg;
 use crate::theme::Tokens;
 use crate::thread_menu::{MenuMsg, MenuPage};
 use crate::ui::{self, IconBtn, Position};
@@ -281,7 +282,8 @@ impl App {
         // While the keys for it are held, the first rows show the number that leads to each.
         let (numbered, mut numbers) = (self.leads.shown && !self.covered(), 0..);
         let mut keys = || numbers.next().filter(|_| numbered).and_then(|n| crate::keys::hint(crate::keys::Action::Nth(n)));
-        let mut list = zones(flight);
+        let sweep = self.sweep_reach();
+        let mut list = zones(flight, sweep);
         if self.path_open {
             list = list.push(1, crate::fields::input("Project folder path, then Enter", &self.path_input, Msg::PathInput, |i| {
                 i.font(uifont::current()).on_submit(Msg::AddProject).size(t.s(13.0)).padding(8).style(move |_, s| input_style(t, s))
@@ -341,7 +343,7 @@ impl App {
             list = list.push(5, container(words).padding([24, 8]));
         }
 
-        let mut shelves = zones(flight);
+        let mut shelves = zones(flight, sweep);
         if !searching {
             if !working.is_empty() {
                 shelves = shelves.push(1, shelf(t, "Working", Tone::Quiet, working.len(), !self.hide_working, Msg::ToggleWorking));
@@ -422,7 +424,8 @@ impl App {
         // The thread that was gone to with the keys comes into sight.
         let (n, sought) = &self.row_sought;
         let seek = || (self.active_lead() == Some(sought.as_str())).then(|| crate::anim::Seek { n: *n, names: vec![row_name(sought)], ring: None, still: self.settings().calm });
-        let (list, shelves) = (smooth_pulled(t, list, 7, false, flight.is_some(), seek()), smooth_pulled(t, shelves, 8, true, flight.is_some(), seek()));
+        let pulls = flight.is_some() || sweep.is_some();
+        let (list, shelves) = (smooth_pulled(t, list, 7, false, pulls, seek()), smooth_pulled(t, shelves, 8, true, pulls, seek()));
         let body = column![container(list).height(Length::Fill), container(shelves).max_height(room), bottom];
         sidebar_frame(self, t, head, column![search, body].into())
     }
@@ -470,7 +473,7 @@ impl App {
 
     /// The thread is busy with something that does not need the user (`isThreadWorking`): a turn
     /// runs, or its agent waits for what it started. What asks for the user stays in the inbox.
-    fn busy(&self, th: &Thread) -> bool {
+    pub(crate) fn busy(&self, th: &Thread) -> bool {
         let crew = self.store.state.crew(&th.id);
         let told = crew.iter().filter_map(|a| self.status_told(a));
         !crew.iter().any(|a| self.plan_waiting(a).is_some()) && matches!(told.max(), Some(Status::Working | Status::Waiting))
@@ -544,11 +547,15 @@ impl App {
         let woke = settle::woke(th, now_secs()) && status.is_none_or(|status| status == Status::Done);
         let (mark, discard) = self.draft_mark(t, th).unzip();
         let drafted = mark.is_some();
-        let corner: El<'a> = if hovered && (!busy || drafted) {
+        let swept = self.sweeps(&th.id);
+        let corner: El<'a> = if let Some(mark) = swept.and_then(|verb| landing::badge(t, verb)) {
+            mark
+        } else if hovered && (!busy || drafted) {
             // What waits for the user is not put off (`canSnooze`).
             let waits = matches!(status, Some(Status::Input | Status::Approval));
             let snooze = (!waits && !busy).then(|| act(t, "", "clock", 12.0, "Snooze thread", Msg::ThreadMenu(MenuMsg::Open(th.id.clone(), MenuPage::Snooze))));
             let settle = (!busy).then(|| act(t, "Settle", "check", 14.0, "Settle thread", Msg::Settle(th.id.clone(), true)));
+            let settle = settle.map(|button| crate::split::pulled(button, Some(Msg::Sweep(SweepMsg::Begin(th.id.clone(), Verb::Settle)))));
             row![].push(woke.then(|| woke_label(t, &th.id))).push(discard).push(snooze).push(settle).align_y(Alignment::Center).into()
         } else if woke {
             woke_label(t, &th.id)
@@ -564,7 +571,7 @@ impl App {
             None => space::horizontal().into(),
         };
         // What is open, new or needs a look stands out; what was read steps back.
-        let picked = self.chosen.has(&th.id);
+        let picked = self.chosen.has(&th.id) || swept.is_some();
         let recedes = !active && !beside && !picked && !woke && status.is_none_or(|s| matches!(s, Status::Working | Status::Waiting));
         let weight = if recedes { uifont::current() } else { uifont::medium() };
         let ink = if recedes && !drafted { t.meta } else { ui::fade(t.sidebar_foreground, 0.9) };
@@ -607,13 +614,17 @@ impl App {
         let beside = self.beside_lead() == Some(th.id.as_str());
         let mark = self.draft_mark(t, th).map(|(pen, _)| pen);
         let (drafted, woke) = (mark.is_some(), settle::woke(th, now));
-        let picked = self.chosen.has(&th.id);
+        let swept = self.sweeps(&th.id);
+        let picked = self.chosen.has(&th.id) || swept.is_some();
         let lit = hovered || active || beside || picked || drafted;
         let quiet = ui::fade(t.muted_foreground, 0.7);
-        let corner: El<'a> = if hovered {
-            let (name, hint, msg) = if snoozed { ("alarm-clock-off", "Wake now", Msg::Wake(th.id.clone())) } else { ("undo-2", "Un-settle thread", Msg::Settle(th.id.clone(), false)) };
+        let corner: El<'a> = if let Some(mark) = swept.and_then(|verb| landing::badge(t, verb)) {
+            mark
+        } else if hovered {
+            let (name, hint, verb, msg) = if snoozed { ("alarm-clock-off", "Wake now", Verb::Wake, Msg::Wake(th.id.clone())) } else { ("undo-2", "Un-settle thread", Verb::Unsettle, Msg::Settle(th.id.clone(), false)) };
             let face = button(container(icon(name, t.s(14.0), t.sidebar_muted)).center_x(t.s(26.0)).center_y(t.s(24.0))).padding(0).on_press(msg).style(|_, _| button::Style::default());
             let button = ui::tip(t, crate::anim::hover(face, t.row_hover, 8.0), hint, None, Position::Top);
+            let button = crate::split::pulled(button, Some(Msg::Sweep(SweepMsg::Begin(th.id.clone(), verb))));
             row![].push(woke.then(|| woke_label(t, &th.id))).push(button).align_y(Alignment::Center).into()
         } else if woke {
             woke_label(t, &th.id)

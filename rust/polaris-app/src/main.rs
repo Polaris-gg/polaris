@@ -66,6 +66,7 @@ mod reorder;
 mod resting;
 mod shipping;
 mod slides;
+mod sweep;
 mod split;
 mod stacked;
 mod streamed;

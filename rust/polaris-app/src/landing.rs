@@ -5,6 +5,7 @@
 use crate::app::*;
 use crate::icons::icon;
 use crate::keyed::{Keyed, keyed};
+use crate::sweep::Reach;
 use crate::theme::Tokens;
 use crate::ui::fade;
 use crate::uifont::{self, text};
@@ -225,11 +226,13 @@ pub struct Zones<'a> {
     keys: Vec<u64>,
     over: Vec<Halves>,
     flight: Option<Flight>,
+    /// A row's button is pulled over others.
+    sweep: Option<Reach>,
 }
 
-pub fn zones<'a>(flight: Option<Flight>) -> Zones<'a> {
+pub fn zones<'a>(flight: Option<Flight>, sweep: Option<Reach>) -> Zones<'a> {
     let rows = keyed([]).spacing(1.0).padding(Padding { top: 0.0, right: 8.0, bottom: 8.0, left: 8.0 });
-    Zones { rows, keys: vec![], over: vec![], flight }
+    Zones { rows, keys: vec![], over: vec![], flight, sweep }
 }
 
 /// The landing under a pointer at `y`, by where the rows begin and end: that of the nearest one.
@@ -299,6 +302,18 @@ impl Widget<Msg, iced::Theme, iced::Renderer> for Zones<'_> {
             let now = under(&Self::spans(layout), &self.over, at.y);
             if now != flight.told {
                 shell.publish(Msg::Split(crate::split::SplitMsg::Over(now)));
+            }
+        }
+        if let Some(sweep) = self.sweep
+            && matches!(event, Event::Mouse(mouse::Event::CursorMoved { .. }) | Event::Window(window::Event::RedrawRequested(_)))
+            && self.keys.contains(&sweep.from)
+        {
+            // Over or under what is in sight of the list it stays at the end of that. What is
+            // between two rows belongs to the upper one.
+            let y = (sweep.y + viewport.y - layout.bounds().y).min(viewport.y + viewport.height - 1.0).max(viewport.y);
+            let now = layout.children().zip(&self.keys).take_while(|(row, _)| row.bounds().y <= y).last().map(|(_, key)| *key);
+            if let Some(now) = now.filter(|now| *now != sweep.over) {
+                shell.publish(Msg::Sweep(crate::sweep::SweepMsg::Over(now)));
             }
         }
         self.rows.update(tree, event, layout, cursor, renderer, clipboard, shell, viewport);
