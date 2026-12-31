@@ -85,7 +85,7 @@ jobs:
 
       - name: Install with the live script
         run: |
-          curl -fsSL https://polaris.sstarvfx.com/install.sh | sh -s -- --dir "$RUNNER_TEMP/bin" --version "$RELEASE_TAG"
+          curl -fsSL https://raw.githubusercontent.com/polaris-gg/polaris/main/rust/packaging/install.sh | sh -s -- --dir "$RUNNER_TEMP/bin" --version "$RELEASE_TAG"
           test -x "$RUNNER_TEMP/bin/polaris"
 
       - name: Run the installed program
@@ -97,5 +97,5 @@ jobs:
 
       - name: Uninstall with the live script
         run: |
-          curl -fsSL https://polaris.sstarvfx.com/install.sh | sh -s -- --dir "$RUNNER_TEMP/bin" --uninstall
+          curl -fsSL https://raw.githubusercontent.com/polaris-gg/polaris/main/rust/packaging/install.sh | sh -s -- --dir "$RUNNER_TEMP/bin" --uninstall
           test ! -e "$RUNNER_TEMP/bin/polaris"

@@ -264,7 +264,7 @@ jobs:
           if ! gh release view rust-latest --repo "$REPO" >/dev/null 2>&1; then
             gh release create rust-latest --repo "$REPO" --target "$SHA" \
               --title "Polaris Rust (latest main build)" \
-              --notes "Latest build of main for Linux, macOS and Windows. Install on Linux with: curl -fsSL https://polaris.sstarvfx.com/install.sh | sh" \
+              --notes "Latest build of main for Linux, macOS and Windows. Install on Linux with: curl -fsSL https://raw.githubusercontent.com/polaris-gg/polaris/main/rust/packaging/install.sh | sh" \
               --latest=false --prerelease
           fi
           # An older build that finishes late leaves a newer one alone. The notes name

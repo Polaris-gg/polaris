@@ -1,6 +1,6 @@
 # Polaris (Rust, native)
 
-A native rewrite of Polaris in Rust, with no webview and no Node. The earlier TypeScript/Electron app is the reference for behavior and looks; `apps/...` paths below refer to that codebase. What the native app lacks is listed in the [main README](../README.md) and under _Not ported yet_. Screenshots of the current app are in the [main README](../README.md#screenshots).
+A native rewrite of Polaris in Rust, with no webview and no Node. The earlier TypeScript/Electron app is the reference for behavior and looks; `apps/...` paths below refer to that codebase. What the native app lacks is listed in [`docs/status.md`](../docs/status.md) and under _Not ported yet_. Screenshots of the current app are in the [main README](../README.md).
 
 ## Install on Linux
 
@@ -9,10 +9,10 @@ Polaris builds from source into one binary, `polaris`, and needs no Node or webv
 **Install a release (no build tools needed)**
 
 ```sh
-curl -fsSL https://polaris.sstarvfx.com/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/polaris-gg/polaris/main/rust/packaging/install.sh | sh
 ```
 
-That downloads the newest `main` build (the rolling `rust-latest` release) and puts `polaris` in `~/.local/bin`. `sh -s -- --help` lists `--deb`, `--appimage`, `--dir DIR`, `--version TAG` and `--uninstall`; `POLARIS_DOWNLOAD_BASE` points it at a mirror. The script is [`packaging/install.sh`](./packaging/install.sh), served at that URL on the Polaris server; it only downloads from GitHub releases otherwise.
+That downloads the latest release and puts `polaris` in `~/.local/bin`; `--version rust-latest` takes the newest build of `main`. `sh -s -- --help` lists `--deb`, `--appimage`, `--dir DIR`, `--version TAG` and `--uninstall`; `POLARIS_DOWNLOAD_BASE` points it at a mirror. The script is [`packaging/install.sh`](./packaging/install.sh), served at that URL on the Polaris server; it only downloads from GitHub releases otherwise.
 
 **Or build from source**
 
