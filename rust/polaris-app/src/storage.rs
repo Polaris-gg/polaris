@@ -27,7 +27,7 @@ pub enum StorageMsg {
     Rules(Rules),
     /// What can go by these rules, as things were when it was looked for.
     Found(Rules, Vec<Spare>),
-    /// How many worktrees and pictures went.
+    /// How many worktrees, and pictures and recordings of pages, went.
     Done(usize, usize),
 }
 
@@ -47,9 +47,9 @@ pub struct Storage {
 }
 
 /// `2 worktrees and 1 picture`.
-fn told(trees: usize, pictures: usize) -> String {
+fn told(trees: usize, files: usize) -> String {
     let count = |n: usize, one: &str| (n > 0).then(|| format!("{n} {one}{}", if n == 1 { "" } else { "s" }));
-    [count(trees, "worktree"), count(pictures, "picture")].into_iter().flatten().collect::<Vec<_>>().join(" and ")
+    [count(trees, "worktree"), count(files, "file")].into_iter().flatten().collect::<Vec<_>>().join(" and ")
 }
 
 impl App {
@@ -73,13 +73,14 @@ impl App {
                 self.storage.busy = true;
                 self.storage.going = go.iter().map(|spare| spare.path.clone()).collect();
                 self.storage.kept = Kept::default();
-                let (kept, pictures) = (self.storage.kept.clone(), polaris_core::store::home_dir().join("browser/pictures"));
+                let (kept, pages) = (self.storage.kept.clone(), polaris_core::store::home_dir().join("browser"));
                 let work = move || {
                     let goes = |spare: &&Spare| {
                         let kept = kept.lock().unwrap_or_else(PoisonError::into_inner);
                         !kept.contains(&spare.path) && rules::put_away(spare).is_ok()
                     };
-                    (go.iter().filter(goes).count(), by.pictures.map_or(0, |days| rules::clear_old(&pictures, days, now_secs())))
+                    let old = |days| ["pictures", "recordings"].map(|dir| rules::clear_old(&pages.join(dir), days, now_secs())).iter().sum();
+                    (go.iter().filter(goes).count(), by.pictures.map_or(0, old))
                 };
                 return Task::perform(tokio::task::spawn_blocking(work), |went| {
                     let (trees, pictures) = went.unwrap_or_default();
@@ -218,7 +219,7 @@ impl App {
             card(
                 t,
                 Some("Browser"),
-                vec![setting_row(t, "Delete old page screenshots", "Remove screenshots that were taken in the browser after this long. Links to them stop working.", after(now.pictures, |r, days| r.pictures = days))],
+                vec![setting_row(t, "Delete old screenshots and recordings", "Remove those that were made in the browser after this long. Links to them stop working.", after(now.pictures, |r, days| r.pictures = days))],
             ),
         ]
     }
@@ -234,7 +235,7 @@ mod tests {
 
     #[test]
     fn it_says_what_went() {
-        assert_eq!([(1, 0), (0, 2), (3, 1)].map(|(trees, pictures)| told(trees, pictures)), ["1 worktree", "2 pictures", "3 worktrees and 1 picture"]);
+        assert_eq!([(1, 0), (0, 2), (3, 1)].map(|(trees, pictures)| told(trees, pictures)), ["1 worktree", "2 files", "3 worktrees and 1 file"]);
     }
 
     #[test]

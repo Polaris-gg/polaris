@@ -42,6 +42,8 @@ impl Other {
             "Target.attachToTarget" => json!({"sessionId": format!("line to {}", line["params"]["targetId"].as_str().unwrap())}),
             "Page.getNavigationHistory" => self.history.clone(),
             "Page.getFrameTree" => json!({"frameTree": {"frame": self.frame.clone()}}),
+            // The page that makes a video is ready.
+            "Runtime.evaluate" if line["params"]["expression"].as_str().is_some_and(|e| e.contains("MediaRecorder")) => json!({"result": {"objectId": "maker"}}),
             _ => json!({}),
         };
         self.talk.hear(json!({"id": line["id"], "result": result}))
@@ -682,4 +684,189 @@ let n=0;onclick=()=>{n=20;const step=()=>{if(--n>0){let s=n*7919+1;for(let i=0;i
     browser.end();
     let _ = std::fs::remove_dir_all(&profile);
     assert!(ends.iter().all(|size| (1..40_000).contains(size)), "{ends:?}");
+}
+
+/// What is said to the page that makes a video, of all that was said.
+fn film_words(lines: &[Value]) -> Vec<Value> {
+    lines.iter().filter(|l| l["method"] == "Runtime.callFunctionOn").flat_map(|l| l["params"]["arguments"][0]["value"].as_array().unwrap().clone()).collect()
+}
+
+#[test]
+fn a_page_that_is_recorded_hands_its_pictures_to_one_that_makes_the_video() {
+    let dir = std::env::temp_dir().join(format!("polaris-recording-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut other = Other::with_a_page();
+    let how = Recording { keys: true, presses: true, ..Recording::default() };
+    assert!(other.talk.record(1, dir.join("localhost-7"), how, "teal") && !other.talk.record(1, dir.join("again"), how, "teal") && !other.talk.record(2, dir.join("none"), how, "teal"));
+    let (said, news) = other.answer_all();
+    assert!(news.is_empty());
+    let made = ["Target.createTarget", "Target.attachToTarget", "Runtime.enable", "Runtime.addBinding", "Emulation.setFocusEmulationEnabled", "Runtime.evaluate"];
+    // The page's pictures begin anew, so that there is one of how it looks now.
+    assert_eq!(methods(&said), [&made[..], &["Page.stopScreencast", "Page.startScreencast"]].concat());
+    assert!(said[5]["sessionId"] == "line to T2" && said[5]["params"]["expression"].as_str().unwrap().ends_with("(600,450,30,\"teal\")"));
+
+    // It is told one thing after the other. Of what comes meanwhile the newest picture counts.
+    let frame = |data: &str| json!({"data": data, "sessionId": 1});
+    assert_eq!(other.event("Page.screencastFrame", frame("AAAA")).len(), 1);
+    let first = other.lines();
+    assert_eq!((film_words(&first), first[0]["params"]["objectId"].as_str(), first[0]["sessionId"].as_str()), (vec![json!({"png": "AAAA", "dots": 1.5})], Some("maker"), Some("line to T2")));
+    other.event("Page.screencastFrame", frame("BBBB"));
+    for x in [3.0, 6.0, 9.0] {
+        other.talk.mouse(1, Mouse::Moved, (x, 3.0), Held::default());
+    }
+    other.event("Page.screencastFrame", frame("CCCC"));
+    other.talk.mouse(1, Mouse::Pressed(Button::Left, 1), (9.0, 3.0), Held::default());
+    assert!(film_words(&other.lines()).is_empty());
+    other.answer(&first[0]);
+    let told = other.lines();
+    assert_eq!(film_words(&told), [json!({"at": [9.0, 3.0]}), json!({"png": "CCCC", "dots": 1.5}), json!({"at": [9.0, 3.0], "down": true})]);
+    other.answer(&told[0]);
+
+    // A key is only shown once the page says that nothing secret is typed.
+    let key = |down: bool| Key { down, key: "s".into(), held: Held { ctrl: true, ..Held::default() }, ..Key::default() };
+    let label = if cfg!(target_os = "macos") { "\u{2303}S" } else { "Ctrl + S" };
+    for (secret, shown) in [(json!(false), json!({"key": label, "held": true})), (json!(true), json!({"key": null})), (Value::Null, json!({"key": null}))] {
+        other.talk.key(1, key(true));
+        let asked = other.lines();
+        assert_eq!(methods(&asked), ["Runtime.evaluate", "Input.dispatchKeyEvent"]);
+        other.talk.hear(json!({"id": asked[0]["id"], "result": {"result": {"value": secret}}}));
+        let told = other.lines();
+        assert_eq!(film_words(&told), [shown]);
+        other.answer(&told[0]);
+    }
+    other.talk.key(1, key(false));
+    let told = other.lines();
+    assert_eq!(film_words(&told), [json!({"up": true})]);
+    other.answer(&told[0]);
+
+    // It goes on while nobody looks at the page.
+    other.talk.show(1, false);
+    assert_eq!(methods(&other.lines()), ["Page.stopScreencast", "Page.startScreencast"]);
+    // The video comes in parts, and is over once its page says so.
+    let says = |other: &mut Other, what: Value| other.talk.hear(json!({"method": "Runtime.bindingCalled", "sessionId": "line to T2", "params": {"name": "polarisRecords", "payload": what.to_string()}}));
+    assert!(says(&mut other, json!({"kind": "mp4", "part": "cG9sYQ=="})).is_empty());
+    other.talk.end_record(1);
+    other.talk.end_record(1);
+    assert_eq!(film_words(&other.lines()), [json!({"end": true})]);
+    assert!(says(&mut other, json!({"kind": "mp4", "part": "cmlz"})).is_empty());
+    let file = dir.join("localhost-7.mp4");
+    assert_eq!(says(&mut other, json!({"over": true})), [(1, News::Recorded(Some(file.clone()), None))]);
+    assert_eq!((std::fs::read(&file).unwrap(), methods(&other.lines())), (b"polaris".to_vec(), vec!["Target.closeTarget", "Page.stopScreencast"]));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_recording_that_breaks_off_leaves_what_there_is_of_it() {
+    let dir = std::env::temp_dir().join(format!("polaris-recording-broken-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let why = |news: Vec<(Tab, News)>| match news.into_iter().next() {
+        Some((1, News::Recorded(file, why))) => (file, why.unwrap_or_default()),
+        other => panic!("{other:?}"),
+    };
+    let part = |other: &mut Other| other.talk.hear(json!({"method": "Runtime.bindingCalled", "sessionId": "line to T2", "params": {"name": "polarisRecords", "payload": "{\"kind\":\"webm\",\"part\":\"cG9sYXJpcw==\"}"}}));
+    // The browser cannot make videos.
+    let mut other = Other::with_a_page();
+    other.talk.record(1, dir.join("one"), Recording::default(), "teal");
+    for _ in 0..2 {
+        let line = other.lines().remove(0);
+        other.answer(&line);
+    }
+    let make = other.lines().pop().unwrap();
+    let thrown = json!({"id": make["id"], "result": {"result": {"objectId": "an error"}, "exceptionDetails": {"exception": {"description": "Error: This browser does not make videos.\n    at <anonymous>:3:16"}}}});
+    assert_eq!(why(other.talk.hear(thrown)), (None, "This browser does not make videos.".into()));
+    assert_eq!((methods(&other.lines()), other.talk.films.len()), (vec!["Target.closeTarget"], 0));
+    // The page goes before there was anything to see, or while it is recorded.
+    other.talk.record(1, dir.join("two"), Recording::default(), "teal");
+    assert_eq!(why(other.talk.hear(json!({"method": "Target.targetDestroyed", "params": {"targetId": "T1"}}))).1, "The page was closed.");
+    let mut other = Other::with_a_page();
+    other.talk.record(1, dir.join("three"), Recording::default(), "teal");
+    other.answer_all();
+    other.event("Page.screencastFrame", json!({"data": "AAAA", "sessionId": 1}));
+    let line = other.lines().remove(0);
+    other.answer(&line);
+    assert_eq!(other.talk.hear(json!({"method": "Target.targetDestroyed", "params": {"targetId": "T1"}})), [(1, News::Closed)]);
+    assert_eq!(film_words(&other.lines()), [json!({"end": true})]);
+    // The browser ends in the middle of it, or loses the page that makes the video.
+    part(&mut other);
+    let file = dir.join("three.webm");
+    assert_eq!(why(other.talk.films_left()), (Some(file.clone()), "The browser ended.".into()));
+    assert_eq!(std::fs::read(&file).unwrap(), b"polaris");
+    let mut other = Other::with_a_page();
+    other.talk.record(1, dir.join("three"), Recording::default(), "teal");
+    other.answer_all();
+    part(&mut other);
+    let gone = other.talk.hear(json!({"method": "Target.targetCrashed", "params": {"targetId": "T2"}}));
+    assert_eq!(why(gone), (Some(dir.join("three (2).webm")), "The browser closed the page that makes the video.".into()));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// What comes of a recording is a video that the browser itself can play.
+#[test]
+#[ignore = "starts a browser"]
+fn a_browser_of_this_computer_records_a_page() {
+    let Some(program) = find() else { return eprintln!("there is no browser here") };
+    let dir = std::env::temp_dir().join(format!("polaris-browser-film-{}", std::process::id()));
+    let (news, told) = mpsc::channel();
+    let browser = Browser::start(&program, &dir.join("profile"), move |tab, n| drop(news.send((tab, n)))).unwrap();
+    let wait = |what: &str, is: &mut dyn FnMut(&News) -> bool| {
+        let until = Instant::now() + Duration::from_secs(40);
+        while let Ok((_, n)) = told.recv_timeout(until.saturating_duration_since(Instant::now())) {
+            if is(&n) {
+                return;
+            }
+        }
+        panic!("{what} did not come");
+    };
+    let recorded = |wait: &dyn Fn(&str, &mut dyn FnMut(&News) -> bool)| {
+        let mut file = None;
+        wait("the video", &mut |n| {
+            if let News::Recorded(there, why) = n {
+                assert_eq!(*why, None);
+                file.clone_from(there);
+            }
+            matches!(n, News::Recorded(..))
+        });
+        file.expect("there is a file")
+    };
+    // Red at first, and green once it is pressed.
+    let page = "<!doctype html><title>Red</title><body style='margin:0;background:red'><script>onclick=()=>{document.body.style.background='lime';document.title='Green'}</script>";
+    browser.open(1, &served(page.to_owned()), View::filling((801, 601), 1.0));
+    browser.show(1, true);
+    wait("the page", &mut |n| matches!(n, News::Place(p) if p.title == "Red"));
+    assert!(browser.record(1, dir.join("colors"), Recording { presses: true, ..Recording::default() }, "blue"));
+    std::thread::sleep(Duration::from_millis(1500));
+    for does in [Mouse::Moved, Mouse::Pressed(Button::Left, 1), Mouse::Released(Button::Left, 1)] {
+        browser.mouse(1, does, (300.0, 300.0), Held::default());
+    }
+    wait("the press", &mut |n| matches!(n, News::Place(p) if p.title == "Green"));
+    std::thread::sleep(Duration::from_millis(1500));
+    browser.end_recording(1);
+    let file = recorded(&wait);
+    // How large and how long it is, and the color of a corner soon after its beginning and before its end.
+    let kind = file.extension().unwrap().to_string_lossy().into_owned();
+    let play = r#"<!doctype html><title>…</title><video muted preload="auto"></video><script>
+const v=document.querySelector('video'),at=t=>new Promise(done=>{v.onseeked=done;v.currentTime=t});
+const color=()=>{const c=document.createElement('canvas').getContext('2d',{willReadFrequently:true});c.drawImage(v,0,0,300,150);const [r,g]=c.getImageData(280,140,1,1).data;return r>150&&g<100?'red':g>150&&r<100?'green':'other '+r+' '+g};
+v.onerror=()=>document.title='no video: '+v.error.message;
+v.onloadeddata=async()=>{v.onloadeddata=null;await at(1e6);const end=v.duration<1e5?v.duration:v.currentTime;await at(.3);const first=color();await at(end-.3);document.title=[v.videoWidth,v.videoHeight,end>2&&end<20,first,color()].join(' ')};
+v.src='data:video/KIND;base64,DATA'</script>"#;
+    let play = play.replace("KIND", &kind).replace("DATA", &crate::attachment::base64(&std::fs::read(&file).unwrap()));
+    browser.open(2, &served(play), View::filling((801, 601), 1.0));
+    browser.show(2, true);
+    let mut seen = String::new();
+    wait("what the video shows", &mut |n| {
+        if let News::Place(p) = n {
+            seen.clone_from(&p.title);
+        }
+        seen.contains(' ')
+    });
+    assert_eq!(seen, "800 600 true red green", "{}", file.display());
+    // One that is still made when the browser is to end is finished first, also of a page out of sight.
+    browser.show(1, false);
+    assert!(browser.record(1, dir.join("more"), Recording::default(), "blue"));
+    std::thread::sleep(Duration::from_millis(1500));
+    browser.end();
+    let file = recorded(&wait);
+    assert!(file.with_extension("") == dir.join("more") && std::fs::metadata(&file).unwrap().len() > 1000);
+    let _ = std::fs::remove_dir_all(dir);
 }

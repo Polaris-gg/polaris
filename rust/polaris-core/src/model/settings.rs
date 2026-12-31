@@ -1,6 +1,7 @@
 //! The settings, and what each can be.
 
 use super::*;
+use crate::browser::Recording;
 
 /// What sending does while a turn runs (the Electron app's `followUpBehavior`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -459,6 +460,9 @@ pub struct Settings {
     pub links_inside: bool,
     #[serde(default, skip_serializing_if = "NewPage::is_default")]
     pub new_page: NewPage,
+    /// How web pages are recorded.
+    #[serde(default, skip_serializing_if = "Recording::is_default")]
+    pub recording: Recording,
     /// The composer's list after `/` has the skills too. After `$` they always are.
     #[serde(default = "yes")]
     pub slash_skills: bool,

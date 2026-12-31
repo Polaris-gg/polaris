@@ -50,6 +50,8 @@ pub enum What {
     Word { tone: Tone, title: String, about: String },
     /// The picture of a web page that was taken, with what can be done with it.
     Shot { file: PathBuf },
+    /// So was a video of one.
+    Film { file: PathBuf },
 }
 
 #[derive(Clone, Debug)]
@@ -138,7 +140,7 @@ impl Notes {
         match self.take(last)?.what {
             What::Word { title, about, .. } if about.is_empty() => Some(title),
             What::Word { title, about, .. } => Some(format!("{title}: {about}")),
-            What::Thread { .. } | What::Begun { .. } | What::Shot { .. } => None,
+            What::Thread { .. } | What::Begun { .. } | What::Shot { .. } | What::Film { .. } => None,
         }
     }
 
@@ -190,6 +192,11 @@ impl App {
     /// A picture of a web page was taken.
     pub(crate) fn show_shot(&mut self, file: PathBuf) {
         self.notes.put(What::Shot { file }, "", Some(STAYS), Instant::now());
+    }
+
+    /// A web page was recorded.
+    pub(crate) fn show_film(&mut self, file: PathBuf) {
+        self.notes.put(What::Film { file }, "", Some(STAYS), Instant::now());
     }
 
     /// Something waits for the user. It is said once, and stays until it is put away or done
@@ -330,6 +337,16 @@ fn card<'a>(t: Tokens, n: &'a Note, copied: Option<&str>) -> El<'a> {
             ];
             let deeds = container(deeds.spacing(t.s(6.0)).wrap().vertical_spacing(t.s(6.0))).padding(Padding { top: t.s(6.0), ..Padding::ZERO });
             (mark("circle-check", t.success_text), "Screenshot saved", Some(deeds.into()), None)
+        }
+        What::Film { file } => {
+            let path = file.display().to_string();
+            let copy = if copied == Some(&path) { "Copied!" } else { "Copy path" };
+            let deeds = row![
+                ui::btn(crate::file_menu::reveal_label()).small().primary().on(Msg::Web(WebMsg::ShowShot(file.clone()))).el(t),
+                ui::btn(copy).small().on(Msg::CopyText(path)).el(t),
+            ];
+            let deeds = container(deeds.spacing(t.s(6.0))).padding(Padding { top: t.s(6.0), ..Padding::ZERO });
+            (mark("circle-check", t.success_text), "Recording saved", Some(deeds.into()), None)
         }
     };
     let head = row![
