@@ -287,8 +287,8 @@ impl App {
             act.push(crate::providers_view::code(t, u.lines.iter().cloned().collect::<Vec<_>>().join("\n")));
         }
         let act = (!act.is_empty()).then(|| card(t, None, vec![container(Column::with_children(act).spacing(10)).padding(16).into()]));
-        let own = card(t, Some(if ready.is_some() { "Build it yourself" } else { "Updates" }), vec![container(body).padding(16).into()]);
-        column![].push(ready.map(|cards| cards.spacing(12))).push(own).push(self.pulls_card(t)).push(act).push(
+        // How building it here goes, for those who looked at that.
+        let how = (ready.is_none() || u.check.is_some()).then(|| {
             card(
                 t,
                 Some("How it works"),
@@ -297,9 +297,11 @@ impl App {
                     "From the GitHub repository",
                     "Checking only fetches with git. Updating builds the latest main, with the pull requests you picked merged in, with cargo (Rust 1.95 or later). Your threads and settings stay as they are.",
                     space().into()
-                )]
+                )],
             )
-        )
+        });
+        let own = card(t, Some(if ready.is_some() { "Build it yourself" } else { "Updates" }), vec![container(body).padding(16).into()]);
+        column![].push(ready.map(|cards| cards.spacing(12))).push(own).push(self.pulls_card(t)).push(act).push(how)
     }
 
     /// What bringing pull requests along means, before it is done.
