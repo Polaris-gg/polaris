@@ -193,7 +193,7 @@ impl New {
 
 impl Studio {
     /// How many skills have changes that were not saved.
-    fn unsaved(&self) -> usize {
+    pub fn unsaved(&self) -> usize {
         self.aside.len() + usize::from(self.open.as_ref().is_some_and(|open| open.changed))
     }
 
@@ -211,9 +211,9 @@ impl Studio {
     }
 
     /// Whether the window has to stay for a question: what was edited and not saved would be
-    /// gone. Who asks again does not mind.
+    /// gone.
     pub fn holds_the_window(&mut self) -> bool {
-        let holds = self.unsaved() > 0 && !matches!(self.dialog, Some(Dialog::Leave));
+        let holds = self.unsaved() > 0;
         if holds {
             self.dialog = Some(Dialog::Leave);
         }
@@ -328,8 +328,10 @@ impl App {
             }
             SkillMsg::Found(..) => {}
             SkillMsg::Project(id) => {
-                (self.studio.project, self.studio.agent, self.studio.picked) = (Some(id), None, false);
+                let was = self.studio.open.take().filter(|open| open.changed);
+                self.studio.aside.extend(was);
                 self.studio.found.clear();
+                (self.studio.project, self.studio.picked) = (Some(id), false);
                 return self.look_for_skills();
             }
             SkillMsg::Agent(agent) => {
@@ -354,7 +356,10 @@ impl App {
                 return self.skill_update(SkillMsg::From(from.map_or(0, |n| n + 1)));
             }
             SkillMsg::Close => self.studio.dialog = None,
-            SkillMsg::Leave => return self.update_inner(Msg::CloseWindow),
+            SkillMsg::Leave => {
+                self.studio = Studio::default();
+                return self.update_inner(Msg::CloseWindow);
+            }
             SkillMsg::From(..) | SkillMsg::Name(..) | SkillMsg::When(..) | SkillMsg::Folder(..) | SkillMsg::Create => return self.new_skill(msg),
             SkillMsg::Source(..) | SkillMsg::Act(..) | SkillMsg::Save | SkillMsg::Revert => return self.skill_written(msg),
         }
@@ -443,6 +448,10 @@ impl App {
         let look = look.el(t, if self.studio.looking { "Scanning for skills" } else { "Rescan skills" }, None, ui::Position::Bottom);
         let new = ui::btn("New skill").icon("plus").small().primary().on_maybe(self.skill_project().map(|_| on(SkillMsg::New(None)))).el(t);
         let bar = row![look, new].spacing(8).align_y(Alignment::Center);
+        if self.skill_project().is_none() {
+            let words = text("Add a project to see and write its skills.").size(t.s(14.0)).color(t.muted_foreground);
+            return self.with_tool_bar(t, bar.into(), container(words).center(Length::Fill).into());
+        }
         let room = self.window.width - if self.sidebar_hidden() { 0.0 } else { SIDEBAR_WIDTH + 1.0 };
         let narrow = self.window.width < NARROW;
         let body: El<'_> = if narrow {
@@ -458,6 +467,8 @@ impl App {
     fn skill_list(&self, t: Tokens, width: Option<f32>) -> El<'_> {
         let studio = &self.studio;
         let (agents, agent) = self.skill_agents();
+        // What is open is lit, where it can be seen beside the list.
+        let lit = |pick: &Pick| width.is_some() && studio.open.as_ref().is_some_and(|open| open.pick == *pick);
         let mut top = column![].spacing(12);
         let mut picks = Row::new().spacing(8);
         if let Some(project) = self.skill_project() {
@@ -489,7 +500,12 @@ impl App {
             list = list.push(group_head(t, kind, skills.len(), folded, any));
             any = true;
             if !folded {
-                list = list.extend(skills.into_iter().map(|skill| self.skill_row(t, skill, agent)));
+                list = list.extend(skills.into_iter().map(|skill| {
+                    let about = skill.head.description.lines().next().unwrap_or_default().to_owned();
+                    let ink = if skill.is_off(agent) { t.muted_foreground } else { t.foreground };
+                    let pick = Pick::Skill(skill.path.clone());
+                    line(t, title(skill.name(agent)), about, ink, studio.is_unsaved(&skill.path), lit(&pick), pick)
+                }));
             }
         }
         if !any {
@@ -502,34 +518,26 @@ impl App {
         }
         list = list.push(container(ui::line(t)).padding([10, 0]));
         list = list.push(container(text("Templates from Polaris").size(t.s(11.0)).font(uifont::medium()).color(ui::fade(t.muted_foreground, 0.8))).padding([4, 10]));
-        list = list.extend(TEMPLATES.iter().enumerate().map(|(n, template)| {
-            let on = studio.open.as_ref().is_some_and(|open| open.pick == Pick::Template(n));
-            line(t, template.title.to_owned(), template.id.to_owned(), t.foreground, false, on, Pick::Template(n))
-        }));
+        list = list.extend(TEMPLATES.iter().enumerate().map(|(n, template)| line(t, template.title.to_owned(), template.id.to_owned(), t.foreground, false, lit(&Pick::Template(n)), Pick::Template(n))));
         let list = container(list).padding(Padding { top: 0.0, right: 12.0, bottom: 12.0, left: 12.0 });
         let page = column![container(top).padding(Padding { top: 12.0, right: 12.0, bottom: 10.0, left: 12.0 }), container(smooth(t, list, key_of(&"skills"), false)).height(Length::Fill)];
         container(page).width(width.map_or(Length::Fill, Length::Fixed)).height(Length::Fill).into()
-    }
-
-    fn skill_row<'a>(&self, t: Tokens, skill: &Skill, agent: ProviderKind) -> El<'a> {
-        let on = self.studio.open.as_ref().is_some_and(|open| matches!(&open.pick, Pick::Skill(path) if *path == skill.path));
-        let ink = if skill.is_off(agent) { t.muted_foreground } else { t.foreground };
-        line(t, title(skill.name(agent)), skill.head.description.lines().next().unwrap_or_default().to_owned(), ink, self.studio.is_unsaved(&skill.path), on, Pick::Skill(skill.path.clone()))
     }
 
     /// What was picked in the list (`SkillDetail.tsx`), in a page so wide.
     fn skill_beside(&self, t: Tokens, room: f32, alone: bool) -> El<'_> {
         let Some(open) = &self.studio.open else { return space().width(Length::Fill).height(Length::Fill).into() };
         let on = |msg: SkillMsg| Msg::Skill(msg);
-        let mut page = Column::new().spacing(16);
+        // One block, so that the text keeps its place, and the focus, whatever comes or goes here.
+        let mut top = Column::new().spacing(16);
         if alone {
-            page = page.push(ui::btn("All skills").icon("arrow-left").small().ghost().on(on(SkillMsg::List)).el(t));
+            top = top.push(ui::btn("All skills").icon("arrow-left").small().ghost().on(on(SkillMsg::List)).el(t));
         }
-        page = match &open.pick {
+        top = match &open.pick {
             Pick::Template(n) => {
                 let template = &TEMPLATES[*n];
                 let add = ui::btn("Add to project").icon("plus").small().primary().on_maybe(self.skill_project().map(|_| on(SkillMsg::New(Some(*n)))));
-                page.push(head(t, template.title.to_owned(), vec!["Template"], template.id.to_owned(), vec![add.el(t)])).push(about(t, &template.about()))
+                top.push(head(t, template.title.to_owned(), vec!["Template"], template.id.to_owned(), vec![add.el(t)])).push(about(t, &template.about()))
             }
             Pick::Skill(path) => {
                 let (_, agent) = self.skill_agents();
@@ -556,10 +564,10 @@ impl App {
                     }
                     buttons.push(ui::btn("Save").small().primary().on_maybe(open.changed.then(|| on(SkillMsg::Save))).el(t));
                 }
-                page = page.push(head(t, title(&name), signs, self.skill_place(path), buttons));
+                top = top.push(head(t, title(&name), signs, self.skill_place(path), buttons));
                 match skill.map(|skill| skill.head.description.as_str()).filter(|words| !words.is_empty()) {
-                    Some(words) => page.push(about(t, words)),
-                    None => page,
+                    Some(words) => top.push(about(t, words)),
+                    None => top,
                 }
             }
         };
@@ -568,7 +576,7 @@ impl App {
                 Trouble::Changed => "The file was changed by something else since you opened it. Save again to write over that, or revert to see it.",
                 Trouble::Failed => "The file could not be saved. Your edits are still here.",
             };
-            page = page.push(text(words).size(t.s(14.0)).line_height(1.43).color(t.error_text));
+            top = top.push(text(words).size(t.s(14.0)).line_height(1.43).color(t.error_text));
         }
         let own = matches!(&open.pick, Pick::Skill(path) if self.skill_project().is_some_and(|p| path.starts_with(&p.path)));
         let (view, key) = if open.before.is_none() {
@@ -588,7 +596,7 @@ impl App {
                 _ => "Outside this project, so it is shown read-only.",
             };
             let ways = [("Preview", false), ("Source", true)].map(|(word, source)| (word.into(), None, open.source == source, Some(on(SkillMsg::Source(source)))));
-            page = page.push(row![text(note).size(t.s(12.0)).line_height(1.4).color(t.muted_foreground).width(Length::Fill), ui::segments(t, ways)].spacing(12).align_y(Alignment::Center));
+            top = top.push(row![text(note).size(t.s(12.0)).line_height(1.4).color(t.muted_foreground).width(Length::Fill), ui::segments(t, ways)].spacing(12).align_y(Alignment::Center));
             if open.source {
                 let source = DocView::new(t, &open.sheet, move |tell| match tell {
                     Tell::Act(act) => Msg::Skill(SkillMsg::Act(act)),
@@ -601,7 +609,8 @@ impl App {
             } else if open.reads.1.content.items().is_empty() {
                 (frame(t, text("This SKILL.md has no text yet.").size(t.s(14.0)).color(t.muted_foreground), [20, 24]), "text")
             } else {
-                let width = room.min(t.s(PAGE)) - 2.0 * 24.0 - 2.0 * 24.0;
+                // (The window has an edge of its own.)
+                let width = (room - 2.0).min(t.s(PAGE)) - 2.0 * 24.0 - 2.0 * 24.0;
                 let folder = match &open.pick {
                     Pick::Skill(path) => path.parent().map(Path::to_owned),
                     Pick::Template(_) => None,
@@ -610,7 +619,7 @@ impl App {
                 (frame(t, markdown::view_with(open.reads.1.content.items(), crate::chat::md_settings(t), &viewer), [20, 24]), "text")
             }
         };
-        let page = container(page.push(view).max_width(t.s(PAGE))).center_x(Length::Fill).padding(24);
+        let page = container(column![top, view].spacing(16).max_width(t.s(PAGE))).center_x(Length::Fill).padding(24);
         // What is typed stays in sight.
         let seek = (key == "source").then(|| crate::anim::Seek { n: open.sheet.moves(), names: vec![doc_view::CARET], ring: None, still: true });
         let name = match &open.pick {
@@ -738,4 +747,123 @@ fn about<'a>(t: Tokens, words: &str) -> El<'a> {
 fn frame<'a>(t: Tokens, content: impl Into<El<'a>>, padding: [u16; 2]) -> El<'a> {
     let line = crate::theme::edge(t.background, t.border);
     container(content).padding(padding).width(Length::Fill).style(move |_| surface(Color::TRANSPARENT, line, 12.0)).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::alone::{self, Hand};
+
+    #[test]
+    fn skills_are_written_and_saved() {
+        alone::run("skills_view::tests::the_page_from_the_first_look_on");
+    }
+
+    fn write(dir: &Path, words: &str) -> PathBuf {
+        std::fs::create_dir_all(dir).unwrap();
+        let file = dir.join("SKILL.md");
+        std::fs::write(&file, words).unwrap();
+        file
+    }
+
+    #[ignore = "skills_are_written_and_saved runs it, as a process of its own"]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_page_from_the_first_look_on() {
+        let Some(dir) = alone::folder() else { return };
+        let folder = dir.join("repository").join("app");
+        std::fs::create_dir_all(dir.join("repository").join(".git")).unwrap();
+        write(&folder.join(".claude/skills/tides"), "---\nname: tides\ndescription: When the water comes\n---\nLook it up.");
+        write(&folder.join(".claude/skills/berths"), "Which are free.");
+        let above = write(&dir.join("repository/.agents/skills/harbor"), "---\nname: harbor\ndescription: For all of it\n---\nBe careful.");
+
+        let (mut app, _) = App::new();
+        app.window = iced::Size::new(1366.0, 768.0);
+        let mut hand = Hand::new().await;
+        let id = app.store.add_project(&folder).unwrap();
+        let project = app.project(&id).unwrap().path.clone();
+        let go = app.update(Msg::GoSkills);
+        assert!(app.studio.looking && app.page == Page::Skills);
+        alone::see_through(&mut app, go).await;
+        assert_eq!((app.studio.looking, app.studio.project.as_deref(), app.skill_agents().1), (false, Some(id.as_str()), ProviderKind::Claude));
+
+        // The project's first one is there to be edited, known by its folder.
+        let open = |app: &App| app.studio.open.as_ref().map(|open| (open.pick.clone(), open.own, open.source, open.changed)).unwrap();
+        let Pick::Skill(first) = open(&app).0 else { panic!("a template") };
+        assert!(first.ends_with("berths/SKILL.md") && open(&app).1 && open(&app).2);
+
+        // What is typed is saved with Ctrl+S, and only then.
+        let with = |key: &str| format!("{}+{key}", crate::keys::COMMAND);
+        hand.look(&mut app);
+        hand.focus(&app, doc_view::ID);
+        hand.keys(&mut app, &with("end"));
+        hand.types(&mut app, "\n  - north\n");
+        assert_eq!((app.studio.unsaved(), std::fs::read_to_string(&first).unwrap().as_str()), (1, "Which are free."));
+        hand.keys(&mut app, &with("s"));
+        assert_eq!((app.studio.unsaved(), std::fs::read_to_string(&first).unwrap().as_str()), (0, "Which are free.\n  - north\n  "));
+        // Escape gives the keys back to the app.
+        hand.keys(&mut app, "escape");
+        hand.keys(&mut app, &with("b"));
+        assert!(app.sidebar_hidden() && !open(&app).3);
+        hand.keys(&mut app, &with("b"));
+
+        // Somebody else was faster: saving says so, and writes over it only when it is asked again.
+        hand.focus(&app, doc_view::ID);
+        hand.types(&mut app, "south");
+        std::fs::write(&first, "Theirs.").unwrap();
+        hand.keys(&mut app, &with("s"));
+        assert_eq!((app.studio.open.as_ref().unwrap().trouble, std::fs::read_to_string(&first).unwrap().as_str()), (Some(Trouble::Changed), "Theirs."));
+        hand.keys(&mut app, &with("s"));
+        assert_eq!((app.studio.open.as_ref().unwrap().trouble, std::fs::read_to_string(&first).unwrap().ends_with("south")), (None, true));
+
+        // Edits stay while another one is looked at, and the window asks before it goes.
+        hand.types(&mut app, "!");
+        drop(app.update(Msg::Skill(SkillMsg::Pick(Pick::Skill(project.join(".claude/skills/tides/SKILL.md"))))));
+        assert_eq!((open(&app).3, app.studio.unsaved(), app.studio.is_unsaved(&first)), (false, 1, true));
+        drop(app.update(Msg::GoHome));
+        drop(app.update(Msg::CloseWindow));
+        assert!(app.page == Page::Skills && app.modal_open() && !app.closing);
+        hand.keys(&mut app, "escape");
+        assert!(!app.modal_open() && app.studio.unsaved() == 1);
+        drop(app.update(Msg::Skill(SkillMsg::Pick(Pick::Skill(first.clone())))));
+        assert!(open(&app).3 && app.studio.open.as_ref().unwrap().sheet.text().ends_with("south!"));
+        drop(app.update(Msg::Skill(SkillMsg::Revert)));
+        assert_eq!((app.studio.unsaved(), app.studio.open.as_ref().unwrap().sheet.text().ends_with("south")), (0, true));
+
+        // One that lies above the project is only shown.
+        drop(app.update(Msg::Skill(SkillMsg::Agent(ProviderKind::Codex))));
+        let Pick::Skill(shown) = open(&app).0 else { panic!("a template") };
+        assert!(shown.ends_with("harbor/SKILL.md") && !open(&app).1 && !open(&app).2);
+        drop(app.update(Msg::Skill(SkillMsg::Source(true))));
+        hand.look(&mut app);
+        hand.focus(&app, doc_view::ID);
+        hand.types(&mut app, "x");
+        hand.keys(&mut app, &with("a"));
+        hand.keys(&mut app, &with("c"));
+        assert_eq!((hand.board.0.take(), open(&app).3), (Some(std::fs::read_to_string(&above).unwrap()), false));
+
+        // A new one from a template, in the folder the agent looks in.
+        drop(app.update(Msg::Skill(SkillMsg::New(Some(3)))));
+        let new = |app: &App| match &app.studio.dialog {
+            Some(Dialog::New(new)) => (new.name.clone(), new.file(), new.is_ready()),
+            _ => panic!("no dialog"),
+        };
+        assert_eq!(new(&app), ("ui-states".into(), Some(Path::new(".agents/skills").join("ui-states").join("SKILL.md")), true));
+        drop(app.update(Msg::Skill(SkillMsg::Name("Tides & Berths".into()))));
+        assert_eq!(new(&app).1, Some(Path::new(".agents/skills").join("tides-berths").join("SKILL.md")));
+        drop(app.update(Msg::Skill(SkillMsg::When(" ".into()))));
+        assert!(!new(&app).2, "nobody would know when it is for");
+        drop(app.update(Msg::Skill(SkillMsg::When("Both at once".into()))));
+        let made = app.update(Msg::Skill(SkillMsg::Create));
+        alone::see_through(&mut app, made).await;
+        let file = project.join(".agents/skills/tides-berths/SKILL.md");
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(!app.modal_open() && text.starts_with("---\nname: tides-berths\ndescription: \"Both at once\"\n---\n") && text.len() > 200, "{text}");
+        assert_eq!((app.studio.open.as_ref().unwrap().sheet.text(), open(&app).1), (text, true));
+        assert!(app.skills_of(ProviderKind::Codex, Kind::Project).iter().any(|skill| skill.folder == "tides-berths"));
+        // Not a second time.
+        drop(app.update(Msg::Skill(SkillMsg::New(None))));
+        drop(app.update(Msg::Skill(SkillMsg::Name("tides berths".into()))));
+        drop(app.update(Msg::Skill(SkillMsg::When("Again".into()))));
+        assert!(!new(&app).2);
+    }
 }

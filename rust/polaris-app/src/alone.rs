@@ -128,6 +128,19 @@ impl Hand {
         }
     }
 
+    /// These words are typed.
+    pub fn types(&mut self, app: &mut App, words: &str) {
+        for c in words.chars() {
+            let key = match c {
+                ' ' => "space".to_owned(),
+                '\n' => "enter".to_owned(),
+                c if c.is_uppercase() => format!("shift+{}", c.to_lowercase()),
+                c => c.to_string(),
+            };
+            self.keys(app, &key);
+        }
+    }
+
     /// This field gets the focus.
     pub fn focus(&mut self, app: &App, field: iced::widget::Id) {
         let mut ui = UserInterface::build(app.view(), app.window, std::mem::take(&mut self.cache), &mut self.renderer);

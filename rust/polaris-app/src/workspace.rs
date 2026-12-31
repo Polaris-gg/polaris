@@ -583,18 +583,6 @@ mod tests {
         crate::alone::run("workspace::tests::a_document_from_its_first_letter_on");
     }
 
-    fn types(hand: &mut Hand, app: &mut App, words: &str) {
-        for c in words.chars() {
-            let key = match c {
-                ' ' => "space".to_owned(),
-                '\n' => "enter".to_owned(),
-                c if c.is_uppercase() => format!("shift+{}", c.to_lowercase()),
-                c => c.to_string(),
-            };
-            hand.keys(app, &key);
-        }
-    }
-
     #[ignore = "a_document_is_written_and_kept runs it, as a process of its own"]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_document_from_its_first_letter_on() {
@@ -612,15 +600,15 @@ mod tests {
 
         // The title first. Enter goes on into the text.
         hand.focus(&app, TITLE);
-        types(&mut hand, &mut app, "Harbor plan\n");
+        hand.types(&mut app, "Harbor plan\n");
         assert_eq!(app.workspace.open.as_ref().unwrap().title(), "Harbor plan");
         hand.focus(&app, doc_view::ID);
-        types(&mut hand, &mut app, "# Berths\nby ");
+        hand.types(&mut app, "# Berths\nby ");
         hand.keys(&mut app, &with("b"));
         assert!(!app.sidebar_hidden(), "in a document that is bold");
-        types(&mut hand, &mut app, "the");
+        hand.types(&mut app, "the");
         hand.keys(&mut app, &with("b"));
-        types(&mut hand, &mut app, " hour\n");
+        hand.types(&mut app, " hour\n");
 
         // It is kept a moment after the last change, not after each.
         let changes = app.workspace.open.as_ref().unwrap().changes;
@@ -630,12 +618,12 @@ mod tests {
         assert_eq!((app.store.state.docs[0].title.as_str(), app.store.state.docs[0].text.trim_end()), ("Harbor plan", "# Berths\n\nby **the** hour"));
 
         // The list of blocks: the third row, a heading of the second level.
-        types(&mut hand, &mut app, "/");
+        hand.types(&mut app, "/");
         hand.look(&mut app);
         hand.keys(&mut app, "down");
         hand.keys(&mut app, "down");
         assert_eq!(app.workspace.open.as_ref().map(|open| (open.row, open.found().unwrap().len())), Some((2, 10)));
-        types(&mut hand, &mut app, "\nWinter");
+        hand.types(&mut app, "\nWinter");
         // What is copied keeps its looks here, and is plain words elsewhere.
         hand.keys(&mut app, &with("a"));
         hand.keys(&mut app, &with("c"));

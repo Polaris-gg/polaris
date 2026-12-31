@@ -274,7 +274,7 @@ pub struct App {
     pub(crate) work: HashMap<String, Vec<Work>>,
     /// The window was closed: what was to be kept is saved and nothing more may be
     /// (`instance::release`), while the agents that are told of the end leave.
-    closing: bool,
+    pub(crate) closing: bool,
     /// Which turn of each thread is the live one: what an earlier one still says is dropped.
     pub(crate) turns: crate::turns::Turns,
     /// Markdown cache for assistant messages, parallel to each thread's messages. Of a reply

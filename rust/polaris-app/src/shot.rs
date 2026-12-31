@@ -129,8 +129,9 @@ pub fn save(s: iced::window::Screenshot) -> Task<Msg> {
         out.extend_from_slice(&s.rgba);
         let _ = std::fs::write(path, out);
     }
-    // The way out a person takes: a turn that still runs is told that it is over.
-    Task::done(Msg::CloseWindow)
+    // The way out a person takes: a turn that still runs is told that it is over. A skill that is
+    // not saved does not hold it up.
+    Task::done(Msg::Skill(crate::skills_view::SkillMsg::Leave))
 }
 
 /// `POLARIS_SHOT_GLOW` forces the composer's beam for screenshots: a reasoning level
