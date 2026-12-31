@@ -394,6 +394,12 @@ pub struct Settings {
     /// It is snoozed until then.
     #[serde(default)]
     pub snooze_limited: bool,
+    /// Asks GitHub now and then whether a newer Polaris is ready, in a copy that came from there.
+    #[serde(default = "yes")]
+    pub look_for_updates: bool,
+    /// Whether that copy takes every change or only numbered releases. Not chosen: as it came.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub every_change: Option<bool>,
     /// Turns that were cut off because Polaris was closed, updated or died go on when it starts.
     #[serde(default)]
     pub continue_after_restart: bool,

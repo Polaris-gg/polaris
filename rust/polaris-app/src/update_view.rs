@@ -1,5 +1,7 @@
-//! Settings → Updates: check GitHub for a newer Polaris, pick open pull requests to bring
-//! along, build it and restart.
+//! Settings → Updates: take the next ready-made Polaris ([`ready`]), or check GitHub for what
+//! is new, pick open pull requests to bring along, build it here and restart.
+
+pub mod ready;
 
 use crate::app::*;
 use crate::settings_view::{card, setting_row, small_button, sw};
@@ -30,10 +32,15 @@ pub enum UpdMsg {
     Line(String),
     Finished(Result<PathBuf, String>),
     Restart(PathBuf),
+    Ready(ready::ReadyMsg),
 }
 
 #[derive(Default)]
 pub struct Updater {
+    /// The builds that lie ready on GitHub.
+    pub packages: ready::Packages,
+    /// Why it could not start again just now.
+    stuck: Option<String>,
     pub checking: bool,
     pub check: Option<Result<Check, String>>,
     pub picked: BTreeSet<u64>,
@@ -48,6 +55,10 @@ pub struct Updater {
 }
 
 impl Updater {
+    pub fn new() -> Self {
+        Self { packages: ready::Packages::new(), ..Self::default() }
+    }
+
     fn checked(&self) -> Option<&Check> {
         self.check.as_ref()?.as_ref().ok()
     }
@@ -71,6 +82,19 @@ impl Updater {
 
 fn short(c: &str) -> &str {
     &c[..c.len().min(8)]
+}
+
+/// What runs here.
+fn version() -> String {
+    let build = update::this_build();
+    let mut version = match &build.commit {
+        Some(c) => format!("Version {} · commit {}", env!("CARGO_PKG_VERSION"), short(c)),
+        None => format!("Version {} · commit unknown", env!("CARGO_PKG_VERSION")),
+    };
+    if !build.pulls.is_empty() {
+        version.push_str(&format!(" · with {}", update::numbers(build.pulls.iter().map(|p| p.0))));
+    }
+    version
 }
 
 impl App {
@@ -140,16 +164,14 @@ impl App {
             UpdMsg::Restart(exe) => {
                 // One that waits for what it started is not done either. Anything else that was left
                 // running, a dev server say, ends with Polaris, and its agent is told.
-                if !self.running.is_empty() || self.resting.keys().any(|id| self.awaits(id)) {
-                    self.updater.done = Some(Err("An agent is still working. Restart when it has finished.".into()));
-                    return Task::none();
-                }
-                if self.studio.unsaved() > 0 {
-                    self.updater.done = Some(Err("A skill has changes that are not saved. Save it first, or revert it.".into()));
-                    return Task::none();
-                }
-                if let Some(name) = self.files.save_all() {
-                    self.updater.done = Some(Err(format!("{name} has changes that could not be saved. Look at it in the right panel first.")));
+                self.updater.stuck = if !self.running.is_empty() || self.resting.keys().any(|id| self.awaits(id)) {
+                    Some("An agent is still working. Restart when it has finished.".into())
+                } else if self.studio.unsaved() > 0 {
+                    Some("A skill has changes that are not saved. Save it first, or revert it.".into())
+                } else {
+                    self.files.save_all().map(|name| format!("{name} has changes that could not be saved. Look at it in the right panel first."))
+                };
+                if self.updater.stuck.is_some() {
                     return Task::none();
                 }
                 self.persist();
@@ -161,31 +183,30 @@ impl App {
                         iced::exit()
                     }
                     Err(e) => {
-                        self.updater.done = Some(Err(format!("{e:#}")));
+                        self.updater.stuck = Some(format!("{e:#}"));
                         Task::none()
                     }
                 };
             }
+            UpdMsg::Ready(msg) => return self.update_ready(msg),
         }
         Task::none()
     }
 
     pub fn s_updates(&self, t: Tokens) -> Column<'_, Msg> {
         let u = &self.updater;
-        let build = update::this_build();
-        let mut version = match &build.commit {
-            Some(c) => format!("Version {} · commit {}", env!("CARGO_PKG_VERSION"), short(c)),
-            None => format!("Version {} · commit unknown", env!("CARGO_PKG_VERSION")),
+        let ready = self.ready_cards(t);
+        // Where ready-made ones are taken, building it here is for those who want to.
+        let (title, about, look) = match ready {
+            Some(_) => ("From the source".to_owned(), "The newest main, built on this computer with Rust, and with open pull requests if you like.".to_owned(), "Look at it"),
+            None => ("Polaris".to_owned(), version(), "Check for updates"),
         };
-        if !build.pulls.is_empty() {
-            version.push_str(&format!(" · with {}", update::numbers(build.pulls.iter().map(|p| p.0))));
-        }
         // What there is to do about it: under the pull requests, which change it.
         let mut act: Vec<El<'_>> = vec![];
         let mut body = column![
             row![
-                column![text("Polaris").size(t.s(14.0)), text(version).size(t.s(12.0)).color(t.muted_foreground)].spacing(4).width(Length::Fill),
-                small_button(t, if u.checking { "Checking…" } else { "Check for updates" }, Msg::Update(UpdMsg::Check), false),
+                column![text(title).size(t.s(14.0)), text(about).size(t.s(12.0)).color(t.muted_foreground)].spacing(4).width(Length::Fill),
+                small_button(t, if u.checking { "Checking…" } else { look }, Msg::Update(UpdMsg::Check), false),
             ]
             .spacing(12)
             .align_y(Alignment::Center)
@@ -257,6 +278,7 @@ impl App {
                     .align_y(Alignment::Center)
                     .into(),
                 );
+                act.extend(u.stuck.clone().map(|why| text(why).size(t.s(12.0)).color(t.warning).into()));
             }
             Some(Err(e)) => act.push(text(e.clone()).size(t.s(12.0)).color(t.error).into()),
             None => {}
@@ -265,7 +287,8 @@ impl App {
             act.push(crate::providers_view::code(t, u.lines.iter().cloned().collect::<Vec<_>>().join("\n")));
         }
         let act = (!act.is_empty()).then(|| card(t, None, vec![container(Column::with_children(act).spacing(10)).padding(16).into()]));
-        column![card(t, Some("Updates"), vec![container(body).padding(16).into()])].push(self.pulls_card(t)).push(act).push(
+        let own = card(t, Some(if ready.is_some() { "Build it yourself" } else { "Updates" }), vec![container(body).padding(16).into()]);
+        column![].push(ready.map(|cards| cards.spacing(12))).push(own).push(self.pulls_card(t)).push(act).push(
             card(
                 t,
                 Some("How it works"),
