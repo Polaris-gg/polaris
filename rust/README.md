@@ -463,7 +463,7 @@ All three are off at first, because what goes on by itself uses your limits. The
 
 **Undo**: Ctrl+Z undoes and Ctrl+Shift+Z (or Ctrl+Y) redoes in every text field and the composer while it has focus (`polaris-app/src/fields.rs`). Typing is grouped into steps by word, by a pause of a second, and by switching between typing and deleting; a paste is a step of its own. Each field keeps 200 steps; the composer keeps one history per thread.
 
-**Drafts and layout**: what you type and do not send stays with its thread (attachments and quoted replies too, until the app closes); switching threads swaps it, and drafts are saved in the state file (`Thread.draft`), so they are back after a restart. The window size, folded panel sections, open folders in the file tree, the Snoozed and Settled sections and the Usage and Import tabs are saved as `layout` in the state file and restored at start.
+**Drafts and layout**: what you type and do not send stays with its thread, attachments and quoted replies too; switching threads swaps it, and it is all saved in the state file (`Thread.draft` and `Thread.held`), so it is back after a restart. A file that is gone by then is left out. The window size, folded panel sections, open folders in the file tree, the Snoozed and Settled sections and the Usage and Import tabs are saved as `layout` in the state file and restored at start.
 
 **Computer threads**: a new thread's "or start a computer thread" moves it, before the first message, to the built-in _Computer_ project (your home folder, `Project.computer`); Ctrl+Alt+N, or Ctrl+K → _New computer thread_, makes one directly.
 

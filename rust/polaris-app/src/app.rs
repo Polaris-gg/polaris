@@ -960,7 +960,7 @@ impl App {
                 self.scripts.keep(|id| threads.iter().any(|t| t.id == id));
                 self.forget_places();
                 self.refresh_matugen();
-                if std::mem::take(&mut self.save_soon) {
+                if self.note_held() | std::mem::take(&mut self.save_soon) {
                     self.persist();
                 }
                 let written = self.store.trouble();
@@ -1094,6 +1094,7 @@ impl App {
     pub fn persist(&mut self) {
         self.bind_keys();
         self.keep_doc();
+        self.note_held();
         let r = self.store.save();
         self.report(r);
     }
