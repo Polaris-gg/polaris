@@ -314,11 +314,14 @@ pub(crate) fn details<'a>(t: Tokens, quote: &Quote, lines: &remark::Lines) -> El
     }
     let head = column![
         fit(lines.path.clone(), t.s(12.0)).font(uifont::medium()).color(t.foreground).keep_end(),
-        text(format!("{} · {}", lines.title, lines.range)).size(t.s(11.0)).color(t.muted_foreground),
+        text([&*lines.title, &*lines.range].into_iter().filter(|words| !words.is_empty()).collect::<Vec<_>>().join(" · ")).size(t.s(11.0)).color(t.muted_foreground),
     ];
     let mut all = column![head.spacing(2)].spacing(8);
     if !quote.comment.is_empty() {
         all = all.push(text(crate::chat::clip_chars(&quote.comment, 600)).size(t.s(13.0)).line_height(1.45).color(t.foreground).wrapping(Wrapping::WordOrGlyph));
+    }
+    if quote.text.is_empty() {
+        return container(all).padding([4, 2]).width(t.s(DETAILS_W - 20.0)).into();
     }
     let changes = lines.fence == "diff";
     let shown = quote.text.lines().filter(|line| !(changes && line.starts_with("@@"))).take(CODE_LINES);

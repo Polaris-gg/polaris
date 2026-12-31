@@ -141,12 +141,13 @@ impl Chip {
 /// A quote as a chip (`ContextChip` of kind "citation"), which leads to its reply. In the
 /// composer it has a pencil for the comment on it, and a button that drops it. A comment on lines
 /// (kind "review-comment") says which, and leads to them; an excerpt of a terminal (kind
-/// "terminal") only says where it is from.
+/// "terminal") and parts of a page (kind "element") only say where they are from.
 pub(crate) fn chip<'a>(t: Tokens, quote: &Quote, place: Place) -> El<'a> {
     let lines = quote.lines.as_ref();
     let (glyph, look) = match lines {
         None => ("quote", Chip::of(t, 0.16, 259.0)),
         Some(lines) if lines.in_terminal() => ("terminal", Chip::of(t, 0.134, 163.0)),
+        Some(lines) if lines.on_page() => ("mouse-pointer-click", Chip::of(t, 0.134, 70.0)),
         Some(_) => ("message-circle", Chip::of(t, 0.16, 292.0)),
     };
     let label = lines.map_or_else(|| label(quote), |lines| lines.label());
@@ -158,7 +159,7 @@ pub(crate) fn chip<'a>(t: Tokens, quote: &Quote, place: Place) -> El<'a> {
     };
     let open = match (lines, &place) {
         (None, _) => Msg::Quote(QuoteMsg::Open(thread.to_owned(), at, quote.text.clone())),
-        (Some(lines), _) if lines.in_terminal() => Msg::Nothing,
+        (Some(lines), _) if lines.in_terminal() || lines.on_page() => Msg::Nothing,
         (Some(_), Place::Composer(_, i, _)) => Msg::Remark(RemarkMsg::Show(*i)),
         (Some(lines), Place::Sent(..)) => Msg::Remark(RemarkMsg::Open(lines.path.clone(), remarks::line_of(quote))),
     };

@@ -130,9 +130,10 @@ impl Marked {
 
 impl Browser {
     /// Parts of the page can be pointed at with this from now on, framed in the color `ink` with
-    /// words in `on` over it (as CSS has them). `None`: that is over, and the marks are gone.
-    pub fn mark(&self, tab: Tab, tool: Option<Tool>, ink: &str, on: &str) {
-        self.with(|t| t.mark(tab, tool.map(|tool| json!({"tool": tool.name(), "ink": ink, "on": on}))));
+    /// words in `on` over it (as CSS has them). `None`: that is over, and the marks are gone. Says
+    /// whether the page is there for it.
+    pub fn mark(&self, tab: Tab, tool: Option<Tool>, ink: &str, on: &str) -> bool {
+        self.with(|t| t.mark(tab, tool.map(|tool| json!({"tool": tool.name(), "ink": ink, "on": on}))))
     }
 
     /// Asks for what was marked: [`News::Marked`]. The marks are gone then.
@@ -142,11 +143,12 @@ impl Browser {
 }
 
 impl Talk {
-    pub(super) fn mark(&mut self, tab: Tab, how: Option<Value>) {
-        let Some(page) = self.pages.get_mut(&tab) else { return };
-        let Some(beside) = page.beside.filter(|_| how.is_some() || page.marking) else { return };
+    pub(super) fn mark(&mut self, tab: Tab, how: Option<Value>) -> bool {
+        let Some(page) = self.pages.get_mut(&tab) else { return false };
+        let Some(beside) = page.beside.filter(|_| how.is_some() || page.marking) else { return false };
         page.marking = how.is_some();
         self.tell(tab, "Runtime.evaluate", json!({"expression": format!("polarisMark({})", how.unwrap_or_default()), "contextId": beside}));
+        true
     }
 
     pub(super) fn take_marks(&mut self, tab: Tab) {

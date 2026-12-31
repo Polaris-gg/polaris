@@ -332,13 +332,13 @@ fn parts_of_a_page_are_pointed_at_beside_it() {
     let mut other = Other::with_a_page();
     let world = |id: u32, frame: &str| json!({"context": {"id": id, "name": "polaris", "auxData": {"frameId": frame}}});
     // Nothing is there yet that could do it.
-    other.talk.mark(1, Some(json!({"tool": "select"})));
+    assert!(!other.talk.mark(1, Some(json!({"tool": "select"}))));
     assert!(other.lines().is_empty());
     other.event("Runtime.executionContextCreated", world(7, "T1"));
     other.event("Runtime.executionContextCreated", world(8, "a frame in it"));
     let told = |n: u32| json!({"name": "polarisTells", "payload": format!("{{\"marks\":{{\"at\":[10,20,30,40],\"n\":{n}}}}}")});
     assert!(other.event("Runtime.bindingCalled", told(1)).is_empty(), "nobody asked for them");
-    other.talk.mark(1, Some(json!({"tool": "select"})));
+    assert!(other.talk.mark(1, Some(json!({"tool": "select"}))));
     let line = &other.lines()[0]["params"];
     assert_eq!((line["contextId"].as_i64(), line["expression"].as_str()), (Some(7), Some("polarisMark({\"tool\":\"select\"})")));
     assert_eq!(other.event("Runtime.bindingCalled", told(1)), [News::Marks(Some([10.0, 20.0, 30.0, 40.0]), 1)]);

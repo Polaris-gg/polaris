@@ -447,6 +447,9 @@ impl App {
         if let Some(list) = self.page_list_layer(t) {
             layers = layers.push(list);
         }
+        if let Some(card) = self.marks_layer(t) {
+            layers = layers.push(card);
+        }
         if self.filter_open {
             layers = layers.push(self.filter_overlay(t));
         }

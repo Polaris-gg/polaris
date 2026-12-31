@@ -6,6 +6,8 @@
 //! a thread's, as its terminals are: with another thread on screen it is put away, and its page
 //! goes on. `browser_page.rs` draws a tab, and `page_view.rs` the page in it.
 
+mod marks;
+
 use crate::app::*;
 use crate::browser_page::DEVICE_BAR;
 use crate::notes::Tone;
@@ -16,8 +18,10 @@ use crate::panel::Surface;
 use crate::terminals::nowhere;
 use iced::widget::image::Handle;
 use iced::widget::operation::{focus, select_all};
+use iced::widget::text_editor;
 use iced::{Size, Task, mouse};
-use polaris_core::browser::{self, Asks, Browser, List, Look, News, Place, Question, View, Visit};
+pub(crate) use marks::{Kept, Marking, tool_of, tools};
+use polaris_core::browser::{self, Asks, Browser, List, Look, News, Place, Question, Tool, View, Visit};
 use polaris_core::model::{NewPage, now_secs};
 use polaris_core::platform::{self, Pick};
 use polaris_core::ports::{Scan, Site};
@@ -73,6 +77,11 @@ pub enum Deed {
     Outside,
     /// Takes a picture of what is in view.
     Shoot,
+    /// Parts of it are pointed at for the agent, or not any more. With this tool; and what was
+    /// marked goes into the message, which is sent with `true`.
+    Mark,
+    Tool(Tool),
+    Take(bool),
     /// Shows the page as large as a device's, or in all the room again.
     Devices,
     Preset(Option<usize>),
@@ -127,6 +136,9 @@ pub enum WebMsg {
     Choose(Option<usize>),
     /// The files a page asked for.
     Files(u32, Vec<PathBuf>),
+    /// What is said about the marks on a page, and what was marked.
+    Said(u32, text_editor::Action),
+    Marked(Box<Kept>),
     /// The picture that was taken is in this file.
     Kept(Result<PathBuf, String>),
     /// Puts such a picture into the clipboard, or shows its file in its folder.
@@ -278,6 +290,8 @@ pub struct Tab {
     pub asks: Option<(Question, String)>,
     /// The list of a field that is open.
     pub list: Option<List>,
+    /// Parts of it are pointed at.
+    pub marks: Option<Marking>,
     /// What can be done about a page that is not there is in sight.
     pub details: bool,
     /// The browser has it.
@@ -305,6 +319,7 @@ impl Tab {
             device: None,
             asks: None,
             list: None,
+            marks: None,
             details: false,
             there: false,
             seen: false,
@@ -539,7 +554,7 @@ impl Web {
     /// The browser is gone: the tabs have to be opened anew.
     fn lost(&mut self) {
         for tab in &mut self.tabs {
-            (tab.there, tab.shown, tab.worn, tab.asks, tab.list) = (false, false, None, None, None);
+            (tab.there, tab.shown, tab.worn, tab.asks, tab.list, tab.marks) = (false, false, None, None, None, None);
             tab.place.loading = false;
         }
     }
@@ -654,7 +669,12 @@ impl App {
         if !steps && self.popup.as_ref().is_some_and(|p| matches!(p.kind, PopupKind::Page(_) | PopupKind::Devices(_))) {
             self.popup = None;
         }
-        let (room, bar) = (self.web_room(), self.tokens().s(DEVICE_BAR));
+        if let Deed::Take(send) = deed {
+            self.marks_take(id, send);
+            return Task::none();
+        }
+        let t = self.tokens();
+        let (room, bar, inks) = (self.web_room(), t.s(DEVICE_BAR), [t.primary, t.primary_foreground].map(marks::css));
         let Web { tabs, engine, .. } = &mut self.web;
         let Some(tab) = tabs.iter_mut().find(|tab| tab.id == id) else { return Task::none() };
         let running = if let Engine::On(browser) = engine { tab.there.then_some(&*browser) } else { None };
@@ -679,6 +699,18 @@ impl App {
                     browser.shoot(id);
                 }
             }
+            Deed::Mark | Deed::Tool(_) => {
+                let Some(browser) = running else { return Task::none() };
+                let tool = if let Deed::Tool(tool) = deed { Some(tool) } else { tab.marks.is_none().then(Tool::default) };
+                let begun = browser.mark(id, tool, &inks[0], &inks[1]);
+                match tool.filter(|_| begun) {
+                    Some(tool) => tab.marks.get_or_insert_default().tool = tool,
+                    None => tab.marks = None,
+                }
+                // Its keys are the tools' now.
+                return focus(page_view::id(id));
+            }
+            Deed::Take(_) => {}
             Deed::Devices => {
                 // As large as the room it has beside the edges and under the toolbar.
                 let (now, zoom) = (tab.stage.view().unwrap_or(room).page, tab.zoom);
@@ -751,6 +783,8 @@ impl App {
             WebMsg::Act(id, act) => match act {
                 Act::Back => return self.web_do(id, Deed::Back),
                 Act::Forward => return self.web_do(id, Deed::Forward),
+                Act::Tool(tool) => return self.web_do(id, Deed::Tool(tool)),
+                Act::Unmark => return self.web_do(id, Deed::Mark),
                 Act::Size(width, height) => {
                     if let Some(device) = self.web.get_mut(id).and_then(|tab| tab.device.as_mut()) {
                         (device.size, device.preset, device.typed) = ((width, height), None, None);
@@ -826,6 +860,12 @@ impl App {
                     browser.files(id, &files);
                 }
             }
+            WebMsg::Said(id, action) => {
+                if let Some(marks) = self.web.get_mut(id).and_then(|tab| tab.marks.as_mut()) {
+                    marks.say(action);
+                }
+            }
+            WebMsg::Marked(kept) => return self.marks_kept(*kept),
             WebMsg::Kept(Ok(file)) => self.show_shot(file),
             WebMsg::Kept(Err(why)) => self.failed("Could not save the screenshot", why),
             WebMsg::CopyShot(file) => {
@@ -881,6 +921,9 @@ impl App {
             }
             News::Settled => tab.asks = None,
             News::List(list) => tab.list = Some(list),
+            News::Marks(at, count) => return self.marks_told(id, at, count),
+            News::Unmarked => tab.marks = None,
+            News::Marked(marked) => return self.marks_there(id, marked.map(|marked| *marked)),
             News::Files { many } => {
                 let (what, title) = if many { (Pick::Files, "Choose files for the page") } else { (Pick::File, "Choose a file for the page") };
                 return Task::perform(platform::pick(what, title, &[]), move |files| Msg::Web(WebMsg::Files(id, files)));

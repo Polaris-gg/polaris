@@ -16,7 +16,7 @@ use iced::advanced::widget::operation::Focusable;
 use iced::advanced::widget::{Id, Operation, Tree, tree};
 use iced::advanced::{Clipboard, Shell, Widget, clipboard};
 use iced::{Color, Element, Event, Length, Point, Rectangle, Size, keyboard, mouse, window};
-use polaris_core::browser::{Browser, Button, Held, Key, Mouse, View};
+use polaris_core::browser::{Browser, Button, Held, Key, Mouse, Tool, View};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
@@ -40,6 +40,9 @@ pub enum Act {
     Forward,
     /// One of a device's size was pulled to this one.
     Size(u32, u32),
+    /// Its parts are pointed at with this now, or not any more.
+    Tool(Tool),
+    Unmark,
 }
 
 /// The page that has the focus, and the one under the pointer: their numbers, 0 for none. What the
@@ -116,6 +119,11 @@ pub struct Stage {
 impl Stage {
     pub fn view(&self) -> Option<View> {
         self.stand.lock().unwrap().map(|stand| stand.view)
+    }
+
+    /// Where the page is in the window.
+    pub fn bounds(&self) -> Option<Rectangle> {
+        self.stand.lock().unwrap().map(|stand| stand.bounds())
     }
 
     /// Where something of the page is in the window.
@@ -331,6 +339,8 @@ pub struct PageView<'a, M> {
     pub fit: Fit,
     /// How the pointer looks over it.
     pub pointer: mouse::Interaction,
+    /// Its parts are pointed at: the keys are for that, and the page hears of none.
+    pub marks: bool,
     pub tell: fn(u32, Act) -> M,
 }
 
@@ -523,6 +533,18 @@ impl<M> Widget<M, iced::Theme, iced::Renderer> for PageView<'_, M> {
         if let Event::Window(window::Event::RedrawRequested(now)) = event {
             return self.beat(state, *now, bounds, shell);
         }
+        if self.marks
+            && state.focused
+            && let Event::Keyboard(keyboard::Event::KeyPressed { key, physical_key, modifiers, text, .. }) = event
+        {
+            if page_keys::own(key, *modifiers).is_some() || crate::keys::everywhere(key, *modifiers, text.as_deref()).is_some() {
+                return;
+            }
+            let tool = key.to_latin(*physical_key).filter(|_| modifiers.is_empty()).and_then(crate::browser_tab::tool_of);
+            let does = if *key == keyboard::Key::Named(keyboard::key::Named::Escape) { Some(Act::Unmark) } else { tool.map(Act::Tool) };
+            does.into_iter().for_each(|act| shell.publish((self.tell)(self.id, act)));
+            return shell.capture_event();
+        }
         let Some(browser) = self.browser else { return };
         let stand = self.stand(bounds);
         if let Event::Mouse(event) = event
@@ -558,7 +580,7 @@ impl<M> Widget<M, iced::Theme, iced::Renderer> for PageView<'_, M> {
                     browser.key(self.id, Key { down: false, again: false, text: None, held: page_keys::held(*modifiers), ..key });
                 }
             }
-            Event::InputMethod(event) if state.focused => match event {
+            Event::InputMethod(event) if state.focused && !self.marks => match event {
                 input_method::Event::Preedit(words, range) => browser.compose(self.id, words, units(words, range.as_ref())),
                 input_method::Event::Commit(words) => {
                     browser.write(self.id, words);
