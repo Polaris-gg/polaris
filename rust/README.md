@@ -413,6 +413,15 @@ Settings → Appearance → **Calm mode** (or Ctrl+K) is a quieter look after th
 - **Less on a page**: the dashboard has the star in place of Orbie, no charts, the day's spend without its tokens, three pull requests, and of the first steps only those that are left. The page Usage shows the total, the agents and their trend; "Show details" opens the rest.
 - **Nothing moves** that only decorates: beams, orbs, bots, snow, the ring around a setting that was looked for.
 
+### Without a graphics card
+
+On a virtual machine or over a remote desktop there may be none, and then the processor paints the window. Two things keep it from being busy with that:
+
+- **Small shapes are pictures** (`still.rs`): the window's buttons, the line under a project's name, the light on the composer's edge, the send button, the orbs in the chat. iced smooths shapes in a pass of its own over the whole window, once for every layer that has any. A picture is painted when it first shows, and again only when it changes its look or size. That is so with a graphics card, too.
+- **What decorates stands still** (`no_card.rs`), as in Calm mode, and what moves by itself moves four times a second. For 0.6 seconds after a key or the pointer everything is as fast as the processor can paint. Polaris asks two seconds after the start: all cards that DirectX 12 (on Linux: Vulkan) names have to be painters in software. A Mac always has a card.
+
+Measured on four cores, 940 × 640: a picture of a new thread took 270 ms before and takes 34, one of a chat with an agent at work 281 and 56.
+
 ### Matugen wallpaper colors
 
 Add the [Matugen template](packaging/matugen/polaris.json) to your Matugen configuration and set its output path to `~/.cache/matugen/polaris-theme.json` (use `$XDG_CACHE_HOME/matugen/polaris-theme.json` if you set a different cache directory). Run Matugen once, then select **Matugen (live)** under **Settings → Appearance → Themes**. Polaris checks the file at startup and every five seconds. It keeps both light and dark palettes in sync with Matugen and keeps the previous colors if the file temporarily disappears or contains invalid JSON.
@@ -517,6 +526,7 @@ All three are off at first, because what goes on by itself uses your limits. The
 - Turns fold (`timeline.rs`, the rules of the Electron app's `deriveMessagesTimelineRows`): a finished one shows "Worked for …", a hairline and only its last answer; a click on "Worked for" opens every in-between message and step group (one line each, "Ran 5 commands and read 1 file", which a click lists; a single step is its own line). The files it changed and errors always show, and a turn you stopped does not fold.
 - Nothing folds while a turn runs. Under its prompt stands "Working for 12s" with the activity orb; each finished group of steps is one line (a thought with no step around it shows by its own words, and opens to all of them); the last line says what is happening now, with a band of light crossing it: the step that runs ("Running npm"), the latest thought, or "Thinking" while there is nothing else to tell (also while the answer is written). Calm mode shows the words alone, at rest.
 - A step opens to what it was given and what came back (the first 40 lines); a failed one has a faint red icon. What it was given is all of it: every line of a command, or the arguments of a tool Polaris has no words for (its line shows the tool's name alone). A command longer than 8,000 characters is cut there and says how many are missing. Characters that nobody sees are written out there too (see _Approvals_).
+- A thread that opens has the caret in its composer, and so has one that is in sight when the window comes to the front, unless something else is being typed in or its terminal is open (`App::awaits_words`; the Electron app's `focusComposer`).
 - Printable keys that no focused widget takes, in an open chat with no dialog or pop-up, focus the composer and are typed at the end of the draft (`Msg::TypeAhead`).
 
 ## Sidebar and dialogs
