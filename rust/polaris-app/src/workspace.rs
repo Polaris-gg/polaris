@@ -632,7 +632,6 @@ mod tests {
         hand.keys(&mut app, &with("c"));
         assert_eq!(hand.board.0.as_deref().map(|words| words.contains("by the hour") && !words.contains('*')), Some(true));
         hand.keys(&mut app, &with("end"));
-        hand.keys(&mut app, "enter");
         hand.keys(&mut app, &with("v"));
 
         // Leaving it keeps it at once, and the way back leads to it.
