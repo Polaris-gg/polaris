@@ -167,7 +167,7 @@ fn paint(shapes: impl FnOnce(&iced::Renderer) -> Vec<canvas::Geometry>, spill: f
         pen.with_translation(Vector::new(spill, spill), |pen| drawn.into_iter().for_each(|one| pen.draw_geometry(one)));
         let mut pixels = pen.screenshot(size, k, Color::TRANSPARENT);
         // It gives colours that are multiplied with their alpha, and a picture is to have them plain.
-        for pixel in pixels.chunks_exact_mut(4) {
+        for pixel in pixels.as_chunks_mut::<4>().0 {
             let a = u16::from(pixel[3]);
             if a != 0 && a != 255 {
                 pixel[..3].iter_mut().for_each(|c| *c = ((u16::from(*c) * 255 + a / 2) / a).min(255) as u8);
