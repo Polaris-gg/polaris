@@ -1,5 +1,6 @@
 //! The talk with a browser: what it is told, and what its pages say.
 
+use super::still::{Taken, clock};
 use super::*;
 
 /// The keys held during something.
@@ -33,6 +34,7 @@ pub(super) enum Then {
     Reason,
     Moved,
     Rolled,
+    Heard,
     Icon,
     Pasted(String),
     Shot,
@@ -84,6 +86,7 @@ pub(super) struct Page {
     /// Parts of it are pointed at, and what is known so far of those that were asked for.
     pub(super) marking: bool,
     pub(super) marked: Option<Marked>,
+    pub(super) taken: Taken,
 }
 
 impl Page {
@@ -102,7 +105,9 @@ pub(super) struct Talk {
     /// The pages that are recorded.
     pub(super) films: BTreeMap<Tab, Film>,
     /// Pictures that were shown since: (line, number).
-    pub(super) seen: Vec<(String, i64)>,
+    pub(super) seen: Vec<(Tab, String, i64)>,
+    /// The page a picture just came of, and whether it may look different by now.
+    pub(super) looked: Option<(Tab, bool)>,
     /// The browser answers.
     pub(super) started: bool,
     /// What it calls itself towards sites, unless that is its own name.
@@ -111,7 +116,7 @@ pub(super) struct Talk {
 
 impl Talk {
     pub(super) fn new(out: Sender<Vec<u8>>) -> Talk {
-        Talk { out: Some(out), last: 0, asked: BTreeMap::new(), pages: BTreeMap::new(), films: BTreeMap::new(), seen: Vec::new(), started: false, agent: None }
+        Talk { out: Some(out), last: 0, asked: BTreeMap::new(), pages: BTreeMap::new(), films: BTreeMap::new(), seen: Vec::new(), looked: None, started: false, agent: None }
     }
 
     /// Says something to the browser (no `session`) or a page.
@@ -235,6 +240,9 @@ impl Talk {
         if self.is_taken(tab) {
             self.pictures(tab, false);
             self.pictures(tab, true);
+            if let Some(page) = self.pages.get_mut(&tab) {
+                page.taken.renewed(clock());
+            }
         }
     }
 
@@ -404,8 +412,12 @@ impl Talk {
         let main = p["frameId"].as_str() == Some(&page.target);
         match method {
             "Page.screencastFrame" => {
-                let session = page.session.clone();
-                self.seen.push((session, p["sessionId"].as_i64().unwrap_or_default()));
+                self.seen.push((tab, page.session.clone(), p["sessionId"].as_i64().unwrap_or_default()));
+                let (newest, unsure) = page.taken.came(p["metadata"]["timestamp"].as_f64(), clock());
+                self.looked = Some((tab, unsure));
+                if !newest {
+                    return Vec::new();
+                }
                 self.film_picture(tab, &p["data"]);
                 p["data"].as_str().and_then(unbase64).map(|png| (tab, News::Picture(png))).into_iter().collect()
             }
@@ -492,6 +504,12 @@ impl Talk {
         let failure = m["error"]["message"].as_str();
         match then {
             Then::Nothing => Vec::new(),
+            Then::Heard => {
+                if let Some(page) = self.pages.get_mut(&tab) {
+                    page.taken.heard(clock());
+                }
+                Vec::new()
+            }
             Then::Started => {
                 self.started = true;
                 self.agent = agent(r["userAgent"].as_str().unwrap_or_default(), r["product"].as_str().unwrap_or_default());
@@ -720,8 +738,8 @@ impl Talk {
 
     /// Lets the browser take the next pictures.
     pub(super) fn next_pictures(&mut self) {
-        for (session, number) in std::mem::take(&mut self.seen) {
-            self.say(&session, 0, "Page.screencastFrameAck", json!({"sessionId": number}), Then::Nothing);
+        for (tab, session, number) in std::mem::take(&mut self.seen) {
+            self.say(&session, tab, "Page.screencastFrameAck", json!({"sessionId": number}), Then::Heard);
         }
     }
 }

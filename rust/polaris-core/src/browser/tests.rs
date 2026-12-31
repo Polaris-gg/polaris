@@ -704,13 +704,13 @@ let n=0;onclick=()=>{n=20;const step=()=>{if(--n>0){let s=n*7919+1;for(let i=0;i
     let browser = Browser::start(&program, &profile, move |tab, n| drop(news.send((tab, n)))).unwrap();
     browser.open(1, &served(page.to_owned()), View::filling((1000, 700), 1.0));
     browser.show(1, true);
-    // The size of the last picture, once there was none for a while. The first one takes its time
-    // where several browsers start at once.
+    // The size of the last picture. After a small one there is to be none for a while. A large one
+    // is not the last, but the next can take its time where several browsers are at work.
     let last = || {
         let (mut size, mut wait) = (0, Duration::from_secs(40));
         while let Ok((_, n)) = told.recv_timeout(wait) {
             if let News::Picture(png) = n {
-                (size, wait) = (png.len(), Duration::from_millis(900));
+                (size, wait) = (png.len(), if png.len() < 40_000 { Duration::from_millis(900) } else { Duration::from_secs(10) });
             }
         }
         size
@@ -872,7 +872,8 @@ fn a_browser_of_this_computer_records_a_page() {
         });
         file.expect("there is a file")
     };
-    // How large its file is once the first second is in it. On a busy machine that takes a while.
+    // How large its file is once the first part is in it. That one ends after two seconds, and on a
+    // busy machine it begins late.
     let begun = |name: &str| {
         let until = Instant::now() + Duration::from_secs(40);
         while Instant::now() < until {
