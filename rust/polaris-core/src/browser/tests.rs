@@ -704,23 +704,25 @@ let n=0;onclick=()=>{n=20;const step=()=>{if(--n>0){let s=n*7919+1;for(let i=0;i
     let browser = Browser::start(&program, &profile, move |tab, n| drop(news.send((tab, n)))).unwrap();
     browser.open(1, &served(page.to_owned()), View::filling((1000, 700), 1.0));
     browser.show(1, true);
-    // The size of the last picture, once there was none for a while.
-    let last = |wait: Duration| {
-        let mut size = None;
+    // The size of the last picture, once there was none for a while. The first one takes its time
+    // where several browsers start at once.
+    let last = || {
+        let (mut size, mut wait) = (0, Duration::from_secs(40));
         while let Ok((_, n)) = told.recv_timeout(wait) {
             if let News::Picture(png) = n {
-                size = Some(png.len());
+                (size, wait) = (png.len(), Duration::from_millis(900));
             }
         }
         size
     };
-    assert!(last(Duration::from_secs(3)).is_some_and(|size| size < 40_000), "the page is empty");
+    let empty = last();
+    assert!((1..40_000).contains(&empty), "the page is empty, but its picture has {empty} bytes");
     let ends: Vec<usize> = (0..10)
         .map(|_| {
             for does in [Mouse::Moved, Mouse::Pressed(Button::Left, 1), Mouse::Released(Button::Left, 1)] {
                 browser.mouse(1, does, (300.0, 300.0), Held::default());
             }
-            last(Duration::from_millis(900)).unwrap_or_default()
+            last()
         })
         .collect();
     browser.end();
@@ -870,27 +872,41 @@ fn a_browser_of_this_computer_records_a_page() {
         });
         file.expect("there is a file")
     };
+    // How large its file is once the first second is in it. On a busy machine that takes a while.
+    let begun = |name: &str| {
+        let until = Instant::now() + Duration::from_secs(40);
+        while Instant::now() < until {
+            let sizes = ["mp4", "webm"].map(|kind| std::fs::metadata(dir.join(name).with_extension(kind)).map_or(0, |file| file.len()));
+            if let Some(size) = sizes.into_iter().find(|size| *size > 0) {
+                return size;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("{name} did not begin");
+    };
     // Red at first, and green once it is pressed.
     let page = "<!doctype html><title>Red</title><body style='margin:0;background:red'><script>onclick=()=>{document.body.style.background='lime';document.title='Green'}</script>";
     browser.open(1, &served(page.to_owned()), View::filling((801, 601), 1.0));
     browser.show(1, true);
     wait("the page", &mut |n| matches!(n, News::Place(p) if p.title == "Red"));
+    let start = Instant::now();
     assert!(browser.record(1, dir.join("colors"), Recording { presses: true, ..Recording::default() }, "blue"));
-    std::thread::sleep(Duration::from_millis(1500));
+    begun("colors");
     for does in [Mouse::Moved, Mouse::Pressed(Button::Left, 1), Mouse::Released(Button::Left, 1)] {
         browser.mouse(1, does, (300.0, 300.0), Held::default());
     }
     wait("the press", &mut |n| matches!(n, News::Place(p) if p.title == "Green"));
     std::thread::sleep(Duration::from_millis(1500));
     browser.end_recording(1);
+    let took = start.elapsed().as_secs_f64();
     let file = recorded(&wait);
-    // How large and how long it is, and the color of a corner soon after its beginning and before its end.
+    // How large it is, the color of a corner soon after its beginning and before its end, and how long it is.
     let kind = file.extension().unwrap().to_string_lossy().into_owned();
     let play = r#"<!doctype html><title>…</title><video muted preload="auto"></video><script>
 const v=document.querySelector('video'),at=t=>new Promise(done=>{v.onseeked=done;v.currentTime=t});
 const color=()=>{const c=document.createElement('canvas').getContext('2d',{willReadFrequently:true});c.drawImage(v,0,0,300,150);const [r,g]=c.getImageData(280,140,1,1).data;return r>150&&g<100?'red':g>150&&r<100?'green':'other '+r+' '+g};
 v.onerror=()=>document.title='no video: '+v.error.message;
-v.onloadeddata=async()=>{v.onloadeddata=null;await at(1e6);const end=v.duration<1e5?v.duration:v.currentTime;await at(.3);const first=color();await at(end-.3);document.title=[v.videoWidth,v.videoHeight,end>2&&end<20,first,color()].join(' ')};
+v.onloadeddata=async()=>{v.onloadeddata=null;await at(1e6);const end=v.duration<1e5?v.duration:v.currentTime;await at(.3);const first=color();await at(end-.3);document.title=[v.videoWidth,v.videoHeight,first,color(),end.toFixed(2)].join(' ')};
 v.src='data:video/KIND;base64,DATA'</script>"#;
     let play = play.replace("KIND", &kind).replace("DATA", &crate::attachment::base64(&std::fs::read(&file).unwrap()));
     browser.open(2, &served(play), View::filling((801, 601), 1.0));
@@ -902,13 +918,16 @@ v.src='data:video/KIND;base64,DATA'</script>"#;
         }
         seen.contains(' ')
     });
-    assert_eq!(seen, "800 600 true red green", "{}", file.display());
+    let (looks, length) = seen.rsplit_once(' ').unwrap();
+    eprintln!("a video of {length} s, made in {took:.2} s");
+    assert_eq!(looks, "800 600 red green", "{seen}: {}", file.display());
+    assert!(length.parse().is_ok_and(|length: f64| length > 2.0 && length < took + 1.0), "{length} s in {took:.2} s: {}", file.display());
     // One that is still made when the browser is to end is finished first, also of a page out of sight.
     browser.show(1, false);
     assert!(browser.record(1, dir.join("more"), Recording::default(), "blue"));
-    std::thread::sleep(Duration::from_millis(1500));
+    let before = begun("more");
     browser.end();
     let file = recorded(&wait);
-    assert!(file.with_extension("") == dir.join("more") && std::fs::metadata(&file).unwrap().len() > 1000);
+    assert!(file.with_extension("") == dir.join("more") && std::fs::metadata(&file).unwrap().len() > before);
     let _ = std::fs::remove_dir_all(dir);
 }
