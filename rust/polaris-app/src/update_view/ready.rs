@@ -94,7 +94,10 @@ impl App {
                     // The user chose the other builds meanwhile.
                     return self.update_ready(ReadyMsg::Look);
                 }
-                (p.found, p.placed) = (Some(found), None);
+                // Without a network the one that was found before still lies ready.
+                if found.is_ok() || p.next().is_none() {
+                    (p.found, p.placed) = (Some(found), None);
+                }
             }
             ReadyMsg::Get => {
                 let Some(package) = p.next().filter(|r| r.obstacle.is_none()).and_then(|r| r.package.clone()).filter(|_| p.under_way.is_none()) else { return Task::none() };
@@ -275,6 +278,8 @@ mod tests {
         assert_eq!(app.updater.packages.sign().as_deref(), Some("A newer build of Polaris is ready"));
         say(&mut app, ReadyMsg::Get);
         assert!(app.updater.packages.under_way.is_none(), "there is no package for this computer");
+        say(&mut app, ReadyMsg::Found(Line::Newest, Err("no network".into())));
+        assert!(app.updater.packages.sign().is_some(), "it still lies ready");
 
         // Put in, it stays offered for a restart, also when that has to wait for an agent.
         say(&mut app, ReadyMsg::Placed(Ok("polaris-next".into())));
