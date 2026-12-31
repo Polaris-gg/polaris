@@ -200,15 +200,29 @@ impl std::fmt::Debug for Terminal {
 }
 
 /// Ends a shell that is still there in a while. Some take no notice when their terminal closes: old
-/// versions of bash forget it when that comes just between two commands. What comes back is to be
-/// kept until the shell has gone.
+/// versions of bash forget it when that comes just between two commands. Until it has gone, what is
+/// written is read from `line`: on a busy Mac 4 of 100 shells whose last words nobody read stayed
+/// in the middle of their exit, where a kill does not help either, and none of 100 did when they
+/// were read. What comes back is to be kept until then.
 #[cfg(not(windows))]
-fn end_if_it_stays(shell: u32) -> std::sync::mpsc::Sender<()> {
+fn end_if_it_stays(shell: u32, mut line: Option<std::fs::File>) -> std::sync::mpsc::Sender<()> {
+    use std::io::Read;
     use std::process::Stdio;
+    use std::time::Instant;
     let (gone, waits) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        if waits.recv_timeout(LEAVES) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
-            let _ = crate::platform::cmd("kill").args(["-KILL", &shell.to_string()]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+        let mut kill = Some(Instant::now() + LEAVES);
+        let mut words = [0; 4096];
+        while waits.recv_timeout(Duration::from_millis(10)) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+            // Some never stop writing.
+            for _ in 0..100 {
+                if !line.as_mut().is_some_and(|line| line.read(&mut words).is_ok_and(|n| n > 0)) {
+                    break;
+                }
+            }
+            if kill.take_if(|at| Instant::now() >= *at).is_some() {
+                let _ = crate::platform::cmd("kill").args(["-KILL", &shell.to_string()]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+            }
         }
     });
     gone
@@ -262,7 +276,7 @@ impl Terminal {
         #[cfg(windows)]
         let shell = pty.child_watcher().pid().map_or(0, |id| id.get());
         #[cfg(not(windows))]
-        let (shell, line) = (pty.child().id(), pty.file().try_clone().ok());
+        let (shell, line, rest) = (pty.child().id(), pty.file().try_clone().ok(), pty.file().try_clone().ok());
         let run = EventLoop::new(screen.clone(), ear.clone(), pty, true, false).map_err(|e| e.to_string())?;
         let _ = ear.0.to.set(run.channel());
         let reads = run.spawn();
@@ -274,7 +288,7 @@ impl Terminal {
                 let over = reads.join();
                 // Now the shell is asked to end, and waited for.
                 #[cfg(not(windows))]
-                let _gone = end_if_it_stays(shell);
+                let _gone = end_if_it_stays(shell, rest);
                 drop(over);
                 (left.0.tell)(News::Ended);
             })
@@ -697,14 +711,24 @@ mod tests {
     #[cfg(not(windows))]
     #[test]
     fn a_shell_that_does_not_heed_the_end_ends_too() {
-        let (tell, news) = channel();
-        let tell = Mutex::new(tell);
-        let deaf = (PathBuf::from("/bin/sh"), vec!["-c", "trap '' HUP; echo up; while :; do sleep 1; done"]);
-        let terminal = Terminal::of(vec![deaf], &std::env::temp_dir(), &[], SIZE, palette(), move |n| drop(tell.lock().unwrap().send(n))).unwrap();
-        shows(&terminal, "up");
-        drop(terminal);
+        let ones = [
+            "trap '' HUP; echo up; while :; do sleep 1; done",
+            "trap '' HUP; while :; do echo up; done",
+            // It leaves a program behind that writes for as long as it can.
+            "(trap '' HUP; while echo up; do sleep 0.1; done) & trap 'echo bye; exit' HUP; while :; do sleep 0.1; done",
+        ];
+        let closed = ones.map(|what| {
+            let (tell, news) = channel();
+            let tell = Mutex::new(tell);
+            let shell = (PathBuf::from("/bin/sh"), vec!["-c", what]);
+            let terminal = Terminal::of(vec![shell], &std::env::temp_dir(), &[], SIZE, palette(), move |n| drop(tell.lock().unwrap().send(n))).unwrap();
+            shows(&terminal, "up");
+            (what, news)
+        });
         let until = Instant::now() + Duration::from_secs(60);
-        while news.recv_timeout(until.saturating_duration_since(Instant::now())).expect("it did not end") != News::Ended {}
+        for (what, news) in closed {
+            while news.recv_timeout(until.saturating_duration_since(Instant::now())).unwrap_or_else(|_| panic!("it did not end: {what}")) != News::Ended {}
+        }
     }
 
     #[test]
