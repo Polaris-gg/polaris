@@ -775,6 +775,13 @@ declare_class!(
             true
         }
 
+        // Polaris: a program that draws its title bar moves the window itself. AppKit would do so
+        // too, whatever is pressed there.
+        #[method(mouseDownCanMoveWindow)]
+        fn mouse_down_can_move_window(&self) -> bool {
+            !super::buttons::placed() && !unsafe { self.isOpaque() }
+        }
+
         #[method(acceptsFirstMouse:)]
         fn accepts_first_mouse(&self, _event: &NSEvent) -> bool {
             trace_scope!("acceptsFirstMouse:");

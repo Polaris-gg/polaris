@@ -66,7 +66,13 @@ impl App {
                     return self.term_update(TermMsg::Drag(p.y));
                 }
             }
-            Msg::WindowResized(size) => self.window = size,
+            Msg::WindowResized(size) => {
+                self.window = size;
+                if crate::frame::FRAMED {
+                    return crate::frame::ask();
+                }
+            }
+            Msg::FullScreen(full) => self.full_screen = full,
             Msg::WindowFocus(focused) => {
                 self.focused = focused;
                 self.leads = Default::default();

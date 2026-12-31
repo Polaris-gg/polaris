@@ -182,6 +182,8 @@ pub struct App {
     pub utc_offset: i64,
     pub cursor: Point,
     pub window: iced::Size,
+    /// The window fills a Mac's screen.
+    pub(crate) full_screen: bool,
     pub page: Page,
     pub add: Option<AddProject>,
     pub new_pull: Option<crate::new_pull::NewPull>,
@@ -649,7 +651,7 @@ impl App {
             Msg::SetProjectsIn(..) | Msg::WipeKeep(..) | Msg::WipeArm(..) | Msg::Wipe | Msg::PickFont | Msg::FontPicked(..) | Msg::SetFont(..) |
             Msg::SetCodeFont(..) | Msg::ResetFont | Msg::FontLoaded(..) | Msg::FamiliesLoaded(..)) => return self.settings_msg(msg),
             msg @ (Msg::DragWindow | Msg::Minimize | Msg::ToggleMaximize | Msg::CloseWindow | Msg::Closed | Msg::ResizeEdge(..) |
-            Msg::CursorMoved(..) | Msg::WindowResized(..) | Msg::WindowFocus(..)) => return self.window_msg(msg),
+            Msg::CursorMoved(..) | Msg::WindowResized(..) | Msg::FullScreen(..) | Msg::WindowFocus(..)) => return self.window_msg(msg),
             msg @ (Msg::FrostShot(..) | Msg::Frosted(..)) => return self.frost_msg(msg),
             Msg::Star(c) => self.companion.control(c),
             Msg::SelectThread(id) => {
@@ -1105,6 +1107,7 @@ impl App {
 
     pub fn persist(&mut self) {
         self.bind_keys();
+        crate::frame::follow(self.tokens().s(crate::view::BAR));
         self.keep_doc();
         self.note_held();
         let r = self.store.save();

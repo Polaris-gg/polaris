@@ -30,7 +30,16 @@ nothing is saved and nobody is told.
   loop cannot be left while the system waits), or says that it stays.
 - `src/platform/macos.rs`: `asked_to_quit` and `stay`, for the program's side of it.
 
-These three functions are the only change of the public API. The approach of the drops follows the
+Last, a program that draws its title bar on macOS can say where the window's own buttons stand
+(`with_fullsize_content_view`; upstream leaves them where AppKit puts them):
+
+- `src/platform_impl/macos/buttons.rs` (new): `place_buttons`, and putting them there again
+  whenever AppKit has laid out its bar (`window_delegate.rs`).
+- `view.rs`: AppKit does not move the window then, whatever is pressed in the bar.
+- `window_delegate.rs`: a `Resized` once full screen has begun or ended, for `fullscreen()` tells
+  the truth only then.
+
+These four functions are the only change of the public API. The approach of the drops follows the
 `wl_data_device` patch for winit 0.30 described in storytold/photocraft#386 (Apache-2.0) and
 emilk/egui#8805; the code here is written against 0.30.13 and smithay-client-toolkit 0.19.2.
 

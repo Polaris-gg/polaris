@@ -517,6 +517,13 @@ pub fn asked_to_quit() -> bool {
     crate::platform_impl::asked_to_quit()
 }
 
+/// Polaris: where the buttons of every window stand (close, minimize, zoom), for a program that
+/// draws its title bar itself: `left` points from the window's left edge, with their middle
+/// `middle` points under its top edge. For the main thread.
+pub fn place_buttons(left: f64, middle: f64) {
+    crate::platform_impl::place_buttons(left, middle);
+}
+
 /// Polaris: says that the program stays, although it was asked to quit. For the main thread.
 pub fn stay() {
     crate::platform_impl::stay();

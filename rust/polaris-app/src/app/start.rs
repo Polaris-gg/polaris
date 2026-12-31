@@ -42,7 +42,7 @@ pub fn run() -> iced::Result {
         .subscription(App::subscription)
         .window(iced::window::Settings {
             size,
-            decorations: false,
+            decorations: crate::frame::FRAMED,
             transparent: true,
             blur,
             icon: crate::desktop_entry::window_icon(),
@@ -63,7 +63,10 @@ pub(super) fn platform_window() -> iced::window::settings::PlatformSpecific {
     iced::window::settings::PlatformSpecific { application_id: crate::desktop_entry::APP_ID.to_string(), ..Default::default() }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+pub(super) use crate::frame::made as platform_window;
+
+#[cfg(windows)]
 pub(super) fn platform_window() -> iced::window::settings::PlatformSpecific {
     Default::default()
 }
@@ -234,6 +237,7 @@ impl App {
             ship: Default::default(),
             open_in: Default::default(),
             focused: true,
+            full_screen: false,
             rail: Rail::Of(ProviderKind::Claude),
             copied: None,
             copies: 0,
@@ -544,6 +548,7 @@ impl App {
         let boot = Task::batch([all_git, scale, size, probe, load_providers(), crate::open_in::look(), usage, iced::system::theme().map(Msg::SystemTheme), started_again()].into_iter().chain(custom).chain(import).chain(crate::shot::boot()));
         let boot = Task::batch([boot, app.link_boot(), app.read_pictures()]);
         app.bind_keys();
+        crate::frame::follow(app.tokens().s(crate::view::BAR));
         app.split_words();
         app.drafts_opened(&[]);
         app.sight().iter().for_each(|id| app.mark_read(id));

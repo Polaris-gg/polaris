@@ -448,7 +448,7 @@ impl App {
                 .align_y(Alignment::Center),
             )
             .center_y(t.s(BAR))
-            .padding(Padding { left: 13.0, right: 12.0, ..Padding::ZERO })
+            .padding(Padding { left: self.corner_left(13.0), right: 12.0, ..Padding::ZERO })
             .width(Length::Fill),
         )
         .on_press(Msg::DragWindow)
@@ -790,7 +790,7 @@ pub fn sidebar_frame<'a>(app: &App, t: Tokens, head: El<'a>, body: El<'a>) -> El
         None => crate::cover::Source::Bytes(header_art(&st.theme, t.dark)),
     };
     // Rounded in its pixels to follow the window's corner, 1 px inside its border.
-    let picture = crate::cover::cover(source, BANNER, crate::cover::WINDOW_RADIUS - 1.0);
+    let picture = crate::cover::cover(source, BANNER, crate::cover::INNER_RADIUS);
     if app.glass().is_some() {
         // No solid color to fade into: the picture itself thins out.
         return stack![col].push_under(column![picture.fading()].width(Length::Fill).height(Length::Fill)).into();

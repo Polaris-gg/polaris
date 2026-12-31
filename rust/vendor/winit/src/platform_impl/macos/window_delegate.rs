@@ -27,6 +27,7 @@ use objc2_foundation::{
 use tracing::{trace, warn};
 
 use super::app_state::ApplicationDelegate;
+use super::buttons;
 use super::cursor::cursor_from_icon;
 use super::monitor::{self, flip_window_screen_coordinates, get_display_id};
 use super::observer::RunLoop;
@@ -165,6 +166,7 @@ declare_class!(
             trace_scope!("windowDidResize:");
             // NOTE: WindowEvent::Resized is reported in frameDidChange.
             self.emit_move_event();
+            buttons::put(self.window());
         }
 
         #[method(windowWillStartLiveResize:)]
@@ -209,6 +211,7 @@ declare_class!(
             trace_scope!("windowDidBecomeKey:");
             // TODO: center the cursor if the window had mouse grab when it
             // lost focus
+            buttons::put(self.window());
             self.queue_event(WindowEvent::Focused(true));
         }
 
@@ -224,6 +227,7 @@ declare_class!(
             // a synthetic ModifiersChanged event when we lose focus.
             self.view().reset_modifiers();
 
+            buttons::put(self.window());
             self.queue_event(WindowEvent::Focused(false));
         }
 
@@ -296,6 +300,8 @@ declare_class!(
             if let Some(target_fullscreen) = self.ivars().target_fullscreen.take() {
                 self.set_fullscreen(target_fullscreen);
             }
+            // Polaris: the last size came before the change was complete.
+            self.queue_event(WindowEvent::Resized(self.inner_size()));
         }
 
         /// Invoked when exited fullscreen
@@ -308,6 +314,9 @@ declare_class!(
             if let Some(target_fullscreen) = self.ivars().target_fullscreen.take() {
                 self.set_fullscreen(target_fullscreen);
             }
+            buttons::put(self.window());
+            // Polaris: the last size came before the change was complete.
+            self.queue_event(WindowEvent::Resized(self.inner_size()));
         }
 
         /// Invoked when fail to enter fullscreen
@@ -758,6 +767,8 @@ impl WindowDelegate {
                 ptr::null_mut(),
             )
         };
+
+        buttons::put(&window);
 
         if attrs.blur {
             delegate.set_blur(attrs.blur);

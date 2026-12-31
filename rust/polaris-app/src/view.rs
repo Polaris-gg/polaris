@@ -3,6 +3,7 @@
 
 use crate::app::*;
 use crate::bot::{Mood, Tone};
+use crate::frame::FRAMED;
 use crate::fx;
 use crate::icons::icon;
 use crate::own_icons::{IconMsg, Of};
@@ -43,7 +44,7 @@ impl canvas::Program<Msg> for CaptionGlyph {
         if over {
             let fill = if close { Color::from_rgb8(0xc4, 0x2b, 0x1c) } else { Color { a: if t.dark { 0.08 } else { 0.06 }, ..t.foreground } };
             // Close sits in the window's corner and follows its curve.
-            let radius = iced::border::Radius { top_right: if close { crate::cover::WINDOW_RADIUS - 1.0 } else { 0.0 }, ..Default::default() };
+            let radius = iced::border::Radius { top_right: if close { crate::cover::INNER_RADIUS } else { 0.0 }, ..Default::default() };
             frame.fill(&canvas::Path::rounded_rectangle(iced::Point::ORIGIN, bounds.size(), radius), fill);
         }
         let ink = if over && close { Color::WHITE } else { t.foreground };
@@ -66,6 +67,8 @@ impl canvas::Program<Msg> for CaptionGlyph {
 
 /// How wide each of the window's buttons is.
 pub(crate) const CAPTION: f32 = 46.0;
+/// What they take of a title bar's right end. On a Mac the window has the system's (`frame.rs`).
+pub(crate) const CAPTIONS: f32 = if FRAMED { 0.0 } else { 3.0 * CAPTION };
 
 /// What an end of a title bar has of the window's corner: the sidebar's switch at the left, the
 /// window's buttons at the right.
@@ -90,6 +93,9 @@ impl Corner {
 
 /// Minimize, maximize and close, at the right end of the title bar.
 pub(crate) fn caption_buttons<'a>(t: Tokens) -> El<'a> {
+    if FRAMED {
+        return space().into();
+    }
     let one = |kind: Caption, msg: Msg| -> El<'a> { mouse_area(canvas(CaptionGlyph(kind, t)).width(CAPTION).height(t.s(BAR))).on_press(msg).into() };
     row![one(Caption::Minimize, Msg::Minimize), one(Caption::Maximize, Msg::ToggleMaximize), one(Caption::Close, Msg::CloseWindow)].into()
 }
@@ -372,7 +378,7 @@ impl App {
         // Pages fade and rise in when you switch (`key` changes).
         let page_key = key_of(&(format!("{:?}", self.page), (self.page == Page::Chat).then_some(self.scene)));
         crate::anim::page(page_key);
-        let inner = crate::cover::WINDOW_RADIUS - 1.0;
+        let inner = crate::cover::INNER_RADIUS;
         let main: El<'_> = crate::anim::reveal(main, t.background, inner).rise(6.0).duration(0.22).key(page_key).into();
         let side_key = key_of(&matches!(self.page, Page::Settings(_)));
         let side: El<'_> = crate::anim::reveal(side, t.sidebar, inner).rise(4.0).duration(0.2).key(side_key).still(self.moves(Side::Sidebar)).into();
@@ -404,12 +410,12 @@ impl App {
         };
         let body = stack![row![beside, main_panel], over];
         let base = container(body)
-            .padding(1)
+            .padding(crate::frame::LINE)
             .width(Length::Fill)
             .height(Length::Fill)
             .style(move |_| container::Style {
                 background: Some(Background::Color(page_bg)),
-                border: Border { color: crate::theme::edge(t.background, t.input), width: 1.0, radius: crate::cover::WINDOW_RADIUS.into() },
+                border: Border { color: crate::theme::edge(t.background, t.input), width: crate::frame::LINE, radius: crate::cover::WINDOW_RADIUS.into() },
                 text_color: Some(t.foreground),
                 ..Default::default()
             });
@@ -533,7 +539,7 @@ impl App {
             layers = layers.push(notes);
         }
         // For screenshots, a pointer that follows a script (`shot::puppet`).
-        crate::shot::puppet(layers.push(resize_edges()))
+        crate::shot::puppet(layers.push((!FRAMED).then(resize_edges)))
     }
 
     /// The sidebar's color (see-through over a background picture and in transparent mode, where
@@ -557,8 +563,8 @@ impl App {
 
     /// [`Self::bar`] for a part of the window's width: `first` and `last` are its two ends.
     pub(crate) fn bar_line<'a>(&self, t: Tokens, left: El<'a>, right: El<'a>, first: Corner, last: Corner) -> El<'a> {
-        let first = first.at(|| self.sidebar_switch(t), t.s(ui::CONTROL) + 24.0).filter(|_| self.sidebar_hidden());
-        let last = last.at(|| caption_buttons(t), 3.0 * CAPTION);
+        let first = first.at(|| self.sidebar_switch(t), t.s(ui::CONTROL) + self.corner_left(13.0) + 11.0).filter(|_| self.sidebar_hidden());
+        let last = last.at(|| caption_buttons(t), CAPTIONS);
         let line = row![first.unwrap_or_else(|| space().width(20).into()), container(left).width(Length::Fill), right, space().width(12)].push(last).align_y(Alignment::Center);
         mouse_area(container(line).center_y(t.s(BAR)).width(Length::Fill)).on_press(Msg::DragWindow).on_double_click(Msg::ToggleMaximize).into()
     }
@@ -566,7 +572,7 @@ impl App {
     /// The sidebar's toggle, which keeps its corner while the sidebar is folded away.
     pub(crate) fn sidebar_switch<'a>(&self, t: Tokens) -> El<'a> {
         let switch = IconBtn::new("panel-left").on(Msg::ToggleSidebar).el(t, "Toggle sidebar", crate::keys::hint(crate::keys::Action::Sidebar), Position::Bottom);
-        container(switch).padding(Padding { left: 13.0, right: 11.0, ..Padding::ZERO }).into()
+        container(switch).padding(Padding { left: self.corner_left(13.0), right: 11.0, ..Padding::ZERO }).into()
     }
 
     /// A page under its title bar. "Settings / General" reads as a path (`WorkspaceBreadcrumb.tsx`).

@@ -564,6 +564,8 @@ pub enum Msg {
     GitLoaded(String, Option<(GitInfo, Option<String>)>),
     ProvidersLoaded(ProviderInfo),
     WindowResized(iced::Size),
+    /// Whether the window fills the screen (a Mac tells).
+    FullScreen(bool),
     Search(String),
     /// The settings sidebar's search field, and Enter in it (opens the first match).
     SettingsSearch(String),

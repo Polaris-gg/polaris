@@ -91,6 +91,7 @@ mod finder;
 mod fit;
 mod film;
 mod flames;
+mod frame;
 mod fx;
 mod gone;
 mod grid;
