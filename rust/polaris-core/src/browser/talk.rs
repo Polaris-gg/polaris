@@ -39,6 +39,8 @@ pub(super) enum Then {
     Marked,
     Makers,
     Pictured,
+    /// The marks are gone, and this is what was marked.
+    Unmarked(Option<Box<Marked>>),
 }
 
 #[derive(Default)]
@@ -606,6 +608,7 @@ impl Talk {
                 Vec::new()
             }
             Then::Pictured => self.all_marked(tab, r["data"].as_str().and_then(unbase64)),
+            Then::Unmarked(marked) => vec![(tab, News::Marked(marked))],
         }
     }
 

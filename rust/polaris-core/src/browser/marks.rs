@@ -159,11 +159,14 @@ impl Talk {
         self.ask(tab, "Page.captureScreenshot", json!({"format": "png"}), Then::Pictured);
     }
 
-    /// The last of the three answers is there.
+    /// The last of the three answers is there. It is told once the marks are gone: a press gets into
+    /// the page faster than words do, and they would keep it to themselves.
     pub(super) fn all_marked(&mut self, tab: Tab, picture: Option<Vec<u8>>) -> Vec<(Tab, News)> {
-        let marked = self.pages.get_mut(&tab).and_then(|page| page.marked.take());
-        self.mark(tab, None);
-        vec![(tab, News::Marked(marked.map(|marked| Box::new(Marked { picture: picture.unwrap_or_default(), ..marked }))))]
+        let Some(page) = self.pages.get_mut(&tab) else { return Vec::new() };
+        let marked = page.marked.take().map(|marked| Box::new(Marked { picture: picture.unwrap_or_default(), ..marked }));
+        let Some(beside) = page.beside.filter(|_| std::mem::take(&mut page.marking)) else { return vec![(tab, News::Marked(marked))] };
+        self.ask(tab, "Runtime.evaluate", json!({"expression": "polarisMark(null)", "contextId": beside}), Then::Unmarked(marked));
+        Vec::new()
     }
 }
 
