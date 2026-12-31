@@ -279,6 +279,7 @@ mod tests {
         assert_eq!(save(&path, "one, two", "mine", false), Saved::Changed);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "the agent's");
         assert_eq!(save(&path, "one, two", "mine", true), Saved::Done);
+        assert_eq!(save(&path, "one, two", "mine", false), Saved::Done, "it says so already");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "mine");
         std::fs::remove_dir_all(project.join(".agents")).unwrap();
         assert_eq!(save(&path, "mine", "more", false), Saved::Changed, "it is gone");

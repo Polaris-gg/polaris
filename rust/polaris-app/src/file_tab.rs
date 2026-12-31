@@ -925,6 +925,10 @@ mod tests {
         see_through(&mut app, save).await;
         let clash = |app: &App| app.files.get(id).unwrap().writing.as_ref().unwrap().clash;
         assert!(clash(&app) && now() == "theirs\n" && text(&app).contains("let a"));
+        // A strip says so over the text, in which one can go on writing meanwhile.
+        hand.look(&mut app);
+        hand.types(&mut app, "zz");
+        assert!(text(&app).contains("zz"));
         // The window stays once for that.
         let before = app.notes.latest();
         drop(app.update(Msg::CloseWindow));

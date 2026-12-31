@@ -232,8 +232,13 @@ pub fn save(path: &Path, before: &str, text: &str, anyway: bool) -> Saved {
     // One after the other: what is written last is what was edited last.
     static ONE: Mutex<()> = Mutex::new(());
     let _one = ONE.lock();
-    if !anyway && std::fs::read_to_string(path).map_or(true, |now| now != before) {
-        return Saved::Changed;
+    if !anyway {
+        match std::fs::read_to_string(path) {
+            // Whoever changed it had the same idea.
+            Ok(now) if now == text => return Saved::Done,
+            Ok(now) if now == before => {}
+            _ => return Saved::Changed,
+        }
     }
     std::fs::write(path, text).map_or_else(|why| Saved::Failed(why.to_string()), |()| Saved::Done)
 }
