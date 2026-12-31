@@ -4,7 +4,7 @@
 
 use iced::keyboard::key::Named;
 use iced::keyboard::{Key, Modifiers};
-use polaris_core::keywords::{Combo, Keyword, holder};
+use polaris_core::keywords::{Combo, Keyword, MAC_COMMAND, holder};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex, PoisonError, RwLock, RwLockReadGuard};
@@ -281,7 +281,14 @@ pub fn command_held() -> bool {
 const MAC: bool = cfg!(target_os = "macos");
 
 /// The name of the command key on this system.
-pub const COMMAND: &str = if MAC { "Cmd" } else { "Ctrl" };
+pub const COMMAND: &str = if MAC { MAC_COMMAND } else { "Ctrl" };
+
+/// "Alt+K", held with the command key, as a hint writes it on this system.
+#[cfg(test)]
+pub fn said(keys: &str) -> String {
+    let (held, key) = keys.rsplit_once('+').unwrap_or(("", keys));
+    Combo::of(key, true, held.contains("Alt"), held.contains("Shift")).label(COMMAND)
+}
 
 /// The keys without a character that can be part of a shortcut, by their names in a [`Combo`].
 const NAMED: [(Named, &str); 26] = [
@@ -475,10 +482,10 @@ mod tests {
         // An action with two rows is shown with the first keys it has.
         assert_eq!((does(Combo::of("f2", false, false, false)), bound.hints[&Action::NewThread]), (Some(Action::NewThread), "F2"));
         assert_eq!(does(with("k")), Some(Action::Palette), "a name this app does not know takes nothing away");
-        assert_eq!(bound.hints[&Action::Sidebar], format!("{COMMAND}+E"));
+        assert_eq!(bound.hints[&Action::Sidebar], said("E"));
         // The composer's own stays as it is.
         let bound = Bound::of(&[("thread.editQueuedMessage".to_owned(), None)].into(), &[]);
-        assert_eq!(bound.hints[&Action::EditQueued], "Alt+Up");
+        assert_eq!(bound.hints[&Action::EditQueued], held_with_alt("up"));
     }
 
     #[test]
@@ -508,9 +515,9 @@ mod tests {
             assert_eq!(clash(&s.keys(), Asks::Row(at), &[]), None, "{}", s.id);
         }
         let why = clash(&with("d"), Asks::Row(row("terminal.toggle")), &[]).unwrap().why;
-        assert_eq!(why, format!("{COMMAND}+D is taken: “Show or hide the changes”."));
+        assert_eq!(why, format!("{} is taken: “Show or hide the changes”.", said("D")));
         let why = clash(&with_shift("d"), Asks::Row(row("terminal.toggle")), &[]).unwrap().why;
-        assert_eq!(why, format!("{COMMAND}+Shift+D is taken in a terminal: “Split the terminal, one above the other”."));
+        assert_eq!(why, format!("{} is taken in a terminal: “Split the terminal, one above the other”.", said("Shift+D")));
         assert_eq!(clash(&with_shift("d"), Asks::Row(row("usage.open")), &[]), None, "the others are not heard there");
     }
 
@@ -552,9 +559,9 @@ mod tests {
         // Free: Alt with a digit, the command key with Alt and a letter nobody has.
         assert_eq!((why(Combo::of("2", false, true, false), second), why(Combo::of("k", true, true, false), second)), (None, None));
         // The app's own shortcuts, with the words Settings lists them under, and who has them.
-        assert_eq!(clash(&with("b"), second, &list), Some(Clash { why: format!("{COMMAND}+B is taken: “Show or hide the sidebar”."), row: Some(row("sidebar.toggle")) }));
-        assert_eq!(why(with_shift("M"), second), Some(format!("{COMMAND}+Shift+M is taken: “Choose the model”.")));
-        assert_eq!(why(Combo::of("b", true, true, false), second), Some(format!("{COMMAND}+Alt+B is taken: “Show or hide the right panel”.")));
+        assert_eq!(clash(&with("b"), second, &list), Some(Clash { why: format!("{} is taken: “Show or hide the sidebar”.", said("B")), row: Some(row("sidebar.toggle")) }));
+        assert_eq!(why(with_shift("M"), second), Some(format!("{} is taken: “Choose the model”.", said("Shift+M"))));
+        assert_eq!(why(Combo::of("b", true, true, false), second), Some(format!("{} is taken: “Show or hide the right panel”.", said("Alt+B"))));
         assert_eq!(why(with("b"), Asks::Row(row("sidebar.toggle"))), None, "its own");
         // What every text field does with the command key: nobody can give that up.
         for (key, shift, what) in [("c", false, "Copy"), ("v", false, "Paste"), ("z", true, "Redo"), ("a", false, "Select all")] {
@@ -562,28 +569,32 @@ mod tests {
         }
         assert_eq!(kept(&Combo::of("c", true, true, false)), None, "with Alt as well it is another key");
         assert_eq!(kept(&Combo::of("c", false, true, false)), None, "and so it is without the command key");
-        assert_eq!(clash(&with("enter"), Asks::Script, &list), Some(Clash { why: format!("{COMMAND}+Enter is taken: “Send the message”."), row: None }));
+        assert_eq!(clash(&with("enter"), Asks::Script, &list), Some(Clash { why: format!("{} is taken: “Send the message”.", said("Enter")), row: None }));
         assert!(kept(&with("left")).is_some() && kept(&with("backspace")).is_some() && kept(&Combo::of("left", true, true, false)).is_none());
         assert!(kept(&Combo::of("enter", true, true, false)).is_none() && kept(&with("pagedown")).is_some() && kept(&with("tab")).is_none());
         // Another keyword's shortcut; its own is no clash.
         let first = Combo::of("1", false, true, false);
-        assert_eq!(why(first.clone(), second).as_deref(), Some("Alt+1 already puts in “polaris-core”."));
+        assert_eq!(why(first.clone(), second).as_deref(), Some(format!("{} already puts in “polaris-core”.", held_with_alt("1")).as_str()));
         assert_eq!((why(first.clone(), Asks::Keyword(0)), why(first, Asks::Script).is_some()), (None, true));
         // No modifier that types nothing: no shortcut.
         assert!(why(Combo::of("k", false, false, true), second).unwrap().starts_with("A shortcut needs"));
     }
 
+    fn held_with_alt(key: &str) -> String {
+        Combo::of(key, false, true, false).label(COMMAND)
+    }
+
     #[test]
     fn hints_name_the_first_key_of_an_action() {
-        assert_eq!(hint(Action::NewThread), Some(format!("{COMMAND}+N").as_str()));
-        assert_eq!(hint(Action::NewThreadHere), Some(format!("{COMMAND}+Shift+N").as_str()));
-        assert_eq!(hint(Action::NewComputerThread), Some(format!("{COMMAND}+Alt+N").as_str()));
-        assert_eq!(hint(Action::RightPanel), Some(format!("{COMMAND}+Alt+B").as_str()));
-        assert_eq!(hint(Action::SteerQueued), Some(format!("{COMMAND}+Shift+Enter").as_str()));
-        assert_eq!(hint(Action::EditQueued), Some("Alt+Up"), "no command key with this one");
-        assert_eq!(hint(Action::Nth(0)), Some(format!("{COMMAND}+1").as_str()));
-        assert_eq!(hint(Action::Appearance), Some(format!("{COMMAND}+Alt+Shift+A").as_str()));
-        assert_eq!(hint_of("chat.newToo"), Some(format!("{COMMAND}+Shift+O")));
+        assert_eq!(hint(Action::NewThread), Some(said("N").as_str()));
+        assert_eq!(hint(Action::NewThreadHere), Some(said("Shift+N").as_str()));
+        assert_eq!(hint(Action::NewComputerThread), Some(said("Alt+N").as_str()));
+        assert_eq!(hint(Action::RightPanel), Some(said("Alt+B").as_str()));
+        assert_eq!(hint(Action::SteerQueued), Some(said("Shift+Enter").as_str()));
+        assert_eq!(hint(Action::EditQueued), Some(held_with_alt("up").as_str()), "no command key with this one");
+        assert_eq!(hint(Action::Nth(0)), Some(said("1").as_str()));
+        assert_eq!(hint(Action::Appearance), Some(said("Alt+Shift+A").as_str()));
+        assert_eq!(hint_of("chat.newToo"), Some(said("Shift+O")));
         // The same words are kept once.
         assert!(std::ptr::eq(lasting("F9".into()), lasting("F9".into())));
     }

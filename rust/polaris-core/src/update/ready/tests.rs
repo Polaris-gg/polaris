@@ -87,7 +87,8 @@ fn run(tool: &str, args: &[&str], dir: &Path) {
 /// Makes a program that says its version (or cannot start), and the package of it for this system.
 fn pack(dir: &Path, form: &Form, good: bool) {
     let inner = match form {
-        Form::App(_) => "Polaris.app/Contents/MacOS/polaris",
+        // As `packaging/macos.sh` calls it. The copy in use may have another name.
+        Form::App(_) => "Polaris Rust.app/Contents/MacOS/polaris",
         Form::Program(_) if cfg!(windows) => "Polaris/polaris.exe",
         _ => "polaris-rust",
     };
@@ -104,7 +105,7 @@ fn pack(dir: &Path, form: &Form, good: bool) {
     let name = form.package();
     match form {
         Form::AppImage(_) => drop(std::fs::copy(&program, dir.join(name)).unwrap()),
-        Form::App(_) => run("/usr/bin/ditto", &["-c", "-k", "--keepParent", "Polaris.app", &name], dir),
+        Form::App(_) => run("/usr/bin/ditto", &["-c", "-k", "--keepParent", "Polaris Rust.app", &name], dir),
         Form::Program(_) if cfg!(windows) => {
             let tar = Path::new(&std::env::var_os("SystemRoot").unwrap()).join("System32").join("tar.exe");
             run(&tar.to_string_lossy(), &["-a", "-cf", &name, "Polaris"], dir);
@@ -168,6 +169,8 @@ async fn a_copy_is_replaced_with_what_lies_ready() {
             }
         }
         assert!(!form.place().with_extension("update").exists());
+        #[cfg(target_os = "macos")]
+        guarded(form.place(), &root.join("guarded.app")).await;
     }
     let gone = look_at(&serve(root.join("nothing")), Line::Newest, &forms[0], &build(OURS), "0.2.0").await;
     assert_eq!(gone.unwrap_err().to_string(), "GitHub answered 404");
@@ -181,4 +184,17 @@ fn the_checksum_is_the_usual_one() {
     std::fs::write(&file, "abc").unwrap();
     assert_eq!(sum_of(&file).unwrap(), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
     std::fs::remove_file(&file).unwrap();
+}
+
+/// An app that macOS lets nobody move: the words say where to allow it, and no copy stays beside it.
+#[cfg(target_os = "macos")]
+async fn guarded(app: &Path, new: &Path) {
+    let run = |program: &str, what: &std::ffi::OsStr, on: &Path| assert!(std::process::Command::new(program).arg(what).arg(on).status().unwrap().success());
+    run("/usr/bin/ditto", app.as_os_str(), new);
+    run("/usr/bin/chflags", "uchg".as_ref(), app);
+    let why = swap(new, app).await.unwrap_err().to_string();
+    run("/usr/bin/chflags", "nouchg".as_ref(), app);
+    assert!(why.contains("App Management"), "{why}");
+    let beside = std::fs::read_dir(app.parent().unwrap()).unwrap().count();
+    assert_eq!((app.exists(), beside), (true, 1));
 }

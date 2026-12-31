@@ -217,6 +217,7 @@ fn stroke(words: &str) -> Option<(Pressed, keyboard::Modifiers)> {
             "ctrl" => held |= Modifiers::CTRL,
             "alt" => held |= Modifiers::ALT,
             "cmd" => held |= Modifiers::LOGO,
+            polaris_core::keywords::MAC_COMMAND => held |= Modifiers::COMMAND,
             "escape" => key = Some(Pressed::Named(Named::Escape)),
             name => match (crate::keys::named(name), letters.next(), letters.next()) {
                 (Some(named), ..) => key = Some(Pressed::Named(named)),

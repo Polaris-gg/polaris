@@ -123,6 +123,12 @@ jobs:
         if: matrix.part == 'Test'
         run: cargo test --workspace --locked
 
+      - name: Test the install script
+        if: runner.os != 'Windows' && matrix.part == 'Test'
+        run: |
+          if command -v shellcheck >/dev/null; then shellcheck packaging/install.sh packaging/install-test.sh; fi
+          sh packaging/install-test.sh
+
       # Web pages, with the browser this machine has (where it has none, the test says so and ends).
       - name: Test with a real browser
         if: matrix.part == 'Test'
@@ -267,7 +273,7 @@ jobs:
           if ! gh release view rust-latest --repo "$REPO" >/dev/null 2>&1; then
             gh release create rust-latest --repo "$REPO" --target "$SHA" \
               --title "Polaris Rust (latest main build)" \
-              --notes "Latest build of main for Linux, macOS and Windows. Install on Linux with: curl -fsSL https://raw.githubusercontent.com/polaris-gg/polaris/main/rust/packaging/install.sh | sh" \
+              --notes "Latest build of main for Linux, macOS and Windows. Install on macOS and Linux with: curl -fsSL https://raw.githubusercontent.com/polaris-gg/polaris/main/rust/packaging/install.sh | sh" \
               --latest=false --prerelease
           fi
           # An older build that finishes late leaves a newer one alone. The notes name

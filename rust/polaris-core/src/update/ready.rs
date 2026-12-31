@@ -276,21 +276,23 @@ async fn unpack(form: &Form, file: &Path, dir: &Path) -> Result<PathBuf> {
         Form::App(_) => {
             let mut ditto = crate::platform::acmd("/usr/bin/ditto");
             ditto.arg("-xk").arg(file).arg(&out);
-            (ditto, out.join("Polaris.app"))
+            (ditto, None)
         }
         Form::Program(_) => {
             // Windows' own reads zip files; one that came along with git may not.
             let own = std::env::var_os("SystemRoot").map(|root| Path::new(&root).join("System32").join("tar.exe")).filter(|_| cfg!(windows));
             let mut tar = crate::platform::acmd(own.unwrap_or_else(|| "tar".into()));
             tar.arg("-xf").arg(file).arg("-C").arg(&out);
-            (tar, if cfg!(windows) { out.join("Polaris").join("polaris.exe") } else { out.join("polaris-rust") })
+            (tar, Some(if cfg!(windows) { out.join("Polaris").join("polaris.exe") } else { out.join("polaris-rust") }))
         }
     };
     let ran = tool.output().await.context("nothing to unpack the download with")?;
-    if !ran.status.success() || !new.exists() {
-        bail!("{} could not be unpacked. {}", file.file_name().unwrap_or_default().to_string_lossy(), String::from_utf8_lossy(&ran.stderr).trim());
+    // An app is known by its ending. Its name is "Polaris Rust.app" now, and may be another one.
+    let app = || std::fs::read_dir(&out).ok()?.flatten().map(|entry| entry.path()).find(|path| path.extension().is_some_and(|end| end == "app"));
+    match new.or_else(app).filter(|new| ran.status.success() && new.exists()) {
+        Some(new) => Ok(new),
+        None => bail!("{} could not be unpacked. {}", file.file_name().unwrap_or_default().to_string_lossy(), String::from_utf8_lossy(&ran.stderr).trim()),
     }
-    Ok(new)
 }
 
 /// Whether the new program runs on this computer at all: it is asked for its version.
@@ -305,6 +307,9 @@ async fn starts(program: &Path) -> Result<()> {
     bail!("The new version does not run on this computer, so nothing was changed: {why}")
 }
 
+/// `EPERM`.
+const NOT_PERMITTED: i32 = 1;
+
 /// Puts the new app where the old one is. The running one keeps the files it has open.
 async fn swap(new: &Path, app: &Path) -> Result<()> {
     let [next, old] = ["update", "old"].map(|end| app.with_extension(format!("app.{end}")));
@@ -317,7 +322,14 @@ async fn swap(new: &Path, app: &Path) -> Result<()> {
         let _ = std::fs::remove_dir_all(&next);
         bail!("Could not write next to {}: {}", app.display(), String::from_utf8_lossy(&copied.stderr).trim());
     }
-    std::fs::rename(app, &old).context("could not move the running app aside")?;
+    if let Err(e) = std::fs::rename(app, &old) {
+        let _ = std::fs::remove_dir_all(&next);
+        // The folder may be written to, or there would be no copy in it: macOS itself guards its apps.
+        if e.raw_os_error() == Some(NOT_PERMITTED) {
+            bail!("macOS does not let Polaris replace itself. Allow it in System Settings, under Privacy & Security, App Management, and press Update again.");
+        }
+        return Err(e).context("could not move the running app aside");
+    }
     if let Err(e) = std::fs::rename(&next, app) {
         let _ = std::fs::rename(&old, app);
         return Err(e).with_context(|| format!("could not replace {}", app.display()));

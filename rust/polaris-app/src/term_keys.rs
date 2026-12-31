@@ -3,6 +3,7 @@
 
 use iced::keyboard::key::{Named, Physical};
 use iced::keyboard::{Key, Modifiers};
+use polaris_core::keywords::Combo;
 use polaris_core::terminal::emulator::term::TermMode;
 
 /// A key press as the window tells of it.
@@ -72,16 +73,14 @@ pub fn own(key: &Key, held: Modifiers) -> Option<Own> {
     found.filter(|_| held.command() && !held.alt()).map(|(own, ..)| *own)
 }
 
-/// Its keys, as they are written on them.
-pub fn caps(own: Own) -> Vec<String> {
+pub fn keys(own: Own) -> Combo {
     let (_, key, shift, _) = OWN.iter().find(|(o, ..)| *o == own).expect("all are in the list");
-    let shift = shift.then(|| "Shift".to_owned());
-    [crate::keys::COMMAND.to_owned()].into_iter().chain(shift).chain([key.to_uppercase()]).collect()
+    Combo::of(key, true, false, *shift)
 }
 
 /// "Ctrl+Shift+D".
 pub fn hint(own: Own) -> String {
-    caps(own).join("+")
+    keys(own).label(crate::keys::COMMAND)
 }
 
 fn send(bytes: impl Into<Vec<u8>>) -> Does {
@@ -369,7 +368,7 @@ mod tests {
         assert_eq!(own(&key("d"), Modifiers::COMMAND), Some(Own::Split));
         assert_eq!((own(&key("D"), Modifiers::COMMAND | Modifiers::SHIFT), own(&key("d"), Modifiers::COMMAND)), (Some(Own::Stack), Some(Own::Split)));
         assert_eq!((own(&key("k"), Modifiers::COMMAND), own(&key("j"), Modifiers::empty()), own(&key("n"), Modifiers::COMMAND | Modifiers::ALT)), (None, None, None));
-        assert_eq!(hint(Own::Stack), format!("{}+Shift+D", crate::keys::COMMAND));
+        assert_eq!(hint(Own::Stack), crate::keys::said("Shift+D"));
     }
 
     #[test]

@@ -9,8 +9,10 @@
 | System | Download |
 | --- | --- |
 | **Windows** | [Installer](https://github.com/polaris-gg/polaris/releases/latest/download/Polaris-windows-x86_64-setup.exe) · [Installer for ARM](https://github.com/polaris-gg/polaris/releases/latest/download/Polaris-windows-aarch64-setup.exe) |
-| **macOS 11 or later** | [Disk image](https://github.com/polaris-gg/polaris/releases/latest/download/Polaris-macos-universal.dmg) for Intel and Apple silicon |
-| **Linux** | [AppImage](https://github.com/polaris-gg/polaris/releases/latest/download/Polaris-linux-x86_64.AppImage) · [`.deb`](https://github.com/polaris-gg/polaris/releases/latest/download/Polaris-linux-x86_64.deb) · or one line in a terminal: |
+| **macOS 11 or later** | [Disk image](https://github.com/polaris-gg/polaris/releases/latest/download/Polaris-macos-universal.dmg) for Intel and Apple silicon, or the line below |
+| **Linux** | [AppImage](https://github.com/polaris-gg/polaris/releases/latest/download/Polaris-linux-x86_64.AppImage) · [`.deb`](https://github.com/polaris-gg/polaris/releases/latest/download/Polaris-linux-x86_64.deb) · or the line below |
+
+On macOS and Linux, one line in a terminal installs Polaris. Run it again to update:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/polaris-gg/polaris/main/rust/packaging/install.sh | sh
@@ -18,7 +20,7 @@ curl -fsSL https://raw.githubusercontent.com/polaris-gg/polaris/main/rust/packag
 
 There is more on the [release page](https://github.com/polaris-gg/polaris/releases/latest): `.deb`, `.zip`, Linux on ARM, checksums. If you like living on the edge, take the [newest build of `main`](https://github.com/polaris-gg/polaris/releases/tag/rust-latest).
 
-Polaris is not signed by Microsoft or Apple, so your system warns you once. On Windows click **More info**, then **Run anyway**. On macOS right-click the app and choose **Open**. Stuck? See [Installing Polaris](docs/install.md).
+Polaris is not signed by Microsoft or Apple, so your system warns you once. On Windows click **More info**, then **Run anyway**. On macOS take the line above, and nothing asks; an app from the disk image is let in under **System Settings → Privacy & Security → Open Anyway**. Stuck? See [Installing Polaris](docs/install.md).
 
 Then open **Settings → Providers**. Polaris finds the agents you have, installs the ones you want and signs you in. From then on it keeps itself up to date, if you let it: **Settings → Updates**.
 
