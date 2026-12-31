@@ -5,9 +5,9 @@
 //! never shows up in the process list. Read-only: the token file is not changed,
 //! and an expired token is reported, not refreshed (Claude Code refreshes it).
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use serde_json::Value;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tokio::io::AsyncWriteExt;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -92,8 +92,24 @@ fn credentials_path() -> PathBuf {
     home.join(".credentials.json")
 }
 
+/// What Claude Code keeps of its sign-in in this file. On a Mac that is in the Keychain, so there
+/// a computer that has Claude Code still has no file.
+fn signed_in(file: &Path) -> Result<String> {
+    std::fs::read_to_string(file).map_err(|e| {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            return anyhow!(e).context("Could not read Claude Code's sign-in");
+        }
+        let in_use = file.parent().is_some_and(Path::is_dir);
+        anyhow!(if cfg!(target_os = "macos") && in_use {
+            "Claude Code keeps its sign-in in the Mac's Keychain, so its limits cannot be shown here."
+        } else {
+            "Sign in to Claude Code to see its limits here."
+        })
+    })
+}
+
 pub async fn fetch() -> Result<Usage> {
-    let raw = std::fs::read_to_string(credentials_path()).context("Not signed in to Claude Code (no credentials found)")?;
+    let raw = signed_in(&credentials_path())?;
     let creds: Value = serde_json::from_str(&raw).context("Could not read Claude Code's credentials")?;
     let oauth = &creds["claudeAiOauth"];
     let token = oauth["accessToken"].as_str().context("Claude Code is signed in without a subscription (no usage to show)")?;
@@ -217,6 +233,20 @@ pub(crate) fn tests_iso(secs: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn without_a_sign_in_the_words_say_what_to_do() {
+        let dir = std::env::temp_dir().join(format!("polaris-sign-in-{}", std::process::id()));
+        let file = dir.join(".credentials.json");
+        assert_eq!(signed_in(&file).unwrap_err().to_string(), "Sign in to Claude Code to see its limits here.");
+        std::fs::create_dir_all(&dir).unwrap();
+        let why = format!("{:#}", signed_in(&file).unwrap_err());
+        assert_eq!(why.contains("Keychain"), cfg!(target_os = "macos"), "{why}");
+        assert!(!why.contains("os error"), "{why}");
+        std::fs::write(&file, "{}").unwrap();
+        assert_eq!(signed_in(&file).unwrap(), "{}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn iso_to_unix() {
