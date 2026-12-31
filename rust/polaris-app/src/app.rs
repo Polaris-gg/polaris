@@ -958,6 +958,7 @@ impl App {
                 self.ticks += 1;
                 let threads = &self.store.state.threads;
                 self.scripts.keep(|id| threads.iter().any(|t| t.id == id));
+                self.forget_places();
                 self.refresh_matugen();
                 if std::mem::take(&mut self.save_soon) {
                     self.persist();

@@ -1,5 +1,5 @@
-//! Dropping a thread on a part of the sidebar: on the pinned ones, at a place among them, on the
-//! active ones, or on the settled ones (`resolveSidebarDropVerb` in `Sidebar.logic.ts` of the
+//! Dropping a thread on a part of the sidebar: on the pinned ones or on the active ones, at a place
+//! among them, or on the settled ones (`resolveSidebarDropVerb` in `Sidebar.logic.ts` of the
 //! Electron app). Dropping it on the chat is `split.rs`'s matter.
 
 use crate::app::*;
@@ -16,7 +16,7 @@ use iced::advanced::widget::{Operation, Tree, tree};
 use iced::advanced::{Clipboard, Shell, Widget, overlay};
 use iced::widget::{container, row, space};
 use iced::{Alignment, Border, Color, Event, Length, Padding, Rectangle, Size, Task, Vector, mouse, window};
-use polaris_core::model::now_secs;
+use polaris_core::model::{Thread, now_secs};
 use polaris_core::settle::{self, Place};
 
 /// So close to where it was picked up nothing happens to a thread. The names of the parts come in
@@ -28,7 +28,8 @@ const NEAR: f32 = 24.0;
 pub enum Landing {
     /// In front of the pinned one with this number, of those that are listed, or after the last.
     Pinned(usize),
-    Active,
+    /// The same among the active ones.
+    Active(usize),
     Settled,
 }
 
@@ -36,7 +37,7 @@ pub enum Landing {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verb {
     Pin,
-    /// To another place among the pinned ones.
+    /// To another place among the pinned ones, or among the active ones.
     Move,
     Unpin,
     Settle,
@@ -44,18 +45,17 @@ pub enum Verb {
     Wake,
 }
 
-/// `pinned`: its number among the pinned ones that are listed, if it stands there.
-fn verb(place: Place, pinned: Option<usize>, runs: bool, to: Landing) -> Option<Verb> {
+/// `pinned` and `listed`: its number among the pinned and among the active ones that are listed, if
+/// it stands there.
+fn verb(place: Place, pinned: Option<usize>, listed: Option<usize>, runs: bool, to: Landing) -> Option<Verb> {
+    // Right in front of itself or after itself it is where it was.
+    let moved = |now: usize, at: usize| (at != now && at != now + 1).then_some(Verb::Move);
     match (place, to) {
-        (Place::Active, Landing::Pinned(at)) => match pinned {
-            // Right in front of itself or after itself it is where it was.
-            Some(now) => (at != now && at != now + 1).then_some(Verb::Move),
-            None => Some(Verb::Pin),
-        },
+        (Place::Active, Landing::Pinned(at)) => pinned.map_or(Some(Verb::Pin), |now| moved(now, at)),
         (_, Landing::Pinned(_)) => Some(Verb::Pin),
-        (Place::Active, Landing::Active) => pinned.map(|_| Verb::Unpin),
-        (Place::Snoozed, Landing::Active) => Some(Verb::Wake),
-        (Place::Settled, Landing::Active) => Some(Verb::Unsettle),
+        (Place::Active, Landing::Active(at)) => if pinned.is_some() { Some(Verb::Unpin) } else { listed.and_then(|now| moved(now, at)) },
+        (Place::Snoozed, Landing::Active(_)) => Some(Verb::Wake),
+        (Place::Settled, Landing::Active(_)) => Some(Verb::Unsettle),
         (Place::Settled, Landing::Settled) => None,
         (_, Landing::Settled) => (!runs).then_some(Verb::Settle),
     }
@@ -71,17 +71,74 @@ impl App {
     pub(crate) fn lands(&self) -> Option<(Landing, Verb)> {
         let (id, to) = (self.dragged.as_deref()?, self.landing?);
         let th = self.thread(id).filter(|_| self.over_sidebar() && self.picked_up.distance(self.cursor) > NEAR)?;
-        let pinned = self.listing().pinned.iter().position(|pin| pin.id == id);
+        let all = self.listing();
+        let number = |rows: &[&Thread]| rows.iter().position(|row| row.id == id);
+        let (pinned, listed) = (number(&all.pinned), number(&all.inbox));
         let runs = self.store.state.crew(id).iter().any(|a| self.running.contains_key(&a.id));
-        Some((to, verb(self.place(th, now_secs()), pinned, runs, to)?))
+        Some((to, verb(self.place(th, now_secs()), pinned, listed, runs, to)?))
     }
 
     /// Does it.
     pub(crate) fn land(&mut self, id: &str, (to, verb): (Landing, Verb)) -> Task<Msg> {
-        let id = id.to_owned();
+        let next = self.follower(to);
+        let task = self.lands_there(id.to_owned(), to, verb);
+        if let Some(next) = next {
+            self.arrange(id, next.as_deref());
+        }
+        task
+    }
+
+    /// The active one a thread comes in front of that lands there: `Some(None)`: it is the last.
+    /// `None`: it lands elsewhere, or where there are none.
+    fn follower(&self, to: Landing) -> Option<Option<String>> {
+        let Landing::Active(at) = to else { return None };
+        let listed = self.listing().inbox;
+        if let Some(next) = listed.get(at) {
+            return Some(Some(next.id.clone()));
+        }
+        // More may be there than the list shows, which can be narrowed to a project.
+        let last = &listed.last()?.id;
+        Some(self.active_order().into_iter().skip_while(|row| row != last).nth(1))
+    }
+
+    /// All active threads but the pinned ones, as they are listed, with those that work.
+    fn active_order(&self) -> Vec<String> {
+        let (now, state) = (now_secs(), &self.store.state);
+        let mut rows: Vec<&Thread> = self.threads_in_sight().into_iter().filter(|th| !state.is_pinned(&th.id) && self.place(th, now) == Place::Active).collect();
+        rows.sort_by_key(|th| state.place_of(&th.id));
+        rows.into_iter().map(|th| th.id.clone()).collect()
+    }
+
+    /// Gives an active thread a place, unless it stands there by itself.
+    fn arrange(&mut self, id: &str, next: Option<&str>) {
+        let rows = self.active_order();
+        let stands = rows.iter().position(|row| row == id).is_some_and(|at| rows.get(at + 1).map(String::as_str) == next);
+        if !stands && next != Some(id) {
+            self.store.state.arrange(&rows, id, next);
+            self.persist();
+        }
+    }
+
+    /// What was put away or pinned loses its place: when it is back it leads, as a new one does.
+    pub(crate) fn forget_places(&mut self) {
+        if self.store.state.placed.is_empty() {
+            return;
+        }
+        let rows = self.active_order();
+        let placed = &mut self.store.state.placed;
+        let many = placed.len();
+        placed.retain(|id| rows.contains(id));
+        if placed.len() < many {
+            self.persist();
+        }
+    }
+
+    fn lands_there(&mut self, id: String, to: Landing, verb: Verb) -> Task<Msg> {
         match (verb, to) {
             (Verb::Settle, _) => self.update_inner(Msg::Settle(id, true)),
             (Verb::Unsettle, _) => self.update_inner(Msg::Settle(id, false)),
+            // All there is to it is its place.
+            (Verb::Move, Landing::Active(_)) => Task::none(),
             (Verb::Pin | Verb::Move, to) => {
                 let at = if let Landing::Pinned(at) = to { at } else { 0 };
                 let next = self.listing().pinned.get(at).map(|th| th.id.clone());
@@ -182,11 +239,11 @@ fn under(rows: &[(f32, f32)], over: &[Halves], y: f32) -> Option<Landing> {
     halves.map(|(upper, lower)| if y < (from + to) / 2.0 { upper } else { lower })
 }
 
-/// Where the line goes that shows the place among the pinned ones: over the row with this number,
-/// or under it (`true`).
-fn gap(over: &[Halves], at: usize) -> Option<(usize, bool)> {
-    let before = over.iter().position(|halves| *halves == Some((Landing::Pinned(at), Landing::Pinned(at + 1))));
-    let after = || over.iter().rposition(|halves| halves.is_some_and(|(_, lower)| lower == Landing::Pinned(at)));
+/// Where the line goes that shows the place among the pinned or the active ones: over the row with
+/// this number, or under it (`true`).
+fn gap(over: &[Halves], at: Landing) -> Option<(usize, bool)> {
+    let before = over.iter().position(|halves| halves.is_some_and(|(upper, lower)| upper == at && lower != at));
+    let after = || over.iter().rposition(|halves| halves.is_some_and(|(_, lower)| lower == at));
     before.map(|i| (i, false)).or_else(|| after().map(|i| (i, true)))
 }
 
@@ -258,7 +315,7 @@ impl Widget<Msg, iced::Theme, iced::Renderer> for Zones<'_> {
                 let bounds = Rectangle { y: b.y + 2.0, height: b.height - 4.0, ..b };
                 renderer.fill_quad(Quad { bounds, border: Border { radius: 8.0.into(), ..Default::default() }, ..Default::default() }, flight.veil);
             }
-            if let Some(Landing::Pinned(at)) = flight.lands
+            if let Some(at @ (Landing::Pinned(_) | Landing::Active(_))) = flight.lands
                 && let Some((i, under)) = gap(&self.over, at)
                 && let Some(b) = row(i)
             {
@@ -290,13 +347,17 @@ mod tests {
     #[test]
     fn each_part_does_its_own_to_a_thread() {
         use Landing::*;
-        let all = |place, pinned| [Pinned(0), Pinned(1), Pinned(2), Active, Settled].map(|to| verb(place, pinned, false, to));
+        let all = |place, pinned| [Pinned(0), Pinned(1), Pinned(2), Active(0), Settled].map(|to| verb(place, pinned, None, false, to));
         assert_eq!(all(Place::Active, None), [Some(Verb::Pin), Some(Verb::Pin), Some(Verb::Pin), None, Some(Verb::Settle)]);
         assert_eq!(all(Place::Active, Some(0)), [None, None, Some(Verb::Move), Some(Verb::Unpin), Some(Verb::Settle)]);
         assert_eq!(all(Place::Active, Some(1)), [Some(Verb::Move), None, None, Some(Verb::Unpin), Some(Verb::Settle)]);
         assert_eq!(all(Place::Snoozed, None), [Some(Verb::Pin), Some(Verb::Pin), Some(Verb::Pin), Some(Verb::Wake), Some(Verb::Settle)]);
         assert_eq!(all(Place::Settled, None), [Some(Verb::Pin), Some(Verb::Pin), Some(Verb::Pin), Some(Verb::Unsettle), None]);
-        assert_eq!(verb(Place::Active, None, true, Settled), None, "its agent works");
+        assert_eq!(verb(Place::Active, None, Some(0), true, Settled), None, "its agent works");
+        // The second of the active ones, which can also be moved while it is pinned or works.
+        let moves = |pinned, listed| [0, 1, 2, 3].map(|at| verb(Place::Active, pinned, listed, true, Active(at)));
+        assert_eq!(moves(None, Some(1)), [Some(Verb::Move), None, None, Some(Verb::Move)]);
+        assert_eq!((moves(Some(0), None), moves(None, None)), ([Some(Verb::Unpin); 4], [None; 4]));
     }
 
     #[test]
@@ -304,16 +365,17 @@ mod tests {
         use Landing::*;
         // The name of the pinned ones, two of them, that of the active ones, one of those, and one
         // that takes none.
-        let over = [Some((Pinned(0), Pinned(0))), Some((Pinned(0), Pinned(1))), Some((Pinned(1), Pinned(2))), Some((Active, Active)), Some((Active, Active)), None];
+        let over = [Some((Pinned(0), Pinned(0))), Some((Pinned(0), Pinned(1))), Some((Pinned(1), Pinned(2))), Some((Active(0), Active(0))), Some((Active(0), Active(1))), None];
         let rows = [(0.0, 24.0), (25.0, 107.0), (108.0, 190.0), (191.0, 215.0), (216.0, 298.0), (299.0, 331.0)];
         let at = |y| under(&rows, &over, y);
         assert_eq!([-50.0, 10.0, 30.0, 100.0].map(at), [Some(Pinned(0)), Some(Pinned(0)), Some(Pinned(0)), Some(Pinned(1))]);
-        assert_eq!([107.4, 107.6, 189.0, 200.0, 250.0, 310.0, 900.0].map(at), [Some(Pinned(1)), Some(Pinned(1)), Some(Pinned(2)), Some(Active), Some(Active), None, None]);
+        assert_eq!([107.4, 107.6, 189.0, 200.0, 250.0, 280.0, 310.0, 900.0].map(at), [Some(Pinned(1)), Some(Pinned(1)), Some(Pinned(2)), Some(Active(0)), Some(Active(0)), Some(Active(1)), None, None]);
         assert_eq!(under(&[], &[], 10.0), None);
         // The line: over the one it comes in front of, under the last one, and under the name where
         // nothing is pinned.
-        assert_eq!([0, 1, 2, 3].map(|at| gap(&over, at)), [Some((1, false)), Some((2, false)), Some((2, true)), None]);
-        assert_eq!(gap(&[over[0], over[3]], 0), Some((0, true)));
+        assert_eq!([0, 1, 2, 3].map(|at| gap(&over, Pinned(at))), [Some((1, false)), Some((2, false)), Some((2, true)), None]);
+        assert_eq!([0, 1, 2].map(|at| gap(&over, Active(at))), [Some((4, false)), Some((4, true)), None]);
+        assert_eq!((gap(&[over[0], over[3]], Pinned(0)), gap(&[over[0], over[3]], Active(0))), (Some((0, true)), Some((1, true))));
     }
 
     #[test]
@@ -391,7 +453,23 @@ mod tests {
         // One that sleeps wakes, and has no pin then.
         tell(app, Msg::Snooze(old.to_owned(), now + 3600));
         tell(app, Msg::ToggleSnoozed);
-        assert_eq!(drag(app, old, &on(b, 0.5)), is(Verb::Wake, "a|b c old||"));
+        assert_eq!(drag(app, old, &on(b, 0.5)), is(Verb::Wake, "a|b old c||"));
+        // Whatever happens in them, those that were arranged stay so. What has no place comes first.
+        app.store.thread_mut(c).unwrap().updated_at = now + 5;
+        assert_eq!(seen(app), "a|b old c||");
+        assert_eq!(drag(app, c, &on(old, 0.2)), is(Verb::Move, "a|b c old||"));
+        assert_eq!(drag(app, b, &on(old, 0.9)), is(Verb::Move, "a|c old b||"));
+        assert_eq!(drag(app, a, &on(old, 0.9)), is(Verb::Unpin, "|c old a b||"));
+        // One that was away is back at the top.
+        tell(app, Msg::Settle(old.to_owned(), true));
+        tell(app, Msg::Tick);
+        tell(app, Msg::Settle(old.to_owned(), false));
+        assert_eq!(seen(app), "|old c a b||");
+        assert_eq!(drag(app, a, &on(old, 0.2)), is(Verb::Move, "|a old c b||"));
+        tell(app, Msg::ThreadMenu(crate::thread_menu::MenuMsg::ByTime));
+        assert!(app.store.state.placed.is_empty() && seen(app).starts_with("|c "), "{}", seen(app));
+        tell(app, Msg::ThreadMenu(crate::thread_menu::MenuMsg::Pin(a.to_owned(), true)));
+        let last = seen(app);
 
         // Beside the sidebar it is not for a part of it, and Escape lets go of it.
         app.active_thread = None;
@@ -403,7 +481,7 @@ mod tests {
         assert_eq!(app.lands(), Some((Landing::Pinned(0), Verb::Pin)));
         tell(app, Msg::Escape);
         tell(app, Msg::Panel(crate::panel::PanelMsg::Drag(false)));
-        assert_eq!((seen(app).as_str(), app.dragged.is_none()), ("a|b c old||", true));
+        assert_eq!((seen(app), app.dragged.is_none()), (last, true));
     }
 
     /// Where a thread's row is.
