@@ -87,7 +87,8 @@ fn run(tool: &str, args: &[&str], dir: &Path) {
 /// Makes a program that says its version (or cannot start), and the package of it for this system.
 fn pack(dir: &Path, form: &Form, good: bool) {
     let inner = match form {
-        Form::App(_) => "Polaris.app/Contents/MacOS/polaris",
+        // As `packaging/macos.sh` calls it. The copy in use may have another name.
+        Form::App(_) => "Polaris Rust.app/Contents/MacOS/polaris",
         Form::Program(_) if cfg!(windows) => "Polaris/polaris.exe",
         _ => "polaris-rust",
     };
@@ -104,7 +105,7 @@ fn pack(dir: &Path, form: &Form, good: bool) {
     let name = form.package();
     match form {
         Form::AppImage(_) => drop(std::fs::copy(&program, dir.join(name)).unwrap()),
-        Form::App(_) => run("/usr/bin/ditto", &["-c", "-k", "--keepParent", "Polaris.app", &name], dir),
+        Form::App(_) => run("/usr/bin/ditto", &["-c", "-k", "--keepParent", "Polaris Rust.app", &name], dir),
         Form::Program(_) if cfg!(windows) => {
             let tar = Path::new(&std::env::var_os("SystemRoot").unwrap()).join("System32").join("tar.exe");
             run(&tar.to_string_lossy(), &["-a", "-cf", &name, "Polaris"], dir);

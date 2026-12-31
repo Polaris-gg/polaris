@@ -276,21 +276,23 @@ async fn unpack(form: &Form, file: &Path, dir: &Path) -> Result<PathBuf> {
         Form::App(_) => {
             let mut ditto = crate::platform::acmd("/usr/bin/ditto");
             ditto.arg("-xk").arg(file).arg(&out);
-            (ditto, out.join("Polaris.app"))
+            (ditto, None)
         }
         Form::Program(_) => {
             // Windows' own reads zip files; one that came along with git may not.
             let own = std::env::var_os("SystemRoot").map(|root| Path::new(&root).join("System32").join("tar.exe")).filter(|_| cfg!(windows));
             let mut tar = crate::platform::acmd(own.unwrap_or_else(|| "tar".into()));
             tar.arg("-xf").arg(file).arg("-C").arg(&out);
-            (tar, if cfg!(windows) { out.join("Polaris").join("polaris.exe") } else { out.join("polaris-rust") })
+            (tar, Some(if cfg!(windows) { out.join("Polaris").join("polaris.exe") } else { out.join("polaris-rust") }))
         }
     };
     let ran = tool.output().await.context("nothing to unpack the download with")?;
-    if !ran.status.success() || !new.exists() {
-        bail!("{} could not be unpacked. {}", file.file_name().unwrap_or_default().to_string_lossy(), String::from_utf8_lossy(&ran.stderr).trim());
+    // An app is known by its ending. Its name is "Polaris Rust.app" now, and may be another one.
+    let app = || std::fs::read_dir(&out).ok()?.flatten().map(|entry| entry.path()).find(|path| path.extension().is_some_and(|end| end == "app"));
+    match new.or_else(app).filter(|new| ran.status.success() && new.exists()) {
+        Some(new) => Ok(new),
+        None => bail!("{} could not be unpacked. {}", file.file_name().unwrap_or_default().to_string_lossy(), String::from_utf8_lossy(&ran.stderr).trim()),
     }
-    Ok(new)
 }
 
 /// Whether the new program runs on this computer at all: it is asked for its version.
