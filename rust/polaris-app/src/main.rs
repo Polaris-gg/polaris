@@ -57,6 +57,7 @@ mod palette;
 mod palettes;
 mod peek;
 mod picked;
+mod plus;
 mod bot;
 mod browser_page;
 mod by_itself;

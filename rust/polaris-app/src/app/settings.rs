@@ -72,6 +72,7 @@ impl App {
                     Flag::ComposerBeam => s.composer_beam = !s.composer_beam,
                     Flag::IdleBeam => s.idle_beam = !s.idle_beam,
                     Flag::FoldComposer => s.fold_composer = !s.fold_composer,
+                    Flag::LiquidMenu => s.liquid_menu = !s.liquid_menu,
                     Flag::Snow => s.snow = !s.snow,
                     Flag::Ice => s.ice = !s.ice,
                     Flag::UsageAlways => s.usage_always_show = !s.usage_always_show,

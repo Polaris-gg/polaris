@@ -180,7 +180,7 @@ impl App {
             card(
                 t,
                 Some("Chat"),
-                vec![toggle("Collapse composer on scroll", "Fold the composer of a thread into a single line while you scroll its messages. Click it or start typing to unfold it.", st.fold_composer, Flag::FoldComposer), setting_row(t, "Send shortcut", "Choose when Enter sends a prompt or inserts a new line.", ghost_pick(t, SendKey::ALL.to_vec(), Some(st.send_key), Msg::SetSendKey).into()), setting_row(
+                vec![toggle("Collapse composer on scroll", "Fold the composer of a thread into a single line while you scroll its messages. Click it or start typing to unfold it.", st.fold_composer, Flag::FoldComposer), toggle("Liquid composer menu", "Swap the composer's paperclip for a “+” whose actions (files, commands and skills, file mentions) pop out as liquid chips. In Calm mode the paperclip stays.", st.liquid_menu, Flag::LiquidMenu), setting_row(t, "Send shortcut", "Choose when Enter sends a prompt or inserts a new line.", ghost_pick(t, SendKey::ALL.to_vec(), Some(st.send_key), Msg::SetSendKey).into()), setting_row(
                     t,
                     "Follow-up behavior",
                     // Where Ctrl + Enter is what sends, the button still does the opposite with it.
@@ -750,6 +750,7 @@ pub const SEARCHABLE: &[(&str, Section)] = &[
     ("Start from origin", Section::General),
     ("Submodules", Section::General),
     ("Collapse composer on scroll", Section::General),
+    ("Liquid composer menu", Section::General),
     ("Send shortcut", Section::General),
     ("Follow-up behavior", Section::General),
     ("Response streaming", Section::General),

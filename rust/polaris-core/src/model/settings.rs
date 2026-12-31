@@ -372,6 +372,9 @@ pub struct Settings {
     /// The composer of a thread folds up while its messages are scrolled.
     #[serde(default = "yes")]
     pub fold_composer: bool,
+    /// What goes into a prompt pops out of a "+" in the place of the composer's paperclip.
+    #[serde(default)]
+    pub liquid_menu: bool,
     /// Which keys send a message.
     #[serde(default)]
     pub send_key: SendKey,

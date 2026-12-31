@@ -392,7 +392,10 @@ impl App {
         }
         right = right.push(self.voice_button(t, &thread.id));
         if !tight || (asking.is_none() && answer.is_none()) {
-            right = right.push(IconBtn::new("paperclip").on(Msg::PickAttachments).el(t, "Attach files", None, Position::Top));
+            right = right.push(match self.settings().liquid_menu && !self.settings().calm {
+                true => crate::plus::plus(t, self.drops_out),
+                false => IconBtn::new("paperclip").on(Msg::PickAttachments).el(t, "Attach files", None, Position::Top),
+            });
         }
         right = right.extend(self.meters(t, thread));
         // An agent's questions wait (`pendingAction` in `ComposerPrimaryActions.tsx`): the
