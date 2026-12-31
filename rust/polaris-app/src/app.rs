@@ -140,6 +140,8 @@ pub struct App {
     pub(crate) quotes_of: HashMap<String, Vec<Quote>>,
     /// A draft or the layout changed since the state was last saved (saved on the next tick).
     pub(crate) save_soon: bool,
+    /// The state could not be written the last time.
+    pub(crate) unsaved: bool,
     /// Empty threads turned into computer threads, and the project each came from.
     pub computer_from: HashMap<String, String>,
     pub drop_hover: bool,
@@ -960,7 +962,13 @@ impl App {
                 self.scripts.keep(|id| threads.iter().any(|t| t.id == id));
                 self.forget_places();
                 self.refresh_matugen();
-                if std::mem::take(&mut self.save_soon) {
+                // What could not be written is tried again every half minute: there may be room by now.
+                let (behind, was) = (self.store.behind(), self.unsaved);
+                self.unsaved = behind;
+                if was && !behind {
+                    self.say(Tone::Good, "Everything is saved again", "");
+                }
+                if self.note_held() | std::mem::take(&mut self.save_soon) | (behind && self.ticks % 6 == 0) {
                     self.persist();
                 }
                 let written = self.store.trouble();
@@ -1094,6 +1102,7 @@ impl App {
     pub fn persist(&mut self) {
         self.bind_keys();
         self.keep_doc();
+        self.note_held();
         let r = self.store.save();
         self.report(r);
     }

@@ -151,6 +151,7 @@ impl App {
             sub_md: Vec::new(),
             quotes_of: HashMap::new(),
             save_soon: false,
+            unsaved: false,
             computer_from: HashMap::new(),
             drop_hover: false,
             beside: None,
@@ -470,6 +471,7 @@ impl App {
         {
             app.split_restore(split);
         }
+        app.bring_held();
         if app.active_thread.is_none() && app.store.state.settings.open_last_thread {
             app.active_thread = app
                 .store
@@ -523,7 +525,10 @@ impl App {
             t.draft = polaris_core::questions::carry(&std::mem::take(&mut t.put_by), &t.draft);
         }
         if let Some(t) = app.active_thread.as_deref().and_then(|id| app.thread(id)) {
-            app.editor = to_go_on(&t.draft);
+            let (id, words) = (t.id.clone(), to_go_on(&t.draft));
+            app.editor = words;
+            app.attachments = app.attachments_of.remove(&id).unwrap_or_default();
+            app.quotes = app.quotes_of.remove(&id).unwrap_or_default();
         }
         for id in app.store.state.threads.iter().filter(|t| !t.open_questions.is_empty()).map(|t| t.id.clone()).collect::<Vec<_>>() {
             app.reopen_questions(&id);

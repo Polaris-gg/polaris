@@ -85,7 +85,7 @@ cargo run -p polaris-core --example turn -- claude /path/to/repo 1 "your prompt"
 
 State is one JSON file, `$POLARIS_HOME/rust-state.json` (default `~/.polaris`). What a newer Polaris wrote there that this one cannot read, such as the threads of an agent it does not know, is left out, and Polaris says so at its start. It stays in the file (`polaris-core/src/left_out.rs`).
 
-It is written in the background (`polaris-core/src/saving.rs`), so the window does not stop for it however much there is: one thread writes the newest state beside the file and then puts it in the file's place. A copy of the state costs little, because a thread's messages are shared until one of the two changes (`model::Talk`). What must be on the disk before the next step waits for it (`Store::save_now`: wiping, moving a project, stashing a prompt), and so do the end of the program and the start of another one. What could not be written is said within five seconds.
+It is written in the background (`polaris-core/src/saving.rs`), so the window does not stop for it however much there is: one thread writes the newest state beside the file and then puts it in the file's place. A copy of the state costs little, because a thread's messages are shared until one of the two changes (`model::Talk`). What must be on the disk before the next step waits for it (`Store::save_now`: wiping, moving a project, stashing a prompt), and so do the end of the program and the start of another one. What cannot be written, on a full disk say, is told and tried again every half minute. What could not be written is said within five seconds.
 
 ## Layout
 
@@ -463,7 +463,7 @@ All three are off at first, because what goes on by itself uses your limits. The
 
 **Undo**: Ctrl+Z undoes and Ctrl+Shift+Z (or Ctrl+Y) redoes in every text field and the composer while it has focus (`polaris-app/src/fields.rs`). Typing is grouped into steps by word, by a pause of a second, and by switching between typing and deleting; a paste is a step of its own. Each field keeps 200 steps; the composer keeps one history per thread.
 
-**Drafts and layout**: what you type and do not send stays with its thread (attachments and quoted replies too, until the app closes); switching threads swaps it, and drafts are saved in the state file (`Thread.draft`), so they are back after a restart. The window size, folded panel sections, open folders in the file tree, the Snoozed and Settled sections and the Usage and Import tabs are saved as `layout` in the state file and restored at start.
+**Drafts and layout**: what you type and do not send stays with its thread, attachments and quoted replies too; switching threads swaps it, and it is all saved in the state file (`Thread.draft` and `Thread.held`), so it is back after a restart. A file that is gone by then is left out. The window size, folded panel sections, open folders in the file tree, the Snoozed and Settled sections and the Usage and Import tabs are saved as `layout` in the state file and restored at start.
 
 **Computer threads**: a new thread's "or start a computer thread" moves it, before the first message, to the built-in _Computer_ project (your home folder, `Project.computer`); Ctrl+Alt+N, or Ctrl+K → _New computer thread_, makes one directly.
 

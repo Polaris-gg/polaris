@@ -15,7 +15,7 @@ use iced::widget::{button, column, container, mouse_area, row, space, text_edito
 use iced::{Alignment, Color, Length, Shadow, Task};
 use polaris_core::attachment::Attachment;
 use polaris_core::context::{self, Quote};
-use polaris_core::model::{NEW_THREAD, Thread, WorktreeRef, now_secs};
+use polaris_core::model::{Held, NEW_THREAD, Thread, WorktreeRef, now_secs};
 
 /// What waited in a composer and was thrown away.
 #[derive(Clone, Debug)]
@@ -146,6 +146,37 @@ impl App {
             self.notes.begun(id);
         }
         Task::batch([task, iced::widget::operation::focus(COMPOSER_ID)])
+    }
+
+    /// Notes with the threads which files and quotes wait in their composers, so that these outlast
+    /// a restart as the words do. Whether there is something new to save.
+    pub(crate) fn note_held(&mut self) -> bool {
+        // Mostly there is nothing at all.
+        let none = self.attachments.is_empty() && self.quotes.is_empty() && self.attachments_of.is_empty() && self.quotes_of.is_empty();
+        let mut new = false;
+        for th in self.store.state.threads.iter_mut().filter(|th| !none || !th.held.is_empty()) {
+            let open = self.active_thread.as_ref() == Some(&th.id);
+            let files = if open { &self.attachments[..] } else { self.attachments_of.get(&th.id).map_or(&[][..], Vec::as_slice) };
+            let quotes = if open { &self.quotes[..] } else { self.quotes_of.get(&th.id).map_or(&[][..], Vec::as_slice) };
+            if th.held.files != files || th.held.quotes != quotes {
+                th.held = Held { files: files.to_vec(), quotes: quotes.to_vec() };
+                new = true;
+            }
+        }
+        new
+    }
+
+    /// Lays them out for the composers when Polaris starts, but for files that are gone.
+    pub(crate) fn bring_held(&mut self) {
+        for th in self.store.state.threads.iter().filter(|th| !th.held.is_empty()) {
+            let files: Vec<_> = th.held.files.iter().filter(|file| file.path.is_file()).cloned().collect();
+            if !files.is_empty() {
+                self.attachments_of.insert(th.id.clone(), files);
+            }
+            if !th.held.quotes.is_empty() {
+                self.quotes_of.insert(th.id.clone(), th.held.quotes.clone());
+            }
+        }
     }
 
     /// The empty ones that were left behind go when Polaris starts.
@@ -323,6 +354,76 @@ mod tests {
         assert_eq!((here(&app), has(&app)), (one, vec!["one".to_owned()]));
         tell(&mut app, Msg::SelectThread(two));
         assert_eq!(has(&app), ["two"]);
+    }
+
+    #[test]
+    fn what_waits_in_a_composer_outlasts_a_restart() {
+        crate::alone::run("drafts::tests::held");
+    }
+
+    #[ignore = "what_waits_in_a_composer_outlasts_a_restart runs it, as a process of its own"]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn held() {
+        let Some(dir) = crate::alone::folder() else { return };
+        let work = dir.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let (mut app, _) = App::new();
+        let project = app.store.add_project(&work).unwrap();
+        let [one, two] = [(); 2].map(|()| app.store.add_thread(&project, polaris_core::model::ProviderKind::Claude).unwrap());
+        let file = |name: &str| Attachment { path: dir.join(name), name: name.into(), mime: "text/plain".into(), bytes: 1 };
+        let names = |app: &App| app.attachments.iter().map(|a| a.name.clone()).collect::<Vec<_>>();
+        let quote = Quote { text: "high at noon".into(), comment: "which day?".into(), lines: None };
+        std::fs::write(dir.join("map"), "m").unwrap();
+        drop(app.update(Msg::SelectThread(one.clone())));
+        (app.attachments, app.quotes) = (vec![file("map"), file("gone")], vec![quote.clone()]);
+        drop(app.update(Msg::SelectThread(two.clone())));
+        app.attachments = vec![file("map")];
+        app.save_soon = false;
+        assert!(app.note_held() && !app.note_held(), "only what is new is worth saving");
+        app.persist();
+        polaris_core::saving::all_written();
+
+        let (mut next, _) = App::new();
+        drop(next.update(Msg::SelectThread(one.clone())));
+        assert_eq!((names(&next), &next.quotes), (vec!["map".to_owned()], &vec![quote]), "a file that is gone is left out");
+        drop(next.update(Msg::SelectThread(two.clone())));
+        assert_eq!((names(&next), next.quotes.len()), (vec!["map".to_owned()], 0));
+        // Taken out again, or sent, it waits nowhere.
+        next.attachments.clear();
+        assert!(next.note_held() && next.thread(&two).unwrap().held.is_empty() && !next.thread(&one).unwrap().held.is_empty());
+    }
+
+    #[test]
+    fn what_could_not_be_saved_is_tried_again() {
+        crate::alone::run("drafts::tests::no_room");
+    }
+
+    #[ignore = "what_could_not_be_saved_is_tried_again runs it, as a process of its own"]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_room() {
+        let Some(dir) = crate::alone::folder() else { return };
+        let work = dir.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let (mut app, _) = App::new();
+        app.store.add_project(&work).unwrap();
+        polaris_core::saving::all_written();
+        // Something is in the way of the file it is written to first.
+        let way = polaris_core::store::home_dir().join("rust-state.json.tmp");
+        std::fs::create_dir_all(&way).unwrap();
+        app.store.state.settings.calm = true;
+        app.persist();
+        let beat = |app: &mut App, times: usize| (0..times).for_each(|_| {
+            drop(app.update(Msg::Tick));
+            polaris_core::saving::all_written();
+        });
+        polaris_core::saving::all_written();
+        beat(&mut app, 7);
+        assert!(app.unsaved && app.store.behind());
+        std::fs::remove_dir(&way).unwrap();
+        beat(&mut app, 7);
+        assert!(!app.unsaved && !app.store.behind(), "nothing else had to change for it");
+        let (next, _) = App::new();
+        assert!(next.settings().calm);
     }
 
     #[ignore = "what_was_not_sent_waits_in_the_sidebar runs it, as a process of its own"]
