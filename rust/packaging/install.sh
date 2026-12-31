@@ -630,7 +630,8 @@ main() {
   hello
   computer
   if [ -n "${SUDO_USER:-}" ] && [ -z "$dir" ] && [ "$mode" != deb ]; then
-    die "run this line without sudo" "It installs into your own folders and needs no root."
+    die "run this line without sudo" "It installs into your own folders and needs no root." \
+      "If you do want it for root, name the folder: -s -- --dir /usr/local/bin"
   fi
   loaders
   tmp=$(mktemp -d "${TMPDIR:-/tmp}/polaris-install.XXXXXX") || die "could not make a temporary folder"
