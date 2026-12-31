@@ -893,6 +893,8 @@ fn a_browser_of_this_computer_records_a_page() {
     let start = Instant::now();
     assert!(browser.record(1, dir.join("colors"), Recording { presses: true, ..Recording::default() }, "blue"));
     begun("colors");
+    // On a slow machine there is no more than a moment in that part. Red has to be there for a while.
+    std::thread::sleep(Duration::from_millis(700));
     for does in [Mouse::Moved, Mouse::Pressed(Button::Left, 1), Mouse::Released(Button::Left, 1)] {
         browser.mouse(1, does, (300.0, 300.0), Held::default());
     }
