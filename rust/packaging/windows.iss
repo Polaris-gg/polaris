@@ -60,5 +60,9 @@ Name: "{autodesktop}\Polaris Rust"; Filename: "{app}\polaris.exe"; Tasks: deskto
 [Registry]
 Root: HKCU; Subkey: "Software\Classes\AppUserModelId\polaris-rust"; Flags: dontcreatekey uninsdeletekey
 
+[UninstallDelete]
+; The program an update took the place of (`replace` in polaris-core/src/update.rs).
+Type: files; Name: "{app}\polaris.old"
+
 [Run]
 Filename: "{app}\polaris.exe"; Description: "{cm:LaunchProgram,Polaris Rust}"; Flags: nowait postinstall skipifsilent

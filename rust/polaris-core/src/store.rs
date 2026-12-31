@@ -275,7 +275,7 @@ impl Store {
         let mut failed = vec![];
         for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            let ours = matches!(name.as_str(), "attachments" | "fonts" | "model-prices.json" | "commands.json" | "source" | "worktrees" | "snapshots" | "star.preferences" | "link" | "browser" | "sounds" | "notifications.png" | "aside" | crate::voice::KEYS)
+            let ours = matches!(name.as_str(), "attachments" | "fonts" | "model-prices.json" | "commands.json" | "source" | "update" | "worktrees" | "snapshots" | "star.preferences" | "link" | "browser" | "sounds" | "notifications.png" | "aside" | crate::voice::KEYS)
                 || crate::voice::is_clip(&name)
                 || name.starts_with("banner-")
                 || name.starts_with("background.")

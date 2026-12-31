@@ -64,6 +64,7 @@ impl App {
                     }
                     Flag::AutoResume => s.auto_resume = !s.auto_resume,
                     Flag::SnoozeLimited => s.snooze_limited = !s.snooze_limited,
+                    Flag::LookForUpdates => s.look_for_updates = !s.look_for_updates,
                     Flag::ContinueAfterRestart => s.continue_after_restart = !s.continue_after_restart,
                     Flag::RightPanel => s.show_right_panel = !s.show_right_panel,
                     Flag::Details => s.show_details = !s.show_details,

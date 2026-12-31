@@ -124,6 +124,7 @@ pub enum Flag {
     WordWrap,
     AutoResume,
     SnoozeLimited,
+    LookForUpdates,
     ContinueAfterRestart,
     RightPanel,
     Details,

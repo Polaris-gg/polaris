@@ -5391,6 +5391,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2",
  "tokio",
  "unicode-segmentation",
  "windows 0.62.2",

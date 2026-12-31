@@ -166,7 +166,7 @@ impl App {
             draft: None,
             prs: Default::default(),
             panel: Default::default(),
-            updater: Default::default(),
+            updater: crate::update_view::Updater::new(),
             looks: Default::default(),
             setup: Default::default(),
             conn: Default::default(),

@@ -858,6 +858,8 @@ pub const SEARCHABLE: &[(&str, Section)] = &[
     ("Archived threads", Section::Archive),
     ("Hidden projects", Section::Archive),
     ("Check for updates", Section::Updates),
+    ("Updates from", Section::Updates),
+    ("Look for updates", Section::Updates),
 ];
 
 /// What the pages call those that have another name there, and what stands for one that shows only
@@ -888,6 +890,8 @@ const PLACES: &[(&str, &[&str])] = &[
     ("Relay", &["Let paired devices connect"]),
     ("Notifications on your phone", &["Notifications", "Let paired devices connect"]),
     ("Check for updates", &["Updates"]),
+    ("Updates from", &["Updates"]),
+    ("Look for updates", &["Updates"]),
 ];
 
 /// The names under which its page can have what the search calls `title`, the best first.

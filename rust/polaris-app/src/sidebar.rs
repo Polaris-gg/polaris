@@ -405,9 +405,15 @@ impl App {
                 foot("home-tiles", "Home", Msg::GoHome, self.page == Page::Dashboard),
                 foot("notebook-tabs", "Workspace: your docs", Msg::GoWorkspace, self.page == Page::Workspace),
                 foot("wrench", "Tools: skills, import, usage, pull requests", Msg::GoTools, false),
-                space::horizontal(),
-                refresh,
             ]
+            .push(self.updater.packages.sign().map(|sign| {
+                let face = button(container(icon("download", t.s(16.0), t.primary_text)).center(t.s(32.0))).padding(0).on_press(Msg::GoSection(Section::Updates)).style(|_, _| button::Style::default());
+                ui::tip_of(t, crate::anim::hover(face, t.row_hover, 8.0), text(sign).size(t.s(12.0)).into(), 260.0, Position::Top)
+            }))
+            .extend([
+                space::horizontal().into(),
+                refresh.into(),
+            ])
         };
         bottom = bottom.push(container(footer.spacing(4).align_y(Alignment::Center)).padding([4, 8]));
 

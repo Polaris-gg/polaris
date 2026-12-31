@@ -66,6 +66,9 @@ jobs:
         working-directory: rust
     env:
       MACOSX_DEPLOYMENT_TARGET: "11.0"
+      # The release a package belongs to, which is where it takes its updates from
+      # (`polaris-core/src/update/ready.rs`). Those of pull requests belong to none.
+      POLARIS_RELEASE: ${{ github.event_name == 'push' && (github.ref_type == 'tag' && github.ref_name || 'rust-latest') || '' }}
       # Neither is of use on a machine that is gone afterwards.
       CARGO_INCREMENTAL: 0
       CARGO_PROFILE_DEV_DEBUG: 0
