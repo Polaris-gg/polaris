@@ -19,9 +19,11 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 mod addresses;
+mod marks;
 mod talk;
 
 pub use addresses::*;
+pub use marks::*;
 pub use talk::*;
 
 /// A tab, by the number the window gave it. 0 is the browser itself.
@@ -126,6 +128,13 @@ pub enum News {
     /// What [`Browser::copy`] and [`Browser::shoot`] asked for.
     Copied(String),
     Shot(Vec<u8>),
+    /// Parts of the page are pointed at ([`Browser::mark`]): around what is marked so far (left,
+    /// top, width, height; `None`: nothing is), and how many that are.
+    Marks(Option<[f32; 4]>, usize),
+    /// The page went, and what was marked on it.
+    Unmarked,
+    /// What [`Browser::take_marks`] asked for. `None`: the page did not say.
+    Marked(Option<Box<Marked>>),
     /// The page wanted to save a file with this name. It was not let.
     Download(String),
     /// The page closed itself.

@@ -328,6 +328,62 @@ fn a_list_is_shown_where_its_field_was_pressed() {
 }
 
 #[test]
+fn parts_of_a_page_are_pointed_at_beside_it() {
+    let mut other = Other::with_a_page();
+    let world = |id: u32, frame: &str| json!({"context": {"id": id, "name": "polaris", "auxData": {"frameId": frame}}});
+    // Nothing is there yet that could do it.
+    other.talk.mark(1, Some(json!({"tool": "select"})));
+    assert!(other.lines().is_empty());
+    other.event("Runtime.executionContextCreated", world(7, "T1"));
+    other.event("Runtime.executionContextCreated", world(8, "a frame in it"));
+    let told = |n: u32| json!({"name": "polarisTells", "payload": format!("{{\"marks\":{{\"at\":[10,20,30,40],\"n\":{n}}}}}")});
+    assert!(other.event("Runtime.bindingCalled", told(1)).is_empty(), "nobody asked for them");
+    other.talk.mark(1, Some(json!({"tool": "select"})));
+    let line = &other.lines()[0]["params"];
+    assert_eq!((line["contextId"].as_i64(), line["expression"].as_str()), (Some(7), Some("polarisMark({\"tool\":\"select\"})")));
+    assert_eq!(other.event("Runtime.bindingCalled", told(1)), [News::Marks(Some([10.0, 20.0, 30.0, 40.0]), 1)]);
+
+    // Three questions, one answer. Then the marks go.
+    other.talk.take_marks(1);
+    let asked = other.lines();
+    assert_eq!(methods(&asked), ["Runtime.evaluate", "Runtime.evaluate", "Page.captureScreenshot"]);
+    let part = json!({"tag": "button", "name": "button#save", "selector": "#save", "html": "<button id=\"save\">\n  Save</button>", "styles": ["color: red"]});
+    let answers = [
+        json!({"result": {"value": {"url": "http://localhost:3000/", "title": "Harbor", "at": [10, 20, 30, 40], "areas": 0, "lines": 0, "parts": [part]}}}),
+        json!({"result": {"value": [{"n": 0, "name": "SaveButton", "file": "src/Save.tsx", "line": 4, "column": 7}, {"n": 9, "name": "Nobody"}]}}),
+        json!({"data": "aGk="}),
+    ];
+    let mut news = vec![];
+    for (line, result) in asked.iter().zip(answers) {
+        news.extend(other.talk.hear(json!({"id": line["id"], "result": result})));
+    }
+    let Some((1, News::Marked(Some(marked)))) = news.pop() else { panic!("{news:?}") };
+    assert!(news.is_empty() && marked.picture == b"hi");
+    assert_eq!((marked.parts[0].component.as_str(), marked.parts[0].source.as_str()), ("SaveButton", "src/Save.tsx:4:7"));
+    assert_eq!(other.lines()[0]["params"]["expression"], "polarisMark(null)");
+    let quote = marked.quote(" Wider,\nplease ");
+    let whole = "<preview_annotation>\nPage: http://localhost:3000/\nTitle: Harbor\nComment: Wider,\n  please\nTargets: button#save\n<element_context>\n- <SaveButton>:\n  selector: #save\n  source: src/Save.tsx:4:7\n  html:\n    <button id=\"save\">\n      Save</button>\n  styles:\n    color: red\n</element_context>\n</preview_annotation>";
+    assert_eq!(String::from(quote), whole);
+    let some = Marked { parts: vec![Part::default(), Part::default()], areas: 1, lines: 2, ..Marked::default() };
+    assert_eq!(some.quote("").lines.unwrap().range, "2 selected elements, 1 marked region, 2 drawings");
+
+    // The page goes somewhere else.
+    other.talk.mark(1, Some(json!({"tool": "draw"})));
+    assert_eq!(other.event("Runtime.executionContextsCleared", json!({})), [News::Unmarked]);
+    assert!(other.event("Runtime.executionContextsCleared", json!({})).is_empty());
+}
+
+#[test]
+fn a_picture_shows_what_was_marked_with_some_of_the_page_around_it() {
+    let at = |at: [f32; 4]| Marked { at, ..Marked::default() };
+    assert_eq!(at([100.0, 50.0, 40.0, 20.0]).cut((800, 600), 1.0), [76, 26, 88, 68]);
+    assert_eq!(at([100.0, 50.0, 40.0, 20.0]).cut((1600, 1200), 2.0), [152, 52, 176, 136]);
+    // Not beyond the picture, also of what was scrolled out of it.
+    assert_eq!(at([-10.0, 590.0, 2000.0, 40.0]).cut((800, 600), 1.0), [0, 566, 800, 34]);
+    assert_eq!(at([900.0, -300.0, 10.0, 10.0]).cut((800, 600), 1.0), [799, 0, 1, 1]);
+}
+
+#[test]
 fn addresses_as_people_type_them() {
     for (typed, meant) in [
         ("localhost:5173", "http://localhost:5173"),
@@ -438,6 +494,7 @@ fn a_browser_is_asked_to_end_and_its_pipe_closed() {
 fn a_browser_of_this_computer_shows_a_page_that_can_be_used() {
     let Some(program) = find() else { return eprintln!("there is no browser here") };
     let page = r#"<!doctype html><title>Harbor</title><body style="margin:0;font:16px sans-serif"><button style="position:absolute;left:0;top:0;width:200px;height:100px" onclick="document.title='Pressed'">Press</button>
+<script>document.querySelector('button').__reactFiber$x={type:'button',_debugSource:{fileName:'src/Press.tsx',lineNumber:4,columnNumber:7},return:{type:function PressButton(){}}}</script>
 <select style="position:absolute;left:0;top:120px;width:200px;height:40px" onchange="document.title=this.value"><option>One<option>Two</select><input style="position:absolute;left:0;top:200px;width:200px;height:40px" oninput="document.title=this.value">
 <p style="position:absolute;left:0;top:260px;width:380px">Some words to select</p><button style="position:absolute;left:220px;top:0;width:100px;height:40px" onclick="navigator.clipboard.writeText('by a button')">Copy</button>
 <button style="position:absolute;left:220px;top:60px;width:100px;height:40px" onclick="getSelection().selectAllChildren(document.querySelector('p'));document.execCommand('copy')">Copy</button><a style="position:absolute;left:220px;top:120px;width:100px;height:40px" href="/other" target="_blank">Another</a><div style="height:3000px">"#;
@@ -511,6 +568,29 @@ fn a_browser_of_this_computer_shows_a_page_that_can_be_used() {
     wait("a copy by the page's script", &mut |n| *n == News::Copied("by a button".into()));
     click(270.0, 80.0);
     wait("a copy of the page's selection", &mut |n| *n == News::Copied("Some words to select".into()));
+    // Parts of it are pointed at. The page hears nothing of that: its button is not pressed.
+    browser.mark(1, Some(Tool::Select), "rgb(0, 128, 96)", "white");
+    click(100.0, 50.0);
+    wait("a button that is marked", &mut |n| *n == News::Marks(Some([0.0, 0.0, 200.0, 100.0]), 1));
+    browser.mark(1, Some(Tool::Area), "rgb(0, 128, 96)", "white");
+    for (does, x, y) in [(Mouse::Moved, 230.0, 180.0), (Mouse::Pressed(Button::Left, 1), 230.0, 180.0), (Mouse::Moved, 330.0, 230.0), (Mouse::Released(Button::Left, 1), 330.0, 230.0)] {
+        browser.mouse(1, does, (x * 1.5, y * 1.5), Held::default());
+    }
+    wait("a place that is marked", &mut |n| *n == News::Marks(Some([0.0, 0.0, 330.0, 230.0]), 2));
+    browser.take_marks(1);
+    let mut marked = None;
+    wait("what was marked", &mut |n| {
+        if let News::Marked(m) = n {
+            marked = m.clone();
+        }
+        marked.is_some()
+    });
+    let marked = marked.unwrap();
+    assert_eq!((marked.parts.len(), marked.areas, marked.lines, marked.title.as_str(), marked.at), (1, 1, 0, "ab \u{fc}", [0.0, 0.0, 330.0, 230.0]));
+    let part = &marked.parts[0];
+    assert_eq!((part.selector.as_str(), part.component.as_str(), part.source.as_str()), ("button:nth-of-type(1)", "PressButton", "src/Press.tsx:4:7"));
+    assert!(part.html.starts_with("<button style=") && !part.html.contains("data-polaris") && part.styles.contains(&"width: 200px".to_owned()), "{part:?}");
+    assert!(marked.picture.starts_with(b"\x89PNG"));
     // A page that this one opens may be there before it is heard of.
     click(270.0, 140.0);
     let mut target = String::new();

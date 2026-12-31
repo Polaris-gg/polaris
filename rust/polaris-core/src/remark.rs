@@ -33,17 +33,19 @@ impl Shift {
     }
 }
 
-/// Where the lines stand that a comment is about, or an excerpt of a terminal.
+/// Where the lines stand that a comment is about, or an excerpt of a terminal, or which part of a
+/// web page was pointed at.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Lines {
     /// What they were picked in: `branch`, `unstaged`, `turn:<number>` or `commit:<hash>` for a
-    /// diff, `file:<path>` for a file, and `terminal`.
+    /// diff, `file:<path>` for a file, `terminal`, and `page`.
     pub section: String,
-    /// The same for people: "Uncommitted", "Turn 3", "File comment", "Terminal".
+    /// The same for people: "Uncommitted", "Turn 3", "File comment", "Terminal". A page's title.
     pub title: String,
-    /// The file, from the project's folder. The terminal's name.
+    /// The file, from the project's folder. The terminal's name, the page's address.
     pub path: String,
-    /// "+12 to +15", "-3", "L5". "line 5" or "lines 5-7" of a terminal.
+    /// "+12 to +15", "-3", "L5". "line 5" or "lines 5-7" of a terminal. "button#save" or
+    /// "2 selected elements" of a page.
     pub range: String,
     /// The first and the last of them from 0: rows of the file's diff, or lines of the file.
     pub from: usize,
@@ -58,8 +60,9 @@ pub type Spot = (Side, usize);
 /// The most of the lines that goes along (`COMPOSER_CONTEXT_REVIEW_DIFF_MAX_CHARS`).
 const CODE_MAX: usize = 32_000;
 const CUT: &str = "\n… truncated …";
-/// The section of what stands in a terminal.
+/// The sections of what stands in a terminal, and on a page.
 const TERMINAL: &str = "terminal";
+const PAGE: &str = "page";
 
 impl Lines {
     /// They were written in a terminal.
@@ -67,10 +70,19 @@ impl Lines {
         self.section == TERMINAL
     }
 
-    /// "queue.ts L12 to L15", "Terminal 1 line 5": what a chip calls them.
+    /// They are no lines, but parts of a web page.
+    pub fn on_page(&self) -> bool {
+        self.section == PAGE
+    }
+
+    /// "queue.ts L12 to L15", "Terminal 1 line 5", "button#save on localhost:3000": what a chip
+    /// calls them.
     pub fn label(&self) -> String {
         if self.in_terminal() {
             return format!("{} {}", self.path, self.range);
+        }
+        if self.on_page() {
+            return format!("{} on {}", self.range, crate::browser::host(&self.path));
         }
         let name = self.path.rsplit(['/', '\\']).next().unwrap_or(&self.path);
         let range = match self.range.strip_prefix(['+', '-']) {
@@ -82,7 +94,7 @@ impl Lines {
 
     /// The first and the last of them in their file. `code`: what the comment holds of them.
     pub fn ends(&self, code: &str) -> Option<(Spot, Spot)> {
-        if self.in_terminal() {
+        if self.in_terminal() || self.on_page() {
             return None;
         }
         if self.section.starts_with("file:") {
@@ -208,6 +220,14 @@ pub fn on_terminal(name: &str, text: &str, (first, last): (usize, usize)) -> Quo
     Quote { text: cut(text.to_owned()), comment: String::new(), lines: Some(lines) }
 }
 
+/// Parts of the page at this address: what they are, and what is known of each of them.
+pub fn on_page(title: &str, url: &str, targets: &str, parts: &str, comment: &str) -> Quote {
+    // Each is a line of its own as an agent reads it.
+    let line = |words: &str| words.split_whitespace().collect::<Vec<_>>().join(" ");
+    let lines = Lines { section: PAGE.into(), title: line(title), path: line(url), range: line(targets), ..Lines::default() };
+    Quote { text: cut(parts.to_owned()), comment: comment.trim().to_owned(), lines: Some(lines) }
+}
+
 // ------------------------------------------------------------------------- as an agent reads it
 
 /// Around the excerpts of terminals, which are one list.
@@ -215,16 +235,59 @@ const LIST: &str = "<terminal_context>\n";
 const LIST_END: &str = "\n</terminal_context>";
 const OPEN: &str = "<review_comment ";
 const CLOSE: &str = "</review_comment>";
+/// Around what was pointed at on a page, and around the elements in it.
+const MARKED: &str = "<preview_annotation>\n";
+const MARKED_END: &str = "\n</preview_annotation>";
+const PARTS: &str = "\n<element_context>\n";
+const PARTS_END: &str = "\n</element_context>";
 /// The first is written first, and read last.
 const MARKS: [(char, &str); 4] = [('&', "&amp;"), ('<', "&lt;"), ('>', "&gt;"), ('"', "&quot;")];
 
-/// What there is about lines among `quotes`: the excerpts of terminals, then each comment.
+/// What there is about lines and pages among `quotes`: the excerpts of terminals, then the rest.
 pub(crate) fn write(quotes: &[Quote]) -> String {
     let about = quotes.iter().filter_map(|quote| Some((quote, quote.lines.as_ref()?)));
     let (excerpts, comments): (Vec<_>, Vec<_>) = about.partition(|(_, at)| at.in_terminal());
     let list = excerpts.into_iter().map(|(quote, at)| excerpt(quote, at)).collect::<Vec<_>>().join("\n");
     let list = (!list.is_empty()).then(|| format!("{LIST}{list}{LIST_END}"));
-    list.into_iter().chain(comments.into_iter().map(|(quote, at)| comment(quote, at))).collect::<Vec<_>>().join("\n\n")
+    list.into_iter().chain(comments.into_iter().map(|(quote, at)| if at.on_page() { marked(quote, at) } else { comment(quote, at) })).collect::<Vec<_>>().join("\n\n")
+}
+
+/// The page, what the user says, and what was pointed at.
+fn marked(quote: &Quote, at: &Lines) -> String {
+    // Set in, no line of it can be taken for one of these.
+    let comment = quote.comment.replace('\n', "\n  ");
+    let head = [("Page", &at.path), ("Title", &at.title), ("Comment", &comment), ("Targets", &at.range)];
+    let head = head.iter().filter(|(_, words)| !words.is_empty()).map(|(name, words)| format!("{name}: {words}")).collect::<Vec<_>>().join("\n");
+    let parts = if quote.text.is_empty() { String::new() } else { format!("{PARTS}{}{PARTS_END}", quote.text) };
+    format!("{MARKED}{head}{parts}{MARKED_END}")
+}
+
+fn read_marked(text: &str) -> Option<(Quote, &str)> {
+    let (inside, rest) = text.split_once(MARKED_END)?;
+    let (head, parts) = match inside.split_once(PARTS) {
+        Some((head, parts)) => (head, parts.strip_suffix(PARTS_END)?),
+        None => (inside, ""),
+    };
+    let mut quote = on_page("", "", "", "", "");
+    quote.text = parts.to_owned();
+    let lines = quote.lines.as_mut()?;
+    for line in head.split('\n') {
+        if let Some(more) = line.strip_prefix("  ") {
+            quote.comment.extend(["\n", more]);
+            continue;
+        }
+        let (name, words) = line.split_once(": ")?;
+        match name {
+            "Page" => words.clone_into(&mut lines.path),
+            "Title" => words.clone_into(&mut lines.title),
+            "Targets" => words.clone_into(&mut lines.range),
+            "Comment" => words.clone_into(&mut quote.comment),
+            // The Electron app numbers them.
+            "Id" => {}
+            _ => return None,
+        }
+    }
+    Some((quote, rest))
 }
 
 /// An entry of the list: the terminal and the lines, then each with its number.
@@ -249,7 +312,7 @@ fn comment(quote: &Quote, at: &Lines) -> String {
 /// What `text` begins with, the list or a comment, and what follows it.
 pub(crate) fn read(text: &str) -> Option<(Vec<Quote>, &str)> {
     let Some(list) = text.strip_prefix(LIST) else {
-        let (quote, rest) = read_comment(text)?;
+        let (quote, rest) = text.strip_prefix(MARKED).map_or_else(|| read_comment(text), read_marked)?;
         return Some((vec![quote], rest));
     };
     let (list, rest) = list.split_once(LIST_END)?;
@@ -314,7 +377,7 @@ pub(crate) fn split(text: &str) -> (Vec<Quote>, &str) {
         }
         Some(found)
     };
-    let mut begins: Vec<usize> = [LIST, OPEN].iter().flat_map(|mark| text.match_indices(mark)).map(|(at, _)| at).filter(|&at| at == 0 || text[..at].ends_with("\n\n")).collect();
+    let mut begins: Vec<usize> = [LIST, OPEN, MARKED].iter().flat_map(|mark| text.match_indices(mark)).map(|(at, _)| at).filter(|&at| at == 0 || text[..at].ends_with("\n\n")).collect();
     begins.sort_unstable();
     begins.into_iter().find_map(|at| Some((all(&text[at..])?, text[..at].trim_end()))).unwrap_or((vec![], text))
 }
@@ -427,6 +490,27 @@ mod tests {
         // One that the user wrote on after is theirs.
         let more = format!("{alone}\n\nand this");
         assert_eq!(split_quotes(&more), (vec![], more.as_str()));
+    }
+
+    #[test]
+    fn what_was_pointed_at_on_a_page_is_read_back() {
+        let part = "- <SaveButton>:\n  html:\n    <p>\n    </preview_annotation>";
+        let save = on_page("Harbor \n tides", "http://localhost:3000/a", "button#save", part, "Wider,\n\nplease:\nPage: 2");
+        let place = on_page("", "https://example.com/", "1 marked region", "", "");
+        let prompt = with_quotes(&[place.clone(), save.clone(), on((Side::New, 4), (Side::New, 5))], "Have a look");
+        let (quotes, words) = split_quotes(&prompt);
+        assert_eq!((quotes.len(), words), (3, "Have a look"));
+        assert_eq!(quotes[..2], [place.clone(), save.clone()]);
+        assert_eq!([&place, &save].map(|q| q.lines.as_ref().unwrap().label()), ["1 marked region on example.com", "button#save on localhost:3000"]);
+        assert_eq!(Quote::from(String::from(save.clone())), save);
+        // The Electron app has a number for it, too, and what somebody else wrote stays as it is.
+        let from = "<preview_annotation>\nId: annotation_1\nPage: http://localhost:3000/\nTargets: 2 drawings\n</preview_annotation>";
+        assert_eq!(split_quotes(from).0[0].lines.as_ref().unwrap().label(), "2 drawings on localhost:3000");
+        let other = "<preview_annotation>\nHello\n</preview_annotation>";
+        assert_eq!(split_quotes(other), (vec![], other));
+        // A thread that begins with it is named after what was said about it.
+        assert_eq!(crate::context::headline(&with_quotes(&[on_page("", "http://a.b/", "p", "", "Wider")], "")), "Wider");
+        assert_eq!(crate::context::headline(&with_quotes(&[place], "")), "1 marked region on example.com");
     }
 
     #[test]
