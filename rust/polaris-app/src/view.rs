@@ -350,7 +350,7 @@ impl App {
         let main = match self.page {
             Page::Dashboard => self.with_bar(page_t, "Dashboard", self.board_bar(page_t), self.dashboard_page(page_t)),
             Page::Workspace => self.workspace_page(page_t),
-            Page::Skills => self.with_tool_bar(page_t, space().into(), self.skills_page(page_t)),
+            Page::Skills => self.skills_page(page_t),
             Page::Usage => {
                 let controls: El<'_> = if self.usage_bar_fits(page_t) { self.usage_controls(page_t) } else { space().into() };
                 self.with_tool_bar(page_t, controls, self.usage_page(page_t))
@@ -489,6 +489,9 @@ impl App {
         if let Some(dialog) = self.doc_dialog(t).filter(|_| !capturing) {
             layers = layers.push(dialog);
         }
+        if let Some(dialog) = self.skill_dialog(t).filter(|_| !capturing) {
+            layers = layers.push(dialog);
+        }
         if let Some(closing) = self.terms.asked.as_ref().filter(|_| !capturing) {
             layers = layers.push(self.term_close_overlay(t, closing));
         }
@@ -574,7 +577,7 @@ impl App {
 
     /// A tool's page under "Tools / <its name>"; the name opens the list of tools
     /// (`polaris/hub/ToolsHubCrumbs.tsx`).
-    fn with_tool_bar<'a>(&self, t: Tokens, right: El<'a>, body: El<'a>) -> El<'a> {
+    pub(crate) fn with_tool_bar<'a>(&self, t: Tokens, right: El<'a>, body: El<'a>) -> El<'a> {
         let open = self.popup.as_ref().is_some_and(|p| p.kind == PopupKind::Tools);
         let name = row![crumb(t, tool_of(self.page).2, true), icon("chevron-down", t.s(14.0), t.muted_foreground)].spacing(6).align_y(Alignment::Center);
         let trigger = crate::chat::quiet(container(name).center_y(t.s(28.0)).padding([0, 10]), Msg::OpenPopup(PopupKind::Tools), t.accent, 8.0).selected(open, t.accent, None);

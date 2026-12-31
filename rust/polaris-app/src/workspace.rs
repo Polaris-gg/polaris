@@ -405,6 +405,7 @@ impl App {
             Tell::Pick => Msg::Doc(DocMsg::Pick(None)),
             Tell::Above => Msg::Doc(DocMsg::Above),
             Tell::Open(address) => Msg::LinkClicked(address),
+            Tell::Save => Msg::Nothing,
         });
         let side = if self.window.width < 640.0 { 24.0 } else { 48.0 };
         let page = column![title, words.list(block_list(t, open)).below(t.s(256.0))].spacing(8).max_width(t.s(PAGE)).padding(Padding { top: t.s(48.0), right: side, bottom: 0.0, left: side });

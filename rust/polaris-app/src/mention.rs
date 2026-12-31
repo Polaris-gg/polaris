@@ -20,8 +20,7 @@ use iced::{Alignment, Background, Border, Color, Length, Padding, Shadow, Task, 
 use polaris_core::commands::Command;
 use polaris_core::files::Hit;
 use polaris_core::model::ProviderKind;
-use polaris_core::skills::Skill;
-use std::path::Path;
+use polaris_core::skills::{self, Homes, Skill};
 
 /// A row's height, the room around the rows, and how many rows show at once (the web's
 /// `max-h-72`).
@@ -307,58 +306,30 @@ pub fn title(name: &str) -> String {
     out
 }
 
-/// Whether `provider` reads the skills folder `path` lies in. Claude Code keeps to its own;
-/// Codex and OpenCode have theirs and the shared `.agents` one (OpenCode reads Claude's too);
-/// every other agent gets the shared one.
-fn reads(provider: ProviderKind, path: &Path) -> bool {
-    let p = path.to_string_lossy().replace('\\', "/");
-    let lies_in = |folder: &str| p.contains(&format!("/{folder}/skills/"));
-    match provider {
-        ProviderKind::Claude => lies_in(".claude"),
-        ProviderKind::Codex => lies_in(".codex") || lies_in(".agents"),
-        ProviderKind::OpenCode => lies_in(".config/opencode") || lies_in(".claude") || lies_in(".agents"),
-        _ => lies_in(".agents"),
-    }
-}
-
 /// The names of the skills `provider` can be asked for by name, each once.
 pub fn skill_names(pool: &[Skill], provider: ProviderKind) -> Vec<String> {
-    let mut names: Vec<String> = vec![];
-    for s in pool.iter().filter(|s| reads(provider, &s.path)) {
-        if !names.iter().any(|n| n.eq_ignore_ascii_case(&s.name)) {
-            names.push(s.name.clone());
-        }
-    }
-    names
+    skills::known(pool, provider).into_iter().map(|skill| skill.name(provider).to_owned()).collect()
 }
 
 /// The skills that answer what was typed after `$`, closest first (`searchProviderSkills`): by
-/// name, then by the name as words, then by what the skill says it does. `project` is the folder
-/// the thread works in: a skill under it is the project's own.
-pub fn skills(pool: &[Skill], provider: ProviderKind, project: &Path, query: &str) -> Vec<Item> {
-    let q = query.trim().trim_start_matches(polaris_core::skills::is_currency).to_lowercase();
-    let mut seen: Vec<String> = vec![];
+/// name, then by the name as words, then by what the skill says it does.
+pub fn skills(pool: &[Skill], provider: ProviderKind, query: &str) -> Vec<Item> {
+    let q = query.trim().trim_start_matches(skills::is_currency).to_lowercase();
     let mut found: Vec<(u32, String, Item)> = vec![];
-    for s in pool.iter().filter(|s| reads(provider, &s.path)) {
-        let name = s.name.trim().to_lowercase();
-        if seen.contains(&name) {
-            continue;
-        }
-        seen.push(name.clone());
-        let label = title(&s.name);
-        let rank = if q.is_empty() { 0 } else { skill_rank(&name, &label, &s.description, &q).unwrap_or(u32::MAX) };
+    for skill in skills::known(pool, provider) {
+        let (name, about) = (skill.name(provider), &skill.head.description);
+        let label = title(name);
+        let rank = if q.is_empty() { 0 } else { skill_rank(&name.to_lowercase(), &label, about, &q).unwrap_or(u32::MAX) };
         if rank == u32::MAX {
             continue;
         }
-        let source = if s.path.starts_with(project) {
-            Source::Project
-        } else if s.path.components().any(|c| c.as_os_str() == ".system") {
-            Source::System
-        } else {
-            Source::Personal
+        let source = match skill.kind {
+            skills::Kind::Project | skills::Kind::Repository => Source::Project,
+            skills::Kind::Personal => Source::Personal,
+            skills::Kind::System => Source::System,
         };
-        let note = if s.description.is_empty() { "Run provider skill".to_owned() } else { s.description.clone() };
-        found.push((rank, format!("{}\0{}", label.to_lowercase(), s.name), Item { pick: Pick::Skill(s.name.clone()), label, note, source: Some(source) }));
+        let note = if about.is_empty() { "Run provider skill".to_owned() } else { about.clone() };
+        found.push((rank, format!("{}\0{name}", label.to_lowercase()), Item { pick: Pick::Skill(name.to_owned()), label, note, source: Some(source) }));
     }
     // An empty query keeps the skills as they are listed.
     if !q.is_empty() {
@@ -510,7 +481,7 @@ impl App {
         // The skills' folders are read once per word, not per letter.
         let pool = |wanted: bool| match (old.as_ref(), &dir) {
             (Some(m), _) => m.pool.clone(),
-            (None, Some(dir)) if wanted => polaris_core::skills::list(&polaris_core::platform::home(), std::slice::from_ref(dir)),
+            (None, Some(dir)) if wanted => skills::list(&Homes::here(), Some(dir)),
             _ => vec![],
         };
         match next.trigger.kind {
@@ -521,7 +492,7 @@ impl App {
             }
             Kind::Skill => {
                 next.pool = pool(true);
-                next.items = skills(&next.pool, provider, dir.as_deref().unwrap_or(Path::new("")), &next.trigger.query);
+                next.items = skills(&next.pool, provider, &next.trigger.query);
             }
             Kind::Path => {
                 let query = next.trigger.query.clone();
@@ -550,10 +521,9 @@ impl App {
     fn command_rows(&mut self, m: &Mention) -> Vec<Item> {
         let Some(thread) = self.active_thread.as_deref().and_then(|id| self.thread(id)) else { return vec![] };
         let (id, provider, plans) = (thread.id.clone(), thread.provider, self.plan_offered(thread));
-        let dir = self.project(&thread.project_id).map(|p| self.checkout_path(p).clone()).unwrap_or_default();
         let own = if m.line == 0 && m.trigger.start == 0 { self.own_commands(&id) } else { vec![] };
         let alone = self.editor.text().trim().strip_prefix('/') == Some(m.trigger.query.as_str()) && self.attachments.is_empty() && self.quotes.is_empty() && self.remarks.is_empty();
-        commands(&m.trigger.query, Shelf { plans, compacts: polaris_core::compaction::offered(provider), alone, own: &own, skills: skills(&m.pool, provider, &dir, "") })
+        commands(&m.trigger.query, Shelf { plans, compacts: polaris_core::compaction::offered(provider), alone, own: &own, skills: skills(&m.pool, provider, "") })
     }
 
     /// Makes the rows of the open list after `/` anew: its agent told its commands. A row that was
@@ -709,7 +679,6 @@ fn mention_row<'a>(t: Tokens, item: &'a Item, slash: bool, i: usize, lit: bool, 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
 
     fn found(text: &str) -> Option<(Kind, String, usize)> {
         detect(text, text.len()).map(|t| (t.kind, t.query, t.start))
@@ -812,33 +781,36 @@ mod tests {
         assert_eq!(words_for(&Pick::Mode(true)), "");
     }
 
-    fn skill(name: &str, about: &str, path: &str) -> Skill {
-        Skill { name: name.into(), description: about.into(), path: PathBuf::from(path) }
-    }
-
     #[test]
     fn skills_are_listed_for_the_agent_that_reads_them() {
-        let pool = [
-            skill("code-review", "Review the diff", "/home/me/.claude/skills/code-review/SKILL.md"),
-            skill("release", "", "/work/app/.claude/skills/release/SKILL.md"),
-            skill("release", "A second one of the same name", "/home/me/.claude/skills/release/SKILL.md"),
-            skill("lint", "Tidy the code", "/home/me/.codex/skills/lint/SKILL.md"),
-            skill("imagegen", "", "/home/me/.codex/skills/.system/imagegen/SKILL.md"),
-            skill("shared", "For everyone but Claude", "/home/me/.agents/skills/shared/SKILL.md"),
-            skill("ui-states", "A template", "polaris-template:ui-states.md"),
-        ];
-        let project = Path::new("/work/app");
-        let list = |provider, q: &str| skills(&pool, provider, project, q).into_iter().map(|i| i.label).collect::<Vec<_>>();
-        assert_eq!(list(ProviderKind::Claude, ""), ["Code Review", "Release"], "its own folders, each name once");
-        assert_eq!(list(ProviderKind::Codex, ""), ["Lint", "Imagegen", "Shared"]);
-        assert_eq!(list(ProviderKind::Grok, ""), ["Shared"]);
+        let dir = std::env::temp_dir().join(format!("polaris-mention-skills-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (place, name, about) in [
+            ("home/.claude/skills", "code-review", "Review the diff"),
+            ("app/.claude/skills", "release", ""),
+            ("home/.agents/skills", "release", "Another one of the same name"),
+            ("home/.codex/skills", "lint", "Tidy the code"),
+            ("home/.codex/skills/.system", "imagegen", ""),
+            ("home/.agents/skills", "shared", "For everyone but Claude"),
+        ] {
+            let folder = dir.join(place).join(name);
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("SKILL.md"), format!("---\nname: {name}\ndescription: {about}\n---\n")).unwrap();
+        }
+        let pool = skills::list(&Homes::below(&dir.join("home")), Some(&dir.join("app")));
+        let _ = std::fs::remove_dir_all(&dir);
+        let list = |provider, q: &str| skills(&pool, provider, q).into_iter().map(|i| i.label).collect::<Vec<_>>();
+        assert_eq!(list(ProviderKind::Claude, ""), ["Code Review", "Release"], "its own folders");
+        assert_eq!(list(ProviderKind::Codex, ""), ["Imagegen", "Lint", "Release", "Shared"]);
+        assert_eq!(list(ProviderKind::Grok, ""), ["Release", "Shared"]);
+        assert_eq!(list(ProviderKind::OpenCode, ""), ["Code Review", "Release", "Shared"], "each name once");
         assert_eq!(list(ProviderKind::Claude, "rev"), ["Code Review"]);
         assert_eq!(list(ProviderKind::Claude, "$re"), ["Release", "Code Review"], "a name that starts with it leads");
         assert_eq!(list(ProviderKind::Codex, "tidy"), ["Lint"], "by what it does");
-        let claude = skills(&pool, ProviderKind::Claude, project, "");
+        let claude = skills(&pool, ProviderKind::Claude, "");
         assert_eq!((claude[0].source, claude[1].source), (Some(Source::Personal), Some(Source::Project)));
         assert_eq!(claude[1].note, "Run provider skill");
-        assert_eq!(skills(&pool, ProviderKind::Codex, project, "image")[0].source, Some(Source::System));
+        assert_eq!(skills(&pool, ProviderKind::Codex, "image")[0].source, Some(Source::System));
         assert_eq!(skill_names(&pool, ProviderKind::Claude), ["code-review", "release"]);
         assert_eq!(title("frontend_design:review"), "Frontend Design Review");
     }

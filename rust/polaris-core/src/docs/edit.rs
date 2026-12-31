@@ -9,6 +9,8 @@ use unicode_segmentation::UnicodeSegmentation;
 
 /// So many steps can be taken back.
 const STEPS: usize = 200;
+/// How far in Tab goes in a plain text.
+const INDENT: &str = "  ";
 /// A pause this long begins a new step, as in the other fields.
 const PAUSE: Duration = Duration::from_millis(1000);
 
@@ -69,6 +71,8 @@ pub struct Slash {
 /// A page and its caret, at one time.
 #[derive(Clone, Debug, PartialEq)]
 struct Stand {
+    /// It is a text as it stands, one line a block, and no document.
+    plain: bool,
     blocks: Vec<Arc<Block>>,
     /// Where marking began, and the caret.
     from: At,
@@ -85,6 +89,8 @@ enum Flow {
 #[derive(Debug)]
 pub struct Sheet {
     now: Stand,
+    /// The lines of the plain text end as Windows ends them.
+    returns: bool,
     /// How the next letter looks, when that was chosen.
     next: Option<Look>,
     past: Vec<Stand>,
@@ -114,14 +120,33 @@ impl Default for Sheet {
 impl Sheet {
     /// The page of a saved text, with the caret at its beginning.
     pub fn new(text: &str) -> Sheet {
-        let mut now = Stand { blocks: markdown::read(text).into_iter().map(Arc::new).collect(), from: At::default(), to: At::default() };
+        Sheet::of(false, markdown::read(text))
+    }
+
+    /// A text as it stands, such as the source of a file: a block is one line of it, and no sign
+    /// means anything.
+    pub fn plain(text: &str) -> Sheet {
+        let mut sheet = Sheet::of(true, lines(text));
+        sheet.returns = 2 * text.matches("\r\n").count() > text.matches('\n').count();
+        sheet
+    }
+
+    fn of(plain: bool, blocks: Vec<Block>) -> Sheet {
+        let mut now = Stand { plain, blocks: blocks.into_iter().map(Arc::new).collect(), from: At::default(), to: At::default() };
         now.settle();
-        Sheet { now, next: None, past: vec![], future: vec![], flow: None, formed: false, slash: None, moves: 0, edits: 0 }
+        Sheet { now, returns: false, next: None, past: vec![], future: vec![], flow: None, formed: false, slash: None, moves: 0, edits: 0 }
+    }
+
+    pub fn is_plain(&self) -> bool {
+        self.now.plain
     }
 
     /// The page as it is saved.
     pub fn text(&self) -> String {
-        markdown::write(&self.now.blocks)
+        if !self.now.plain {
+            return markdown::write(&self.now.blocks);
+        }
+        self.now.blocks.iter().map(|b| b.text()).collect::<Vec<_>>().join(if self.returns { "\r\n" } else { "\n" })
     }
 
     pub fn blocks(&self) -> &[Arc<Block>] {
@@ -165,6 +190,10 @@ impl Sheet {
     pub fn copied(&self) -> Option<String> {
         let (from, to) = self.marked()?;
         let blocks = self.now.part(from, to);
+        if self.now.plain {
+            COPIED.set(None);
+            return Some(blocks.iter().map(Block::text).collect::<Vec<_>>().join("\n"));
+        }
         let words = words_of(&blocks);
         COPIED.set(Some((words.clone(), blocks)));
         Some(words)
@@ -178,6 +207,11 @@ impl Sheet {
             self.moves += 1;
         }
         match act {
+            // In a plain text nothing has a look or is of a kind.
+            Act::Dress(_) | Act::Make(_) | Act::Quote | Act::Tick(_) | Act::Pick(_) if self.now.plain => {}
+            Act::Enter | Act::Break if self.now.plain => _ = self.change(None, now, Stand::new_line),
+            Act::Deeper if self.now.plain => _ = self.change(None, now, Stand::indent),
+            Act::Higher if self.now.plain => _ = self.change(None, now, Stand::outdent),
             Act::Type(words) => self.type_in(&words, now),
             Act::Enter => self.enter(now),
             Act::Break => {
@@ -306,14 +340,15 @@ impl Sheet {
         }
         let look = self.next.take();
         let slash = words == "/" && self.marked().is_none() && before.is_none_or(char::is_whitespace);
+        let plain = self.now.plain;
         self.change(Some(Flow::Typing), now, |s| {
             s.type_in(words, look);
-            if blank {
+            if blank && !plain {
                 s.link(s.to.byte - words.len());
             }
         });
         let here = self.now.here();
-        if matches!(here.kind, Kind::Code(_)) || here.look_at(self.now.to.byte).code {
+        if plain || matches!(here.kind, Kind::Code(_)) || here.look_at(self.now.to.byte).code {
             return;
         }
         if slash {
@@ -436,6 +471,10 @@ impl Sheet {
 
     fn paste(&mut self, text: &str, plain: bool, now: Instant) {
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        if self.now.plain {
+            self.change(None, now, |s| s.insert(lines(&text)));
+            return;
+        }
         let was = COPIED.with_borrow(|c| c.as_ref().filter(|(words, _)| *words == text).map(|(_, blocks)| blocks.clone()));
         let address = text.trim();
         let address = (markdown::address(address) == Some(address.len())).then(|| markdown::whole_address(address));
@@ -459,6 +498,11 @@ impl Sheet {
             }
         });
     }
+}
+
+/// The blocks of a plain text.
+fn lines(text: &str) -> Vec<Block> {
+    text.split('\n').map(|line| Block::new(Kind::Text, line.strip_suffix('\r').unwrap_or(line))).collect()
 }
 
 // ------------------------------------------------------------------ what typed signs say
@@ -549,6 +593,13 @@ impl Stand {
     /// has no looks and a heading no second line, only the first of a list has a number of its
     /// own, and at the end there is a paragraph.
     fn settle(&mut self) {
+        if self.plain {
+            if self.blocks.is_empty() {
+                self.blocks.push(Arc::new(Block::new(Kind::Text, "")));
+            }
+            (self.from, self.to) = (self.place(self.from), self.place(self.to));
+            return;
+        }
         let (mut most, mut bar) = (0, None);
         for block in &mut self.blocks {
             if !block.quote {
@@ -641,7 +692,7 @@ impl Stand {
         }
         let whole = |s: &Stand| from == s.place(At::default()) && to == (At { block: s.blocks.len() - 1, byte: s.blocks[s.blocks.len() - 1].len() });
         if from.block < to.block && whole(self) {
-            *self = Stand { blocks: vec![Arc::new(Block::new(Kind::Text, ""))], from: At::default(), to: At::default() };
+            *self = Stand { plain: self.plain, blocks: vec![Arc::new(Block::new(Kind::Text, ""))], from: At::default(), to: At::default() };
             return;
         }
         if from.block == to.block {
@@ -851,6 +902,56 @@ impl Stand {
                 block.depth -= 1;
             } else if block.kind.is_item() {
                 block.kind = Kind::Text;
+            }
+        }
+    }
+
+    /// Another line in a plain text, as far in as the one before it.
+    fn new_line(&mut self) {
+        self.erase_marked();
+        let At { block: i, byte } = self.to;
+        let here = Arc::make_mut(&mut self.blocks[i]);
+        let rest = here.cut(byte, usize::MAX);
+        let before = here.text();
+        let blanks = &before[..before.len() - before.trim_start_matches([' ', '\t']).len()];
+        let mut next = Block::of(Kind::Text, rest);
+        next.put(0, vec![Run::new(blanks, Look::default())]);
+        self.blocks.insert(i + 1, Arc::new(next));
+        self.at(At { block: i + 1, byte: blanks.len() });
+    }
+
+    /// The marked lines go further in. Without any, blanks come where the caret is.
+    fn indent(&mut self) {
+        let ((a, b), (from, to)) = (self.meant(), self.ends());
+        if from.block == to.block {
+            self.type_in(&INDENT[..INDENT.len() - self.here().text()[..from.byte].chars().count() % INDENT.len()], None);
+            return;
+        }
+        for block in self.blocks[a..=b].iter_mut().filter(|block| !block.is_empty()) {
+            Arc::make_mut(block).put(0, vec![Run::new(INDENT, Look::default())]);
+        }
+        self.shift(a, b, |byte| byte + INDENT.len());
+    }
+
+    /// And back out: at most as far as [`INDENT`], or one tab.
+    fn outdent(&mut self) {
+        let (a, b) = self.meant();
+        for i in a..=b {
+            let text = self.blocks[i].text();
+            let blanks = if text.starts_with('\t') { 1 } else { text.bytes().take(INDENT.len()).take_while(|b| *b == b' ').count() };
+            if blanks > 0 {
+                Arc::make_mut(&mut self.blocks[i]).cut(0, blanks);
+                self.shift(i, i, |byte| byte.saturating_sub(blanks));
+            }
+        }
+    }
+
+    /// The caret and the other end of what is marked stay at their letters while something
+    /// happens to the beginning of these lines. The beginning of a line is no letter.
+    fn shift(&mut self, a: usize, b: usize, to: impl Fn(usize) -> usize) {
+        for end in [&mut self.from, &mut self.to] {
+            if (a..=b).contains(&end.block) && end.byte > 0 {
+                end.byte = to(end.byte);
             }
         }
     }

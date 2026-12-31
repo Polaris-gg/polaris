@@ -1,8 +1,20 @@
-//! What the keys mean in a document: those of the Electron app's editor (Tiptap).
+//! What the keys mean in a document: those of the Electron app's editor (Tiptap). In a plain text
+//! some of them do nothing, and two more do something.
 
 use iced::keyboard::key::{Code, Named, Physical};
 use iced::keyboard::{Key, Modifiers};
 use polaris_core::docs::{Act, Kind, Mark, Reach};
+
+/// What the keys are pressed in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Paper {
+    /// A document, with looks and lists.
+    Document,
+    /// The text of a file, as it stands there.
+    Plain,
+    /// One that can only be read.
+    Fixed,
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Does {
@@ -20,11 +32,28 @@ pub(super) enum Does {
     Whole { end: bool, mark: bool },
     /// What stands before the caret in its line goes.
     Clear,
+    /// The file is written.
+    Save,
+    /// The keys are the app's again.
+    Leave,
 }
 
-/// What a key does. `None`: nothing, so that it may be a shortcut of the app.
-pub(super) fn does(key: &Key, physical: Physical, held: Modifiers, text: Option<&str>) -> Option<Does> {
-    on(cfg!(target_os = "macos"), key, physical, held, text)
+/// What a key does there. `None`: nothing, so that it may be a shortcut of the app.
+pub(super) fn does(paper: Paper, key: &Key, physical: Physical, held: Modifiers, text: Option<&str>) -> Option<Does> {
+    on(cfg!(target_os = "macos"), key, physical, held, text).filter(|does| fits(paper, does))
+}
+
+fn fits(paper: Paper, does: &Does) -> bool {
+    match does {
+        // (Escape goes to the page around a document.)
+        Does::Leave => paper != Paper::Document,
+        Does::Save => paper == Paper::Plain,
+        Does::Act(Act::Dress(_) | Act::Make(_) | Act::Quote) => paper == Paper::Document,
+        Does::Copy | Does::Act(Act::All) => true,
+        // Where nothing can be written there is no caret, but more or less can be selected.
+        Does::Act(Act::Step { mark, .. }) | Does::Line { mark, .. } | Does::Edge { mark, .. } | Does::Page { mark, .. } | Does::Whole { mark, .. } => *mark || paper != Paper::Fixed,
+        _ => paper != Paper::Fixed,
+    }
 }
 
 fn on(mac: bool, key: &Key, physical: Physical, held: Modifiers, text: Option<&str>) -> Option<Does> {
@@ -66,6 +95,7 @@ fn on(mac: bool, key: &Key, physical: Physical, held: Modifiers, text: Option<&s
             Named::Backspace | Named::Delete => {
                 return (plain || jump).then_some(Does::Act(Act::Erase { back: *named == Named::Backspace, reach }));
             }
+            Named::Escape => return (plain && !mark).then_some(Does::Leave),
             Named::Space => {}
             _ => return None,
         }
@@ -104,6 +134,7 @@ fn shortcut(letter: Option<char>, physical: Physical, shift: bool) -> Option<Doe
         (Some('i'), false) => Act::Dress(Mark::Italic),
         (Some('e'), false) => Act::Dress(Mark::Code),
         (Some('s'), true) => Act::Dress(Mark::Strike),
+        (Some('s'), false) => return Some(Does::Save),
         (Some('b'), true) => Act::Quote,
         (Some('a'), false) => Act::All,
         (Some('z'), false) => Act::Undo,
@@ -167,7 +198,7 @@ mod tests {
         assert_eq!(named(false, Named::Backspace, CTRL), act(Act::Erase { back: true, reach: Reach::Word }));
         assert_eq!(named(false, Named::Delete, Modifiers::empty()), act(Act::Erase { back: false, reach: Reach::Letter }));
         assert_eq!(named(true, Named::Backspace, LOGO), Some(Does::Clear));
-        assert_eq!([named(false, Named::Escape, Modifiers::empty()), named(false, Named::F5, Modifiers::empty())], [None, None]);
+        assert_eq!([named(false, Named::Escape, Modifiers::empty()), named(false, Named::Escape, SHIFT), named(false, Named::F5, Modifiers::empty())], [Some(Does::Leave), None, None]);
     }
 
     #[test]
@@ -187,9 +218,28 @@ mod tests {
             assert_eq!(on("c", Code::KeyC, ALT), act(Act::Make(Kind::Code(String::new()))));
             // A Cyrillic keyboard has the same shortcuts.
             assert_eq!(on("и", Code::KeyB, none), act(Act::Dress(Mark::Bold)));
-            // Those are the app's: the palette, saving, copying the reference, the first thread.
-            assert_eq!([on("k", Code::KeyK, none), on("s", Code::KeyS, none), on("c", Code::KeyC, SHIFT), on("1", Code::Digit1, none)], [None, None, None, None]);
+            assert_eq!(on("s", Code::KeyS, none), Some(Does::Save));
+            // Those are the app's: the palette, copying the reference, the first thread.
+            assert_eq!([on("k", Code::KeyK, none), on("c", Code::KeyC, SHIFT), on("1", Code::Digit1, none)], [None, None, None]);
         }
+    }
+
+    #[test]
+    fn plain_texts_and_those_that_are_only_read() {
+        use Paper::{Document, Fixed, Plain};
+        let papers = |does: Does| [Document, Plain, Fixed].map(|paper| fits(paper, &does));
+        let act = |act| papers(Does::Act(act));
+        // Looks and lists are a document's.
+        assert_eq!([act(Act::Dress(Mark::Bold)), act(Act::Make(Kind::Bullet)), act(Act::Quote)], [[true, false, false]; 3]);
+        // A document saves itself, and Escape goes to the page around it.
+        assert_eq!([papers(Does::Save), papers(Does::Leave)], [[false, true, false], [false, true, true]]);
+        // Whatever changes a text needs one that can be written.
+        let words = || "a".to_owned();
+        assert_eq!([act(Act::Type(words())), act(Act::Enter), act(Act::Deeper), act(Act::Undo), act(Act::Erase { back: true, reach: Reach::Word })], [[true, true, false]; 5]);
+        assert_eq!([papers(Does::Cut), papers(Does::Paste { plain: false }), papers(Does::Clear)], [[true, true, false]; 3]);
+        // Every text can be selected and copied.
+        assert_eq!([act(Act::All), papers(Does::Copy), act(Act::Step { back: false, reach: Reach::Letter, mark: true }), papers(Does::Line { down: true, mark: true })], [[true; 3]; 4]);
+        assert_eq!([act(Act::Step { back: false, reach: Reach::Letter, mark: false }), papers(Does::Page { down: true, mark: false })], [[true, true, false]; 2]);
     }
 
     #[test]

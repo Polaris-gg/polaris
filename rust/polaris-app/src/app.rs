@@ -235,7 +235,7 @@ pub struct App {
     /// Turns that are over and whose files are still being read: the thread, and when it began.
     pub(crate) ending: HashSet<(String, u64)>,
     pub workspace: crate::workspace::Workspace,
-    pub skills: Vec<polaris_core::skills::Skill>,
+    pub studio: crate::skills_view::Studio,
     pub hour: u32,
     pub search: String,
     /// What the settings sidebar is searching for.
@@ -350,9 +350,6 @@ pub struct App {
     /// Folders with CLI sessions (`None` while scanning), and the ticked ones.
     pub folders: Option<Vec<polaris_core::import::Folder>>,
     pub picked: HashSet<PathBuf>,
-    pub reading: Option<crate::skills_view::Reading>,
-    pub skill_filter: String,
-    pub skill_source: bool,
     /// What the Import page found on this machine.
     pub sources: Vec<polaris_core::import::Source>,
     pub importing: bool,
@@ -620,7 +617,7 @@ impl App {
             Msg::SettingsSearch(..) | Msg::SettingsFound | Msg::OpenSettings | Msg::CloseSettings |
             Msg::GoSetting(..) | Msg::ToggleLegacy | Msg::GoSection(..) | Msg::HistoryLoaded(..) | Msg::GoPulls | Msg::UsageTab(..) |
             Msg::UsageDays(..) | Msg::UsageBreakdown(..) | Msg::UsageDetails(..) | Msg::ImportTab(..) | Msg::SessionsScanned(..) | Msg::PickFolder(..) | Msg::PickAll(..) |
-            Msg::ImportFolders | Msg::SkillOpen(..) | Msg::SkillFilter(..) | Msg::SkillSource(..) | Msg::ImportArm(..) | Msg::ImportActive) => return self.pages_msg(msg),
+            Msg::ImportFolders | Msg::ImportArm(..) | Msg::ImportActive) => return self.pages_msg(msg),
             msg @ (Msg::AntigravityLoaded(..) | Msg::OpenCodeLoaded(..) | Msg::CodexLimitsLoaded(..) | Msg::ProvidersLoaded(..) | Msg::RefreshUsage |
             Msg::UsageLoaded(..)) => return self.agents_msg(msg),
             msg @ (Msg::OpenPopup(..) | Msg::ClosePopup | Msg::ModelQuery(..) | Msg::SetRail(..) | Msg::PickModel(..) | Msg::PickAccess(..) |
@@ -765,6 +762,7 @@ impl App {
             Msg::Name(msg) => return self.name_update(msg),
             Msg::Undo(msg) => return self.undo_update(msg),
             Msg::Board(msg) => return self.board_update(msg),
+            Msg::Skill(msg) => return self.skill_update(msg),
             Msg::Icon(msg) => return self.icon_update(msg),
             Msg::Terminal(id) => {
                 self.thread_menu = None;

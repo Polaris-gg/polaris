@@ -3,7 +3,8 @@
 //!
 //! What a document is and what is done to it is `polaris_core::docs`. Here its blocks are laid
 //! out (`lay`) and drawn, and the keys (`keys`) and the pointer turned into acts, which the page
-//! around it hands to the sheet.
+//! around it hands to the sheet. The same editor writes plain texts, such as the file of a skill,
+//! and shows those that can only be read.
 
 use crate::theme::Tokens;
 use crate::uifont;
@@ -16,9 +17,10 @@ use iced::advanced::widget::{self, Tree, tree};
 use iced::advanced::{Clipboard, Renderer as _, Shell, Widget, clipboard, overlay, renderer};
 use iced::keyboard::{self, Key, Modifiers, key::Named};
 use iced::{Border, Color, Element, Event, Font, Length, Pixels, Point, Rectangle, Size, Vector, mouse, window};
+use keys::Paper;
 use lay::{BAR, Face, Laid, Page, Sign};
 use polaris_core::docs::{Act, At, Kind, Reach, Sheet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 mod keys;
@@ -39,12 +41,13 @@ const PULL: Duration = Duration::from_millis(50);
 const GAP: f32 = 6.0;
 const EDGE: f32 = 8.0;
 
-/// Whether a document is being written: its keys go before the app's shortcuts.
-static FOCUS: AtomicBool = AtomicBool::new(false);
+/// What has the focus here: its keys go before the app's shortcuts.
+static FOCUS: Mutex<Option<Paper>> = Mutex::new(None);
 
 /// Whether a key belongs to the document that is being written.
 pub fn takes(key: &Key, physical: keyboard::key::Physical, held: Modifiers, text: Option<&str>) -> bool {
-    FOCUS.load(Ordering::Relaxed) && keys::does(key, physical, held, text).is_some()
+    let paper = *FOCUS.lock().unwrap();
+    paper.is_some_and(|paper| keys::does(paper, key, physical, held, text).is_some())
 }
 
 pub enum Tell {
@@ -57,6 +60,8 @@ pub enum Tell {
     Above,
     /// The address of a link that was pressed with Ctrl.
     Open(String),
+    /// A plain text is to be saved.
+    Save,
 }
 
 pub struct DocView<'a, M> {
@@ -66,12 +71,27 @@ pub struct DocView<'a, M> {
     tell: Box<dyn Fn(Tell) -> M + 'a>,
     /// The list of blocks, and how many rows it has.
     list: Option<(Element<'a, M>, usize)>,
+    paper: Paper,
     below: f32,
+    least: f32,
 }
 
 impl<'a, M> DocView<'a, M> {
     pub fn new(t: Tokens, sheet: &'a Sheet, tell: impl Fn(Tell) -> M + 'a) -> Self {
-        DocView { sheet, t, face: Face::of(t), tell: Box::new(tell), list: None, below: 0.0 }
+        let (face, paper) = if sheet.is_plain() { (Face::plain(t), Paper::Plain) } else { (Face::of(t), Paper::Document) };
+        DocView { sheet, t, face, tell: Box::new(tell), list: None, paper, below: 0.0, least: 0.0 }
+    }
+
+    /// It can only be read, selected and copied.
+    pub fn fixed(mut self) -> Self {
+        self.paper = Paper::Fixed;
+        self
+    }
+
+    /// It is at least so high.
+    pub fn least(mut self, least: f32) -> Self {
+        self.least = least;
+        self
     }
 
     /// The list of blocks under the "/" that was typed.
@@ -97,6 +117,7 @@ enum Held {
 
 struct State {
     page: Page,
+    paper: Paper,
     focused: bool,
     /// Another window is in front.
     away: bool,
@@ -125,6 +146,7 @@ impl State {
         let now = Instant::now();
         State {
             page: Page::default(),
+            paper: Paper::Document,
             focused: false,
             away: false,
             since: now,
@@ -167,13 +189,13 @@ impl Focusable for State {
     fn focus(&mut self) {
         self.focused = true;
         (self.since, self.now) = (Instant::now(), Instant::now());
-        FOCUS.store(true, Ordering::Relaxed);
+        *FOCUS.lock().unwrap() = Some(self.paper);
     }
 
     fn unfocus(&mut self) {
         if std::mem::take(&mut self.focused) {
             (self.preedit, self.held) = (None, None);
-            FOCUS.store(false, Ordering::Relaxed);
+            *FOCUS.lock().unwrap() = None;
         }
     }
 }
@@ -216,7 +238,7 @@ impl<M> DocView<'_, M> {
                 return true;
             }
         }
-        let Some(does) = keys::does(key, physical, held, text) else { return false };
+        let Some(does) = keys::does(self.paper, key, physical, held, text) else { return false };
         let at = state.ahead.unwrap_or(self.sheet.caret());
         let line = state.caret(at);
         if !matches!(does, Does::Line { .. } | Does::Page { .. }) {
@@ -269,6 +291,8 @@ impl<M> DocView<'_, M> {
                 }
                 self.act(Act::Erase { back: true, reach: Reach::Letter }, shell);
             }
+            Does::Save => shell.publish((self.tell)(Tell::Save)),
+            Does::Leave => state.unfocus(),
         }
         true
     }
@@ -432,6 +456,9 @@ impl<M> DocView<'_, M> {
 
     /// What stands in an empty block the caret is in.
     fn hint(&self) -> Option<(usize, &'static str)> {
+        if self.paper != Paper::Document {
+            return None;
+        }
         let at = self.sheet.caret();
         let block = self.sheet.blocks().get(at.block).filter(|b| b.is_empty() && b.depth == 0 && !b.quote)?;
         match block.kind {
@@ -471,7 +498,13 @@ impl<M> Widget<M, iced::Theme, iced::Renderer> for DocView<'_, M> {
         let width = limits.max().width;
         state.page.lay(self.face, self.sheet.blocks(), width);
         state.ahead = None;
-        layout::Node::new(Size::new(width, (state.page.height + self.below).max(limits.min().height)))
+        if state.paper != self.paper {
+            state.paper = self.paper;
+            if state.focused {
+                state.focus();
+            }
+        }
+        layout::Node::new(Size::new(width, (state.page.height + self.below).max(self.least).max(limits.min().height)))
     }
 
     fn operate(&mut self, tree: &mut Tree, layout: Layout<'_>, _renderer: &iced::Renderer, operation: &mut dyn Operation) {
@@ -521,7 +554,7 @@ impl<M> Widget<M, iced::Theme, iced::Renderer> for DocView<'_, M> {
                     shell.request_redraw();
                 }
             }
-            Event::InputMethod(event) if state.focused => {
+            Event::InputMethod(event) if state.focused && self.paper != Paper::Fixed => {
                 match event {
                     input_method::Event::Opened => state.preedit = Some(input_method::Preedit::new()),
                     input_method::Event::Closed => state.preedit = None,
@@ -551,7 +584,7 @@ impl<M> Widget<M, iced::Theme, iced::Renderer> for DocView<'_, M> {
                 if state.moves != self.sheet.moves() {
                     (state.moves, state.since) = (self.sheet.moves(), *now);
                 }
-                if state.focused && !state.away {
+                if state.focused && !state.away && self.paper != Paper::Fixed {
                     let beats = now.saturating_duration_since(state.since).as_millis() / BLINK.as_millis() + 1;
                     shell.request_redraw_at(state.since + BLINK * beats as u32);
                     let caret = state.caret(self.sheet.caret()) + (bounds.position() - Point::ORIGIN);
@@ -616,7 +649,7 @@ impl<M> Widget<M, iced::Theme, iced::Renderer> for DocView<'_, M> {
             }
             renderer.fill_text(words, laid.corner + origin, Color { a: 0.65 * t.muted_foreground.a, ..t.muted_foreground }, *viewport);
         }
-        if state.focused && !state.away && !state.off() && marked.is_none() {
+        if state.focused && !state.away && !state.off() && marked.is_none() && self.paper != Paper::Fixed {
             let at = self.sheet.caret();
             let line = state.caret(at);
             let size = page.blocks.get(at.block).map_or(self.face.em, |laid| laid.cast.size);

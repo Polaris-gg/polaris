@@ -22,9 +22,15 @@ pub(super) const BAR: f32 = 3.0;
 pub(super) const BOX: f32 = 16.0;
 const BOX_GAP: f32 = 0.6;
 
+/// The size of a plain text, and how high its lines are.
+const PLAIN: f32 = 12.0;
+const LINE: f32 = 1.625;
+
 /// What the looks of a document are made of. With another one its words are laid out anew.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Face {
+    /// It is a plain text: nothing but lines, all of them alike.
+    plain: bool,
     pub em: f32,
     pub ink: Color,
     pub quote: Color,
@@ -38,6 +44,7 @@ pub(super) struct Face {
 impl Face {
     pub fn of(t: Tokens) -> Face {
         Face {
+            plain: false,
             em: t.s(EM),
             ink: t.foreground,
             quote: mix_pub(t.muted_foreground, t.foreground, 0.8),
@@ -47,6 +54,10 @@ impl Face {
             heading: uifont::semibold(),
             code: uifont::code_font(),
         }
+    }
+
+    pub fn plain(t: Tokens) -> Face {
+        Face { plain: true, em: t.s(PLAIN), words: uifont::code_font(), ..Face::of(t) }
     }
 }
 
@@ -117,7 +128,7 @@ impl Page {
             items.truncate(block.depth);
             let (mut base, under_done, in_todo) = items.last().copied().unwrap_or((0.0, false, false));
             let above = i.checked_sub(1);
-            let gap = above.map_or(0.0, |k| em * room(blocks, &quotes, k, i));
+            let gap = above.filter(|_| !face.plain).map_or(0.0, |k| em * room(blocks, &quotes, k, i));
             y += gap;
             if quotes[i] == Some(block.depth) {
                 base += BAR + em;
@@ -134,6 +145,7 @@ impl Page {
             let line = size * match block.kind {
                 Kind::Heading(_) => 1.3,
                 Kind::Code(_) => 1.6,
+                _ if face.plain => LINE,
                 _ => 1.7,
             };
             let cast = Cast {
@@ -407,6 +419,19 @@ mod tests {
         assert_eq!(corners("text\n\n> a\n>\n> b\n>\n> - c\n\ntext"), [(0.0, 0.0), (19.0, 8.0), (19.0, 0.0), (43.0, 0.0), (0.0, 8.0)]);
         // Code stands in its frame, and a line has room on both sides.
         assert_eq!(corners("```\nlet a;\n```\n\n---\n\n# One"), [(15.0, 0.0), (0.0, 24.0), (0.0, 39.2)]);
+    }
+
+    #[test]
+    fn a_plain_text_is_nothing_but_lines() {
+        let sheet = Sheet::plain("# One\n\n  - two\n> a line that is longer than the page is wide");
+        let mut page = Page::default();
+        let face = Face { em: 16.0, ..Face::plain(Tokens::dark()) };
+        page.lay(face, sheet.blocks(), 260.0);
+        // Close together, all in one font and at the left, and the long one goes on below.
+        assert_eq!(page.blocks.iter().map(|laid| (laid.area.y, laid.corner.x, laid.sign, laid.cast.size)).collect::<Vec<_>>(), [0.0, 26.0, 52.0, 78.0].map(|y| (y, 0.0, Sign::None, 16.0)));
+        assert!(page.blocks.iter().all(|laid| laid.cast.font == uifont::code_font()) && page.bars.is_empty());
+        let end = page.caret(At { block: 3, byte: sheet.blocks()[3].len() }, false);
+        assert!(page.height > 104.0 && end.y + end.height == page.height, "{end:?} {}", page.height);
     }
 
     #[test]

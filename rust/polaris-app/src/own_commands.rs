@@ -89,8 +89,8 @@ impl App {
             return Form::Plain;
         }
         // The skills of another machine are not here to be read.
-        let known = if project.remote.is_none() && matches!(thread.provider, ProviderKind::Claude | ProviderKind::Pi) {
-            crate::mention::skill_names(&skills::list(&polaris_core::platform::home(), std::slice::from_ref(&project.path)), thread.provider)
+        let known = if project.remote.is_none() && matches!(thread.provider, ProviderKind::Claude | ProviderKind::Pi | ProviderKind::Cursor) {
+            crate::mention::skill_names(&skills::list(&skills::Homes::here(), Some(&project.path)), thread.provider)
         } else {
             vec![]
         };
@@ -122,6 +122,7 @@ pub struct Sent {
 pub fn put_together(said: String, form: Form, ahead: &str) -> Sent {
     match form {
         Form::Plain => Sent { prompt: format!("{ahead}{said}"), command: None, alone: false },
+        Form::Said(words) => Sent { prompt: format!("{ahead}{words}"), command: None, alone: false },
         Form::Last(before, command) if before.is_empty() => Sent { prompt: ahead.trim_end_matches("---\n").trim_end().to_owned(), command: Some(command), alone: false },
         Form::Last(before, command) => Sent { prompt: format!("{ahead}{before}"), command: Some(command), alone: false },
         Form::First(message) => Sent { prompt: message, command: None, alone: true },

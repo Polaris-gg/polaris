@@ -141,7 +141,7 @@ pub fn setup(scripts: &[Script]) -> Option<&Script> {
 }
 
 /// JSON with comments and trailing commas, as plain JSON.
-fn plain_json(text: &str) -> String {
+pub(crate) fn plain_json(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     let mut quoted = false;

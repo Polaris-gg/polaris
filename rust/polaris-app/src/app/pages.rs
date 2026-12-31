@@ -75,10 +75,7 @@ impl App {
                 };
                 return self.update_inner(go);
             }
-            Msg::GoSkills => {
-                self.load_skills();
-                self.page = Page::Skills;
-            }
+            Msg::GoSkills => return self.go_skills(),
             // Ctrl+K has it on every page.
             Msg::NewDoc => return self.new_doc(),
             Msg::OpenDoc(id) => self.open_doc(&id),
@@ -163,9 +160,6 @@ impl App {
                     Err(e) => self.failed("Import failed", e),
                 }
             }
-            Msg::SkillOpen(skill) => self.reading = Some(crate::skills_view::Reading::open(skill)),
-            Msg::SkillFilter(q) => self.skill_filter = q,
-            Msg::SkillSource(source) => self.skill_source = source,
             Msg::ImportArm(on) => self.import_armed = on,
             Msg::ImportActive => {
                 self.import_armed = false;

@@ -598,3 +598,90 @@ fn changes_in_a_word(block: &Block) -> bool {
     let begins = |r: &Run| !r.look.code && r.text.starts_with(char::is_whitespace);
     block.runs.windows(2).any(|r| marks(&r[0].look) != marks(&r[1].look) && !ends(&r[0]) && !begins(&r[1]))
 }
+
+
+// ------------------------------------------------------------------ texts as they stand
+
+#[test]
+fn a_plain_text_stays_as_it_stands() {
+    let now = Instant::now();
+    for text in ["", "a", "a\n", "\n\n", "---\nname: x\n---\n\n# A *b*\n\n- c  \n\t- d\n```\n", "a\r\nb\r\n", "\u{a0}\u{2028}"] {
+        let mut sheet = Sheet::plain(text);
+        assert_eq!(sheet.text(), text);
+        // One line a block, and nothing is anything else.
+        assert_eq!(sheet.blocks().len(), text.matches('\n').count() + 1);
+        for act in [Act::Dress(Mark::Bold), Act::Make(Kind::Bullet), Act::Quote, Act::Tick(0), Act::Pick(0), Act::Shut] {
+            assert!(!sheet.act(act, now));
+        }
+        assert_eq!(sheet.text(), text);
+        // Lines that are typed end as the others do.
+        sheet.act(Act::All, now);
+        sheet.act(Act::Step { back: false, reach: Reach::Letter, mark: false }, now);
+        sheet.act(Act::Enter, now);
+        sheet.act(Act::Type("x".into()), now);
+        let end = if text.contains('\r') { "\r\n" } else { "\n" };
+        assert_eq!(sheet.text(), format!("{text}{end}x"));
+        sheet.act(Act::Undo, now);
+        sheet.act(Act::Undo, now);
+        assert_eq!(sheet.text(), text);
+    }
+}
+
+#[test]
+fn signs_typed_into_a_plain_text_are_letters() {
+    let now = Instant::now();
+    let mut sheet = Sheet::plain("");
+    for line in ["# a", "- b", "/", "```sh", "**c** https://a.b ", "---"] {
+        for c in line.chars() {
+            sheet.act(Act::Type(c.to_string().into()), now);
+        }
+        assert!(sheet.slash().is_none());
+        sheet.act(Act::Enter, now);
+    }
+    assert_eq!(sheet.text(), "# a\n- b\n/\n```sh\n**c** https://a.b \n---\n");
+    assert!(sheet.blocks().iter().all(|b| b.kind == Kind::Text && b.runs.iter().all(|r| r.look == Look::default())));
+    // What is copied is put back as it is, also from a document, and in the middle of a line.
+    sheet.act(Act::Mark { from: At { block: 1, byte: 2 }, to: At { block: 3, byte: 3 } }, now);
+    assert_eq!(sheet.copied().as_deref(), Some("b\n/\n```"));
+    sheet.act(Act::Paste { text: "**x**\r\n\r\n- y".into(), plain: false }, now);
+    assert_eq!(sheet.text(), "# a\n- **x**\n\n- ysh\n**c** https://a.b \n---\n");
+    assert_eq!(sheet.caret(), At { block: 3, byte: 3 });
+    // All of it goes at once.
+    sheet.act(Act::All, now);
+    sheet.act(Act::Erase { back: true, reach: Reach::Letter }, now);
+    assert_eq!((sheet.text().as_str(), sheet.is_blank()), ("", true));
+}
+
+#[test]
+fn lines_of_a_plain_text_go_in_and_out() {
+    let now = Instant::now();
+    let at = |block, byte| At { block, byte };
+    let mut sheet = Sheet::plain("a:\n  b\n\n\tc\nd");
+    // A new line begins as far in as the one before it.
+    sheet.act(Act::To { at: at(1, 3), mark: false }, now);
+    sheet.act(Act::Enter, now);
+    sheet.act(Act::Type("x".into()), now);
+    assert_eq!((sheet.text().as_str(), sheet.caret()), ("a:\n  b\n  x\n\n\tc\nd", at(2, 3)));
+    sheet.act(Act::Undo, now);
+    sheet.act(Act::Undo, now);
+    // Marked lines go in together, but no empty one, nor one of which only the beginning is reached.
+    sheet.act(Act::Mark { from: at(0, 1), to: at(4, 0) }, now);
+    assert!(sheet.act(Act::Deeper, now));
+    assert_eq!(sheet.text(), "  a:\n    b\n\n  \tc\nd");
+    assert_eq!(sheet.marked(), Some((at(0, 3), at(4, 0))));
+    // And out again, as far as each can.
+    assert!(sheet.act(Act::Higher, now));
+    assert!(sheet.act(Act::Higher, now));
+    assert_eq!(sheet.text(), "a:\nb\n\nc\nd");
+    assert!(!sheet.act(Act::Higher, now));
+    // Without a mark the blanks come where the caret is, up to the next even place.
+    sheet.act(Act::To { at: at(0, 1), mark: false }, now);
+    sheet.act(Act::Deeper, now);
+    assert_eq!((sheet.text().as_str(), sheet.caret()), ("a :\nb\n\nc\nd", at(0, 2)));
+    sheet.act(Act::Deeper, now);
+    assert_eq!(sheet.text(), "a   :\nb\n\nc\nd");
+    // Backspace at the beginning of a line joins it with the one above.
+    sheet.act(Act::To { at: at(1, 0), mark: false }, now);
+    sheet.act(Act::Erase { back: true, reach: Reach::Letter }, now);
+    assert_eq!((sheet.text().as_str(), sheet.caret()), ("a   :b\n\nc\nd", at(0, 5)));
+}
