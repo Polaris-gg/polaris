@@ -199,7 +199,7 @@ pointermove(e){const x=e.clientX,y=e.clientY;over=tool==='select'?under(x,y):nul
 pointerdown(e){if(e.button)return;const x=e.clientX,y=e.clientY;if(tool==='erase')wipe(x,y);
 else if(tool==='select'){const p=under(x,y);if(p){const was=picked.has(p);if(!e.shiftKey)picked.clear();if(!was)picked.add(p);else picked.delete(p)}}
 else{from=[x,y];if(tool==='draw')line=[[x+scrollX,y+scrollY]]}},
-pointerup(){if(box&&box[2]>=3&&box[3]>=3){const all=within(box);if(all.length)all.forEach(e=>picked.add(e));else areas.push([box[0]+scrollX,box[1]+scrollY,box[2],box[3]])}
+pointerup(e){does.pointermove(e);if(box&&box[2]>=3&&box[3]>=3){const all=within(box);if(all.length)all.forEach(e=>picked.add(e));else areas.push([box[0]+scrollX,box[1]+scrollY,box[2],box[3]])}
 if(line&&line.length>1)lines.push(line);from=box=line=null},
 pointerout(e){if(!e.relatedTarget)over=null}};
 for(const name of ['pointermove','pointerdown','pointerup','pointerout','pointerover','mousemove','mousedown','mouseup','mouseover','mouseout','click','dblclick','auxclick','contextmenu','dragstart','keydown','keyup'])

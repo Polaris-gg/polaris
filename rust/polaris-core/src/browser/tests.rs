@@ -516,6 +516,7 @@ fn a_browser_of_this_computer_shows_a_page_that_can_be_used() {
     let mut size = (0, 0);
     let mut wait = |what: &str, until: &mut dyn FnMut(&News) -> bool| {
         let end = Instant::now() + Duration::from_secs(30);
+        let mut others = vec![];
         loop {
             match told.recv_timeout(end.saturating_duration_since(Instant::now())) {
                 Ok((_, n)) => {
@@ -526,8 +527,11 @@ fn a_browser_of_this_computer_shows_a_page_that_can_be_used() {
                     if until(&n) {
                         return size;
                     }
+                    if !matches!(n, News::Picture(_) | News::Shot(_)) {
+                        others.push(n);
+                    }
                 }
-                Err(_) => panic!("{what} did not happen"),
+                Err(_) => panic!("{what} did not happen, but {others:?}"),
             }
         }
     };
@@ -570,9 +574,11 @@ fn a_browser_of_this_computer_shows_a_page_that_can_be_used() {
     wait("a copy of the page's selection", &mut |n| *n == News::Copied("Some words to select".into()));
     // Parts of it are pointed at. The page hears nothing of that: its button is not pressed.
     browser.mark(1, Some(Tool::Select), "rgb(0, 128, 96)", "white");
+    wait("the first tool", &mut |n| *n == News::Pointer("crosshair".into()));
     click(100.0, 50.0);
     wait("a button that is marked", &mut |n| *n == News::Marks(Some([0.0, 0.0, 200.0, 100.0]), 1));
     browser.mark(1, Some(Tool::Area), "rgb(0, 128, 96)", "white");
+    wait("the second tool", &mut |n| *n == News::Pointer("crosshair".into()));
     for (does, x, y) in [(Mouse::Moved, 230.0, 180.0), (Mouse::Pressed(Button::Left, 1), 230.0, 180.0), (Mouse::Moved, 330.0, 230.0), (Mouse::Released(Button::Left, 1), 330.0, 230.0)] {
         browser.mouse(1, does, (x * 1.5, y * 1.5), Held::default());
     }
