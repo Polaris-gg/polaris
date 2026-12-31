@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 
 mod addresses;
 mod marks;
+mod still;
 mod talk;
 
 pub use addresses::*;
@@ -318,6 +319,7 @@ impl Browser {
         let talk = Arc::new(Mutex::new(Talk::new(out)));
         talk.lock().unwrap().begin();
         let hearing = talk.clone();
+        let still = still::watch(talk.clone());
         std::thread::spawn(move || {
             let mut from = BufReader::with_capacity(1 << 16, from);
             let mut up = Some(up);
@@ -333,6 +335,9 @@ impl Browser {
                         let _ = up.send(());
                     }
                     for (tab, news) in news {
+                        if matches!(news, News::Picture(_)) {
+                            let _ = still.send(tab);
+                        }
                         tell(tab, news);
                     }
                     hearing.lock().unwrap().next_pictures();

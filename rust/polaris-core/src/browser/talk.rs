@@ -227,6 +227,14 @@ impl Talk {
         }
     }
 
+    /// Takes a picture of a page as it is now.
+    pub(super) fn renew(&mut self, tab: Tab) {
+        if self.pages.get(&tab).is_some_and(|page| page.shown && page.is_there()) {
+            self.pictures(tab, false);
+            self.pictures(tab, true);
+        }
+    }
+
     pub(super) fn mouse(&mut self, tab: Tab, does: Mouse, at: (f32, f32), held: Held) {
         let Some(page) = self.pages.get_mut(&tab) else { return };
         page.at = at;

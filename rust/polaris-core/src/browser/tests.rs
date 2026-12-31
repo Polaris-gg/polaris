@@ -626,3 +626,60 @@ fn a_browser_of_this_computer_shows_a_page_that_can_be_used() {
     wait("its end", &mut |n| *n == News::Ended);
     let _ = std::fs::remove_dir_all(profile);
 }
+
+/// A page of this computer's own, at the address that comes back.
+fn served(page: String) -> String {
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = server.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        // Browsers open more connections than they use at once: none may keep the others waiting.
+        for mut stream in server.incoming().flatten() {
+            let page = page.clone();
+            std::thread::spawn(move || {
+                let mut ask = [0; 4096];
+                let _ = stream.read(&mut ask);
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{page}", page.len());
+            });
+        }
+    });
+    format!("http://127.0.0.1:{port}/")
+}
+
+/// A browser leaves out the pictures of what happens while two are on their way. What a page looks
+/// like in the end is to be seen all the same.
+#[test]
+#[ignore = "starts a browser"]
+fn a_browser_of_this_computer_shows_how_a_page_ends_up() {
+    let Some(program) = find() else { return eprintln!("there is no browser here") };
+    // Noise makes large pictures. At the end the page is empty, and its picture tiny.
+    let page = r#"<!doctype html><title>Noise</title><body style="margin:0"><canvas width="1000" height="700"></canvas><script>
+const c=document.querySelector('canvas').getContext('2d'),d=c.createImageData(1000,700),w=new Uint32Array(d.data.buffer);
+let n=0;onclick=()=>{n=20;const step=()=>{if(--n>0){let s=n*7919+1;for(let i=0;i<w.length;i++){s=s*1664525+1013904223|0;w[i]=s|0xff000000}c.putImageData(d,0,0);setTimeout(step,8)}else c.clearRect(0,0,1000,700)};step()}</script>"#;
+    let profile = std::env::temp_dir().join(format!("polaris-browser-end-{}", std::process::id()));
+    let (news, told) = mpsc::channel();
+    let browser = Browser::start(&program, &profile, move |tab, n| drop(news.send((tab, n)))).unwrap();
+    browser.open(1, &served(page.to_owned()), View::filling((1000, 700), 1.0));
+    browser.show(1, true);
+    // The size of the last picture, once there was none for a while.
+    let last = |wait: Duration| {
+        let mut size = None;
+        while let Ok((_, n)) = told.recv_timeout(wait) {
+            if let News::Picture(png) = n {
+                size = Some(png.len());
+            }
+        }
+        size
+    };
+    assert!(last(Duration::from_secs(3)).is_some_and(|size| size < 40_000), "the page is empty");
+    let ends: Vec<usize> = (0..10)
+        .map(|_| {
+            for does in [Mouse::Moved, Mouse::Pressed(Button::Left, 1), Mouse::Released(Button::Left, 1)] {
+                browser.mouse(1, does, (300.0, 300.0), Held::default());
+            }
+            last(Duration::from_millis(900)).unwrap_or_default()
+        })
+        .collect();
+    browser.end();
+    let _ = std::fs::remove_dir_all(&profile);
+    assert!(ends.iter().all(|size| (1..40_000).contains(size)), "{ends:?}");
+}
