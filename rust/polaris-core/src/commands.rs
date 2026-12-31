@@ -108,6 +108,8 @@ pub fn agent(provider: ProviderKind, model: Option<&str>, remote: Option<&str>) 
 pub enum Form {
     /// As it is. What the agent has to know first may go ahead of it.
     Plain,
+    /// In these words, behind what has to go ahead.
+    Said(String),
     /// To Claude Code, which runs a command where the last text of a message begins with it: what
     /// stands before the command, and the command with what it is given.
     Last(String, String),
@@ -133,6 +135,7 @@ pub fn form(said: &str, provider: ProviderKind, skills: &[String], commands: &[C
         _ if opens => Form::First(said.to_owned()),
         // The words `$skill` are enough for the model to find it, if something goes ahead.
         ProviderKind::Pi if !ahead => crate::skills::for_pi(said, skills).map_or(Form::Plain, Form::First),
+        ProviderKind::Cursor => crate::skills::for_cursor(said, skills).map_or(Form::Plain, Form::Said),
         _ => Form::Plain,
     }
 }
@@ -396,5 +399,8 @@ mod tests {
         assert_eq!(to(ProviderKind::Pi, "now $release it", false), Form::First("/skill:release now  it".into()));
         assert_eq!(to(ProviderKind::Pi, "now $release it", true), Form::Plain);
         assert_eq!(to(ProviderKind::Pi, "/review it", true), Form::First("/review it".into()));
+        // Cursor finds a skill wherever it is named, but only behind a slash.
+        assert_eq!(to(ProviderKind::Cursor, "now $release it", true), Form::Said("now /release it".into()));
+        assert_eq!(to(ProviderKind::Cursor, "it costs $5", true), Form::Plain);
     }
 }

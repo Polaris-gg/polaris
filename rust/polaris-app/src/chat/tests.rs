@@ -149,6 +149,14 @@ fn a_message_shows_the_time_of_day_it_was_sent() {
 }
 
 #[test]
+fn a_box_is_found_in_the_text_by_its_place_on_the_page() {
+    let text = "# To do\r\n\r\n- [ ] one\r\n  - [x] two\r\n    1. [ ] three\r\n- no box\r\n\r\n> - [X] four\r\n\r\n```md\r\n- [ ] not one\r\n```\r\n\r\n| a |\r\n| - |\r\n| [ ] |\r\n";
+    let found: Vec<&str> = boxes(text).into_iter().map(|at| text[at - 1..].lines().next().unwrap()).collect();
+    assert_eq!(found, ["[ ] one", "[x] two", "[ ] three", "[X] four"]);
+    assert_eq!(drawn_boxes(Reply::parse(text).content.items()), 4);
+}
+
+#[test]
 fn nested_numbered_lists_count_in_letters_and_numerals() {
     assert_eq!([alpha(1), alpha(26), alpha(27), alpha(52), alpha(53)], ["a", "z", "aa", "az", "ba"]);
     assert_eq!([roman(1), roman(4), roman(9), roman(14), roman(2026)], ["i", "iv", "ix", "xiv", "mmxxvi"]);

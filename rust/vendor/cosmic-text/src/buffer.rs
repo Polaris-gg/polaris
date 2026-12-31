@@ -921,8 +921,11 @@ impl Buffer {
 
                         let cluster = &run.text[glyph.start..glyph.end];
                         let total = cluster.grapheme_indices(true).count();
-                        let mut egc_x = glyph.x;
                         let egc_w = glyph.w / (total as f32);
+                        // Polaris: the first letter of a ligature that is read from right to
+                        // left stands at its right.
+                        let rtl = glyph.level.is_rtl();
+                        let mut egc_x = if rtl { glyph.x + glyph.w - egc_w } else { glyph.x };
                         for (egc_i, egc) in cluster.grapheme_indices(true) {
                             if x >= egc_x && x <= egc_x + egc_w {
                                 new_cursor_char = egc_i;
@@ -935,7 +938,7 @@ impl Buffer {
                                 }
                                 break 'hit;
                             }
-                            egc_x += egc_w;
+                            egc_x += if rtl { -egc_w } else { egc_w };
                         }
 
                         let right_half = x >= glyph.x + glyph.w / 2.0;

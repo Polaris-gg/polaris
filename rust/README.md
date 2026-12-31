@@ -135,6 +135,57 @@ Settings → Storage has rules by which Polaris removes what no thread needs any
 - **The branch and the thread stay.** The composer says that the worktree was removed, and your next message makes it again in the same place, runs the project's setup action and is sent once that is done. If that fails (the branch is gone, or checked out elsewhere), a strip says why and the message waits in the queue. The same happens when you deleted the folder yourself.
 - **Screenshots** that were taken in the [browser](#web-pages) and are older than some days.
 
+## Docs in the Workspace
+
+Plans, specs and notes, as in the Electron app (`apps/web/src/polaris/workspace/`) but without its Excalidraw whiteboards, which are left out on purpose. The Workspace (the notebook at the foot of the sidebar, or Ctrl+K) shows your docs as cards, the newest first, with a search over their titles; **+ Doc**, or **New doc** in Ctrl+K, begins one. A doc is kept half a second after the last change, when you leave the page and when Polaris closes, and the line at the top says how that stands. Docs are in the state file as Markdown, so an older Polaris still shows their text.
+
+A doc is blocks one under another: text, headings of three levels, bulleted, numbered and to-do lists (also inside each other), quotes, code and dividers. There are three ways to make one:
+
+- type `/` and pick it from the list, by name if you like (`/h2`, `/todo`);
+- type its Markdown sign at the beginning of a line: `#` to `###`, `-`, `1.`, `[ ]`, `>` and a blank, ```` ``` ````, `---`. Signs around words work too (`**bold**`, `*italic*`, `~~struck out~~`, `` `code` ``). Backspace right after it gives you the signs back;
+- press its keys.
+
+| Keys (⌘ and ⌥ on a Mac)                      |                                                      |
+| -------------------------------------------- | ---------------------------------------------------- |
+| Ctrl+B, Ctrl+I, Ctrl+E, Ctrl+Shift+S         | bold, italic, code, struck out                       |
+| Ctrl+Alt+0, 1, 2, 3                          | text, headings                                       |
+| Ctrl+Shift+7, 8, 9                           | numbered, bulleted, to-do list                       |
+| Ctrl+Shift+B, Ctrl+Alt+C                     | quote, code                                          |
+| Tab, Shift+Tab                               | an item goes under the one above, and out again      |
+| Shift+Enter                                  | a new line in the same block                         |
+| Ctrl+Z, Ctrl+Shift+Z (Ctrl+Y)                | undo, redo                                           |
+| Ctrl+Shift+V                                 | paste as plain words                                 |
+
+While a doc has the caret, these keys are its own: Ctrl+B is bold there and the sidebar everywhere else. A web address becomes a link as you type on, or when it is pasted over marked words; Ctrl+click opens a link. Markdown that is pasted becomes blocks. The **…** at the top copies the doc as Markdown or saves it as an `.md` file. Deleting a doc asks first, because there is no way back.
+
+What a doc is and what each key does to it is `polaris-core/src/docs.rs` with `docs/edit.rs`; `docs/markdown.rs` reads and writes it, and a test with random edits checks that a doc reads back as it was written. (Markdown cannot say every change of looks in the middle of a word; there the words stay and the look may go.) `polaris-app/src/doc_view.rs` draws it: `doc_view/lay.rs` lays out only the blocks that changed, `doc_view/keys.rs` is the table of keys. The page around it is `workspace.rs`.
+
+## Skills
+
+A skill is a folder with a `SKILL.md`: a few lines that say what it is for, and the text an agent reads once it needs it. Tools → **Skills** (`skills_view.rs`, `apps/web/src/polaris/skills/` in the Electron app) lists what an agent finds in a project, by where it lies: _This project_, the _Repository_ around it, _Personal_, and _Built into the provider_. Project and agent are picked over the list.
+
+- **What lies in the project can be written there**, as it stands in the file (_Source_), and looked at as a page (_Preview_). Ctrl+S or **Save** writes it. Skills with changes that are not saved have a dot; they wait while you look at others, and Polaris asks before it closes. When something else changed the file meanwhile, saving says so and writes over it only when you press it again; **Revert** takes what is in the file.
+- **Everything else is only shown**: yours, those of the repository above the project, and one that a link leads out of the project. (In the project _Computer_, and in one for your home folder, your own skills can be written.)
+- **New skill** makes one in the project, in `.claude/skills` or in `.agents/skills`, empty or from one of four templates of Polaris (`assets/skills/`).
+- _Copy /name_ (for Codex _Copy $name_) is for the composer, where `$` lists the same skills. What Claude Code's settings switch off (`skillOverrides`) is marked _Off_, and one that says so in its file _You start it_ or _Agent only_. Those that are off or the agent's alone are not offered after `$`.
+
+Each agent looks in folders of its own (`polaris-core/src/skills.rs`):
+
+| Agent            | For you, in your home folder                                      | In a project                                              |
+| ---------------- | ----------------------------------------------------------------- | --------------------------------------------------------- |
+| Claude Code      | `.claude/skills` (`CLAUDE_CONFIG_DIR`)                            | `.claude/skills`                                          |
+| Codex            | `.codex/skills` (`CODEX_HOME`), `.agents/skills`                  | `.agents/skills` \*                                       |
+| OpenCode         | `.config/opencode/skills`, `.claude/skills`, `.agents/skills`     | `.opencode/skills`, `.claude/skills`, `.agents/skills` \* |
+| Cursor           | `.cursor/skills`, `.claude/skills`, `.codex/skills`, `.agents/skills` | the same four                                         |
+| Antigravity      | `.gemini/config/skills`, `.gemini/antigravity-cli/skills`         | `.gemini/skills`, `.agent/skills`, `.agents/skills`       |
+| Grok Build       | `.grok/skills`, `.agents/skills`                                  | `.grok/skills`, `.agents/skills`                          |
+| Pi               | `.pi/agent/skills`, `.agents/skills`                              | `.pi/skills`, `.agents/skills` \*                         |
+| agents you added | `.agents/skills`                                                  | `.agents/skills`                                          |
+
+\* also in the folders above, up to the top of the repository (Pi: only `.agents/skills`).
+
+Claude Code, Cursor and OpenCode know a skill by the name of its folder, whatever `name:` in the file says; the others go by that `name`. Of two with one name there is the one the agent takes: for Claude Code yours, else the nearest.
+
 ## Agent setup
 
 Settings → Providers (`polaris-core/src/setup.rs`) shows each CLI's version and sign-in state from its own status command, never an address or key. **Install** shows the maker's installer command (`claude.ai/install.sh`, `chatgpt.com/codex/install.sh`, `opencode.ai/install`) and runs it only after a second click, with the output on the card and a ten-minute limit. **Update** runs the CLI's own updater. **Sign in** runs the CLI's own sign-in in a terminal on its card, which goes away once it has worked. CLIs are found on `PATH` and in the usual per-user folders, including nvm, fnm, Volta, pnpm, asdf and mise; the program's folder is added to the agent's `PATH`.
@@ -184,6 +235,7 @@ Each section below folds, with a badge for what is going on (agents working, cha
 - **Files**: _Find a file_ searches the whole folder by name (`files::search`: skips `.git`, `node_modules`, `target` and other build folders, stops after 60 000 entries); a found file opens, a found folder opens in the tree. The tree lists folders first, `.git` left out, with guides for depth, and is read in the background and again after each turn; one button closes every open folder.
   - **A click on a file opens it in a tab of its own** (`file_tab.rs`, `file_page.rs`; the Electron app's `FilePreviewPanel`), with the project's files beside it, where the one in view is marked and the button at the right puts them away. Its path stands on top; a click on a folder in it lists what is in there (`file_crumbs.rs`): another folder opens in the same menu, with the way back on top (and on the left arrow key), a file in its tab. The button after it opens the file in the editor you used last, the arrow has the others.
   - **Code** has line numbers and syntax colours, and long lines wrap unless you turn that off. **Markdown** (up to 256 KB) can be shown as it reads, with its pictures, and **CSV and TSV** are a table (`file_table.rs`; the first 100 rows and 30 columns) that can be shown as it is written: a button switches, and each kind of file stays the way you left it (`file` in the state file's settings). **Pictures** are fitted in (`file_picture.rs`; SVG too, without what it asks for from elsewhere). Dragging selects code or cells, Ctrl+C copies them. For anything else there is its size and a button that opens it in its own program.
+  - **You can write in it** (`diff_view/writing.rs`, `doc_view/writer.rs`; the Electron app's `FilePreviewPanel` types into its view, too): press into the lines of a file of the project and type. Tab goes in as the file does, Ctrl+Z takes back what was typed, as long as the tab is open and nothing else changes the file. There is nothing to press for saving: it is in the file half a second after the last key, and when the tab or the window closes (Ctrl+S for at once; the tab has a dot until then). **What something else wrote in the meantime is not written over** (`files::save`), as the Electron app does: a strip over the text asks whether yours or the file's stays. Comments go along with their lines. Files outside the project, longer than 1 MB, not in UTF-8, or with line ends of two kinds are only shown: they could not go back as they were. In a page of Markdown the boxes of tasks can be ticked.
   - **It follows the file**: what is on show is read again after each step of the agent, after a turn and when the window gets the focus, while the place in it and a selection stay. The first 1 MB of a file is shown, and only the lines in sight are drawn, so a long file is as quick as a short one.
   - **The tabs belong to a folder**: with a thread of another folder on screen they are put away, and they come back with the next thread of theirs, also after a restart (`panel_files` in the layout).
   - **A right-click** on a file has the menu of _Changed files_ below, and with it _Copy mention_ (`@src/queue.ts`) and _Add to chat_, which puts that into the composer. _Open_ leaves launchers, scripts and executables closed and opens their folder instead, so nothing runs by accident.
@@ -382,7 +434,7 @@ One click on the composer's model button opens the model list with the **Reasoni
 
 - An agent runs a command of its own only when the message opens with it, so further down they are not offered. One that Claude Code answers by itself (`/context`) shows its answer as the reply.
 - Claude Code, Grok and Pi are asked for their commands when you type `/`, at most every ten minutes: the program starts for a moment and gets no prompt, so nothing of your plan is used. In a project's folder that happens only once you let the agent work there; before, the list has what you have everywhere. OpenCode, Cursor and agents you added tell their commands when they begin to work. What is known is kept in `commands.json` in the data folder.
-- What has to go ahead of a message (the talk before a fork or with another agent, what the other agents in the folder are doing) does not stop a command from being one: Claude Code gets it as the last part of the message, and to the others it goes alone, with the rest told along with your next message. A `$skill` in the middle of a message starts for Claude Code too.
+- What has to go ahead of a message (the talk before a fork or with another agent, what the other agents in the folder are doing) does not stop a command from being one: Claude Code gets it as the last part of the message, and to the others it goes alone, with the rest told along with your next message. A `$skill` in the middle of a message starts for Claude Code too, and Cursor gets it as `/skill`, the way it wants to be asked.
 - _Show skills in slash menu_ (Settings → General) leaves the skills to `$`.
 
 When the thread's limit is at 0 % or its last turn ended on a limit error, a bar over the composer says when it resets and has **Continue**, which sends "Continue where you left off." in the same session.
@@ -410,7 +462,7 @@ All three are off at first, because what goes on by itself uses your limits. The
 
 - **Import** (`polaris-core/src/import.rs`): **Tools → Import** finds other Polaris and T3 Code instances (`~/.polaris*`, `~/.t3*`: `statev2.sqlite` or `rust-state.json`) and OpenCode's sessions (`~/.local/share/opencode/opencode*.db`), or looks in a folder you choose. On first launch the Electron Polaris is imported by itself. Sources are only read (databases are copied to a private temp folder), SQLite is built in, and running it again only adds what is new. You can go on working meanwhile: what was read is added to the open window's state.
 - **Sidebar** (`polaris-app/src/sidebar.rs`): the header artwork (captured from the Electron app for every theme, `assets/header/`), drafts and pinned threads, the inbox with **Settle** on hover, and **Working**, **Snoozed** and **Settled** sections. Right-click a thread for its menu (_What can be done with a thread_, below). Quiet threads settle by themselves after 3 days (Settings → General). The rules are in `polaris-core/src/settle.rs`; sending a message brings a thread back.
-- **Usage, Import, Skills** (`pages.rs`, `skills_view.rs`): Usage has Cost, Tokens and Limits views. Import's first tab brings in Claude Code, Codex and OpenCode sessions folder by folder (`~/.claude/projects`, `~/.codex/sessions`, OpenCode's database; read only, and they arrive settled); the second reads other Polaris and T3 Code instances. Skills reads repository, personal and built-in skills and ships Polaris's templates (`assets/skills/`).
+- **Usage, Import, Skills** (`pages.rs`, `skills_view.rs`): Usage has Cost, Tokens and Limits views. Import's first tab brings in Claude Code, Codex and OpenCode sessions folder by folder (`~/.claude/projects`, `~/.codex/sessions`, OpenCode's database; read only, and they arrive settled); the second reads other Polaris and T3 Code instances. For the skills see _Skills_.
 - **Look**: icons are Lucide (all of them, in `assets/lucide.txt`, made from the `lucide-react` version the Electron app uses; `icons.rs`), agent logos and the six themes come from the Electron source (`assets/providers/`, `palettes.rs`), and the mark is the green star (`assets/logo.svg`). Settings → Appearance picks System, Light or Dark and a theme. _Your themes_ copies a theme into an editable one and imports or exports the Electron app's theme files (`themes.rs`; transparency is dropped). _Background_ puts your own still picture behind the window with dim and blur (`looks.rs`; no video, no automatic contrast floor beyond the 30 % minimum).
 - **Command palette** (`palette.rs`): Ctrl+K reaches every page, action, project, settings section and thread; before anything is typed it shows the actions and the threads used last, and `>` in front searches the actions only.
 - **What was said** (`said.rs`, `polaris-core/src/find_said.rs`; a feature of this app alone): the palette also finds the typed words in the prompts and replies of all threads, and picking one opens its thread at that message and marks the words there for a moment, also in a turn that is folded. Words that stand together as typed come before those that are only somewhere in the same message, then the thread on screen before the others and new before old; at most five of one thread are listed, and forty in all. It looks through the threads in memory, 8 ms at a time so that typing stays smooth: 47 MB of messages take about 40 ms.
@@ -428,7 +480,7 @@ All three are off at first, because what goes on by itself uses your limits. The
 - **New thread in…** (the palette's second view, as in the Electron app): with several projects the sidebar's **New thread** and Ctrl+N (or Ctrl+Shift+O) ask for the project, the one in use first, found by name or path; _No project_ at the end is a computer thread. Shift+click and Ctrl+Shift+N start the thread in the project in use without asking, Ctrl+Alt+N starts a computer thread. While the thread list is narrowed to one project, new threads go there. Backspace in the empty field goes back to the commands.
 - **Dashboard** (home): Orbie's greeting with a line on what goes on ("2 threads need you, 1 thread is working.") and, while a thread waits for leave, an answer or a word on its plan, **Review next**, which opens the one that wants you most (`next_up.rs`; [everywhere](#the-next-thread-that-needs-you) by a shortcut); Start and Threads, today's spend with each agent's limits, models used, _Last 30 days_, and models by project. Spend and models come from the agent CLIs' own history on this computer (`history.rs`: Claude Code and Codex transcripts and OpenCode's database, read only), priced with LiteLLM's public list (fetched with `curl`, cached a day); models not on it are named and left unpriced. Until that has loaded, only turns run in this app are shown. Also First steps and pull request tiles.
 - **A dashboard of your own**: _Customize_ at the right of its title bar lets you drag its tiles to another place (or move them by one with their arrows), pick a width (_Small_, _Medium_, _Large_ and _Full width_ are two, three, four and all of six columns; _Auto_ is what suits the tile), take them away and put them back, and add as many notes and lists of links as you like. A tile takes the place of the one it is let go on, and tiles fill the gaps from the top. _Undo_ takes back the last change, _Reset layout_ all of them; Escape ends a drag, then the arranging. A note is kept while you type. A link is a web address, which opens where _Open links in_ says, or a page of Polaris by its path, such as `/usage`, `/pull-requests`, `/skills` or `/settings/providers`; nothing is fetched for it. All of it is kept with the window's arrangement (`board.rs` in `polaris-core`; `dashboard/board.rs`, `bento.rs`), and a tile that a later Polaris brings is added at the end.
-- **Workspace**: plain-text documents, autosaved in the state file. **Tools** hub and **Skills** list (`~/.claude/skills`, `~/.codex/skills`, project skills).
+- **Workspace**: your docs (see _Docs in the Workspace_). **Tools** hub, with a page to read and write **skills** (see _Skills_).
 - **Effects**: effort beam (`fx.rs` ports `composerFx.css`/`beamLooks.ts`; `beam.rs` and `beam.wgsl` draw it), flames at Ultracode and Ultrathink (`flames.rs`, `flames.wgsl`), idle beam, Orbie and per-project bots (shape from the same FNV-1a hash as `botLook.ts`, 8 silhouettes for 18 shapes), activity orb. Calm mode turns them off.
 
 ## Also in
@@ -468,7 +520,7 @@ All three are off at first, because what goes on by itself uses your limits. The
 
 ## Not ported yet
 
-Excalidraw boards and rich-text docs, skills studio (editing), voice, video backgrounds, liquid-gooey, T3 Connect (_Polaris Link_ is this app's own way to use other devices), SnapShot accessibility text, forges other than GitHub, Forgejo and Gitea, picking a part of a web page for the agent and recording one, writing in an open file.
+Voice, video backgrounds, liquid-gooey, T3 Connect (_Polaris Link_ is this app's own way to use other devices), SnapShot accessibility text, forges other than GitHub, Forgejo and Gitea, picking a part of a web page for the agent and recording one.
 
 ## Terminals
 

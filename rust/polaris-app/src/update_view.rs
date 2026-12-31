@@ -144,6 +144,14 @@ impl App {
                     self.updater.done = Some(Err("An agent is still working. Restart when it has finished.".into()));
                     return Task::none();
                 }
+                if self.studio.unsaved() > 0 {
+                    self.updater.done = Some(Err("A skill has changes that are not saved. Save it first, or revert it.".into()));
+                    return Task::none();
+                }
+                if let Some(name) = self.files.save_all() {
+                    self.updater.done = Some(Err(format!("{name} has changes that could not be saved. Look at it in the right panel first.")));
+                    return Task::none();
+                }
                 self.persist();
                 return match crate::driver::restart(&exe) {
                     Ok(()) => {

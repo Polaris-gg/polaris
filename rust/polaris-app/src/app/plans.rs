@@ -3,11 +3,11 @@
 use super::*;
 
 /// First line of the prompt, shortened, as the thread title.
-/// Asks where a plan goes and writes it there: the file's name, or nothing when the dialog was
+/// Asks where a text goes and writes it there: the file's name, or nothing when the dialog was
 /// closed. Where the system has no dialog it goes to the downloads folder, under a free name.
-pub(super) async fn download_plan(name: String, words: String) -> Result<Option<String>, String> {
+pub(crate) async fn download(what: &'static str, name: String, words: String) -> Result<Option<String>, String> {
     use polaris_core::platform::{self, SaveAs};
-    let file = match platform::save_as("Save plan", &name).await {
+    let file = match platform::save_as(what, &name).await {
         SaveAs::Picked(file) => file,
         SaveAs::Cancelled => return Ok(None),
         SaveAs::NoDialog => platform::free_name(&platform::downloads(), &name),
@@ -141,7 +141,7 @@ impl App {
             }
             PlanMsg::Download => {
                 let Some((_, _, markdown)) = self.plan_picked() else { return Task::none() };
-                return Task::perform(download_plan(plan::file_name(&markdown), plan::export(&markdown)), |r| Msg::Plan(PlanMsg::Downloaded(r)));
+                return Task::perform(download("Save plan", plan::file_name(&markdown), plan::export(&markdown)), |r| Msg::Plan(PlanMsg::Downloaded(r)));
             }
             PlanMsg::Downloaded(Ok(None)) => {}
             PlanMsg::Downloaded(Ok(Some(name))) => self.say(Tone::Good, "Plan saved", name),

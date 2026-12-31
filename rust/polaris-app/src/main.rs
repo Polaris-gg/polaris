@@ -31,6 +31,7 @@ mod diagrams;
 mod diff_page;
 mod diff_tab;
 mod diff_view;
+mod doc_view;
 mod keyed;
 mod landing;
 mod keys;
@@ -91,7 +92,6 @@ mod grid;
 mod headed;
 mod headless;
 mod html;
-mod hubs;
 mod icons;
 mod licenses;
 mod lineage;
@@ -144,6 +144,7 @@ mod view;
 mod viewer;
 mod web_links;
 mod winter;
+mod workspace;
 
 /// The vendored winit receives dropped files on Wayland (see `vendor/winit`), so native
 /// Wayland is the default. `POLARIS_X11=1` forces the window through XWayland on Wayland

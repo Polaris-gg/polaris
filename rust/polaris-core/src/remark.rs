@@ -5,6 +5,34 @@
 use crate::context::Quote;
 use crate::diff::{FileDiff, Line, Side};
 
+/// How the lines of a text moved when it was edited: those before the first of them that changed
+/// are where they were, and those after the last one stand further up or down.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Shift {
+    from: usize,
+    old: usize,
+    new: usize,
+}
+
+impl Shift {
+    pub fn between<T: PartialEq>(old: &[T], new: &[T]) -> Shift {
+        let from = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+        let left = old.len().min(new.len()) - from;
+        let same = old.iter().rev().zip(new.iter().rev()).take(left).take_while(|(a, b)| a == b).count();
+        Shift { from, old: old.len() - same, new: new.len() - same }
+    }
+
+    /// Where a line is now, all counted from 0. One that is gone: the nearest of those that came
+    /// for it, or that it stood behind.
+    pub fn moved(&self, line: usize) -> usize {
+        match line {
+            line if line < self.from => line,
+            line if line >= self.old => line + self.new - self.old,
+            line => line.min(self.new.max(1) - 1),
+        }
+    }
+}
+
 /// Where the lines stand that a comment is about, or an excerpt of a terminal.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Lines {
@@ -295,6 +323,21 @@ pub(crate) fn split(text: &str) -> (Vec<Quote>, &str) {
 mod tests {
     use super::*;
     use crate::context::{split_quotes, with_quotes};
+
+    #[test]
+    fn comments_go_along_with_their_lines() {
+        let moved = |old: &str, new: &str| {
+            let (old, new): (Vec<_>, Vec<_>) = (old.split(' ').collect(), new.split(' ').collect());
+            let shift = Shift::between(&old, &new);
+            (0..old.len()).map(|line| shift.moved(line)).collect::<Vec<_>>()
+        };
+        assert_eq!(moved("a b c", "a b c"), [0, 1, 2]);
+        assert_eq!(moved("a b c", "a x y b c"), [0, 3, 4]);
+        assert_eq!(moved("a b c", "a B c"), [0, 1, 2]);
+        assert_eq!(moved("a b c", "a c"), [0, 0, 1], "what was said about one that is gone goes to the one before it");
+        assert_eq!(moved("a b", "a"), [0, 0]);
+        assert_eq!(moved("a a a", "a a a a"), [0, 1, 2]);
+    }
 
     const PATCH: &str = "diff --git a/src/queue.ts b/src/queue.ts\n--- a/src/queue.ts\n+++ b/src/queue.ts\n@@ -3,4 +3,5 @@ class Queue\n three\n-four\n+four!\n+four and a half\n five\n six\n@@ -20,2 +21,1 @@\n twenty\n-twenty-one\n";
 

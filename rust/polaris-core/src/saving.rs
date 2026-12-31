@@ -25,8 +25,8 @@ struct Desk {
     waits: HashMap<PathBuf, (State, Arc<LeftOut>)>,
     /// The file that is being written.
     at: Option<PathBuf>,
-    /// What went wrong last with a file, until somebody was told.
-    failed: HashMap<PathBuf, anyhow::Error>,
+    /// The files whose newest state could not be written, and why, until somebody was told.
+    failed: HashMap<PathBuf, Option<anyhow::Error>>,
     /// Whether the thread that writes is there.
     staffed: bool,
 }
@@ -41,7 +41,9 @@ fn desk() -> MutexGuard<'static, Desk> {
 /// This is to be in the file from now on.
 pub(crate) fn hand_over(path: &Path, state: State, left_out: Arc<LeftOut>) {
     let mut at = desk();
-    at.failed.remove(path);
+    if let Some(why) = at.failed.get_mut(path) {
+        *why = None;
+    }
     let older = at.waits.insert(path.to_owned(), (state, left_out));
     if !at.staffed {
         at.staffed = std::thread::Builder::new().name("saving".into()).spawn(work).is_ok();
@@ -77,10 +79,10 @@ fn next() -> bool {
     let mut at = desk();
     at.at = None;
     // A newer state gets its own try.
-    if let Err(why) = done
-        && !at.waits.contains_key(&path)
-    {
-        at.failed.insert(path, why);
+    let newer = at.waits.contains_key(&path);
+    match done {
+        Ok(()) => drop(at.failed.remove(&path)),
+        Err(why) => drop(at.failed.insert(path, (!newer).then_some(why))),
     }
     drop(at);
     DESK.1.notify_all();
@@ -117,7 +119,12 @@ pub(crate) fn written(path: &Path) -> Result<()> {
 
 /// What went wrong with this file since the last time somebody asked.
 pub(crate) fn trouble(path: &Path) -> Result<()> {
-    desk().failed.remove(path).map_or(Ok(()), Err)
+    desk().failed.get_mut(path).and_then(Option::take).map_or(Ok(()), Err)
+}
+
+/// Whether the file is without the newest state, because that could not be written.
+pub(crate) fn behind(path: &Path) -> bool {
+    desk().failed.contains_key(path)
 }
 
 /// Waits until everything is written, for the end of the program and before another one has the
@@ -161,9 +168,11 @@ mod tests {
         store.save().unwrap();
         super::all_written();
         assert!(store.trouble().is_err());
-        assert!(store.trouble().is_ok());
+        // It is told once, but known for as long as the file is behind.
+        assert!(store.trouble().is_ok() && store.behind());
         std::fs::remove_dir_all(&file).unwrap();
         store.save_now().unwrap();
+        assert!(!store.behind());
         assert_eq!(read(&file), 3);
         drop(store);
         std::fs::remove_dir_all(&dir).unwrap();

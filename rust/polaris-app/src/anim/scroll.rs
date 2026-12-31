@@ -356,6 +356,11 @@ pub fn smooth_scroll_show<'a, M: 'a, T: 'a, R: iced::advanced::Renderer + 'a>(co
     Element::new(SmoothScroll { fit, show, keeps: true, ..SmoothScroll::new(content, key, bar) })
 }
 
+/// [`smooth_scroll_show`] over lines that are written: what `seek` names stays in sight, too.
+pub fn smooth_scroll_written<'a, M: 'a, T: 'a, R: iced::advanced::Renderer + 'a>(content: impl Into<Element<'a, M, T, R>>, key: u64, bar: Color, show: Option<Show>, fit: bool, seek: Option<Seek>) -> Element<'a, M, T, R> {
+    Element::new(SmoothScroll { fit, show, seek, keeps: true, ..SmoothScroll::new(content, key, bar) })
+}
+
 /// [`smooth_scroll_fit`] over a list of rows: a new number in `show` brings the row at that place
 /// into sight.
 pub fn smooth_scroll_fit_to<'a, M: 'a, T: 'a, R: iced::advanced::Renderer + 'a>(content: impl Into<Element<'a, M, T, R>>, key: u64, bar: Color, show: (u64, usize)) -> Element<'a, M, T, R> {
@@ -412,6 +417,10 @@ impl<M, T, R: iced::advanced::Renderer> Widget<M, T, R> for SmoothScroll<'_, M, 
             st.drag = None;
             let kept = PLACES.with_borrow(|places| places.get(&self.key).copied()).filter(|_| self.keeps);
             st.jump(kept.map_or(if self.bottom { new_max } else { 0.0 }, |(at, _)| at));
+            if kept.is_some() {
+                // It stays where one was reading, wherever the caret is.
+                st.sought = self.seek.as_ref().map_or(0, |seek| seek.n);
+            }
             st.asked = self.show.map_or(0, |show| show.n);
             if let Some(show) = self.show.filter(|show| show.to != To::Sight && kept.is_none_or(|(_, asked)| asked != show.n))
                 && let Some(to) = show.find(&child).and_then(|room| st.way(show.to, room))
@@ -523,6 +532,7 @@ impl<M, T, R: iced::advanced::Renderer> Widget<M, T, R> for SmoothScroll<'_, M, 
 
         let offset = tree.state.downcast_ref::<ScrollState>().offset();
         let child_viewport = Rectangle { y: bounds.y + offset, ..bounds };
+        let typed = shell.input_method().is_enabled();
         if let Some(child) = layout.children().next() {
             self.content.as_widget_mut().update(
                 &mut tree.children[0],
@@ -534,6 +544,10 @@ impl<M, T, R: iced::advanced::Renderer> Widget<M, T, R> for SmoothScroll<'_, M, 
                 shell,
                 &child_viewport,
             );
+        }
+        // Where words are put together before they are typed goes along with the page.
+        if !typed && let InputMethod::Enabled { cursor, .. } = shell.input_method_mut() {
+            cursor.y -= offset;
         }
         let st = tree.state.downcast_mut::<ScrollState>();
         if self.bottom && is_redraw(event) {

@@ -9,6 +9,12 @@ impl App {
             Msg::DragWindow => return iced::window::latest().and_then(iced::window::drag),
             Msg::Minimize => return iced::window::latest().and_then(|id| iced::window::minimize(id, true)),
             Msg::ToggleMaximize => return iced::window::latest().and_then(iced::window::toggle_maximize),
+            // What is not saved can be saved first.
+            Msg::CloseWindow if self.studio.holds_the_window() => return self.update_inner(Msg::GoSkills),
+            // What was typed into an open file goes there first.
+            Msg::CloseWindow if let Some(name) = self.files.hold() => {
+                self.say(Tone::Warn, format!("{name} is not saved"), "Something else changed it while you were writing, or it cannot be written to. Close Polaris again to leave it as it is.");
+            }
             Msg::CloseWindow => {
                 // The draft typed last is saved on the way out.
                 if let Some(t) = self.active_thread.clone().and_then(|id| self.store.thread_mut(&id)) {

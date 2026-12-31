@@ -193,9 +193,6 @@ impl App {
             import_tab: crate::pages::ImportTab::Sessions,
             folders: None,
             picked: HashSet::new(),
-            reading: None,
-            skill_filter: String::new(),
-            skill_source: false,
             hover_thread: None,
             hover_shelf: false,
             show_settled: false,
@@ -255,9 +252,8 @@ impl App {
             web: Default::default(),
             snapshots: HashMap::new(),
             ending: HashSet::new(),
-            active_doc: None,
-            doc_editor: text_editor::Content::new(),
-            skills: vec![],
+            workspace: Default::default(),
+            studio: Default::default(),
             hour: local_hour(),
             search: String::new(),
             settings_search: String::new(),
@@ -358,6 +354,12 @@ impl App {
             Ok("dashboard") => app.page = Page::Dashboard,
             Ok("combined") => drop(app.combined_update(CombinedMsg::Open(None))),
             Ok("workspace") => app.page = Page::Workspace,
+            // The document written in last.
+            Ok("doc") => {
+                if let Some(id) = app.store.state.docs.iter().max_by_key(|doc| doc.updated_at).map(|doc| doc.id.clone()) {
+                    app.open_doc(&id);
+                }
+            }
             Ok("keybindings") => app.page = Page::Settings(Section::Keybindings),
             Ok("integrations") => app.page = Page::Settings(Section::Integrations),
             Ok("storage") => app.page = Page::Settings(Section::Storage),
@@ -450,10 +452,7 @@ impl App {
                 let ask = crate::providers_view::SetupMsg::Ask(polaris_core::model::ProviderKind::Claude, polaris_core::setup::Action::Install);
                 let _ = app.setup_update(ask);
             }
-            Ok("skills") => {
-                app.page = Page::Skills;
-                app.load_skills();
-            }
+            Ok("skills") => app.page = Page::Skills,
             Ok("import") => {
                 app.page = Page::Import;
                 app.sources = polaris_core::import::discover();
@@ -512,6 +511,7 @@ impl App {
             Page::Settings(Section::Providers) => app.setup_update(crate::providers_view::SetupMsg::Check),
             Page::Settings(Section::SourceControl) => app.source_update(crate::source_control::SourceMsg::Look),
             Page::Settings(Section::Diagnostics) => app.diag_update(crate::diagnostics::DiagMsg::Look),
+            Page::Skills => app.go_skills(),
             _ => Task::none(),
         };
         let usage = Task::batch([app.fetch_usage(), app.fetch_quota(false), app.load_history(), open, signed, app.load_backdrop()]);

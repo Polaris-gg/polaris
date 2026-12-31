@@ -152,6 +152,11 @@ impl Store {
         saving::trouble(&self.path.0)
     }
 
+    /// Whether the last try to write the state failed.
+    pub fn behind(&self) -> bool {
+        saving::behind(&self.path.0)
+    }
+
     pub fn add_project(&mut self, path: &Path) -> Result<String> {
         let id = self.put_project(path)?;
         self.save()?;
@@ -573,7 +578,7 @@ pub(crate) fn real(path: &Path) -> PathBuf {
 impl Store {
     pub fn add_doc(&mut self) -> Result<String> {
         let id = new_id("doc");
-        self.state.docs.push(Doc { id: id.clone(), title: "Untitled".into(), text: String::new(), updated_at: now_secs() });
+        self.state.docs.push(Doc { id: id.clone(), title: String::new(), text: String::new(), updated_at: now_secs() });
         self.save()?;
         Ok(id)
     }

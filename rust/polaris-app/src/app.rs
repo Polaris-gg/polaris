@@ -51,6 +51,7 @@ pub use agents::*;
 pub use frost::*;
 pub(crate) use hearing::*;
 pub use msg::*;
+pub(crate) use plans::download;
 use places::*;
 use projects::*;
 pub use settings::*;
@@ -233,9 +234,8 @@ pub struct App {
     pub(crate) snapshots: HashMap<String, crate::turn_files::Picture>,
     /// Turns that are over and whose files are still being read: the thread, and when it began.
     pub(crate) ending: HashSet<(String, u64)>,
-    pub active_doc: Option<String>,
-    pub doc_editor: text_editor::Content,
-    pub skills: Vec<polaris_core::skills::Skill>,
+    pub workspace: crate::workspace::Workspace,
+    pub studio: crate::skills_view::Studio,
     pub hour: u32,
     pub search: String,
     /// What the settings sidebar is searching for.
@@ -274,7 +274,7 @@ pub struct App {
     pub(crate) work: HashMap<String, Vec<Work>>,
     /// The window was closed: what was to be kept is saved and nothing more may be
     /// (`instance::release`), while the agents that are told of the end leave.
-    closing: bool,
+    pub(crate) closing: bool,
     /// Which turn of each thread is the live one: what an earlier one still says is dropped.
     pub(crate) turns: crate::turns::Turns,
     /// Markdown cache for assistant messages, parallel to each thread's messages. Of a reply
@@ -350,9 +350,6 @@ pub struct App {
     /// Folders with CLI sessions (`None` while scanning), and the ticked ones.
     pub folders: Option<Vec<polaris_core::import::Folder>>,
     pub picked: HashSet<PathBuf>,
-    pub reading: Option<crate::skills_view::Reading>,
-    pub skill_filter: String,
-    pub skill_source: bool,
     /// What the Import page found on this machine.
     pub sources: Vec<polaris_core::import::Source>,
     pub importing: bool,
@@ -505,7 +502,7 @@ impl App {
         if matches!(msg, Msg::Term(TermMsg::News(_, polaris_core::terminal::News::Fresh)) | Msg::Web(WebMsg::News(_, None))) {
             return Task::none();
         }
-        if matches!(msg, Msg::CursorMoved(_) | Msg::Editor(_) | Msg::DocEditor(_) | Msg::Send | Msg::SendOther | Msg::SendAway | Msg::Combo(..)) {
+        if matches!(msg, Msg::CursorMoved(_) | Msg::Editor(_) | Msg::Doc(_) | Msg::Send | Msg::SendOther | Msg::SendAway | Msg::Combo(..)) {
             self.companion.control(crate::companion::Control::Activity);
             self.link.notices.touch();
         }
@@ -535,6 +532,7 @@ impl App {
         if self.page != Page::Dashboard {
             self.bench.rest();
         }
+        self.doc_rest();
         self.names_sync();
         // "Edit from here?" asks about a prompt of the thread on screen: it goes when that does.
         if self.rewind.as_ref().is_some_and(|r| !r.busy && (self.page != Page::Chat || self.active_thread.as_deref() != Some(r.thread_id.as_str()))) {
@@ -615,11 +613,11 @@ impl App {
     pub(crate) fn update_inner(&mut self, msg: Msg) -> Task<Msg> {
         match msg {
             msg @ (Msg::GoImport | Msg::Import(..) | Msg::ImportPick | Msg::ImportPicked(..) | Msg::GoUsage | Msg::Imported(..) | Msg::GoHome |
-            Msg::GoWorkspace | Msg::GoTools | Msg::OpenTool(..) | Msg::GoSkills | Msg::NewDoc | Msg::OpenDoc(..) | Msg::DocEditor(..) |
-            Msg::DocTitle(..) | Msg::DeleteDoc(..) | Msg::SettingsSearch(..) | Msg::SettingsFound | Msg::OpenSettings | Msg::CloseSettings |
+            Msg::GoWorkspace | Msg::GoTools | Msg::OpenTool(..) | Msg::GoSkills | Msg::NewDoc | Msg::OpenDoc(..) | Msg::Doc(..) |
+            Msg::SettingsSearch(..) | Msg::SettingsFound | Msg::OpenSettings | Msg::CloseSettings |
             Msg::GoSetting(..) | Msg::ToggleLegacy | Msg::GoSection(..) | Msg::HistoryLoaded(..) | Msg::GoPulls | Msg::UsageTab(..) |
             Msg::UsageDays(..) | Msg::UsageBreakdown(..) | Msg::UsageDetails(..) | Msg::ImportTab(..) | Msg::SessionsScanned(..) | Msg::PickFolder(..) | Msg::PickAll(..) |
-            Msg::ImportFolders | Msg::SkillOpen(..) | Msg::SkillFilter(..) | Msg::SkillSource(..) | Msg::ImportArm(..) | Msg::ImportActive) => return self.pages_msg(msg),
+            Msg::ImportFolders | Msg::ImportArm(..) | Msg::ImportActive) => return self.pages_msg(msg),
             msg @ (Msg::AntigravityLoaded(..) | Msg::OpenCodeLoaded(..) | Msg::CodexLimitsLoaded(..) | Msg::ProvidersLoaded(..) | Msg::RefreshUsage |
             Msg::UsageLoaded(..)) => return self.agents_msg(msg),
             msg @ (Msg::OpenPopup(..) | Msg::ClosePopup | Msg::ModelQuery(..) | Msg::SetRail(..) | Msg::PickModel(..) | Msg::PickAccess(..) |
@@ -764,6 +762,7 @@ impl App {
             Msg::Name(msg) => return self.name_update(msg),
             Msg::Undo(msg) => return self.undo_update(msg),
             Msg::Board(msg) => return self.board_update(msg),
+            Msg::Skill(msg) => return self.skill_update(msg),
             Msg::Icon(msg) => return self.icon_update(msg),
             Msg::Terminal(id) => {
                 self.thread_menu = None;
@@ -1086,6 +1085,7 @@ impl App {
 
     pub fn persist(&mut self) {
         self.bind_keys();
+        self.keep_doc();
         let r = self.store.save();
         self.report(r);
     }

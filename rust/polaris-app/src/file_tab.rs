@@ -1,13 +1,14 @@
 //! Files that are open in the right panel, each in a tab of its own (`rightPanelStore.ts` and the
 //! upper half of `FilePreviewPanel.tsx` in the Electron app).
 //!
-//! Here: which files are open, and when they are read (off the window's thread). A tab belongs to
+//! Here: which files are open, and when they are read and written (off the window's thread). What
+//! is typed into one goes into its file by itself, a moment after the last key. A tab belongs to
 //! the folder a thread works in: with a thread of another folder on screen it is put away until one
 //! of its own is back. `file_page.rs` draws a tab.
 
 use crate::anim::To;
 use crate::app::*;
-use crate::chat::Reply;
+use crate::chat::{Reply, boxes, drawn_boxes};
 use crate::diff_tab::SOON;
 use crate::diff_view::Act;
 use crate::file_crumbs::{Browse, CrumbMsg};
@@ -15,9 +16,10 @@ use crate::file_picture::{self, Picture};
 use crate::panel::{Panel, Surface};
 use iced::Task;
 use polaris_core::diff::FileDiff;
-use polaris_core::files::{self, Unread};
+use polaris_core::docs::{self, Sheet};
+use polaris_core::files::{self, Saved, Unread};
 use polaris_core::model::{FileLook, PanelFile};
-use polaris_core::remark::{self, Spot};
+use polaris_core::remark::{self, Shift, Spot};
 use polaris_core::table::{self, Table};
 use polaris_core::editors;
 use std::collections::HashMap;
@@ -28,6 +30,8 @@ use std::time::{Duration, Instant};
 
 /// Between two reads that nobody asked for: this long, or three times what the last one took.
 const REST: Duration = Duration::from_secs(1);
+/// So long after the last key a file is saved (`FILE_SAVE_DEBOUNCE_MS`).
+const PAUSE: Duration = Duration::from_millis(500);
 /// The largest file that is read for a picture.
 const PICTURE: usize = 32 << 20;
 /// Markdown longer than this is only shown as it is written: every heading and every paragraph of
@@ -55,6 +59,20 @@ pub enum FilesMsg {
     Look(u32),
     /// Something was done among its lines.
     Act(u32, Act),
+    /// Something was done in its text.
+    Write(u32, docs::Act),
+    /// The box at this place among those of its Markdown is ticked, or no longer is.
+    Tick(u32, usize),
+    /// A moment has passed since its text became another one for the time with this number.
+    Pause(u32, u64),
+    /// It is saved now.
+    Save(u32),
+    /// What became of that, and the text it was.
+    Saved(u32, Arc<str>, Saved),
+    /// Something else is in the file by now: what was written here takes its place.
+    Mine(u32),
+    /// Or it is shown, and what was written here is gone.
+    Theirs(u32),
 }
 
 /// What was read, for whoever takes it first.
@@ -84,6 +102,63 @@ pub struct Answer {
     shown: Option<Result<Shown, Unread>>,
     /// The Markdown in it, if that was asked for.
     reply: Option<Reply>,
+    /// The text in it, if another one can take its place, or else why not.
+    writing: Option<Writing>,
+    fixed: Option<&'static str>,
+}
+
+/// A text that is written in: what is typed goes into the file by itself.
+#[derive(Debug)]
+pub struct Writing {
+    pub sheet: Sheet,
+    /// What is in the file, as far as it is known.
+    before: Arc<str>,
+    /// Something was typed that is not in the file yet, the last of it then.
+    edited: Option<Instant>,
+    /// What is on its way into the file.
+    saving: Option<Arc<str>>,
+    /// Something else is in the file by now, or it cannot be written to. That was said.
+    pub clash: bool,
+    failed: bool,
+}
+
+impl Writing {
+    fn new(content: &files::Content) -> Result<Writing, &'static str> {
+        let start = content.start.ok_or(if content.cut { "" } else { "This file has letters that are not written as UTF-8, so it can only be read here." })?;
+        let sheet = Sheet::plain(&content.text);
+        if sheet.text() != content.text {
+            return Err("Some lines of this file end as Windows ends them and some do not, so it can only be read here.");
+        }
+        Ok(Writing { sheet, before: format!("{start}{}", content.text).into(), edited: None, saving: None, clash: false, failed: false })
+    }
+
+    /// The text as it goes into the file.
+    fn text(&self) -> Arc<str> {
+        let start = if self.before.starts_with(files::MARK) { files::MARK } else { "" };
+        format!("{start}{}", self.sheet.text()).into()
+    }
+
+    /// This is what the file says now. What was there before stays if it says the same, with all
+    /// that can be taken back; else only the caret does.
+    fn after(mut self, old: Option<Writing>) -> Writing {
+        match old {
+            Some(old) if old.edited.is_none() && old.before == self.before => old,
+            Some(old) => {
+                self.sheet.stand_as(&old.sheet);
+                self
+            }
+            None => self,
+        }
+    }
+
+    /// It is in the file, and whether that is all of it.
+    fn arrived(&mut self, text: Arc<str>) -> bool {
+        (self.before, self.saving, self.clash, self.failed) = (text, None, false, false);
+        if self.edited.is_some() && self.text() == self.before {
+            self.edited = None;
+        }
+        self.edited.is_none()
+    }
 }
 
 /// The ways to show a text.
@@ -102,8 +177,13 @@ pub struct OpenFile {
     /// `None` until it was read.
     pub shown: Option<Result<Shown, Unread>>,
     seal: Option<u64>,
-    /// Its Markdown, once it was to be shown as it reads.
+    /// Its Markdown, once it was to be shown as it reads. Something was written since, if it is
+    /// `outdated`: it stays until that was read, too.
     pub reply: Option<Reply>,
+    outdated: bool,
+    /// What is written in it. `None`: it can only be read, and why, if there is something to say.
+    pub writing: Option<Writing>,
+    pub fixed: Option<&'static str>,
     /// Another number for another content.
     pub version: u64,
     /// The line that was asked for, with another number for each time.
@@ -134,6 +214,10 @@ pub(crate) struct Away {
 #[derive(Default)]
 pub struct Files {
     open: Vec<OpenFile>,
+    /// Those whose tabs were closed before everything in them was saved.
+    leaving: Vec<OpenFile>,
+    /// It was said that something cannot be saved: the window can close.
+    told: bool,
     /// Numbers the files, the requests and the lines that are asked for.
     count: u64,
     /// The folder whose files have their tabs in the panel, and those of the others.
@@ -162,7 +246,7 @@ fn picture(path: &Path, dir: &Path, old: Option<u64>) -> Option<Answer> {
     let (bytes, _) = files::bytes(path, dir, PICTURE + 1).ok().filter(|(bytes, _)| bytes.len() <= PICTURE)?;
     let seal = seal(&bytes);
     let shown = if seal == old { None } else { Some(Ok(Shown::Picture(Picture::of(path, &bytes)?))) };
-    Some(Answer { seal, shown, reply: None })
+    Some(Answer { seal, shown, ..Answer::default() })
 }
 
 /// Reads a file. `old`: the seal of what is on show. `render`: its Markdown is wanted, and whether
@@ -176,24 +260,33 @@ fn read(path: &Path, dir: &Path, old: Option<u64>, render: bool, rendered: bool)
         Ok(content) => content,
         Err(Unread::Binary(size)) => {
             let seal = seal(("other", size));
-            return Answer { seal, shown: (seal != old).then_some(Ok(Shown::Other(size))), reply: None };
+            return Answer { seal, shown: (seal != old).then_some(Ok(Shown::Other(size))), ..Answer::default() };
         }
-        Err(why) => return Answer { seal: None, shown: Some(Err(why)), reply: None },
+        Err(why) => return Answer { shown: Some(Err(why)), ..Answer::default() },
     };
     let seal = seal((&content.text, content.bytes));
     let new = seal != old;
     let reply = (render && content.bytes <= READABLE && (new || !rendered)).then(|| Reply::parse(&content.text));
+    // Only what is in the project is written here.
+    let writing = if new && path.starts_with(dir) { Writing::new(&content) } else { Err("") };
     let shown = new.then(|| {
         let name = path.to_string_lossy();
         let table = table::separator(&name).map(|separator| table::parse(&content.text, separator));
-        Ok(Shown::Text { lines: [FileDiff::whole(name.into_owned(), &content.text)], bytes: content.bytes, cut: content.cut, table })
+        let lines = if writing.is_ok() { lines(name.into_owned(), &content.text) } else { FileDiff::whole(name.into_owned(), &content.text) };
+        Ok(Shown::Text { lines: [lines], bytes: content.bytes, cut: content.cut, table })
     });
-    Answer { seal, shown, reply }
+    let fixed = writing.as_ref().err().copied().filter(|why| !why.is_empty());
+    Answer { seal, shown, reply, writing: writing.ok(), fixed }
+}
+
+/// The lines of a text that is written: also the empty one after its last break, where it goes on.
+fn lines(name: String, text: &str) -> FileDiff {
+    FileDiff::whole(name, &format!("{text}\n"))
 }
 
 impl OpenFile {
     pub fn new(id: u32, dir: PathBuf, path: PathBuf) -> OpenFile {
-        OpenFile { id, dir, path, shown: None, seal: None, reply: None, version: 0, line: None, note: None, raw: false, reading: None, stale: false, rest: None, waiting: false }
+        OpenFile { id, dir, path, shown: None, seal: None, reply: None, outdated: false, writing: None, fixed: None, version: 0, line: None, note: None, raw: false, reading: None, stale: false, rest: None, waiting: false }
     }
 
     pub fn name(&self) -> String {
@@ -232,7 +325,8 @@ impl OpenFile {
         self.shown.is_none() && self.reading.is_some_and(|(_, began)| began.elapsed() >= SOON)
     }
 
-    /// Lets go of what was read. It is read again when it is back in sight.
+    /// Lets go of what was read. It is read again when it is back in sight. What was written stays,
+    /// with all that can be taken back.
     fn rest_away(&mut self) {
         (self.shown, self.seal, self.reply, self.reading, self.waiting) = (None, None, None, None, false);
     }
@@ -240,27 +334,96 @@ impl OpenFile {
     fn take(&mut self, answer: Answer) {
         if let Some(shown) = answer.shown {
             (self.shown, self.seal, self.reply) = (Some(shown), answer.seal, None);
+            self.writing = answer.writing.map(|now| now.after(self.writing.take()));
+            self.fixed = answer.fixed;
             self.version += 1;
         }
         if answer.reply.is_some() {
-            self.reply = answer.reply;
+            (self.reply, self.outdated) = (answer.reply, false);
         }
+    }
+
+    /// Something was typed that is not in the file yet.
+    pub fn unsaved(&self) -> bool {
+        self.writing.as_ref().is_some_and(|writing| writing.edited.is_some())
+    }
+
+    /// Does something in its text. Gives how its lines moved if it is another one now.
+    fn write(&mut self, act: docs::Act) -> Option<Shift> {
+        let writing = self.writing.as_mut()?;
+        let before = writing.sheet.blocks().to_vec();
+        if !writing.sheet.act(act, Instant::now()) {
+            return None;
+        }
+        (writing.edited, writing.failed) = (Some(Instant::now()), false);
+        let shift = Shift::between(&before, writing.sheet.blocks());
+        if let Some(Ok(Shown::Text { lines: [file], bytes, table, .. })) = &mut self.shown {
+            let text = writing.sheet.text();
+            *file = lines(std::mem::take(&mut file.path), &text);
+            *bytes = text.len() as u64;
+            // It is asked for again when it is to be seen.
+            *table = table.take().map(|_| Table::default());
+        }
+        // What is being read is what was there before.
+        (self.outdated, self.line, self.note, self.reading) = (true, None, None, None);
+        self.version += 1;
+        Some(shift)
+    }
+
+    /// What ticks the box at this place in its Markdown, or takes the sign out of it.
+    fn tick(&self, n: usize) -> Option<[docs::Act; 2]> {
+        let text = self.writing.as_ref()?.sheet.text();
+        let boxes = boxes(&text);
+        // (What is drawn can have others, when HTML in it was read as Markdown.)
+        let at = *boxes.get(n).filter(|_| self.reply.as_ref().is_some_and(|reply| drawn_boxes(reply.content.items()) == boxes.len()))?;
+        let begin = text[..at].rfind('\n').map_or(0, |end| end + 1);
+        let from = docs::At { block: text[..at].matches('\n').count(), byte: at - begin };
+        let sign = if text[at..].starts_with(']') || text[at..].starts_with(char::is_whitespace) { "x" } else { " " };
+        Some([docs::Act::Mark { from, to: docs::At { byte: from.byte + 1, ..from } }, docs::Act::Type(sign.into())])
+    }
+
+    /// What was typed goes into the file, unless something is on its way there: it follows then.
+    fn save(&mut self, anyway: bool) -> Task<Msg> {
+        let (id, path) = (self.id, self.path.clone());
+        let Some(writing) = self.writing.as_mut().filter(|w| w.edited.is_some() && w.saving.is_none()) else { return Task::none() };
+        let (before, text) = (writing.before.clone(), writing.text());
+        writing.saving = Some(text.clone());
+        let work = async move {
+            let saved = {
+                let text = text.clone();
+                tokio::task::spawn_blocking(move || files::save(&path, &before, &text, anyway)).await
+            };
+            (text, saved.unwrap_or_else(|e| Saved::Failed(e.to_string())))
+        };
+        Task::perform(work, move |(text, saved)| Msg::Files(FilesMsg::Saved(id, text, saved)))
     }
 
     /// Reads it if there is a reason to. `n`: a number no request had yet.
     fn sync(&mut self, look: FileLook, n: u64) -> Task<Msg> {
         let render = markdown(&self.path) && look.rendered && !self.raw;
-        let unrendered = self.way(look) == Way::Markdown && self.reply.is_none();
+        let rendered = self.reply.is_some() && !self.outdated;
+        let unrendered = self.way(look) == Way::Markdown && !rendered;
         let first = self.shown.is_none();
         if self.reading.is_some() || !(first || unrendered || self.stale) {
             return Task::none();
+        }
+        // What is in the file is not all yet.
+        if self.unsaved() && !first {
+            let Some(writing) = self.writing.as_ref().filter(|_| unrendered) else { return Task::none() };
+            let (id, text) = (self.id, writing.sheet.text());
+            self.reading = Some((n, Instant::now()));
+            let work = async move {
+                let reply = tokio::task::spawn_blocking(move || Reply::parse(&text)).await;
+                Answer { reply: Some(reply.unwrap_or_else(|_| Reply::parse(""))), ..Answer::default() }
+            };
+            return Task::perform(work, move |answer| Msg::Files(FilesMsg::Read(id, n, Arc::new(Mutex::new(Some(answer))))));
         }
         let left = self.rest.and_then(|rest| rest.checked_duration_since(Instant::now()));
         if let Some(left) = left.filter(|left| !(left.is_zero() || first || unrendered)) {
             return if std::mem::replace(&mut self.waiting, true) { Task::none() } else { later(left, self.id) };
         }
         (self.reading, self.stale) = (Some((n, Instant::now())), false);
-        let (id, path, dir, old, rendered) = (self.id, self.path.clone(), self.dir.clone(), self.seal, self.reply.is_some());
+        let (id, path, dir, old) = (self.id, self.path.clone(), self.dir.clone(), self.seal);
         let work = async move {
             let done = tokio::task::spawn_blocking(move || read(&path, &dir, old, render, rendered)).await;
             done.unwrap_or_else(|e| Answer { shown: Some(Err(Unread::Failed(e.to_string()))), ..Answer::default() })
@@ -329,7 +492,7 @@ impl Files {
     }
 
     fn get_mut(&mut self, id: u32) -> Option<&mut OpenFile> {
-        self.open.iter_mut().find(|f| f.id == id)
+        self.open.iter_mut().chain(&mut self.leaving).find(|f| f.id == id)
     }
 
     pub(crate) fn next(&mut self) -> u64 {
@@ -356,9 +519,54 @@ impl Files {
         id
     }
 
-    /// Its tab was closed.
+    /// Its tab was closed. What was typed last still goes into the file, unless it was said that it
+    /// cannot.
     pub fn close(&mut self, id: u32) {
-        self.open.retain(|f| f.id != id);
+        let gone = self.open.extract_if(.., |f| f.id == id).filter(OpenFile::unsaved);
+        self.leaving.extend(gone.filter(|f| f.writing.as_ref().is_some_and(|w| !w.clash && !w.failed)));
+    }
+
+    /// One that was closed could not be saved: it has its tab again.
+    fn come_back(&mut self, id: u32, panel: &mut Panel) {
+        for file in self.leaving.extract_if(.., |f| f.id == id) {
+            let tab = Surface::File(id);
+            if self.dir.as_ref() == Some(&file.dir) {
+                panel.tabs.push(tab);
+            } else {
+                self.away.entry(file.dir.clone()).or_default().tabs.push((usize::MAX, tab));
+            }
+            self.open.push(file);
+        }
+    }
+
+    /// Everything that was typed goes into its file, at once. Gives the name of one that something
+    /// else changed meanwhile, or that cannot be written to.
+    pub fn save_all(&mut self) -> Option<String> {
+        let mut left = None;
+        for file in self.open.iter_mut().chain(&mut self.leaving) {
+            let Some(writing) = file.writing.as_mut().filter(|w| w.edited.is_some()) else { continue };
+            let text = writing.text();
+            // What is on its way may be there already.
+            let known = [Some(writing.before.clone()), writing.saving.clone()];
+            if known.into_iter().flatten().any(|before| files::save(&file.path, &before, &text, false) == Saved::Done) {
+                writing.arrived(text);
+            } else {
+                writing.clash = true;
+                left = Some(file.name());
+            }
+        }
+        left
+    }
+
+    /// Saves everything. The name of a file that keeps the window: what was typed there is in no
+    /// file. That is said once.
+    pub fn hold(&mut self) -> Option<String> {
+        self.save_all().filter(|_| !std::mem::replace(&mut self.told, true))
+    }
+
+    /// The window can close whatever is not saved.
+    pub fn let_go(&mut self) {
+        self.told = true;
     }
 
     /// Something may have changed any of them.
@@ -507,13 +715,18 @@ impl App {
                 let mut look = self.settings().file;
                 let Some(file) = self.files.get_mut(id) else { return Task::none() };
                 let source = file.way(look) == Way::Source;
+                if let (Some(writing), Some(Ok(Shown::Text { table: Some(table), .. })), Some(separator)) = (&file.writing, &mut file.shown, table::separator(&file.path.to_string_lossy())) {
+                    *table = table::parse(&writing.sheet.text(), separator);
+                }
                 match file.other_way() {
                     Some(Way::Markdown) => look.rendered = source,
                     Some(Way::Table) => look.raw_tables = !source,
                     _ => return Task::none(),
                 }
                 file.raw = false;
+                let save = file.save(false);
                 self.file_look(look);
+                return save;
             }
             FilesMsg::Wrap => self.file_look(FileLook { straight: !self.settings().file.straight, ..self.settings().file }),
             FilesMsg::Explorer => self.file_look(FileLook { alone: !self.settings().file.alone, ..self.settings().file }),
@@ -542,7 +755,87 @@ impl App {
             }
             // It has no head, and nothing is left out of it.
             FilesMsg::Act(..) => {}
+            FilesMsg::Write(id, act) => {
+                self.files.told = false;
+                let Some(file) = self.files.get_mut(id) else { return Task::none() };
+                let Some(shift) = file.write(act) else { return Task::none() };
+                let edits = file.writing.as_ref().map_or(0, |writing| writing.sheet.edits());
+                // The comments go along with their lines.
+                let (dir, path, shown) = (file.dir.clone(), file.known_as(), file.shown.take());
+                if let Some(Ok(Shown::Text { lines, .. })) = &shown {
+                    self.remarks_follow(&dir, &path, &lines[0], shift);
+                }
+                if let Some(file) = self.files.get_mut(id) {
+                    file.shown = shown;
+                }
+                return Task::perform(tokio::time::sleep(PAUSE), move |()| Msg::Files(FilesMsg::Pause(id, edits)));
+            }
+            FilesMsg::Tick(id, n) => {
+                let Some(acts) = self.files.get(id).and_then(|file| file.tick(n)) else {
+                    self.say(crate::notes::Tone::Info, "Tick this box in the source", "The page has HTML in it, so its boxes cannot be told apart here.");
+                    return Task::none();
+                };
+                return Task::batch(acts.map(|act| self.files_update(FilesMsg::Write(id, act))));
+            }
+            FilesMsg::Pause(id, edits) => {
+                let Some(file) = self.files.get_mut(id) else { return Task::none() };
+                if file.writing.as_ref().is_some_and(|w| w.sheet.edits() == edits && !w.clash) {
+                    return file.save(false);
+                }
+            }
+            FilesMsg::Save(id) => {
+                let Some(file) = self.files.get_mut(id) else { return Task::none() };
+                if file.writing.as_ref().is_some_and(|w| !w.clash) {
+                    return file.save(false);
+                }
+            }
+            FilesMsg::Saved(id, text, saved) => return self.file_saved(id, text, saved),
+            FilesMsg::Mine(id) => {
+                let Some(file) = self.files.get_mut(id) else { return Task::none() };
+                if let Some(writing) = &mut file.writing {
+                    writing.clash = false;
+                }
+                return file.save(true);
+            }
+            FilesMsg::Theirs(id) => {
+                let Some(file) = self.files.get_mut(id) else { return Task::none() };
+                if let Some(writing) = &mut file.writing {
+                    (writing.clash, writing.edited) = (false, None);
+                }
+                (file.seal, file.stale, file.rest) = (None, true, None);
+            }
         }
+        Task::none()
+    }
+
+    /// What became of a save.
+    fn file_saved(&mut self, id: u32, text: Arc<str>, saved: Saved) -> Task<Msg> {
+        let Some(file) = self.files.get_mut(id) else { return Task::none() };
+        let name = file.name();
+        let Some(writing) = file.writing.as_mut().filter(|w| w.saving.as_ref() == Some(&text)) else { return Task::none() };
+        match saved {
+            Saved::Done => {
+                let all = writing.arrived(text);
+                // When it is read again there is nothing new in it.
+                let words = writing.before.trim_start_matches(files::MARK);
+                file.seal = seal((words, writing.before.len() as u64));
+                // What was typed meanwhile follows, now if its moment is over.
+                let next = if writing.edited.is_some_and(|at| at.elapsed() >= PAUSE) { file.save(false) } else { Task::none() };
+                if all {
+                    self.files.leaving.retain(|f| f.id != id);
+                }
+                // The changes are others now.
+                self.diffs.stale = true;
+                self.combined.stale_all();
+                return Task::batch([next, self.refresh_git()]);
+            }
+            Saved::Changed => (writing.saving, writing.clash) = (None, true),
+            Saved::Failed(why) => {
+                (writing.saving, writing.failed) = (None, true);
+                self.failed(format!("Could not save {name}"), why);
+            }
+        }
+        self.files.come_back(id, &mut self.panel);
         Task::none()
     }
 
@@ -559,8 +852,189 @@ mod tests {
     use super::*;
 
     fn shown(text: &str) -> Answer {
-        let content = files::Content { text: text.into(), bytes: text.len() as u64, cut: false };
-        Answer { seal: seal(text), shown: Some(Ok(Shown::Text { lines: [FileDiff::whole("a".into(), &content.text)], bytes: content.bytes, cut: false, table: None })), reply: None }
+        let shown = Shown::Text { lines: [FileDiff::whole("a".into(), text)], bytes: text.len() as u64, cut: false, table: None };
+        Answer { seal: seal(text), shown: Some(Ok(shown)), ..Answer::default() }
+    }
+
+    /// The whole app: what is typed into a file goes into it, and nothing that somebody wrote is
+    /// lost.
+    #[test]
+    fn files_are_written_in_the_panel() {
+        crate::alone::run("file_tab::tests::a_file_from_the_first_letter_on");
+    }
+
+    #[ignore = "files_are_written_in_the_panel runs it, as a process of its own"]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_from_the_first_letter_on() {
+        use crate::alone::{Hand, see_through};
+        use crate::remarks::RemarkMsg;
+        let Some(dir) = crate::alone::folder() else { return };
+        let work = dir.join("harbor");
+        std::fs::create_dir_all(work.join("src")).unwrap();
+        std::fs::write(work.join("src/main.rs"), "fn main() {\r\n    tide();\r\n}\r\n").unwrap();
+        let (mut app, _) = App::new();
+        app.window = iced::Size::new(1366.0, 768.0);
+        let mut hand = Hand::new().await;
+        let project = app.store.add_project(&work).unwrap();
+        let thread = app.store.add_thread(&project, polaris_core::model::ProviderKind::Claude).unwrap();
+        drop(app.update(Msg::SelectThread(thread.clone())));
+        let path = app.thread_dir(&thread).unwrap().join("src/main.rs");
+        let now = || std::fs::read_to_string(&path).unwrap();
+        let open = app.update(Msg::Remark(RemarkMsg::Open("src/main.rs".into(), None)));
+        see_through(&mut app, open).await;
+        let file = |app: &App| app.file_in_view().map(|file| file.id).unwrap();
+        let id = file(&app);
+        let text = |app: &App| app.files.get(id).unwrap().writing.as_ref().unwrap().sheet.text();
+        let ask = |app: &mut App, msg: FilesMsg| app.update(Msg::Files(msg));
+
+        // A comment on the second line, then a line before it: both go down.
+        app.quotes.push(remark::on_file("src/main.rs", &FileDiff::whole("a".into(), &now()), 2, 2, "Why?"));
+        hand.look(&mut app);
+        let caret = hand.find(&app, &[crate::doc_view::CARET]).expect("a caret").center();
+        hand.press(&mut app, caret);
+        hand.release(&mut app, caret);
+        hand.keys(&mut app, "end");
+        hand.types(&mut app, "\nlet a = 1;");
+        assert_eq!(text(&app), "fn main() {\r\nlet a = 1;\r\n    tide();\r\n}\r\n", "its lines end as they did");
+        let comment = |app: &App| app.quotes[0].lines.as_ref().map(|lines| (lines.range.clone(), app.quotes[0].text.clone())).unwrap();
+        assert_eq!(comment(&app), ("L3".into(), "    tide();".into()));
+        hand.keys(&mut app, "home");
+        hand.keys(&mut app, "tab");
+        assert!(text(&app).contains("\n    let a"), "it goes in as the other lines do");
+
+        // It is in the file a moment after the last letter, by itself.
+        assert!(app.files.get(id).unwrap().unsaved() && !now().contains("let"));
+        let edits = app.files.get(id).unwrap().writing.as_ref().unwrap().sheet.edits();
+        let early = ask(&mut app, FilesMsg::Pause(id, edits - 1));
+        see_through(&mut app, early).await;
+        assert!(!now().contains("let"), "more was typed since");
+        let save = ask(&mut app, FilesMsg::Pause(id, edits));
+        see_through(&mut app, save).await;
+        assert_eq!((now(), app.files.get(id).unwrap().unsaved()), (text(&app), false));
+        // Reading it again changes nothing, and all can still be taken back.
+        let version = app.files.get(id).unwrap().version;
+        let again = ask(&mut app, FilesMsg::Again(id));
+        see_through(&mut app, again).await;
+        assert_eq!(app.files.get(id).unwrap().version, version);
+        hand.keys(&mut app, &format!("{}+z", crate::keys::COMMAND));
+        assert!(text(&app).contains("\nlet a"));
+
+        // Somebody else was faster. What was typed is not lost, and nor is what they wrote.
+        std::fs::write(&path, "theirs\n").unwrap();
+        let save = ask(&mut app, FilesMsg::Save(id));
+        see_through(&mut app, save).await;
+        let clash = |app: &App| app.files.get(id).unwrap().writing.as_ref().unwrap().clash;
+        assert!(clash(&app) && now() == "theirs\n" && text(&app).contains("let a"));
+        // A strip says so over the text, in which one can go on writing meanwhile.
+        hand.look(&mut app);
+        hand.types(&mut app, "zz");
+        assert!(text(&app).contains("zz"));
+        // The window stays once for that.
+        let before = app.notes.latest();
+        drop(app.update(Msg::CloseWindow));
+        assert!(!app.closing && app.notes.latest() > before);
+        let theirs = ask(&mut app, FilesMsg::Theirs(id));
+        see_through(&mut app, theirs).await;
+        assert_eq!((text(&app).as_str(), clash(&app), app.files.get(id).unwrap().unsaved()), ("theirs\n", false, false));
+        let to_the_end = format!("{}+end", crate::keys::COMMAND);
+        hand.look(&mut app);
+        hand.press(&mut app, caret);
+        hand.release(&mut app, caret);
+        hand.keys(&mut app, &to_the_end);
+        hand.types(&mut app, "mine");
+        std::fs::write(&path, "theirs again\n").unwrap();
+        let save = ask(&mut app, FilesMsg::Save(id));
+        see_through(&mut app, save).await;
+        let mine = ask(&mut app, FilesMsg::Mine(id));
+        see_through(&mut app, mine).await;
+        assert_eq!((now().as_str(), clash(&app)), ("theirs\nmine", false));
+
+        // What an agent writes while nobody types is shown, and the caret stays with its line.
+        std::fs::write(&path, "first\ntheirs\nmine").unwrap();
+        let again = ask(&mut app, FilesMsg::Again(id));
+        see_through(&mut app, again).await;
+        assert_eq!(app.files.get(id).unwrap().writing.as_ref().unwrap().sheet.caret(), polaris_core::docs::At { block: 2, byte: 4 });
+
+        // Closing the tab, or the window, saves what was typed last.
+        hand.look(&mut app);
+        hand.types(&mut app, "!");
+        app.close_tabs(vec![Surface::File(id)], None);
+        assert!(app.files.get(id).is_none() && app.files.leaving.len() == 1);
+        let edits = app.files.leaving[0].writing.as_ref().unwrap().sheet.edits();
+        let save = ask(&mut app, FilesMsg::Pause(id, edits));
+        see_through(&mut app, save).await;
+        assert_eq!((now().as_str(), app.files.leaving.len()), ("first\ntheirs\nmine!", 0));
+        let open = app.update(Msg::Remark(RemarkMsg::Open("src/main.rs".into(), None)));
+        see_through(&mut app, open).await;
+        hand.look(&mut app);
+        let caret = hand.find(&app, &[crate::doc_view::CARET]).expect("a caret").center();
+        hand.press(&mut app, caret);
+        hand.types(&mut app, "at ");
+        drop(app.update(Msg::CloseWindow));
+        assert!(app.closing && now().starts_with("at first"));
+    }
+
+    /// The whole app: a box that is ticked in a page of Markdown is ticked in the file.
+    #[test]
+    fn tasks_are_ticked_where_they_are_read() {
+        crate::alone::run("file_tab::tests::a_tick_goes_into_the_file");
+    }
+
+    #[ignore = "tasks_are_ticked_where_they_are_read runs it, as a process of its own"]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tick_goes_into_the_file() {
+        use crate::alone::see_through;
+        use crate::remarks::RemarkMsg;
+        let Some(dir) = crate::alone::folder() else { return };
+        let work = dir.join("harbor");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(work.join("todo.md"), "# To do\r\n\r\n- [ ] one\r\n  - [x] two\r\n").unwrap();
+        let (mut app, _) = App::new();
+        app.window = iced::Size::new(1366.0, 768.0);
+        let project = app.store.add_project(&work).unwrap();
+        let thread = app.store.add_thread(&project, polaris_core::model::ProviderKind::Claude).unwrap();
+        drop(app.update(Msg::SelectThread(thread.clone())));
+        let work = app.thread_dir(&thread).unwrap().to_owned();
+        let open = app.update(Msg::Remark(RemarkMsg::Open("todo.md".into(), None)));
+        see_through(&mut app, open).await;
+        let id = app.file_in_view().map(|file| file.id).unwrap();
+        let flip = app.update(Msg::Files(FilesMsg::Flip(id)));
+        see_through(&mut app, flip).await;
+        let file = |app: &App| app.files.get(id).map(|file| (file.way(app.settings().file), file.reply.is_some(), file.outdated, file.unsaved())).unwrap();
+        assert_eq!(file(&app), (Way::Markdown, true, false, false));
+
+        let first = app.update(Msg::Files(FilesMsg::Tick(id, 0)));
+        // The page stays as it was until it was read once more.
+        assert_eq!(file(&app), (Way::Markdown, true, true, true));
+        let second = app.update(Msg::Files(FilesMsg::Tick(id, 1)));
+        see_through(&mut app, Task::batch([first, second])).await;
+        assert_eq!(file(&app), (Way::Markdown, true, false, false));
+        assert_eq!(std::fs::read_to_string(work.join("todo.md")).unwrap(), "# To do\r\n\r\n- [x] one\r\n  - [ ] two\r\n");
+        let before = app.notes.latest();
+        drop(app.update(Msg::Files(FilesMsg::Tick(id, 2))));
+        assert!(app.notes.latest() > before, "there is no third one");
+    }
+
+    #[test]
+    fn only_a_text_that_can_go_back_as_it_was_is_written() {
+        let dir = std::env::temp_dir().join(format!("polaris-file-write-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("p")).unwrap();
+        let answer = |name: &str, bytes: &[u8]| {
+            std::fs::write(dir.join(name), bytes).unwrap();
+            read(&dir.join(name), &dir.join("p"), None, false, false)
+        };
+        let count = |answer: &Answer| if let Some(Ok(Shown::Text { lines, .. })) = &answer.shown { lines[0].lines } else { None };
+        // The empty line after the last break is there to be written in.
+        let own = answer("p/a.txt", "\u{feff}one\r\ntwo\r\n".as_bytes());
+        assert_eq!((count(&own), own.writing.as_ref().map(|w| w.text().to_string()), own.fixed), (Some(3), Some("\u{feff}one\r\ntwo\r\n".into()), None));
+        assert_eq!(count(&answer("p/empty", b"")), Some(1));
+        let other = answer("elsewhere.txt", b"one\ntwo\n");
+        assert!(other.writing.is_none() && other.fixed.is_none() && count(&other) == Some(2));
+        for odd in [&b"one\r\ntwo\nthree\r\n"[..], b"caf\xe9"] {
+            let odd = answer("p/odd", odd);
+            assert!(odd.writing.is_none() && odd.fixed.is_some());
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -643,8 +1117,8 @@ mod tests {
         let write = |name: &str, bytes: &[u8]| { std::fs::write(dir.join(name), bytes).unwrap(); dir.join(name) };
         let md = write("a.md", b"# Title");
         let first = read(&md, &dir, None, false, false);
-        assert!(matches!(&first, Answer { seal: Some(_), shown: Some(Ok(Shown::Text { bytes: 7, cut: false, table: None, .. })), reply: None }));
-        assert!(matches!(read(&md, &dir, first.seal, false, false), Answer { seal, shown: None, reply: None } if seal == first.seal), "the same as before");
+        assert!(matches!(&first, Answer { seal: Some(_), shown: Some(Ok(Shown::Text { bytes: 7, cut: false, table: None, .. })), reply: None, .. }));
+        assert!(matches!(read(&md, &dir, first.seal, false, false), Answer { seal, shown: None, reply: None, .. } if seal == first.seal), "the same as before");
         assert!(matches!(read(&md, &dir, first.seal, true, false), Answer { shown: None, reply: Some(_), .. }), "only its Markdown is missing");
         assert!(matches!(read(&md, &dir, first.seal, true, true), Answer { shown: None, reply: None, .. }));
         std::fs::write(&md, "# Other").unwrap();
