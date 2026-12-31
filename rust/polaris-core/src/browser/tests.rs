@@ -897,17 +897,19 @@ fn a_browser_of_this_computer_records_a_page() {
         browser.mouse(1, does, (300.0, 300.0), Held::default());
     }
     wait("the press", &mut |n| matches!(n, News::Place(p) if p.title == "Green"));
+    let pressed = start.elapsed().as_secs_f64();
     std::thread::sleep(Duration::from_millis(1500));
     browser.end_recording(1);
     let took = start.elapsed().as_secs_f64();
     let file = recorded(&wait);
-    // How large it is, the color of a corner soon after its beginning and before its end, and how long it is.
+    // How large it is, the color of a corner at some moments from its beginning to its end, and how
+    // long it is. A frame can be shown a little later than the browser says that it is there.
     let kind = file.extension().unwrap().to_string_lossy().into_owned();
     let play = r#"<!doctype html><title>…</title><video muted preload="auto"></video><script>
-const v=document.querySelector('video'),at=t=>new Promise(done=>{v.onseeked=done;v.currentTime=t});
+const v=document.querySelector('video'),at=t=>new Promise(done=>{v.onseeked=()=>{v.requestVideoFrameCallback(done);setTimeout(done,400)};v.currentTime=t});
 const color=()=>{const c=document.createElement('canvas').getContext('2d',{willReadFrequently:true});c.drawImage(v,0,0,300,150);const [r,g]=c.getImageData(280,140,1,1).data;return r>150&&g<100?'red':g>150&&r<100?'green':'other '+r+' '+g};
 v.onerror=()=>document.title='no video: '+v.error.message;
-v.onloadeddata=async()=>{v.onloadeddata=null;await at(1e6);const end=v.duration<1e5?v.duration:v.currentTime;await at(.3);const first=color();await at(end-.3);document.title=[v.videoWidth,v.videoHeight,first,color(),end.toFixed(2)].join(' ')};
+v.onloadeddata=async()=>{v.onloadeddata=null;await at(1e6);const end=v.duration<1e5?v.duration:v.currentTime;const colors=[];for(let i=0;i<7;i++){await at(.2+(end-.5)*i/6);colors.push(color())}document.title=[v.videoWidth,v.videoHeight,...colors,end.toFixed(2)].join(' ')};
 v.src='data:video/KIND;base64,DATA'</script>"#;
     let play = play.replace("KIND", &kind).replace("DATA", &crate::attachment::base64(&std::fs::read(&file).unwrap()));
     browser.open(2, &served(play), View::filling((801, 601), 1.0));
@@ -920,8 +922,8 @@ v.src='data:video/KIND;base64,DATA'</script>"#;
         seen.contains(' ')
     });
     let (looks, length) = seen.rsplit_once(' ').unwrap();
-    eprintln!("a video of {length} s, made in {took:.2} s");
-    assert_eq!(looks, "800 600 red green", "{seen}: {}", file.display());
+    eprintln!("a video of {length} s, made in {took:.2} s, pressed after {pressed:.2} s: {looks}");
+    assert!(looks.starts_with("800 600 red") && looks.ends_with("green"), "{seen}: {}", file.display());
     assert!(length.parse().is_ok_and(|length: f64| length > 2.0 && length < took + 1.0), "{length} s in {took:.2} s: {}", file.display());
     // One that is still made when the browser is to end is finished first, also of a page out of sight.
     browser.show(1, false);

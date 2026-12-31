@@ -369,7 +369,7 @@ const put=()=>{const now=performance.now();if(!picture||out.desiredSize<=0)retur
 const beat=setInterval(()=>{const now=performance.now();if(anew||ring&&ring.up||key&&key.until&&now>=key.until||now-last>=500)put()},1000/rate);
 recorder.start(1000);
 return async words=>{for(const w of words){const now=performance.now();anew=true;
-if(w.png){const next=await createImageBitmap(await(await fetch('data:image/png;base64,'+w.png)).blob());if(picture)picture.close();picture=next;dots=w.dots}
+if(w.png){const next=await createImageBitmap(await(await fetch('data:image/png;base64,'+w.png)).blob());if(picture)picture.close();picture=next;dots=w.dots;anew=true}
 if('at'in w){at=w.at;if(at&&'down'in w)ring=w.down?{at}:ring&&{at,up:now};else if(ring&&!ring.up)ring=at&&{at}}
 if('key'in w)key=w.key&&{words:w.key,until:w.held?0:now+900};
 if(w.up&&key&&!key.until)key.until=now+900;
