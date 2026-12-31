@@ -205,7 +205,9 @@ impl App {
             let on = self.panel.stacked();
             line = line.push(plus).push(space().width(4)).push(IconBtn::new("rows-3").active(on).on(Msg::Panel(PanelMsg::ToggleStack)).el(t, if on { "Show one tab at a time" } else { "Show all tabs under each other" }, None, Position::Bottom)).push(space().width(4));
         }
-        let line = line.push(controls).push(space().width(12)).push(caption_buttons(t));
+        // Beside a chat that has the window's buttons lie on top (`chat_pane`).
+        let kept = self.slides() && !self.panel.maximized;
+        let line = line.push(controls).push(space().width(12)).push(if kept { space().width(3.0 * crate::view::CAPTION).into() } else { caption_buttons(t) });
         mouse_area(container(line).center_y(t.s(BAR)).width(Length::Fill)).on_press(Msg::DragWindow).on_double_click(Msg::ToggleMaximize).into()
     }
 

@@ -171,7 +171,12 @@ impl Places {
 
     /// What the drawer of this thread shows, if it is open.
     fn shown(&self, thread: &str) -> Option<&Group> {
-        self.group(self.drawers.get(thread).filter(|d| d.open)?.group)
+        self.last(thread).filter(|_| self.drawers[thread].open)
+    }
+
+    /// What the drawer showed, if it is shut.
+    fn last(&self, thread: &str) -> Option<&Group> {
+        self.group(self.drawers.get(thread)?.group)
     }
 
     fn name(&self, terminal: u32) -> String {
@@ -750,8 +755,9 @@ impl App {
     // ------------------------------------------------------------------ the looks
 
     /// The drawer of a thread on screen, if it is open.
-    pub(crate) fn drawer<'a>(&'a self, t: Tokens, lead: &str) -> Option<El<'a>> {
-        let group = self.terms.places.shown(lead)?;
+    /// `shut`: as it was before.
+    pub(crate) fn drawer<'a>(&'a self, t: Tokens, lead: &str, shut: bool) -> Option<El<'a>> {
+        let group = if shut { self.terms.places.last(lead) } else { self.terms.places.shown(lead) }?;
         let mates: Vec<&Group> = self.terms.places.in_drawer(&group.thread).collect();
         let body = column![ui::rule_of(fade(t.border, 0.8)), self.term_group(t, group, mates)];
         let grip = mouse_area(container(space()).width(Length::Fill).height(GRIP)).on_press(Msg::Term(TermMsg::Hold)).interaction(mouse::Interaction::ResizingVertically);

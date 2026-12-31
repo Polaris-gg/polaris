@@ -201,6 +201,7 @@ impl App {
             show_snoozed: false,
             nav: Default::default(),
             sidebar_closed: false,
+            sliding: Default::default(),
             hide_working: false,
             filter_open: false,
             project_filter: None,

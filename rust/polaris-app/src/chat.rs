@@ -17,6 +17,7 @@ use crate::mdtable::Align;
 use crate::named::{Apart, Span};
 use crate::orb::Orb;
 use crate::select::Sep;
+use crate::slides::Side;
 use crate::split::SplitMsg;
 use crate::terminals::TermMsg;
 use crate::theme::Tokens;

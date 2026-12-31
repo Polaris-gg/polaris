@@ -6,6 +6,7 @@ use crate::bot::{Mood, Tone};
 use crate::fx;
 use crate::icons::icon;
 use crate::own_icons::{IconMsg, Of};
+use crate::slides::Side;
 use crate::theme::Tokens;
 use iced::widget::{
     button, canvas, column, container, mouse_area, pick_list, row, space, stack, text_input,
@@ -64,7 +65,7 @@ impl canvas::Program<Msg> for CaptionGlyph {
 }
 
 /// How wide each of the window's buttons is.
-const CAPTION: f32 = 46.0;
+pub(crate) const CAPTION: f32 = 46.0;
 
 /// What an end of a title bar has of the window's corner: the sidebar's switch at the left, the
 /// window's buttons at the right.
@@ -342,8 +343,10 @@ impl App {
         // Transparent mode: the page, the sidebar and what opens over them let what is behind through.
         let glass = self.glass();
         let page_t = glass.map_or(t, |solid| t.glass(solid));
+        let shut = self.sidebar_hidden();
+        let leaves = shut && self.leaving(Side::Sidebar);
         let side: El<'_> = match self.page {
-            _ if self.sidebar_hidden() => space().into(),
+            _ if shut && !leaves => space().into(),
             Page::Chat | Page::Dashboard | Page::Workspace | Page::Skills | Page::Usage | Page::Import | Page::PullRequests | Page::Combined => self.sidebar(page_t),
             Page::Settings(s) => self.settings_sidebar(page_t, s),
         };
@@ -372,7 +375,7 @@ impl App {
         let inner = crate::cover::WINDOW_RADIUS - 1.0;
         let main: El<'_> = crate::anim::reveal(main, t.background, inner).rise(6.0).duration(0.22).key(page_key).into();
         let side_key = key_of(&matches!(self.page, Page::Settings(_)));
-        let side: El<'_> = crate::anim::reveal(side, t.sidebar, inner).rise(4.0).duration(0.2).key(side_key).into();
+        let side: El<'_> = crate::anim::reveal(side, t.sidebar, inner).rise(4.0).duration(0.2).key(side_key).still(self.moves(Side::Sidebar)).into();
         let page_bg = if backdrop.is_some() { Color::TRANSPARENT } else { Color { a: glass.unwrap_or(1.0), ..t.background } };
         // One rounded window, the sidebar and the main area side by side with a
         // hairline between them, as in the Electron app.
@@ -392,8 +395,14 @@ impl App {
         let divider = container(space().width(1)).height(Length::Fill).style(move |_| surface(t.sidebar_line, Color::TRANSPARENT, 0.0));
         let main_panel = container(main).width(Length::Fill).height(Length::Fill);
         let _ = frame_bg;
-        // Folded away, the sidebar leaves the whole window to the page.
-        let body: El<'_> = if self.sidebar_hidden() { main_panel.into() } else { row![side_panel, divider, main_panel].into() };
+        // Folded away, the sidebar leaves the whole window to the page. An empty place stays before
+        // the page then: it remains the second, and with that what it is (`Reveal`, the keyboard).
+        let side = row![side_panel, divider];
+        let (beside, over): (El<'_>, Option<El<'_>>) = match shut {
+            false => (self.coming(Side::Sidebar, true, side), None),
+            true => (space().into(), leaves.then(|| self.going(page_t, Side::Sidebar, side))),
+        };
+        let body = stack![row![beside, main_panel], over];
         let base = container(body)
             .padding(1)
             .width(Length::Fill)
