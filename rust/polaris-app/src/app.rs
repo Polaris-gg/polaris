@@ -582,6 +582,7 @@ impl App {
         // While an agent's questions wait, what stands in the composer is the answer to the one
         // on show, however it got there: typed, pasted, or come back with its thread.
         let retyped = !self.questions.is_empty() && self.editor.text() != text_before;
+        let opened = self.page != page_before || self.active_thread != thread_before;
         let moved_on = self.page != page_before || self.active_thread != thread_before || self.editor.text() != text_before;
         self.swap_draft(thread_before, text_before);
         self.fold_sync(wrote || moved_on);
@@ -592,6 +593,7 @@ impl App {
             self.question_typed();
         }
         self.quota_low.step(self.usage_left(), self.settings().usage_low, Instant::now());
+        let task = if opened && self.awaits_words() { Task::batch([task, iced::widget::operation::focus(COMPOSER_ID)]) } else { task };
         // Whatever moved the composer's caret may have opened, changed or closed its list.
         let task = Task::batch([task, self.refresh_mention(), self.link_tell(), self.files_sync(), self.terms_sync(), self.web_sync(), self.diff_sync(), self.combined_sync(), self.strip_sync()]);
         // The stash's list is a quick pick, not a panel: typing on, or anything else opening, ends it.

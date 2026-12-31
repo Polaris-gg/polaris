@@ -9,6 +9,12 @@ pub(super) async fn pick_files() -> Vec<PathBuf> {
 
 impl App {
     /// What goes into the message: words, files, pictures and quotes.
+    /// The message box is in sight and nothing lies over it. When a thread opens or the window comes
+    /// to the front it takes the keys then (`focusComposer`), unless the terminal under it has them.
+    pub(super) fn awaits_words(&self) -> bool {
+        self.page == Page::Chat && self.active_lead().is_some_and(|lead| !self.drawer_open(lead)) && !self.keys_taken()
+    }
+
     pub(super) fn composing_msg(&mut self, msg: Msg) -> Task<Msg> {
         match msg {
             Msg::TypeAhead(txt) => {
@@ -48,7 +54,16 @@ impl App {
                     return iced::widget::operation::focus(COMPOSER_ID);
                 }
             }
-            Msg::Editor(action) => self.editor.perform(action),
+            Msg::Editor(action) => {
+                // As long as nothing is written, a digit picks an option of the question in sight.
+                if let text_editor::Action::Edit(text_editor::Edit::Insert(c)) = &action
+                    && self.editor.is_empty()
+                    && let Some(pick) = self.question_digit(&c.to_string())
+                {
+                    return self.question_update(pick);
+                }
+                self.editor.perform(action);
+            }
             Msg::Recall(direction) => {
                 use polaris_core::recall::{self, Direction};
                 use text_editor::{Action, Motion};
@@ -174,5 +189,53 @@ impl App {
             _ => {}
         }
         Task::none()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use polaris_core::provider::{Ask, AskKind, Choice, Question};
+
+    #[test]
+    fn a_thread_in_sight_takes_the_keys() {
+        crate::alone::run("app::composing::tests::the_keys");
+    }
+
+    #[ignore = "a_thread_in_sight_takes_the_keys runs it, as a process of its own"]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_keys() {
+        let Some(dir) = crate::alone::folder() else { return };
+        let (mut app, _) = App::new();
+        assert!(!app.awaits_words(), "there is nothing to write to yet");
+        let project = app.store.add_project(&dir).unwrap();
+        drop(app.update(Msg::NewThread(project)));
+        assert!(app.awaits_words());
+        crate::alone::keys(&mut app, &format!("{}+K", crate::keys::COMMAND), false);
+        assert!(app.palette.is_some() && !app.awaits_words(), "the palette is what is typed in");
+        drop(app.update(Msg::Escape));
+        assert!(app.awaits_words());
+        drop(app.update(Msg::GoSection(Section::General)));
+        assert!(!app.awaits_words());
+        let id = app.active_thread.clone().unwrap();
+        drop(app.update(Msg::SelectThread(id.clone())));
+        assert!(app.awaits_words());
+
+        // An agent asks. With the caret in the empty box a digit picks; once something is written it
+        // is a part of that.
+        drop(app.start_turn(id.clone(), "Paint it".into(), vec![]));
+        let option = |label: &str| Choice { label: label.into(), ..Default::default() };
+        let asked = Question { question: "Which color?".into(), options: vec![option("Red"), option("Blue")], multi: true, ..Default::default() };
+        let ask = Ask { id: "q".into(), kind: AskKind::Questions, questions: vec![asked], ..Default::default() };
+        let turn = (1..99).find(|turn| app.turns.current(&id, *turn)).unwrap();
+        drop(app.update(Msg::Agent(id.clone(), turn, polaris_core::provider::AgentEvent::Ask(ask))));
+        let press = |app: &mut App, c: char| drop(app.update(Msg::Editor(text_editor::Action::Edit(text_editor::Edit::Insert(c)))));
+        let now = |app: &App| (app.question_of(&id).unwrap().1.draft.picked(0).to_vec(), app.editor.text().trim_end().to_owned());
+        press(&mut app, '2');
+        assert_eq!(now(&app), (vec!["Blue".to_owned()], String::new()));
+        press(&mut app, '7');
+        assert_eq!(now(&app).1, "7", "there is no seventh option");
+        press(&mut app, '1');
+        assert_eq!(now(&app).1, "71");
     }
 }
