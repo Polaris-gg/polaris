@@ -73,6 +73,10 @@ The first start of `polaris` writes `~/.local/share/applications/polaris-rust.de
 
 `polaris-core/src/platform.rs` holds what differs: home folder, finding programs (`.exe`, `.cmd`), opening links, file dialogs (`osascript`, PowerShell), font list and time zone. Folders on Windows are kept as `C:\work`: for a real path the system itself answers `\\?\C:\work`, a form that `cmd`, and so every npm script, refuses (`platform::real_path`). Discord uses a named pipe on Windows. Agent setup uses each maker's PowerShell installer on Windows (OpenCode: `npm`). SnapShots use `screencapture` on macOS and PowerShell on Windows (whole screen). Isolation (bubblewrap), the app-menu entry and clipboard attachments are Linux only. Packaging is in `packaging/`: `linux.sh` builds the `.AppImage` (with `appimagetool`, downloaded at a pinned version and checked by SHA-256), `.deb` and `.tar.gz`; `macos.sh` the universal `.dmg` and `.zip`; `windows.iss` the Inno Setup `-setup.exe`; and `install.sh` is the Linux one-line installer shown above. CI builds Linux (x86_64, ARM64), a universal macOS app and Windows (x64, ARM64), refreshes the rolling `rust-latest` release on every push to `main`, and a `rust-v*` tag collects them into a draft release. Sections below describe Linux unless they say otherwise.
 
+The window opens at the size it had last, 1280 × 820 at first, but no larger than the room beside the taskbar or the Dock (`platform::room`, `within` in `app/start.rs`): on a laptop's screen at 150 percent the message box at its foot would be out of sight otherwise. On Windows it is told its place as well, unless there is plenty of room around it. The desktops on Linux see to both themselves.
+
+`polaris.exe` carries its icon, its name and its version, which Windows shows in the taskbar, the Start menu, the Explorer and the Task Manager. `polaris-app/build/windows.rs` writes them as the linker takes them, without a resource compiler; the build checks that they are in it.
+
 ## Run from a checkout
 
 ```sh

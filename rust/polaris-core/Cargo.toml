@@ -38,5 +38,5 @@ windows = { version = "0.62.2", features = [
 ] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-objc2-app-kit = { version = "0.2.2", default-features = false, features = ["std", "NSApplication", "NSDockTile", "NSResponder"] }
-objc2-foundation = { version = "0.2.2", default-features = false, features = ["std", "NSDateFormatter", "NSFormatter", "NSLocale", "NSString", "NSThread"] }
+objc2-app-kit = { version = "0.2.2", default-features = false, features = ["std", "NSApplication", "NSDockTile", "NSResponder", "NSScreen"] }
+objc2-foundation = { version = "0.2.2", default-features = false, features = ["std", "NSDateFormatter", "NSFormatter", "NSGeometry", "NSLocale", "NSString", "NSThread"] }

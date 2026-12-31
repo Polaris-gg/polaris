@@ -1,6 +1,7 @@
 //! The start of the program: its window, and the app with what was saved.
 
 use super::*;
+use polaris_core::platform::Room;
 
 /// How long a closing window waits for agents that are told of the end of their turn
 /// (`polaris_core::provider::left`): they answer in well under a second, and a tool that has to
@@ -24,10 +25,31 @@ pub(super) fn opening_size_now(layout: &Layout) -> iced::Size {
     opening_size(std::env::var("POLARIS_SHOT_SIZE").ok().as_deref(), saved)
 }
 
+/// How far to the right and down Windows may put a new window: each a little further than the last.
+const ASIDE: f32 = 240.0;
+/// The size the window was made with.
+static MADE: std::sync::OnceLock<iced::Size> = std::sync::OnceLock::new();
+
+/// A window that is larger than its screen takes the room there is, or the message box at its foot
+/// would be out of sight. It is told its place, too, where it could hang over the screen's edge.
+fn within(size: iced::Size, room: Option<Room>) -> (iced::Size, iced::window::Position) {
+    use iced::window::Position;
+    let Some(Room { size: (wide, high), corner }) = room else { return (size, Position::Default) };
+    let size = iced::Size::new(size.width.min(wide), size.height.min(high));
+    let (across, down) = (wide - size.width, high - size.height);
+    match corner {
+        Some((left, top)) if across.min(down) < ASIDE => (size, Position::Specific(iced::Point::new(left + across / 2.0, top + down / 2.0))),
+        _ => (size, Position::Default),
+    }
+}
+
 pub fn run() -> iced::Result {
     let opened = Store::open_default();
     let state = opened.as_ref().ok().map(|store| &store.state);
-    let size = opening_size_now(&state.map(|s| s.layout.clone()).unwrap_or_default());
+    // A screenshot has the size it asks for, whatever the screen.
+    let room = if std::env::var_os("POLARIS_SHOT_SIZE").is_some() { None } else { polaris_core::platform::room() };
+    let (size, position) = within(opening_size_now(&state.map(|s| s.layout.clone()).unwrap_or_default()), room);
+    let _ = MADE.set(size);
     // iced sets blur only when it makes the window, so a change needs a restart.
     let blur = state.is_some_and(|s| s.settings.transparent && s.settings.transparent_blur);
     // Reading it takes a while when there is much of it, so the app goes on with this one.
@@ -42,6 +64,7 @@ pub fn run() -> iced::Result {
         .subscription(App::subscription)
         .window(iced::window::Settings {
             size,
+            position,
             decorations: crate::frame::FRAMED,
             transparent: true,
             blur,
@@ -108,7 +131,7 @@ impl App {
             _ => store.state.settings.dark,
         };
         let default_provider = store.state.settings.default_provider;
-        let window = opening_size_now(&store.state.layout);
+        let window = MADE.get().copied().unwrap_or_else(|| opening_size_now(&store.state.layout));
         let client_id = if store.state.settings.discord_client_id.trim().is_empty() {
             polaris_core::discord::DEFAULT_CLIENT_ID.to_owned()
         } else {
@@ -639,6 +662,25 @@ mod tests {
         assert_eq!(size(None, Some((200.0, 900.0))), (1280.0, 820.0), "too small to be right");
         assert_eq!(size(Some("1366x768"), Some((1600.0, 900.0))), (1366.0, 768.0));
         assert_eq!(size(Some("wide"), Some((1600.0, 900.0))), (1600.0, 900.0));
+    }
+
+    #[test]
+    fn a_window_larger_than_its_screen_takes_the_room_there_is() {
+        let room = |wide, high, corner| Some(Room { size: (wide, high), corner });
+        let made = |room| {
+            let (size, place) = within(iced::Size::new(1280.0, 820.0), room);
+            let place = if let iced::window::Position::Specific(at) = place { Some((at.x, at.y)) } else { None };
+            ((size.width, size.height), place)
+        };
+        // A laptop of 1920 by 1080 at 150 percent, and one with its taskbar at the left.
+        assert_eq!(made(room(1280.0, 672.0, Some((0.0, 0.0)))), ((1280.0, 672.0), Some((0.0, 0.0))));
+        assert_eq!(made(room(1300.0, 768.0, Some((66.0, 0.0)))), ((1280.0, 768.0), Some((76.0, 0.0))));
+        // Room for the window, but not for it further down; and room enough for both.
+        assert_eq!(made(room(1707.0, 912.0, Some((0.0, 0.0)))), ((1280.0, 820.0), Some((213.5, 46.0))));
+        assert_eq!(made(room(2560.0, 1392.0, Some((0.0, 0.0)))), ((1280.0, 820.0), None));
+        // A Mac puts it into the middle itself; elsewhere the desktop sees to all of it.
+        assert_eq!(made(room(1440.0, 795.0, None)), ((1280.0, 795.0), None));
+        assert_eq!(made(None), ((1280.0, 820.0), None));
     }
 
     #[test]

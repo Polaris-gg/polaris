@@ -775,14 +775,51 @@ fn battery_in(folder: &Path) -> Option<u8> {
     })
 }
 
+#[cfg(windows)]
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn SystemParametersInfoW(action: u32, number: u32, out: *mut std::ffi::c_void, save: u32) -> i32;
+}
+
+/// What the main screen has for windows, beside the taskbar or the Dock, in the pixels a window's
+/// size is told in.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Room {
+    pub size: (f32, f32),
+    /// Its left and upper edge, where a window has to be told its place to be within it.
+    pub corner: Option<(f32, f32)>,
+}
+
+/// Asked before there is a window: Windows answers a program in these pixels only until that
+/// program has said that it looks after the screen's scale itself, as it does with its first window.
+#[cfg(windows)]
+pub fn room() -> Option<Room> {
+    const SPI_GETWORKAREA: u32 = 0x30;
+    let mut edges = [0i32; 4];
+    // SAFETY: for this question it writes one RECT, which is four numbers.
+    let told = unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, (&raw mut edges).cast(), 0) } != 0;
+    let [left, top, right, bottom] = edges.map(|n| n as f32);
+    (told && right > left && bottom > top).then_some(Room { size: (right - left, bottom - top), corner: Some((left, top)) })
+}
+
+/// A Mac puts a new window into the middle by itself, but not beside the Dock.
+#[cfg(target_os = "macos")]
+pub fn room() -> Option<Room> {
+    let main = objc2_foundation::MainThreadMarker::new()?;
+    let free = objc2_app_kit::NSScreen::mainScreen(main)?.visibleFrame().size;
+    Some(Room { size: (free.width as f32, free.height as f32), corner: None })
+}
+
+/// The desktops on Linux see to it themselves.
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn room() -> Option<Room> {
+    None
+}
+
 /// Whether the system is set to less motion.
 #[cfg(windows)]
 pub fn less_motion() -> bool {
     const SPI_GETCLIENTAREAANIMATION: u32 = 0x1042;
-    #[link(name = "user32")]
-    unsafe extern "system" {
-        fn SystemParametersInfoW(action: u32, number: u32, out: *mut std::ffi::c_void, save: u32) -> i32;
-    }
     let mut moves: i32 = 1;
     // SAFETY: for this question it writes one BOOL.
     let told = unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&raw mut moves).cast(), 0) } != 0;
