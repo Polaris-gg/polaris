@@ -406,12 +406,7 @@ impl App {
             });
         let base = crate::winter::frost(base, crate::cover::WINDOW_RADIUS).ice(0.7).el();
         let mut layers = match backdrop {
-            Some(picture) => {
-                let picture = iced::widget::image(picture.clone()).width(Length::Fill).height(Length::Fill).content_fit(iced::ContentFit::Cover).border_radius(crate::cover::WINDOW_RADIUS);
-                let veil = Color { a: self.settings().background_dim as f32 / 100.0, ..t.background };
-                let scrim = container(space()).width(Length::Fill).height(Length::Fill).style(move |_| surface(veil, Color::TRANSPARENT, crate::cover::WINDOW_RADIUS));
-                stack![picture, scrim, base]
-            }
+            Some(shown) => self.over_backdrop(t, shown, base),
             None => stack![base],
         };
         // From here on everything lies over the page.

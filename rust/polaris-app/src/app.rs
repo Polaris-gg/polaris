@@ -378,7 +378,7 @@ pub struct App {
     pub panel_before: HashMap<String, (bool, Option<crate::panel::Surface>)>,
     pub presence: polaris_core::discord::Presence,
     pub started_at: u64,
-    ticks: u64,
+    pub(crate) ticks: u64,
 }
 
 impl App {
@@ -968,7 +968,7 @@ impl App {
                 let signing_in = if self.setup.tick() { self.setup_update(crate::providers_view::SetupMsg::Check) } else { Task::none() };
                 // Scheduled tasks are checked every 15 s.
                 let tasks = if self.ticks % 3 == 0 { self.run_due_tasks() } else { Task::none() };
-                let tasks = Task::batch([tasks, self.link_missed(), self.pull_beat(), self.row_pulls_beat(), self.term_beat(), self.voice_beat(), self.fetch_beat(), self.storage_tick(), self.sends_on()]);
+                let tasks = Task::batch([tasks, self.link_missed(), self.pull_beat(), self.row_pulls_beat(), self.term_beat(), self.voice_beat(), self.backdrop_tick(), self.fetch_beat(), self.storage_tick(), self.sends_on()]);
                 // The composer glow and usage button need fresh limits without opening the popup.
                 if self.ticks % 60 == 0 {
                     return Task::batch([tasks, signing_in, self.fetch_usage(), self.fetch_quota(false), self.load_history()]);

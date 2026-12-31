@@ -43,14 +43,22 @@ pub(crate) fn remove_dir(dir: &Path) -> std::io::Result<()> {
 
 /// Writes a file readable only by the owner (0600), replacing any old copy.
 pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
+    std::io::Write::write_all(&mut new_private(path)?, bytes)
+}
+
+/// Copies one to such a file.
+pub fn copy_private(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut from = std::fs::File::open(from)?;
+    std::io::copy(&mut from, &mut new_private(to)?).map(drop)
+}
+
+fn new_private(path: &Path) -> std::io::Result<std::fs::File> {
     let _ = std::fs::remove_file(path);
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut f = options.open(path)?;
-    f.write_all(bytes)
+    options.open(path)
 }
 
 /// All state lives in one JSON file, written atomically and in the background (`saving.rs`).
@@ -271,6 +279,7 @@ impl Store {
                 || crate::voice::is_clip(&name)
                 || name.starts_with("banner-")
                 || name.starts_with("background.")
+                || name.starts_with("background-")
                 || name.ends_with(".json.tmp");
             let kept = keep_projects && matches!(name.as_str(), "attachments" | "worktrees");
             let path = entry.path();
