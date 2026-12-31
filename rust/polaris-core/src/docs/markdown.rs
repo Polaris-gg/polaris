@@ -4,6 +4,7 @@
 
 use super::{Block, Kind, Look, Mark, Run, bars, numbers};
 use std::borrow::{Borrow, Cow};
+use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -314,16 +315,17 @@ fn code(text: &str) -> String {
     format!("{fence}{pad}{text}{pad}{fence}")
 }
 
-/// The address of a link, in brackets of its own where it has blanks or brackets.
+/// The address of a link, in brackets of its own where it has blanks or brackets, or what would
+/// begin code before it is an address.
 fn target(address: &str) -> String {
-    let odd = |c: char| c.is_whitespace() || c.is_control() || matches!(c, '(' | ')' | '<' | '>' | '\\');
+    let odd = |c: char| c.is_whitespace() || c.is_control() || matches!(c, '(' | ')' | '<' | '>' | '\\' | '`');
     if !address.is_empty() && !address.contains(odd) {
         return address.to_owned();
     }
     let inner: String = address
         .chars()
         .map(|c| match c {
-            '<' | '>' | '\\' => format!("\\{c}"),
+            '<' | '>' | '\\' | '`' => format!("\\{c}"),
             c if c.is_control() => String::new(),
             c => c.to_string(),
         })
@@ -705,18 +707,20 @@ struct Bit {
     sign: Option<Sign>,
 }
 
-/// No sign looks further back than so many bits for its other half, and no bracket further on
-/// than so many bytes: nobody writes that, and a text made of signs is not to take minutes.
-const FAR: usize = 4096;
+/// So many brackets in an address may stand open.
+const NESTED: usize = 32;
+/// Links in links are looked for so deep: a picture is often in one.
+const LINKED: usize = 4;
 
 /// The words of a block, with its marks.
 pub(super) fn inline(raw: &str) -> Vec<Run> {
-    marked(raw, false)
+    marked(raw, 0)
 }
 
-/// The same, also for the words of a link: an address in them is no other link.
-fn marked(raw: &str, linked: bool) -> Vec<Run> {
-    let mut bits = scan(raw, linked);
+/// The same, also for the words of a link, or of one in a link: an address in them is no other
+/// one.
+fn marked(raw: &str, links: usize) -> Vec<Run> {
+    let mut bits = scan(raw, links);
     pair(&mut bits);
     let mut block = Block::of(Kind::Text, bits.into_iter().map(|b| Run::new(b.text, b.look)).collect());
     // A break at the end is none.
@@ -727,11 +731,11 @@ fn marked(raw: &str, linked: bool) -> Vec<Run> {
     block.runs
 }
 
-fn scan(raw: &str, in_link: bool) -> Vec<Bit> {
+fn scan(raw: &str, links: usize) -> Vec<Bit> {
     let mut bits: Vec<Bit> = vec![];
     let mut words = String::new();
-    // Rows of backticks so long are not closed any more.
-    let mut open_ticks: Vec<usize> = vec![];
+    let mut ticks = Ticks::default();
+    let mut shut: Option<HashMap<usize, usize>> = None;
     let mut i = 0;
     fn put(bits: &mut Vec<Bit>, words: &mut String) {
         if !words.is_empty() {
@@ -765,8 +769,8 @@ fn scan(raw: &str, in_link: bool) -> Vec<Bit> {
                 i += blanks(i);
             }
             '`' => {
-                let len = rest.bytes().take_while(|b| *b == b'`').count();
-                match (!open_ticks.contains(&len)).then(|| closing(&rest[len..], len)).flatten() {
+                let (len, end) = ticks.code(rest);
+                match end {
                     Some(end) => {
                         put(&mut bits, &mut words);
                         let code = rest[len..len + end].replace('\n', " ");
@@ -776,7 +780,6 @@ fn scan(raw: &str, in_link: bool) -> Vec<Bit> {
                         i += end + 2 * len;
                     }
                     None => {
-                        open_ticks.push(len);
                         words.push_str(&rest[..len]);
                         i += len;
                     }
@@ -806,11 +809,13 @@ fn scan(raw: &str, in_link: bool) -> Vec<Bit> {
             },
             '[' | '!' => {
                 let picture = usize::from(c == '!');
-                match link(&rest[picture..]) {
+                let text = &rest[picture..];
+                let end = if links < LINKED && text.starts_with('[') { shut.get_or_insert_with(|| brackets(raw)).get(&(i + picture)) } else { None };
+                match end.and_then(|end| link(text, end - i - picture)) {
                     Some((inner, address, len)) => {
                         put(&mut bits, &mut words);
                         let to: Arc<str> = address.into();
-                        let runs = if inner.trim().is_empty() { vec![Run::new(to.to_string(), Look::default())] } else { marked(inner, true) };
+                        let runs = if inner.trim().is_empty() { vec![Run::new(to.to_string(), Look::default())] } else { marked(inner, links + 1) };
                         bits.extend(runs.into_iter().map(|run| Bit { text: run.text, look: Look { link: Some(to.clone()).filter(|to| !to.is_empty()), ..run.look }, sign: None }));
                         i += picture + len;
                     }
@@ -837,7 +842,7 @@ fn scan(raw: &str, in_link: bool) -> Vec<Bit> {
                 }
                 i += len;
             }
-            'h' | 'H' | 'w' | 'W' if !in_link && !before.is_some_and(char::is_alphanumeric) => match address(rest) {
+            'h' | 'H' | 'w' | 'W' if links == 0 && !before.is_some_and(char::is_alphanumeric) => match address(rest) {
                 Some(len) => {
                     put(&mut bits, &mut words);
                     bits.push(linked(&rest[..len], &whole_address(&rest[..len])));
@@ -862,96 +867,128 @@ fn linked(text: &str, to: &str) -> Bit {
     Bit { text: text.to_owned(), look: Look { link: Some(to.into()), ..Look::default() }, sign: None }
 }
 
-/// Where the next row of exactly `len` backticks begins.
-fn closing(text: &str, len: usize) -> Option<usize> {
-    let mut at = 0;
-    while let Some(found) = text[at..].find('`') {
-        let from = at + found;
-        let row = text[from..].bytes().take_while(|b| *b == b'`').count();
-        if row == len {
-            return Some(from);
+/// The rows of backticks of a text, read from its beginning on.
+#[derive(Default)]
+struct Ticks {
+    /// Rows so long are not closed any more.
+    open: Vec<usize>,
+}
+
+impl Ticks {
+    /// How long the row is that `text` begins with, and how far behind it the next one of
+    /// exactly that length begins.
+    fn code(&mut self, text: &str) -> (usize, Option<usize>) {
+        let row = |from: usize| text[from..].bytes().take_while(|b| *b == b'`').count();
+        let len = row(0);
+        if self.open.contains(&len) {
+            return (len, None);
         }
-        at = from + row;
+        let mut at = len;
+        while let Some(found) = text[at..].find('`') {
+            let from = at + found;
+            let other = row(from);
+            if other == len {
+                return (len, Some(from - len));
+            }
+            at = from + other;
+        }
+        self.open.push(len);
+        (len, None)
     }
-    None
+}
+
+/// Where each `[` is shut. Those in code or behind a backslash are none.
+fn brackets(text: &str) -> HashMap<usize, usize> {
+    let (mut shut, mut open, mut ticks, mut at) = (HashMap::new(), vec![], Ticks::default(), 0);
+    while let Some(byte) = text.as_bytes().get(at) {
+        match byte {
+            b'\\' => at += 1,
+            b'`' => {
+                let (len, end) = ticks.code(&text[at..]);
+                at += len - 1 + end.map_or(0, |end| end + len);
+            }
+            b'[' => open.push(at),
+            b']' => _ = open.pop().map(|from| shut.insert(from, at)),
+            _ => {}
+        }
+        at += 1;
+    }
+    shut
 }
 
 /// Has each closing sign look for the nearest one that opens, by the rules of CommonMark.
 fn pair(bits: &mut [Bit]) {
+    const MARKS: [Mark; 3] = [Mark::Strike, Mark::Bold, Mark::Italic];
+    // The bits that may still open something, and before which one there is none for a closing
+    // sign of the same kind.
+    let mut open: Vec<usize> = vec![];
+    let mut none_before: HashMap<(char, usize, bool), usize> = HashMap::new();
+    // How many of each mark begin at a bit, less those that end there.
+    let mut begin = vec![[0_i32; MARKS.len()]; bits.len()];
     let mut at = 0;
     while at < bits.len() {
         let Some(closer) = bits[at].sign.filter(|s| s.closes) else {
+            open.extend(bits[at].sign.map(|_| at));
             at += 1;
             continue;
         };
-        let fits = |k: &usize| {
-            bits[*k].sign.is_some_and(|o| {
+        let kind = (closer.sign, closer.len % 3, closer.opens);
+        let fits = |k: usize| {
+            bits[k].sign.is_some_and(|o| {
                 let odd = (o.closes || closer.opens) && (o.len + closer.len) % 3 == 0 && !(o.len % 3 == 0 && closer.len % 3 == 0);
-                o.opens && o.sign == closer.sign && (o.sign == '~' || !odd)
+                o.sign == closer.sign && (o.sign == '~' || !odd)
             })
         };
-        let Some(k) = (0..at).rev().take(FAR).find(fits) else {
-            if !closer.opens {
-                bits[at].sign = None;
-            }
+        let none = none_before.get(&kind).copied().unwrap_or(0);
+        let Some(found) = (0..open.len()).rev().take_while(|n| open[*n] >= none).find(|n| fits(open[*n])) else {
+            none_before.insert(kind, at);
+            open.extend(closer.opens.then_some(at));
             at += 1;
             continue;
         };
+        // What stands open between the two stays without its other half.
+        open.truncate(found + 1);
+        let k = open[found];
         let take = if closer.left >= 2 && bits[k].sign.is_some_and(|o| o.left >= 2) { 2 } else { 1 };
-        let mark = match (closer.sign, take) {
-            ('~', _) => Mark::Strike,
-            (_, 2) => Mark::Bold,
-            _ => Mark::Italic,
-        };
-        for bit in &mut bits[k + 1..at] {
-            bit.look.set(mark, true);
-            bit.sign = None;
-        }
+        let mark = if closer.sign == '~' { 0 } else { 3 - take };
+        begin[k + 1][mark] += 1;
+        begin[at][mark] -= 1;
         for end in [k, at] {
             let bit = &mut bits[end];
             bit.text.truncate(bit.text.len() - take);
             bit.sign = bit.sign.map(|s| Sign { left: s.left - take, ..s }).filter(|s| s.left > 0);
         }
+        if bits[k].sign.is_none() {
+            open.pop();
+        }
         if bits[at].sign.is_none() {
             at += 1;
         }
     }
+    let mut now = [0; MARKS.len()];
+    for (bit, begin) in bits.iter_mut().zip(begin) {
+        for (n, mark) in MARKS.into_iter().enumerate() {
+            now[n] += begin[n];
+            if now[n] > 0 {
+                bit.look.set(mark, true);
+            }
+        }
+    }
 }
 
-/// `[words](address "title")` at the beginning of `text`: the words, the address, and how long
-/// it all is.
-fn link(text: &str) -> Option<(&str, String, usize)> {
-    let bytes = text.as_bytes();
-    if bytes.first() != Some(&b'[') {
-        return None;
-    }
-    let (mut at, mut deep) = (0, 0);
-    loop {
-        match bytes.get(at).filter(|_| at < FAR)? {
-            b'\\' => at += 1,
-            b'`' => {
-                let len = bytes[at..].iter().take_while(|b| **b == b'`').count();
-                at += len - 1 + closing(&text[at + len..], len).map_or(0, |end| end + len);
-            }
-            b'[' => deep += 1,
-            b']' => deep -= 1,
-            _ => {}
-        }
-        at += 1;
-        if deep == 0 {
-            break;
-        }
-    }
-    let inner = text.get(1..at - 1)?;
-    let mut rest = text.get(at..)?.strip_prefix('(')?.trim_start();
+/// `[words](address "title")` at the beginning of `text`, with the words up to the bracket at
+/// `end`: the words, the address, and how long it all is.
+fn link(text: &str, end: usize) -> Option<(&str, String, usize)> {
+    let inner = text.get(1..end)?;
+    let mut rest = text.get(end + 1..)?.strip_prefix('(')?.trim_start();
     let mut address = String::new();
     let plain = |c: char, next: Option<char>| c == '\\' && next.is_some_and(|n| n.is_ascii_punctuation());
     if let Some(inside) = rest.strip_prefix('<') {
         let mut chars = inside.char_indices().peekable();
         let end = loop {
-            match chars.next().filter(|(i, _)| *i < FAR)? {
+            match chars.next()? {
                 (i, '>') => break i,
-                (_, '\n') => return None,
+                (_, '\n' | '<') => return None,
                 (_, c) if plain(c, chars.peek().map(|n| n.1)) => address.extend(chars.next().map(|n| n.1)),
                 (_, c) => address.push(c),
             }
@@ -960,12 +997,17 @@ fn link(text: &str) -> Option<(&str, String, usize)> {
     } else {
         let (mut chars, mut open) = (rest.char_indices().peekable(), 0);
         let end = loop {
-            match chars.next().filter(|(i, _)| *i < FAR)? {
+            match chars.next()? {
                 (i, ')') if open == 0 => break i,
                 (i, c) if c.is_whitespace() => break i,
+                (_, '(') if open == NESTED => return None,
                 (_, c) if plain(c, chars.peek().map(|n| n.1)) => address.extend(chars.next().map(|n| n.1)),
                 (_, c) => {
-                    open += i32::from(c == '(') - i32::from(c == ')');
+                    match c {
+                        '(' => open += 1,
+                        ')' => open -= 1,
+                        _ => {}
+                    }
                     address.push(c);
                 }
             }
@@ -1008,23 +1050,22 @@ fn entity(text: &str) -> Option<(char, usize)> {
 pub(super) fn address(text: &str) -> Option<usize> {
     let starts = |with: &str| text.get(..with.len()).is_some_and(|s| s.eq_ignore_ascii_case(with)).then_some(with.len());
     let from = starts("https://").or_else(|| starts("http://")).or_else(|| starts("www."))?;
+    let host = text[from..].chars().next().filter(|c| c.is_alphanumeric() || *c == '[')?;
     let mut end = text.find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '`')).unwrap_or(text.len());
+    // How many brackets are shut that were not opened.
+    let more = |shut: char, open: char| text[..end].matches(shut).count().saturating_sub(text[..end].matches(open).count());
+    let (mut round, mut square) = (more(')', '('), more(']', '['));
     while let Some(c) = text[..end].chars().next_back() {
-        let shut = |open: char| text[..end].matches(c).count() > text[..end].matches(open).count();
-        let odd = match c {
-            ')' => shut('('),
-            ']' => shut('['),
-            '.' | ',' | ';' | ':' | '!' | '?' | '\'' | '*' | '_' | '~' | '\\' => true,
-            _ => false,
-        };
-        if !odd {
-            break;
+        match c {
+            ')' if round > 0 => round -= 1,
+            ']' if square > 0 => square -= 1,
+            '.' | ',' | ';' | ':' | '!' | '?' | '\'' | '*' | '_' | '~' | '\\' => {}
+            _ => break,
         }
         end -= c.len_utf8();
     }
-    let host = text.get(from..end)?;
-    let named = text.starts_with(|c: char| c.eq_ignore_ascii_case(&'h')) || host.contains('.');
-    (host.starts_with(char::is_alphanumeric) && named || host.starts_with('[')).then_some(end)
+    let named = host == '[' || text.starts_with(|c: char| c.eq_ignore_ascii_case(&'h')) || text[from..end].contains('.');
+    named.then_some(end)
 }
 
 /// The same with its scheme.

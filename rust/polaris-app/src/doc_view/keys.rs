@@ -77,10 +77,8 @@ fn on(mac: bool, key: &Key, physical: Physical, held: Modifiers, text: Option<&s
     // A sign that is typed with AltGr, which arrives as Ctrl and Alt.
     let typed = text.filter(|text| !text.is_empty() && !text.chars().any(char::is_control));
     let own = |text: &str| letter.is_some_and(|c| text.chars().flat_map(char::to_lowercase).eq(c.to_lowercase()));
-    if held.control() && alt && !held.logo() && !mac {
-        if let Some(text) = typed.filter(|text| !own(text)) {
-            return Some(Does::Act(Act::Type(text.into())));
-        }
+    if held.control() && alt && !held.logo() && !mac && let Some(text) = typed.filter(|text| !own(text)) {
+        return Some(Does::Act(Act::Type(text.into())));
     }
     if command && alt && !mark {
         let kind = match (digit(letter, physical), letter) {

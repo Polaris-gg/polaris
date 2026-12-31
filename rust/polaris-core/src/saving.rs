@@ -82,7 +82,7 @@ fn next() -> bool {
     let newer = at.waits.contains_key(&path);
     match done {
         Ok(()) => drop(at.failed.remove(&path)),
-        Err(why) => drop(at.failed.insert(path, Some(why).filter(|_| !newer))),
+        Err(why) => drop(at.failed.insert(path, (!newer).then_some(why))),
     }
     drop(at);
     DESK.1.notify_all();

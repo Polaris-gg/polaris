@@ -191,10 +191,20 @@ fn words_have_their_looks() {
     assert_eq!(runs("see https://a.b/c_d_e. or (www.x.y) wwwhat http://"), ["|see ", "@https://a.b/c_d_e|https://a.b/c_d_e", "|. or (", "@https://www.x.y|www.x.y", "|) wwwhat http://"]);
     assert_eq!(runs("\\*a\\* &amp; &#65; &nope; [x] (y) \\q\\"), ["|*a* & A &nope; [x] (y) \\q\\"]);
     assert_eq!(runs("one  \ntwo\\\n   three"), ["|one\ntwo\nthree"]);
+    // Two addresses with a sign that would make code of what stands between them.
+    let link = |to: &str| Run::new("x", Look { link: Some(to.into()), ..Look::default() });
+    let page = [Block::of(Kind::Text, vec![link("a`b"), Run::new(" and ", Look::default()), link("c`d")])];
+    assert_eq!(write(&page), "[x](<a\\`b>) and [x](<c\\`d>)");
+    assert_eq!(read(&write(&page)), page);
     // Signs without end take no time.
     let begun = Instant::now();
-    for sign in ["[", "*a ", "`", "a* ", "**a*", "[a](", "<"] {
-        assert!(!read(&sign.repeat(8_000)).is_empty());
+    for sign in ["[", "*a ", "`", "a* ", "**a*", "[a](", "[a](<", "<", "![", "(www.", "www.a)", "~~a", "- a\n", "> a\n", "a\n\n", "    a\n\n"] {
+        assert!(!read(&sign.repeat(20_000)).is_empty());
+    }
+    // Nor do marks and links in one another.
+    for (open, shut) in [("*a ", " a*"), ("[", "](b)")] {
+        let runs = runs(&format!("{}x{}", open.repeat(9_000), shut.repeat(9_000)));
+        assert!(runs.iter().any(|run| run.contains('x')), "{open}");
     }
     assert!(begun.elapsed() < Duration::from_secs(20), "{:?}", begun.elapsed());
 }
