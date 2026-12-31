@@ -1,6 +1,6 @@
 # Polaris (Rust, native)
 
-A native rewrite of Polaris in Rust, with no webview and no Node. The earlier TypeScript/Electron app is the reference for behavior and looks; `apps/...` paths below refer to that codebase. What the native app lacks is listed in the [main README](../README.md) and under _Not ported yet_. Screenshots of the current app are in the [main README](../README.md#screenshots).
+A native rewrite of Polaris in Rust, with no webview and no Node. The earlier TypeScript/Electron app is the reference for behavior and looks; `apps/...` paths below refer to that codebase. What the native app lacks is listed in [`docs/status.md`](../docs/status.md) and under _Not ported yet_. Screenshots of the current app are in the [main README](../README.md).
 
 ## Install on Linux
 
@@ -9,10 +9,10 @@ Polaris builds from source into one binary, `polaris`, and needs no Node or webv
 **Install a release (no build tools needed)**
 
 ```sh
-curl -fsSL https://polaris.sstarvfx.com/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/polaris-gg/polaris/main/rust/packaging/install.sh | sh
 ```
 
-That downloads the newest `main` build (the rolling `rust-latest` release) and puts `polaris` in `~/.local/bin`. `sh -s -- --help` lists `--deb`, `--appimage`, `--dir DIR`, `--version TAG` and `--uninstall`; `POLARIS_DOWNLOAD_BASE` points it at a mirror. The script is [`packaging/install.sh`](./packaging/install.sh), served at that URL on the Polaris server; it only downloads from GitHub releases otherwise.
+That downloads the latest release and puts `polaris` in `~/.local/bin`; `--version rust-latest` takes the newest build of `main`. `sh -s -- --help` lists `--deb`, `--appimage`, `--dir DIR`, `--version TAG` and `--uninstall`; `POLARIS_DOWNLOAD_BASE` points it at a mirror. The script is [`packaging/install.sh`](./packaging/install.sh), served at that URL on the Polaris server; it only downloads from GitHub releases otherwise.
 
 **Or build from source**
 
@@ -48,7 +48,7 @@ The first start of `polaris` writes `~/.local/share/applications/polaris-rust.de
 | ----------------------------------------------------------------------------- | -------------------------------------------------------------------------- |
 | `claude` ([Claude Code](https://claude.com/claude-code)), `codex`, `opencode` | the agents themselves; Settings → Providers installs, updates and signs in |
 | `git`                                                                         | branch and changes in the project panel, cloning projects                  |
-| `curl`                                                                        | usage limits, the model price list, voice input                            |
+| `curl`                                                                        | usage limits, the model price list, voice input, updates                            |
 | `agy` ([Antigravity CLI](https://antigravity.google/docs/cli/install))        | the Antigravity agent, its models and its usage                            |
 | `opencode`                                                                    | its usage in Tools → Usage                                                 |
 | `fc-list` (fontconfig)                                                        | the installed-font picker in Settings → Appearance                         |
@@ -249,11 +249,18 @@ A narrow chat (the panel open on a small window) shows the composer's access and
 
 ## Updates
 
-Settings → Updates (`polaris-core/src/update.rs`) checks GitHub (`https://github.com/polaris-gg/polaris.git`) when you press _Check for updates_: a private clone in `<home>/source` (no file history; one made while Polaris was at `staraepp/polaris` is pointed at the new address) is fetched and compared with the commit this build came from. The program carries that commit itself (`polaris-core/build.rs` and the updater record it as `POLARIS_COMMIT`), so it is right however you installed it. Only the changes this build does not have are listed, without the merges that repeat them. A build from commits GitHub never saw counts from where they left `main` (`POLARIS_BASE`); changes that were never committed cannot be told.
+**Ready-made** (`polaris-core/src/update/ready.rs`). A copy that came from the releases on GitHub takes the next one from there: the installer's, the portable one, the AppImage, the Linux binary and the macOS app alike. Settings → Updates says what is ready; _Update_ downloads the package for this computer, compares its SHA-256 with the one GitHub names, unpacks it in `<home>/update`, asks the new program for its version (`--version`) and only then puts it in place of the running one. Where any of that fails, nothing is changed. _Restart now_ starts it, once no agent works any more. A copy in a folder Polaris may not write to (the `.deb`, or an installation for all users) says so and leads to the download page.
+
+- **Updates from**: _Releases_ are the numbered versions, _Every change_ is the build of `main` that is made anew with each change. A copy begins with the kind it came as: the workflow writes the release's tag into the program (`POLARIS_RELEASE`).
+- **Look for updates** (on at first): such a copy asks `api.github.com` a minute after the start and every twelve hours, and shows a sign at the foot of the sidebar when a newer one is ready. It downloads nothing by itself. (The Electron app looks every four minutes.)
+
+A copy that was built anywhere else has none of this and goes on being built, as follows. On the page of a ready-made one the same stands under **Build it yourself**.
+
+**From the source.** Settings → Updates (`polaris-core/src/update.rs`) checks GitHub (`https://github.com/polaris-gg/polaris.git`) when you press _Check for updates_ (_Look at it_): a private clone in `<home>/source` (no file history; one made while Polaris was at `staraepp/polaris` is pointed at the new address) is fetched and compared with the commit this build came from. The program carries that commit itself (`polaris-core/build.rs` and the updater record it as `POLARIS_COMMIT`), so it is right however you installed it. Only the changes this build does not have are listed, without the merges that repeat them. A build from commits GitHub never saw counts from where they left `main` (`POLARIS_BASE`); changes that were never committed cannot be told.
 
 **Bring in open pull requests** lists what is open on GitHub (asked without a sign-in, through `curl`), each with a switch. One that changes the same lines as `main`, or as one you picked, says so and cannot be switched on. What is picked is merged on top of the latest `main` in the private clone, in the order of the numbers, at exactly the commits you were shown: when somebody pushed in between, it stops and asks you to check again. The next check has the ones in your build switched on, says when one has new commits, and when one was closed without being merged; switch them all off to go back to plain `main`. A pull request is code nobody has taken into Polaris yet, and it runs with your access. Needs git 2.38 or later.
 
-_Update_ asks first, then builds that with your `cargo` (output on the card, up to 40 minutes), and moves the new `polaris` over the running one (Windows moves the old one aside first). _Restart now_ saves, starts the new program with the same arguments and quits; it waits while an agent works. The AppImage and the macOS app are not replaced: download those again.
+_Update_ asks first, then builds that with your `cargo` (output on the card, up to 40 minutes), and moves the new `polaris` over the running one (Windows moves the old one aside first). _Restart now_ saves, starts the new program with the same arguments and quits; it waits while an agent works. A build of your own does not take the place of the AppImage or the macOS app.
 
 ## Finding a setting
 

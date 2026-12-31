@@ -1,9 +1,12 @@
-//! Updating Polaris itself from its GitHub repository: a private clone in the
-//! data folder (`<home>/source`) is brought to the latest `main`, built with
-//! the user's own `cargo`, and the new `polaris` replaces the running one.
-//! Open pull requests can be brought along: they are merged on top of `main` in that clone.
-//! Nothing runs until the user asks; only git talks to the network, and
-//! `curl`, which asks GitHub for the list of open pull requests.
+//! Updating Polaris itself from its GitHub repository. A copy that came from the releases takes
+//! the next one from there ([`ready`]). And anyone with Rust can have it built here: a private
+//! clone in the data folder (`<home>/source`) is brought to the latest `main`, built with the
+//! user's own `cargo`, and the new `polaris` replaces the running one. Open pull requests can be
+//! brought along: they are merged on top of `main` in that clone. Of this nothing runs until the
+//! user asks; only git talks to the network, and `curl`, which asks GitHub for the list of open
+//! pull requests.
+
+pub mod ready;
 
 use anyhow::{Context, Result, bail};
 use std::collections::{BTreeMap, BTreeSet};
@@ -148,11 +151,16 @@ async fn fetch_pulls(dir: &Path, pulls: &[Pull]) -> Result<()> {
     git(dir, &args).await.map(drop)
 }
 
-/// GitHub's list of open pull requests. The repository is public: nobody has to be signed in.
+/// GitHub's list of open pull requests.
 async fn list_pulls() -> Result<Vec<Pull>> {
+    parse_pulls(&answer(PULLS_URL, "=https").await?)
+}
+
+/// What GitHub says there. The repository is public: nobody has to be signed in.
+async fn answer(url: &str, over: &str) -> Result<String> {
     let out = crate::platform::acmd("curl")
         // `-q` first: ignore ~/.curlrc.
-        .args(["-q", "-sS", "-m", "15", "--proto", "=https", "-H", "Accept: application/vnd.github+json", "-w", "\n%{http_code}", PULLS_URL])
+        .args(["-q", "-sS", "-m", "15", "--proto", over, "-H", "Accept: application/vnd.github+json", "-w", "\n%{http_code}", url])
         .output()
         .await
         .context("curl is not installed")?;
@@ -162,7 +170,7 @@ async fn list_pulls() -> Result<Vec<Pull>> {
     let body = String::from_utf8_lossy(&out.stdout);
     let (json, code) = body.rsplit_once('\n').unwrap_or((&body, ""));
     match code.trim() {
-        "200" => parse_pulls(json),
+        "200" => Ok(json.to_owned()),
         "403" | "429" => bail!("GitHub answers no more questions for now. Try again in an hour."),
         code => bail!("GitHub answered {code}"),
     }
@@ -303,15 +311,13 @@ pub fn running_exe() -> Result<PathBuf> {
     Ok(PathBuf::from(s.strip_suffix(" (deleted)").unwrap_or(&s).to_owned()))
 }
 
-/// Why this copy cannot replace itself, if it cannot.
+/// Why a build made here cannot take this copy's place, if it cannot.
 pub fn blocker() -> Option<&'static str> {
-    if std::env::var_os("APPIMAGE").is_some() {
-        return Some("This is the AppImage: download the new one from the releases page instead.");
+    match ready::Form::of_this().ok()? {
+        ready::Form::Program(_) => None,
+        ready::Form::AppImage(_) => Some("This is the AppImage, which a build of your own cannot replace."),
+        ready::Form::App(_) => Some("This is the macOS app, which a build of your own cannot replace."),
     }
-    if cfg!(target_os = "macos") && running_exe().is_ok_and(|e| e.to_string_lossy().contains(".app/")) {
-        return Some("This is the macOS app: download the new disk image from the releases page instead.");
-    }
-    None
 }
 
 /// Brings the clone to the latest `main` with these pull requests merged in, builds it and
@@ -380,13 +386,16 @@ fn replace(new: &Path, exe: &Path) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))?;
     }
+    let old = exe.with_extension("old");
     if cfg!(windows) {
-        let old = exe.with_extension("old");
         let _ = std::fs::remove_file(&old);
         std::fs::rename(exe, &old).context("could not move the running program aside")?;
     }
-    std::fs::rename(&staged, exe).with_context(|| format!("could not replace {}", exe.display()))?;
-    Ok(())
+    let placed = std::fs::rename(&staged, exe);
+    if placed.is_err() && cfg!(windows) {
+        let _ = std::fs::rename(&old, exe);
+    }
+    placed.with_context(|| format!("could not replace {}", exe.display()))
 }
 
 /// Starts the new program with the same arguments, in the same folder (`polaris .` means that one).

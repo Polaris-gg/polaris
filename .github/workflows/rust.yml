@@ -66,6 +66,9 @@ jobs:
         working-directory: rust
     env:
       MACOSX_DEPLOYMENT_TARGET: "11.0"
+      # The release a package belongs to, which is where it takes its updates from
+      # (`polaris-core/src/update/ready.rs`). Those of pull requests belong to none.
+      POLARIS_RELEASE: ${{ github.event_name == 'push' && (github.ref_type == 'tag' && github.ref_name || 'rust-latest') || '' }}
       # Neither is of use on a machine that is gone afterwards.
       CARGO_INCREMENTAL: 0
       CARGO_PROFILE_DEV_DEBUG: 0
@@ -261,7 +264,7 @@ jobs:
           if ! gh release view rust-latest --repo "$REPO" >/dev/null 2>&1; then
             gh release create rust-latest --repo "$REPO" --target "$SHA" \
               --title "Polaris Rust (latest main build)" \
-              --notes "Latest build of main for Linux, macOS and Windows. Install on Linux with: curl -fsSL https://polaris.sstarvfx.com/install.sh | sh" \
+              --notes "Latest build of main for Linux, macOS and Windows. Install on Linux with: curl -fsSL https://raw.githubusercontent.com/polaris-gg/polaris/main/rust/packaging/install.sh | sh" \
               --latest=false --prerelease
           fi
           # An older build that finishes late leaves a newer one alone. The notes name

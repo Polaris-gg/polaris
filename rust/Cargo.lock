@@ -5358,7 +5358,7 @@ dependencies = [
 
 [[package]]
 name = "polaris-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "cosmic-text",
@@ -5381,7 +5381,7 @@ dependencies = [
 
 [[package]]
 name = "polaris-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -5391,6 +5391,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2",
  "tokio",
  "unicode-segmentation",
  "windows 0.62.2",
@@ -5399,7 +5400,7 @@ dependencies = [
 
 [[package]]
 name = "polaris-frog"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytemuck",
  "glam",
@@ -5410,7 +5411,7 @@ dependencies = [
 
 [[package]]
 name = "polaris-link"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "iroh",

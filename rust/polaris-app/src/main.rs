@@ -176,6 +176,11 @@ fn should_force_x11(wayland: bool, has_x11: bool, want_x11: bool, want_wayland: 
 }
 
 fn main() -> iced::Result {
+    // A copy that is about to be put in this one's place is asked this first (`update/ready.rs`).
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == "--version") {
+        println!("Polaris {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     polaris_core::platform::repair_path();
     let args: Vec<String> = std::env::args().skip(1).collect();
     // Windows: the app starts itself like this to ask a turn to stop, and leaves again.
