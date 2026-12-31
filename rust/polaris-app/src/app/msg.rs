@@ -353,6 +353,7 @@ pub struct QueueEdit {
 pub enum Msg {
     Star(crate::companion::Control),
     SelectThread(String),
+    Sweep(crate::sweep::SweepMsg),
     NewThread(String),
     /// The New thread button: it asks for the project when there are several, unless Shift is held.
     StartThread,
@@ -563,6 +564,8 @@ pub enum Msg {
     GitLoaded(String, Option<(GitInfo, Option<String>)>),
     ProvidersLoaded(ProviderInfo),
     WindowResized(iced::Size),
+    /// Whether the window fills the screen (a Mac tells).
+    FullScreen(bool),
     Search(String),
     /// The settings sidebar's search field, and Enter in it (opens the first match).
     SettingsSearch(String),

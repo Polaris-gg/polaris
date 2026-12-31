@@ -13,8 +13,10 @@ use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
 /// The window's corner radius. Everything that touches a window corner follows it: an edge 1 px
-/// inside the window's border uses `WINDOW_RADIUS - 1`, so the curves stay concentric.
-pub const WINDOW_RADIUS: f32 = 12.0;
+/// inside the window's border uses `INNER_RADIUS`, so the curves stay concentric. A Mac cuts the
+/// corners itself (`frame.rs`).
+pub const WINDOW_RADIUS: f32 = if crate::frame::FRAMED { 0.0 } else { 12.0 };
+pub const INNER_RADIUS: f32 = if crate::frame::FRAMED { 0.0 } else { WINDOW_RADIUS - 1.0 };
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Source {

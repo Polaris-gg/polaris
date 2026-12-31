@@ -112,18 +112,23 @@ impl App {
     pub(crate) fn do_to_all(&mut self, what: All) -> Task<Msg> {
         let Some(menu) = self.thread_menu.take() else { return Task::none() };
         self.chosen.clear(None);
-        let mut ids: Vec<String> = menu.many.into_iter().filter(|id| self.thread(id).is_some() && self.applies(id, what)).collect();
+        let ids = menu.many.into_iter().filter(|id| self.thread(id).is_some() && self.applies(id, what)).collect();
+        self.all_at_once(ids, |app, id| match what {
+            All::Unpin => app.unpin(&id),
+            All::Settle => app.update_inner(Msg::Settle(id, true)),
+            All::Snooze(until) => app.update_inner(Msg::Snooze(id, until)),
+            All::Titles => app.name_update(NameMsg::Ask(id)),
+            All::Unread => app.menu_update(MenuMsg::Unread(id)),
+            All::Delete => app.delete_thread(&id),
+        })
+    }
+
+    /// Does something to several threads, and saves it once.
+    pub(crate) fn all_at_once(&mut self, mut ids: Vec<String>, does: impl Fn(&mut Self, String) -> Task<Msg>) -> Task<Msg> {
         // What is on screen comes last: the one that takes its place is none of these.
         ids.sort_by_key(|id| self.in_sight(id));
         self.store.hold();
-        let all: Vec<Task<Msg>> = ids.into_iter().map(|id| match what {
-            All::Unpin => self.unpin(&id),
-            All::Settle => self.update_inner(Msg::Settle(id, true)),
-            All::Snooze(until) => self.update_inner(Msg::Snooze(id, until)),
-            All::Titles => self.name_update(NameMsg::Ask(id)),
-            All::Unread => self.menu_update(MenuMsg::Unread(id)),
-            All::Delete => self.delete_thread(&id),
-        }).collect();
+        let all: Vec<Task<Msg>> = ids.into_iter().map(|id| does(self, id)).collect();
         let saved = self.store.release();
         self.report(saved);
         Task::batch(all)

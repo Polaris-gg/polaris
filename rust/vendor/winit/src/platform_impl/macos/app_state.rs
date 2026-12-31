@@ -1,22 +1,48 @@
 use std::cell::{Cell, RefCell};
 use std::mem;
 use std::rc::Weak;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Instant;
 
 use objc2::rc::Retained;
 use objc2::{declare_class, msg_send_id, mutability, ClassType, DeclaredClass};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSRunningApplication,
+    NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
+    NSApplicationTerminateReply, NSRunningApplication,
 };
 use objc2_foundation::{MainThreadMarker, NSNotification, NSObject, NSObjectProtocol};
 
 use super::event_handler::EventHandler;
 use super::event_loop::{notify_windows_of_exit, stop_app_immediately, ActiveEventLoop, PanicInfo};
 use super::observer::{EventLoopWaker, RunLoop};
+use super::window::WinitWindow;
 use super::{menu, WindowId, DEVICE_ID};
 use crate::event::{DeviceEvent, Event, StartCause, WindowEvent};
 use crate::event_loop::{ActiveEventLoop as RootActiveEventLoop, ControlFlow};
 use crate::window::WindowId as RootWindowId;
+
+/// Polaris: what has become of the system's wish that the program quits.
+static QUIT: AtomicU8 = AtomicU8::new(NOT_ASKED);
+const NOT_ASKED: u8 = 0;
+/// The windows are being told.
+const TELLING: u8 = 1;
+/// The system waits for the end of the program, or for word that it stays.
+const WAITED_FOR: u8 = 2;
+
+/// Polaris: whether the system waits for the end of the program.
+pub(crate) fn asked_to_quit() -> bool {
+    QUIT.load(Ordering::Relaxed) != NOT_ASKED
+}
+
+/// Polaris: the program stays, although it was asked to quit.
+pub(crate) fn stay() {
+    if QUIT.swap(NOT_ASKED, Ordering::Relaxed) == WAITED_FOR {
+        if let Some(mtm) = MainThreadMarker::new() {
+            let app = NSApplication::sharedApplication(mtm);
+            unsafe { app.replyToApplicationShouldTerminate(false) };
+        }
+    }
+}
 
 #[derive(Debug)]
 pub(super) struct AppState {
@@ -64,6 +90,12 @@ declare_class!(
         #[method(applicationDidFinishLaunching:)]
         fn app_did_finish_launching(&self, notification: &NSNotification) {
             self.did_finish_launching(notification)
+        }
+
+        // Polaris: upstream leaves this out, and AppKit then ends the process on the spot.
+        #[method(applicationShouldTerminate:)]
+        fn app_should_terminate(&self, app: &NSApplication) -> NSApplicationTerminateReply {
+            self.should_terminate(app)
         }
 
         #[method(applicationWillTerminate:)]
@@ -160,6 +192,32 @@ impl ApplicationDelegate {
             // So we return from `pump_events` by stopping the application.
             let app = NSApplication::sharedApplication(mtm);
             stop_app_immediately(&app);
+        }
+    }
+
+    /// Polaris: every window is asked as by its own close button, and the system waits. AppKit
+    /// goes on with the event loop meanwhile, in a loop of its own that ends with the process or
+    /// with [`stay`]; leaving the event loop does not end it.
+    fn should_terminate(&self, app: &NSApplication) -> NSApplicationTerminateReply {
+        trace_scope!("applicationShouldTerminate:");
+        // The wish before this one still holds.
+        if asked_to_quit() {
+            return NSApplicationTerminateReply::NSTerminateCancel;
+        }
+        let ours = app.windows().into_iter().filter(|window| window.is_kind_of::<WinitWindow>());
+        let ours: Vec<_> = ours.map(|window| WindowId(Retained::as_ptr(&window) as usize)).collect();
+        if ours.is_empty() {
+            return NSApplicationTerminateReply::NSTerminateNow;
+        }
+        QUIT.store(TELLING, Ordering::Relaxed);
+        for window in ours {
+            self.maybe_queue_window_event(window, WindowEvent::CloseRequested);
+        }
+        // The answer may be there already.
+        let still = QUIT.compare_exchange(TELLING, WAITED_FOR, Ordering::Relaxed, Ordering::Relaxed);
+        match still {
+            Ok(_) => NSApplicationTerminateReply::NSTerminateLater,
+            Err(_) => NSApplicationTerminateReply::NSTerminateCancel,
         }
     }
 

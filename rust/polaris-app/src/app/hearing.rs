@@ -168,7 +168,8 @@ impl App {
             // The clock of a worktree that is being set up, and of a commit, push or pull.
             if self.scripts.at_work() || self.ship.at_work() { iced::time::every(std::time::Duration::from_secs(1)).map(|_| Msg::Nothing) } else { Subscription::none() },
             iced::window::resize_events().map(|(_, size)| Msg::WindowResized(size)),
-            // Alt+F4, the taskbar, the session ending: the same way out as the window's own button.
+            // Alt+F4, the taskbar, ⌘Q, the session ending: the same way out as the window's own
+            // button.
             iced::window::close_requests().map(|_| Msg::CloseWindow),
             iced::system::theme_changes().map(Msg::SystemTheme),
         ])

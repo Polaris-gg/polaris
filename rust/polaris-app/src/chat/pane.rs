@@ -83,7 +83,7 @@ impl App {
         // When panels slide the window's buttons keep their corner: they lie over everything.
         // While it moves they have a ground: its switches pass under them.
         let ground = if self.moves(Side::Right) && self.glass().is_none() && self.backdrop().is_none() { t.background } else { Color::TRANSPARENT };
-        let corner = iced::border::Radius::default().top_right(crate::cover::WINDOW_RADIUS - 1.0);
+        let corner = iced::border::Radius::default().top_right(crate::cover::INNER_RADIUS);
         let buttons = slides.then(|| {
             let buttons = container(caption_buttons(t)).style(move |_| container::Style { background: Some(ground.into()), border: Border { radius: corner, ..Default::default() }, ..Default::default() });
             container(buttons).center_y(t.s(BAR)).width(Length::Fill).align_x(Alignment::End)

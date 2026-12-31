@@ -196,7 +196,7 @@ impl App {
         let mut line = Row::new().align_y(Alignment::Center);
         line = if self.panel.maximized && self.sidebar_hidden() {
             // Alone in the window, the panel's bar also holds the sidebar's switch.
-            line.push(container(IconBtn::new("panel-left").on(Msg::ToggleSidebar).el(t, "Toggle sidebar", crate::keys::hint(crate::keys::Action::Sidebar), Position::Bottom)).padding(Padding { left: 13.0, right: 11.0, ..Padding::ZERO }))
+            line.push(container(IconBtn::new("panel-left").on(Msg::ToggleSidebar).el(t, "Toggle sidebar", crate::keys::hint(crate::keys::Action::Sidebar), Position::Bottom)).padding(Padding { left: self.corner_left(13.0), right: 11.0, ..Padding::ZERO }))
         } else {
             line.push(space().width(8))
         };
@@ -207,7 +207,7 @@ impl App {
         }
         // Beside a chat that has the window's buttons lie on top (`chat_pane`).
         let kept = self.slides() && !self.panel.maximized;
-        let line = line.push(controls).push(space().width(12)).push(if kept { space().width(3.0 * crate::view::CAPTION).into() } else { caption_buttons(t) });
+        let line = line.push(controls).push(space().width(12)).push(if kept { space().width(crate::view::CAPTIONS).into() } else { caption_buttons(t) });
         mouse_area(container(line).center_y(t.s(BAR)).width(Length::Fill)).on_press(Msg::DragWindow).on_double_click(Msg::ToggleMaximize).into()
     }
 

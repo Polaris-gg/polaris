@@ -10,9 +10,13 @@ impl App {
             Msg::Minimize => return iced::window::latest().and_then(|id| iced::window::minimize(id, true)),
             Msg::ToggleMaximize => return iced::window::latest().and_then(iced::window::toggle_maximize),
             // What is not saved can be saved first.
-            Msg::CloseWindow if self.studio.holds_the_window() => return self.update_inner(Msg::GoSkills),
+            Msg::CloseWindow if self.studio.holds_the_window() => {
+                crate::leave::stays();
+                return self.update_inner(Msg::GoSkills);
+            }
             // What was typed into an open file goes there first.
             Msg::CloseWindow if let Some(name) = self.files.hold() => {
+                crate::leave::stays();
                 self.say(Tone::Warn, format!("{name} is not saved"), "Something else changed it while you were writing, or it cannot be written to. Close Polaris again to leave it as it is.");
             }
             Msg::CloseWindow => {
@@ -62,7 +66,13 @@ impl App {
                     return self.term_update(TermMsg::Drag(p.y));
                 }
             }
-            Msg::WindowResized(size) => self.window = size,
+            Msg::WindowResized(size) => {
+                self.window = size;
+                if crate::frame::FRAMED {
+                    return crate::frame::ask();
+                }
+            }
+            Msg::FullScreen(full) => self.full_screen = full,
             Msg::WindowFocus(focused) => {
                 self.focused = focused;
                 self.leads = Default::default();

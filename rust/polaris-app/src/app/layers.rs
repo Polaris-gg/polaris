@@ -93,7 +93,7 @@ impl App {
     pub(super) fn layer_open(&self, layer: Layer) -> bool {
         match layer {
             Layer::Voice => self.talk.listens(),
-            Layer::Drag => self.dragged.is_some(),
+            Layer::Drag => self.dragged.is_some() || self.sweep.is_some(),
             Layer::KeywordListen => self.keywords.listening.is_some() || self.keys.listening.is_some(),
             Layer::Palette => self.palette.is_some(),
             Layer::Viewer => self.viewer.is_some(),

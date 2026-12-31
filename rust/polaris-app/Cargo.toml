@@ -48,3 +48,7 @@ serde_json.workspace = true
 # The window's own library, for bringing it to the front on Wayland (outside.rs; patched in vendor/).
 [target.'cfg(target_os = "linux")'.dependencies]
 winit = { version = "0.30", default-features = false, features = ["wayland"] }
+
+# And for quitting in order on a Mac (leave.rs; patched there, too).
+[target.'cfg(target_os = "macos")'.dependencies]
+winit = { version = "0.30", default-features = false }

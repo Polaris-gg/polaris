@@ -3,6 +3,7 @@ mod util;
 
 mod app;
 mod app_state;
+mod buttons;
 mod cursor;
 mod event;
 mod event_handler;
@@ -17,6 +18,8 @@ mod window_delegate;
 
 use std::fmt;
 
+pub(crate) use self::app_state::{asked_to_quit, stay};
+pub(crate) use self::buttons::place_buttons;
 pub(crate) use self::event::{physicalkey_to_scancode, scancode_to_physicalkey, KeyEventExtra};
 pub(crate) use self::event_loop::{
     ActiveEventLoop, EventLoop, EventLoopProxy, OwnedDisplayHandle,

@@ -823,7 +823,7 @@ mod tests {
         assert_eq!((open(&app).3, app.studio.unsaved(), app.studio.is_unsaved(&first)), (false, 1, true));
         drop(app.update(Msg::GoHome));
         drop(app.update(Msg::CloseWindow));
-        assert!(app.page == Page::Skills && app.modal_open() && !app.closing);
+        assert!(app.page == Page::Skills && app.modal_open() && !app.closing && crate::leave::STAYED.get() == 1);
         hand.keys(&mut app, "escape");
         assert!(!app.modal_open() && app.studio.unsaved() == 1);
         drop(app.update(Msg::Skill(SkillMsg::Pick(Pick::Skill(first.clone())))));
