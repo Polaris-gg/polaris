@@ -20,7 +20,7 @@ There is more on the [release page](https://github.com/polaris-gg/polaris/releas
 
 Polaris is not signed by Microsoft or Apple, so your system warns you once. On Windows click **More info**, then **Run anyway**. On macOS right-click the app and choose **Open**. Stuck? See [Installing Polaris](docs/install.md).
 
-Then open **Settings → Providers**. Polaris finds the agents you have, installs the ones you want and signs you in.
+Then open **Settings → Providers**. Polaris finds the agents you have, installs the ones you want and signs you in. From then on it keeps itself up to date, if you let it: **Settings → Updates**.
 
 ## What you can do with it
 

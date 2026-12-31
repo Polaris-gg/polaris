@@ -42,9 +42,12 @@ If typing `polaris` in a terminal starts a different app, run `type -a polaris`:
 
 ## Updating
 
-Download the newest version and install it over the old one, or run the line for Linux again. Your threads and settings stay.
+**Settings → Updates** does it for you: when a newer version is ready, press **Update**, then **Restart now**. A small sign at the foot of the sidebar tells you when there is one. Your threads and settings stay.
 
-If you have Rust on your computer, **Settings → Updates** does it for you: it shows what is new, builds it and restarts Polaris. The AppImage and the macOS app have to be downloaded again.
+- You get the numbered releases. If you want every change as soon as it is in, set _Updates from_ to _Every change_.
+- The `.deb` and installations for all users belong to your system, so Polaris cannot replace them itself. Download the new one and install it over the old one, or run the line for Linux again.
+- Version 0.1.0 and builds from before 31 December 2026 cannot do this yet: download the new one once by hand.
+- With Rust on your computer you can also build the newest state yourself, together with open pull requests: _Build it yourself_ on the same page.
 
 ## What differs between systems
 

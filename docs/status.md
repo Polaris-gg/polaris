@@ -13,6 +13,7 @@ Polaris used to be an Electron app. This Rust version has nearly all of it by no
 
 **New, and only lightly tested**
 
+- Updates inside the app. Version 0.2.0 is the first one that can do it.
 - Approvals, plans and questions of Claude Code, Codex, Grok Build, Cursor and Antigravity. They were tried with stand-in agents; OpenCode's with the real one.
 - Pull requests that are merged or changed from Polaris, and [Forgejo servers](forgejo.md).
 - SSH against a real second computer, a full Codex turn under isolation, and the installers of the agents.
