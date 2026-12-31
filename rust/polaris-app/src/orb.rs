@@ -598,6 +598,12 @@ impl Default for OrbState {
     }
 }
 
+impl crate::still::Shape for Orb {
+    fn look(&self, _: &OrbState, _: bool) -> u64 {
+        crate::still::look_of((self.look, crate::still::ink(self.color), tick(self.look, f64::from(self.speed)).to_bits()))
+    }
+}
+
 impl canvas::Program<Msg> for Orb {
     type State = OrbState;
 

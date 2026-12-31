@@ -585,7 +585,7 @@ impl App {
             fx::Tier::None | fx::Tier::Neutral => None,
             tier => fx::ink(tier, t.dark),
         };
-        canvas(Orb { look, color: ink.unwrap_or(t.primary), speed: 1.0 }).width(t.s(20.0)).height(t.s(20.0)).into()
+        crate::still::still(Orb { look, color: ink.unwrap_or(t.primary), speed: 1.0 }).width(t.s(20.0)).height(t.s(20.0)).into()
     }
 
     /// The running turn's head (`WorkingTimelineRow`), under its prompt: the orb for what the
@@ -630,7 +630,7 @@ impl App {
             Message::Tool { id, .. } if thread.plans.iter().any(|p| p.unfinished && p.id == *id) => "Writing a plan".to_owned(),
             _ => clip_chars(&crate::timeline::live_label(m, self.workplace(thread)), 600),
         };
-        let label = crate::anim::sweep(log_text(t, words), Band::Shine, t.muted_foreground, t.foreground).still(self.settings().calm);
+        let label = crate::anim::sweep(log_text(t, words), Band::Shine, t.muted_foreground, t.foreground).still(self.stands_still());
         let line = log_line(t, icon(name, t.s(16.0), t.muted_foreground), container(label).padding(LOG_PAD));
         quiet(container(line).padding([2, 2]).width(Length::Fill), toggle, Color::TRANSPARENT, 6.0).into()
     }
@@ -641,7 +641,7 @@ impl App {
         let ink = t.muted_foreground;
         let words = text(polaris_core::compaction::label(m, active)).size(t.s(12.0)).line_height(4.0 / 3.0).wrapping(Wrapping::None);
         let words: El<'a> = if active {
-            crate::anim::sweep(words, Band::Shine, ink, t.foreground).within(t.s(12.0) + 6.0, 0.0).still(self.settings().calm).into()
+            crate::anim::sweep(words, Band::Shine, ink, t.foreground).within(t.s(12.0) + 6.0, 0.0).still(self.stands_still()).into()
         } else {
             words.color(ink).into()
         };
@@ -825,7 +825,7 @@ impl App {
                         // A block that lands while the reply is written fades in
                         // (`.chat-markdown[data-streaming] > *`), unless motion is not wanted. One
                         // that was there is whole: opening a thread plays nothing.
-                        let still = self.settings().calm || !self.streams.fresh(thread_id, idx);
+                        let still = self.stands_still() || !self.streams.fresh(thread_id, idx);
                         let blocks = r.content.items().iter().enumerate().map(|(i, item)| {
                             let block = crate::anim::reveal(markdown::item(&viewer, settings, item, i), t.background, 0.0).rise(0.0).duration(crate::streamed::FADE).curve(crate::anim::ease_out_css);
                             block.still(still).id(key_of(&("block", thread_id, idx, i))).into()
