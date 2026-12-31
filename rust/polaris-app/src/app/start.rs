@@ -255,8 +255,7 @@ impl App {
             web: Default::default(),
             snapshots: HashMap::new(),
             ending: HashSet::new(),
-            active_doc: None,
-            doc_editor: text_editor::Content::new(),
+            workspace: Default::default(),
             skills: vec![],
             hour: local_hour(),
             search: String::new(),
@@ -358,6 +357,12 @@ impl App {
             Ok("dashboard") => app.page = Page::Dashboard,
             Ok("combined") => drop(app.combined_update(CombinedMsg::Open(None))),
             Ok("workspace") => app.page = Page::Workspace,
+            // The document written in last.
+            Ok("doc") => {
+                if let Some(id) = app.store.state.docs.iter().max_by_key(|doc| doc.updated_at).map(|doc| doc.id.clone()) {
+                    app.open_doc(&id);
+                }
+            }
             Ok("keybindings") => app.page = Page::Settings(Section::Keybindings),
             Ok("integrations") => app.page = Page::Settings(Section::Integrations),
             Ok("storage") => app.page = Page::Settings(Section::Storage),

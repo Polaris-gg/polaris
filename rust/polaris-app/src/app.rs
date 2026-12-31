@@ -51,6 +51,7 @@ pub use agents::*;
 pub use frost::*;
 pub(crate) use hearing::*;
 pub use msg::*;
+pub(crate) use plans::download;
 use places::*;
 use projects::*;
 pub use settings::*;
@@ -233,8 +234,7 @@ pub struct App {
     pub(crate) snapshots: HashMap<String, crate::turn_files::Picture>,
     /// Turns that are over and whose files are still being read: the thread, and when it began.
     pub(crate) ending: HashSet<(String, u64)>,
-    pub active_doc: Option<String>,
-    pub doc_editor: text_editor::Content,
+    pub workspace: crate::workspace::Workspace,
     pub skills: Vec<polaris_core::skills::Skill>,
     pub hour: u32,
     pub search: String,
@@ -505,7 +505,7 @@ impl App {
         if matches!(msg, Msg::Term(TermMsg::News(_, polaris_core::terminal::News::Fresh)) | Msg::Web(WebMsg::News(_, None))) {
             return Task::none();
         }
-        if matches!(msg, Msg::CursorMoved(_) | Msg::Editor(_) | Msg::DocEditor(_) | Msg::Send | Msg::SendOther | Msg::SendAway | Msg::Combo(..)) {
+        if matches!(msg, Msg::CursorMoved(_) | Msg::Editor(_) | Msg::Doc(_) | Msg::Send | Msg::SendOther | Msg::SendAway | Msg::Combo(..)) {
             self.companion.control(crate::companion::Control::Activity);
             self.link.notices.touch();
         }
@@ -535,6 +535,7 @@ impl App {
         if self.page != Page::Dashboard {
             self.bench.rest();
         }
+        self.doc_rest();
         self.names_sync();
         // "Edit from here?" asks about a prompt of the thread on screen: it goes when that does.
         if self.rewind.as_ref().is_some_and(|r| !r.busy && (self.page != Page::Chat || self.active_thread.as_deref() != Some(r.thread_id.as_str()))) {
@@ -615,8 +616,8 @@ impl App {
     pub(crate) fn update_inner(&mut self, msg: Msg) -> Task<Msg> {
         match msg {
             msg @ (Msg::GoImport | Msg::Import(..) | Msg::ImportPick | Msg::ImportPicked(..) | Msg::GoUsage | Msg::Imported(..) | Msg::GoHome |
-            Msg::GoWorkspace | Msg::GoTools | Msg::OpenTool(..) | Msg::GoSkills | Msg::NewDoc | Msg::OpenDoc(..) | Msg::DocEditor(..) |
-            Msg::DocTitle(..) | Msg::DeleteDoc(..) | Msg::SettingsSearch(..) | Msg::SettingsFound | Msg::OpenSettings | Msg::CloseSettings |
+            Msg::GoWorkspace | Msg::GoTools | Msg::OpenTool(..) | Msg::GoSkills | Msg::NewDoc | Msg::OpenDoc(..) | Msg::Doc(..) |
+            Msg::SettingsSearch(..) | Msg::SettingsFound | Msg::OpenSettings | Msg::CloseSettings |
             Msg::GoSetting(..) | Msg::ToggleLegacy | Msg::GoSection(..) | Msg::HistoryLoaded(..) | Msg::GoPulls | Msg::UsageTab(..) |
             Msg::UsageDays(..) | Msg::UsageBreakdown(..) | Msg::UsageDetails(..) | Msg::ImportTab(..) | Msg::SessionsScanned(..) | Msg::PickFolder(..) | Msg::PickAll(..) |
             Msg::ImportFolders | Msg::SkillOpen(..) | Msg::SkillFilter(..) | Msg::SkillSource(..) | Msg::ImportArm(..) | Msg::ImportActive) => return self.pages_msg(msg),
@@ -1086,6 +1087,7 @@ impl App {
 
     pub fn persist(&mut self) {
         self.bind_keys();
+        self.keep_doc();
         let r = self.store.save();
         self.report(r);
     }

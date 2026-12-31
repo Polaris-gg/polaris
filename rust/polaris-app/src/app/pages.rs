@@ -62,7 +62,7 @@ impl App {
                 self.hour = local_hour();
                 return Task::batch([self.fetch_quota(false), self.load_history(), self.load_pulls(Default::default(), Default::default())]);
             }
-            Msg::GoWorkspace => self.page = Page::Workspace,
+            Msg::GoWorkspace => self.go_workspace(),
             Msg::GoTools => return self.update_inner(Msg::OpenTool(self.last_tool)),
             Msg::OpenTool(page) => {
                 self.popup = None;
@@ -79,46 +79,10 @@ impl App {
                 self.load_skills();
                 self.page = Page::Skills;
             }
-            Msg::NewDoc => match self.store.add_doc() {
-                Ok(id) => {
-                    self.doc_editor = text_editor::Content::new();
-                    self.active_doc = Some(id);
-                    // Ctrl+K has it on every page.
-                    self.page = Page::Workspace;
-                    return iced::widget::operation::focus(crate::hubs::DOC);
-                }
-                Err(e) => self.failed("Could not add the document", e),
-            },
-            Msg::OpenDoc(id) => {
-                let text = self.store.state.docs.iter().find(|d| d.id == id).map(|d| d.text.clone()).unwrap_or_default();
-                self.doc_editor = text_editor::Content::with_text(&text);
-                self.active_doc = Some(id);
-            }
-            Msg::DocEditor(action) => {
-                let edit = action.is_edit();
-                self.doc_editor.perform(action);
-                if edit && let Some(id) = self.active_doc.clone() {
-                    let text = self.doc_editor.text();
-                    if let Some(d) = self.store.doc_mut(&id) {
-                        d.text = text;
-                        d.updated_at = now_secs();
-                    }
-                    self.persist();
-                }
-            }
-            Msg::DocTitle(title) => {
-                if let Some(id) = self.active_doc.clone() {
-                    if let Some(d) = self.store.doc_mut(&id) {
-                        d.title = title;
-                    }
-                    self.persist();
-                }
-            }
-            Msg::DeleteDoc(id) => {
-                self.active_doc = None;
-                let r = self.store.delete_doc(&id);
-                self.report(r);
-            }
+            // Ctrl+K has it on every page.
+            Msg::NewDoc => return self.new_doc(),
+            Msg::OpenDoc(id) => self.open_doc(&id),
+            Msg::Doc(msg) => return self.doc_update(msg),
             Msg::SettingsSearch(q) => self.settings_search = q,
             Msg::SettingsFound => {
                 if let Some((title, section)) = crate::settings_view::search_settings(&self.settings_search).first().copied() {

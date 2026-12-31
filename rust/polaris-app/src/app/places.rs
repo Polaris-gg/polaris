@@ -74,7 +74,7 @@ impl App {
 
     /// Adds the page on screen to the history, unless it is the place noted last.
     pub(super) fn note_place(&mut self) {
-        let thread = if self.page == Page::Chat { self.active_lead() } else { None };
+        let thread = if self.page == Page::Chat { self.active_lead() } else { self.doc_in_sight() };
         if self.nav.current().is_some_and(|(page, id)| *page == self.page && id.as_deref() == thread) {
             return;
         }
@@ -82,9 +82,9 @@ impl App {
         self.nav.visit(place);
     }
 
-    /// Whether a place can still be opened (its thread may have been deleted since).
-    pub(super) fn place_lives(&self, (_, thread): &(Page, Option<String>)) -> bool {
-        thread.as_deref().is_none_or(|id| self.thread(id).is_some())
+    /// Whether a place can still be opened (its thread or document may have been deleted since).
+    pub(super) fn place_lives(&self, (page, id): &(Page, Option<String>)) -> bool {
+        id.as_deref().is_none_or(|id| if *page == Page::Workspace { self.store.state.docs.iter().any(|doc| doc.id == id) } else { self.thread(id).is_some() })
     }
 
     /// One step through the places opened before (or after) this one, past threads deleted since.
@@ -107,7 +107,8 @@ impl App {
                 return Task::none();
             }
             (Page::Dashboard, _) => Msg::GoHome,
-            (Page::Workspace, _) => Msg::GoWorkspace,
+            (Page::Workspace, Some(id)) => Msg::OpenDoc(id),
+            (Page::Workspace, None) => Msg::GoWorkspace,
             (Page::Skills, _) => Msg::GoSkills,
             (Page::Usage, _) => Msg::GoUsage,
             (Page::Import, _) => Msg::GoImport,

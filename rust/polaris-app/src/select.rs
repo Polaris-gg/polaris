@@ -155,7 +155,7 @@ struct Caret {
 }
 
 /// Where each of the buffer's lines starts in `whole`, the text they were split from.
-fn line_starts(buffer: &cosmic_text::Buffer, whole: &str) -> Vec<usize> {
+pub(crate) fn line_starts(buffer: &cosmic_text::Buffer, whole: &str) -> Vec<usize> {
     let mut starts = Vec::with_capacity(buffer.lines.len());
     let mut at = 0;
     for line in &buffer.lines {
@@ -183,7 +183,7 @@ fn caret(buffer: &cosmic_text::Buffer, starts: &[usize], len: usize, side: Side)
 }
 
 /// The buffer's own name for byte `at` of the whole text.
-fn cursor(starts: &[usize], at: usize) -> cosmic_text::Cursor {
+pub(crate) fn cursor(starts: &[usize], at: usize) -> cosmic_text::Cursor {
     let line = starts.partition_point(|s| *s <= at).saturating_sub(1);
     cosmic_text::Cursor::new(line, at - starts.get(line).copied().unwrap_or(0))
 }
@@ -287,7 +287,7 @@ fn one_source(pieces: &[Piece]) -> Option<u64> {
 }
 
 /// The rectangles that cover bytes `start..end` of a laid out text, one for each of its lines.
-fn marks(buffer: &cosmic_text::Buffer, starts: &[usize], start: usize, end: usize) -> Vec<Rectangle> {
+pub(crate) fn marks(buffer: &cosmic_text::Buffer, starts: &[usize], start: usize, end: usize) -> Vec<Rectangle> {
     let (from, to) = (cursor(starts, start), cursor(starts, end));
     buffer
         .layout_runs()

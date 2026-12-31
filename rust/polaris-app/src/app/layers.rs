@@ -55,6 +55,8 @@ pub(super) enum Layer {
     Naming,
     /// Threads of the sidebar are picked: Escape lets go of them.
     Picked,
+    /// The menu of a document, or a question about it.
+    Doc,
     /// The dashboard is arranged, or a link added to it.
     Arrange,
     /// Under everything: the keyword strip's own field.
@@ -65,7 +67,7 @@ pub(super) enum Layer {
 /// closes.
 pub(super) fn topmost(open: impl Fn(Layer) -> bool) -> Option<Layer> {
     use Layer::*;
-    [Drag, KeywordListen, ScriptListen, Palette, Viewer, Fresh, ModelMenu, Popup, Script, Roblox, TermClose, Rewind, Icon, PlanSave, Ship, NewPull, Add, PlanMenu, Filter, PageList, TermMenu, FileMenu, LinkMenu, ThreadMenu, ProjectMenu, KeywordMenu, Comment, Stash, PageAsk, Naming, Picked, Arrange, KeywordField].into_iter().find(|layer| open(*layer))
+    [Drag, KeywordListen, ScriptListen, Palette, Viewer, Fresh, ModelMenu, Popup, Script, Roblox, TermClose, Rewind, Icon, PlanSave, Ship, NewPull, Add, PlanMenu, Filter, PageList, TermMenu, FileMenu, LinkMenu, ThreadMenu, ProjectMenu, KeywordMenu, Doc, Comment, Stash, PageAsk, Naming, Picked, Arrange, KeywordField].into_iter().find(|layer| open(*layer))
 }
 
 impl App {
@@ -78,7 +80,7 @@ impl App {
     /// A dialog (new chat, add project, new pull request, palette, saving a plan, going back to
     /// before a prompt) is open.
     pub fn modal_open(&self) -> bool {
-        self.fresh_open || self.add.is_some() || self.new_pull.is_some() || self.palette.is_some() || self.plan_save.is_some() || self.rewind.is_some() || self.choosing.is_some() || self.terms.asked.is_some() || self.roblox.is_some() || self.scripts.editing.is_some() || self.ship.dialog.is_some()
+        self.fresh_open || self.add.is_some() || self.new_pull.is_some() || self.palette.is_some() || self.plan_save.is_some() || self.rewind.is_some() || self.choosing.is_some() || self.terms.asked.is_some() || self.roblox.is_some() || self.scripts.editing.is_some() || self.ship.dialog.is_some() || self.workspace.asks()
     }
 
     /// Whether a layer is open over the window.
@@ -116,6 +118,7 @@ impl App {
             Layer::PageAsk => self.web.asks_for_keys(),
             Layer::Naming => self.names.changing(),
             Layer::Picked => self.chosen.any(),
+            Layer::Doc => self.workspace.covered(),
             Layer::Arrange => self.page == Page::Dashboard && self.bench.busy(),
             Layer::KeywordField => self.keywords.adding.is_some() && self.settings().keywords_on && self.page == Page::Chat,
         }
@@ -178,6 +181,7 @@ impl App {
             Layer::Stash => Msg::Stash(crate::stash::StashMsg::Close),
             Layer::Naming => Msg::Name(crate::naming::NameMsg::Drop),
             Layer::Picked => Msg::ThreadMenu(crate::thread_menu::MenuMsg::Unpick),
+            Layer::Doc => Msg::Doc(crate::workspace::DocMsg::Close),
             Layer::Arrange => Msg::Board(crate::dashboard::BoardMsg::Escape),
             Layer::KeywordField => Msg::Keyword(crate::keywords::KeywordMsg::Adding(None)),
         })
@@ -197,6 +201,9 @@ impl App {
         }
         if self.choosing.is_some() {
             return crate::own_icons::focus_search();
+        }
+        if let Some(field) = self.workspace.field() {
+            return iced::widget::operation::focus(field.clone()).chain(iced::widget::operation::select_all(field));
         }
         if matches!(self.ship.dialog, Some(crate::shipping::Dialog::Commit(_))) {
             return iced::widget::operation::focus(crate::shipping::MESSAGE);

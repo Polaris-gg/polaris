@@ -402,7 +402,7 @@ impl App {
             row![
                 foot("settings", "Settings", Msg::OpenSettings, false),
                 foot("home-tiles", "Home", Msg::GoHome, self.page == Page::Dashboard),
-                foot("notebook-tabs", "Workspace: docs and boards", Msg::GoWorkspace, self.page == Page::Workspace),
+                foot("notebook-tabs", "Workspace: your docs", Msg::GoWorkspace, self.page == Page::Workspace),
                 foot("wrench", "Tools: skills, import, usage, pull requests", Msg::GoTools, false),
                 space::horizontal(),
                 refresh,

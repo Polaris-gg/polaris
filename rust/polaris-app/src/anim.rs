@@ -14,6 +14,7 @@
 //! - `Shimmer`: the sweep over the mascot's "Working" / "Thinking".
 //! - `Sweep`: the band of light over a running turn's step or its "Thinking" row.
 
+use iced::advanced::input_method::InputMethod;
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::renderer::{self, Quad};
 use iced::advanced::widget::{Operation, Tree, tree};

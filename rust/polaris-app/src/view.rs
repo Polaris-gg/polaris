@@ -349,7 +349,7 @@ impl App {
         };
         let main = match self.page {
             Page::Dashboard => self.with_bar(page_t, "Dashboard", self.board_bar(page_t), self.dashboard_page(page_t)),
-            Page::Workspace => self.with_bar(page_t, "Workspace", space().into(), self.workspace_page(page_t)),
+            Page::Workspace => self.workspace_page(page_t),
             Page::Skills => self.with_tool_bar(page_t, space().into(), self.skills_page(page_t)),
             Page::Usage => {
                 let controls: El<'_> = if self.usage_bar_fits(page_t) { self.usage_controls(page_t) } else { space().into() };
@@ -455,6 +455,9 @@ impl App {
         if self.filter_open {
             layers = layers.push(self.filter_overlay(t));
         }
+        if let Some(menu) = self.doc_menu(t) {
+            layers = layers.push(menu);
+        }
         if let Some(menu) = &self.plan_menu {
             layers = layers.push(self.plan_menu_overlay(t, menu));
         }
@@ -482,6 +485,9 @@ impl App {
         }
         if let Some(choosing) = self.choosing.as_ref().filter(|_| !capturing) {
             layers = layers.push(self.icon_overlay(t, choosing));
+        }
+        if let Some(dialog) = self.doc_dialog(t).filter(|_| !capturing) {
+            layers = layers.push(dialog);
         }
         if let Some(closing) = self.terms.asked.as_ref().filter(|_| !capturing) {
             layers = layers.push(self.term_close_overlay(t, closing));

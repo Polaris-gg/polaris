@@ -370,7 +370,7 @@ impl App {
             c("gauge", "Usage", &["limits", "tokens", "cost", "page"], Msg::GoUsage).keys(Action::Usage),
             c("book-open", "Skills", &["skill.md", "agents", "prompts", "page"], Msg::GoSkills),
             c("archive", "Import", &["claude code", "codex", "sessions", "history", "page"], Msg::GoImport),
-            c("notebook", "Workspace", &["docs", "boards", "notes", "page"], Msg::GoWorkspace),
+            c("notebook", "Workspace", &["docs", "notes", "page"], Msg::GoWorkspace),
             c("pen-line", "New doc", &["document", "note", "write", "plan", "page"], Msg::NewDoc),
             Command { more: true, ..c("palette", "Change theme…", &["colors", "look", "appearance"], Msg::Palette(PaletteMsg::List(View::Themes))) }.keys(Action::Themes),
             Command { more: true, ..c("sun-moon", "Change appearance…", &["theme", "mode", "light", "dark", "system"], Msg::Palette(PaletteMsg::List(View::Schemes))) }.keys(Action::Appearance),
@@ -757,7 +757,7 @@ mod tests {
         // A document can be begun from there, too.
         pick(&mut app, View::Root, "new doc");
         assert!(app.page == Page::Workspace);
-        assert_eq!(app.active_doc.as_ref(), app.store.state.docs.first().map(|d| &d.id));
+        assert_eq!(app.workspace.open.as_ref().map(|open| &open.id), app.store.state.docs.first().map(|d| &d.id));
         assert_eq!(app.store.state.docs.len(), 1);
     }
 

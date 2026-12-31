@@ -523,6 +523,7 @@ impl<M, T, R: iced::advanced::Renderer> Widget<M, T, R> for SmoothScroll<'_, M, 
 
         let offset = tree.state.downcast_ref::<ScrollState>().offset();
         let child_viewport = Rectangle { y: bounds.y + offset, ..bounds };
+        let typed = shell.input_method().is_enabled();
         if let Some(child) = layout.children().next() {
             self.content.as_widget_mut().update(
                 &mut tree.children[0],
@@ -534,6 +535,10 @@ impl<M, T, R: iced::advanced::Renderer> Widget<M, T, R> for SmoothScroll<'_, M, 
                 shell,
                 &child_viewport,
             );
+        }
+        // Where words are put together before they are typed goes along with the page.
+        if !typed && let InputMethod::Enabled { cursor, .. } = shell.input_method_mut() {
+            cursor.y -= offset;
         }
         let st = tree.state.downcast_mut::<ScrollState>();
         if self.bottom && is_redraw(event) {

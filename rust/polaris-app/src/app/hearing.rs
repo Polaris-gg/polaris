@@ -17,6 +17,8 @@ pub(crate) fn hear_keys(ev: event::Event, status: event::Status, _window: iced::
             let own = || crate::page_keys::own(&key, modifiers).map(|own| Msg::Web(WebMsg::Key(own)));
             crate::keys::everywhere(&key, modifiers, text.as_deref()).map(Msg::Shortcut).or_else(own).filter(|_| !repeat)
         }
+        // In a document that is written Ctrl+B is bold, not the sidebar.
+        event::Event::Keyboard(iced::keyboard::Event::KeyPressed { key, physical_key, modifiers, text, .. }) if crate::doc_view::takes(&key, physical_key, modifiers, text.as_deref()) => None,
         event::Event::Keyboard(iced::keyboard::Event::KeyPressed { key, modifiers, text, repeat, .. }) => {
             use iced::keyboard::key::Named;
             // Held down it is one shortcut: a sentence put in twenty times, or a panel that opens
