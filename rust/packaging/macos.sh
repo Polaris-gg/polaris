@@ -42,6 +42,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
   <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSAppleEventsUsageDescription</key><string>Polaris opens Terminal so you can sign in to an agent.</string>
+  <key>NSMicrophoneUsageDescription</key><string>Polaris writes down what you say while you hold the microphone's button.</string>
   <key>NSLocalNetworkUsageDescription</key><string>Polaris lets the devices you paired follow and steer your agents.</string>
 </dict>
 </plist>

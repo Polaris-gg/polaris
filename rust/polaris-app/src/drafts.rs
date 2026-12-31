@@ -192,7 +192,7 @@ impl App {
         self.store.state.threads.extend(thread.map(|th| *th));
         // The one the composer stands for, also while another page is on screen.
         if self.active_thread.as_deref() == Some(id) {
-            self.editor = text_editor::Content::with_text(&words);
+            self.editor = crate::app::to_go_on(&words);
             (self.attachments, self.quotes) = (files, quotes);
         } else {
             if !files.is_empty() {
@@ -351,15 +351,15 @@ mod tests {
         // An empty one is taken up again, and is in no list.
         let one = new(app);
         assert_eq!(new(app), one);
-        write(app, "the piers\nof the harbor");
+        write(app, "Count the");
         assert_eq!((rows(app), app.threads_in_sight().len()), (vec![], 0), "it was never left");
         let two = new(app);
         assert_ne!(one, two);
-        assert_eq!((rows(app), words(app).as_str()), (vec!["the piers".to_owned()], ""));
+        assert_eq!((rows(app), words(app).as_str()), (vec!["Count the".to_owned()], ""));
         // The row of the open one stays as it was found until it is left again.
         select(app, &one);
-        write(app, "Count ");
-        assert_eq!((rows(app), words(app).as_str()), (vec!["the piers".to_owned()], "Count the piers\nof the harbor"));
+        write(app, " piers\nof the harbor");
+        assert_eq!((rows(app), words(app).as_str()), (vec!["Count the".to_owned()], "Count the piers\nof the harbor"), "it goes on at the end");
         assert_eq!(new(app), two);
         assert_eq!(rows(app), ["Count the piers"]);
         app.attachments.push(Attachment { path: dir.join("pier.png"), name: "pier.png".into(), mime: "image/png".into(), bytes: 3 });

@@ -48,7 +48,7 @@ The first start of `polaris` writes `~/.local/share/applications/polaris-rust.de
 | ----------------------------------------------------------------------------- | -------------------------------------------------------------------------- |
 | `claude` ([Claude Code](https://claude.com/claude-code)), `codex`, `opencode` | the agents themselves; Settings → Providers installs, updates and signs in |
 | `git`                                                                         | branch and changes in the project panel, cloning projects                  |
-| `curl`                                                                        | usage limits and the model price list                                      |
+| `curl`                                                                        | usage limits, the model price list, voice input                            |
 | `agy` ([Antigravity CLI](https://antigravity.google/docs/cli/install))        | the Antigravity agent, its models and its usage                            |
 | `opencode`                                                                    | its usage in Tools → Usage                                                 |
 | `fc-list` (fontconfig)                                                        | the installed-font picker in Settings → Appearance                         |
@@ -57,6 +57,7 @@ The first start of `polaris` writes `~/.local/share/applications/polaris-rust.de
 | `bwrap` (bubblewrap)                                                          | isolated projects                                                          |
 | `gh` (GitHub CLI), signed in                                                  | pull requests (listing and creating)                                       |
 | `fj` (Forgejo CLI), signed in                                                 | pull requests on a Forgejo server ([docs/forgejo.md](../docs/forgejo.md))  |
+| `parec`, `pw-record` or `arecord` (Linux)                                     | the microphone for voice input                                             |
 | `wl-clipboard` (`wl-paste`) or `xclip`                                       | pasting into text fields and the composer                                  |
 | `grim` and `slurp`, `spectacle` or `gnome-screenshot`                         | SnapShots                                                                  |
 | `Xwayland`                                                                    | test windows inside Polaris                                                |
@@ -520,7 +521,7 @@ All three are off at first, because what goes on by itself uses your limits. The
 
 ## Not ported yet
 
-Voice, video backgrounds, liquid-gooey, T3 Connect (_Polaris Link_ is this app's own way to use other devices), SnapShot accessibility text, forges other than GitHub, Forgejo and Gitea, picking a part of a web page for the agent and recording one.
+Video backgrounds, liquid-gooey, T3 Connect (_Polaris Link_ is this app's own way to use other devices), SnapShot accessibility text, forges other than GitHub, Forgejo and Gitea, picking a part of a web page for the agent and recording one.
 
 ## Terminals
 
@@ -569,6 +570,18 @@ A feature of this app alone, off until you turn it on under **Settings → Gener
 **Words you type often** are offered in the same strip, quieter and with a spark before them: a click puts one in, **+** keeps it as a keyword, and right-click → _Don't offer this word_ turns it down for good. What counts (`polaris-core/src/keywords.rs`, `suggest`): a word must be in three of your prompts and be long to spell, which is nine letters for a plain word and five for one with the marks of a name in it (a capital inside, a digit, `-`, `_`, `.`, `/`: `polaris-core`, `ThreadMenu`, `rust-state.json`); a project's name counts from four letters and from its second prompt. Everybody's long words (_something_, _currently_, …), mentions, commands, links and hashes are left out, and at most four words are offered, those that would save the most typing first. The prompts are read on this computer when one is sent (the newest 600 across the threads) and go nowhere; _Offer words I type often_ turns the offer off. The list, the switches and what was turned down are optional fields of the settings, so older builds read the file as before.
 
 **A shortcut for a keyword.** In Settings each keyword has _Set shortcut_: press it, then the keys, and from then on those keys put the keyword into the composer from wherever you are in the chat. What can be one is the same as for the [app's own](#keyboard-shortcuts): `Alt+1`, `Ctrl+Alt+K`, `F9`. Keys that already do something are refused, and Settings says what they do: the app's own shortcuts, what every text field does with the command key (copy, cut, paste, undo, redo, select all), and the shortcut of another keyword (`keys::clash`, with a test over the whole table). While Settings listens, the keys you press do nothing else, and Escape or _Cancel_ ends it. A click on the keys listens for new ones and ✕ beside them takes the shortcut away; a chip's tooltip names its keys, and Settings → Keybindings lists them under _Keywords_. A shortcut works while the chat is in front (not behind a dialog or a menu, and not while another field took the key), types nothing of its own into the text, and a key held down counts once. A key that types a character through AltGr (`@`, `€` on many keyboards) stays typing.
+
+## Voice input
+
+Talking instead of typing, off until you turn it on under **Settings → General → Voice input**. The composer then has a round button with a microphone. Hold it while you talk and let go to have it written down, or click it to start and again to stop (a press shorter than 0.35 s is a click). The words go in where the caret is, in the thread you talked into, also when another one is on screen by then. Escape throws the recording away, wherever the keyboard is. A recording shorter than 0.3 s is a slip of the finger; one of 25 MB (about 13 minutes) ends by itself.
+
+**Who writes it down** is for you to say: a server that has OpenAI's `/audio/transcriptions` (its address, a model, a key if it needs one), or on a Mac the app Clide over its Local API on this computer. The recording goes there and nowhere else, and nobody listens before you name one. To keep it on your computer, run a server there, for example [whisper.cpp](https://github.com/ggml-org/whisper.cpp)'s with `--inference-path /v1/audio/transcriptions`, and enter `http://localhost:8080/v1`. Without a language the server finds out by itself.
+
+**What stays of it:** the recording is in memory while you talk, lies in Polaris's data folder as a file that only you can read while the server works on it, and is gone after that. The keys are in a file of their own there (`voice-keys.json`), which only you can read, never with the settings; the Electron app has them encrypted by the system's keychain instead. _Wipe Polaris data_ removes them.
+
+**The microphone** (`polaris-core/src/voice/ear.rs`) is the one you picked in the system's settings. Windows is asked with `waveIn`, macOS with an audio queue (it asks you for leave the first time), and on Linux one of `parec`, `pw-record` and `arecord` records, whichever is there. If the system does not let Polaris listen, the button says so. A red dot on it marks the last failure until you try again.
+
+**The glow** (`voice_glow.rs`, `voice_glow.wgsl`): while you talk, green light rises with your voice from the composer's lower edge, and while it is written down it pulses faintly. It is the look of the npm library `voice-glow` that the Electron app uses, and it takes the place of the beam. With Clide chosen it also shows while Clide's own dictation listens. Calm mode leaves it out, and where there is no GPU the border alone is lit.
 
 ## Thread notifications
 

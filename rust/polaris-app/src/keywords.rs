@@ -225,10 +225,15 @@ impl App {
     /// Puts a keyword into the composer where the caret is, in place of what is selected, with
     /// the spaces it needs around it (`rules::insertion`), and hands the keyboard to the composer.
     pub(crate) fn insert_keyword(&mut self, words: &str) -> Task<Msg> {
-        use text_editor::{Action, Edit};
         if self.page != Page::Chat || self.active_thread.is_none() {
             return Task::none();
         }
+        self.put_in(words)
+    }
+
+    /// The same for any words, on whatever page: the composer is there all the time.
+    pub(crate) fn put_in(&mut self, words: &str) -> Task<Msg> {
+        use text_editor::{Action, Edit};
         let cursor = self.editor.cursor();
         let (from, to) = match cursor.selection {
             Some(other) if (other.line, other.column) < (cursor.position.line, cursor.position.column) => (other, cursor.position),

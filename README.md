@@ -13,7 +13,7 @@ Polaris is an open-source hard fork of [T3 Code](https://github.com/pingdotgg/t3
 > - **Workspace:** docs with headings, lists, to-dos, quotes and code. No Excalidraw whiteboards.
 > - **Coding tools:** terminals under the chat or beside it, web pages in a tab beside the chat (with a Chrome, Edge, Brave, Chromium or Vivaldi of yours; no element picker or recording), _Open in_ your editor (VS Code, Cursor, Zed, JetBrains and more), Git worktrees, a _Diff_ tab beside the chat (the branch, what is not committed, a turn or a commit), _Edit from here_ on a prompt (the files go back only in a thread's own worktree), manual checkpoint restore, and commit, push and pull beside the chat, with messages an agent writes if you like. Pull requests work on GitHub and on Forgejo servers ([setup](docs/forgejo.md)); Forgejo support is new and lightly tested.
 > - **Remote:** SSH projects, with no git panel or attachments. No T3 Connect; instead, other devices of yours can be paired to follow and steer threads over your own network (off by default). The [app for iPhone and iPad](ios/README.md) is new, has to be built with Xcode, and has not run on a real device yet.
-> - **Look and extras:** no voice input, video backgrounds or gooey effects. SnapShots carry no app text.
+> - **Look and extras:** no video backgrounds or gooey effects. SnapShots carry no app text.
 >
 > Some newer parts are lightly tested: SSH against a real second machine, a full Codex turn under isolation, the agent installers, the pull request actions that change GitHub, and approvals with the real Claude Code, Codex, Grok Build, Cursor and Antigravity (they ran against stand-in agents; OpenCode's ran with the real one).
 
@@ -30,7 +30,7 @@ Captured from the native Rust app with synthetic demo data. Above is the **home 
 | [![Polaris scheduled tasks](docs/screenshots/tasks.webp)](docs/screenshots/tasks.webp) | [![Polaris appearance settings](docs/screenshots/appearance.webp)](docs/screenshots/appearance.webp) |
 | **Scheduled tasks.** Prompts that run in a project at fixed times or intervals while Polaris is open. | **Appearance.** Calm mode, mascots, color scheme, themes, and your own font and background. |
 
-More in the app: a composer beam in the colours of the reasoning level while the agent works (and a faint preview of it while you type), steering a running turn by sending a message while it works, a dev server or a long build that goes on after a turn of Claude Code's, Codex's, Grok's or OpenCode's, a key that opens the next thread waiting for you, a card that says what happened in a thread while you were gone, titles for new threads found by a small model, an archive, and Ctrl+Z for a thread settled by mistake, one review of what several threads changed, two threads side by side, a command palette (Ctrl+K) that also finds what was said in any thread and jumps there, Discord Rich Presence, several agents in one thread as tabs, a thread given to another agent that is told what was said, a project panel with branch, changed files and context, files found by name (Ctrl+P) and text in all of them (Ctrl+Shift+F), Mermaid diagrams drawn in replies, imports from the Electron Polaris, T3 Code or OpenCode, isolated projects, pull requests, SnapShots, Calm mode, your own themes and backgrounds, and your own font.
+More in the app: talking instead of typing (with a transcription server of your choice), a composer beam in the colours of the reasoning level while the agent works (and a faint preview of it while you type), steering a running turn by sending a message while it works, a dev server or a long build that goes on after a turn of Claude Code's, Codex's, Grok's or OpenCode's, a key that opens the next thread waiting for you, a card that says what happened in a thread while you were gone, titles for new threads found by a small model, an archive, and Ctrl+Z for a thread settled by mistake, one review of what several threads changed, two threads side by side, a command palette (Ctrl+K) that also finds what was said in any thread and jumps there, Discord Rich Presence, several agents in one thread as tabs, a thread given to another agent that is told what was said, a project panel with branch, changed files and context, files found by name (Ctrl+P) and text in all of them (Ctrl+Shift+F), Mermaid diagrams drawn in replies, imports from the Electron Polaris, T3 Code or OpenCode, isolated projects, pull requests, SnapShots, Calm mode, your own themes and backgrounds, and your own font.
 
 ## Downloads
 
@@ -148,6 +148,7 @@ Found a vulnerability? Please open a private security advisory on GitHub rather 
 - **[merman](https://github.com/Latias94/merman)** (MIT or Apache-2.0): draws the Mermaid diagrams.
 - **[alacritty_terminal](https://github.com/alacritty/alacritty)** (Apache-2.0): keeps the screens of the terminals.
 - **border-beam** (MIT): the origin of the composer beam. See [`border-beam-NOTICE.md`](./rust/polaris-app/assets/border-beam-NOTICE.md).
+- **voice-glow** (MIT): the look of the light in the composer while you talk. See [`voice-glow-NOTICE.md`](./rust/polaris-app/assets/voice-glow-NOTICE.md).
 
 ## Contributing
 

@@ -8,6 +8,13 @@ pub(super) fn draft_of(text: &str) -> String {
     if text.trim().is_empty() { String::new() } else { text.strip_suffix('\n').unwrap_or(text).to_owned() }
 }
 
+/// Words to go on with: the caret stands after them.
+pub(crate) fn to_go_on(words: &str) -> text_editor::Content {
+    let mut content = text_editor::Content::with_text(words);
+    content.perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
+    content
+}
+
 impl App {
     /// The arrangement as it is now, in the form the state file keeps.
     pub(super) fn layout(&self) -> Layout {
@@ -157,7 +164,7 @@ impl App {
                 match self.beside.as_mut().and_then(|beside| beside.words_if(&draft)) {
                     // The one that had the focus shows its own in return.
                     Some(words) => std::mem::swap(&mut self.editor, words),
-                    None => self.editor = text_editor::Content::with_text(&draft),
+                    None => self.editor = to_go_on(&draft),
                 }
             } else if let Some(t) = self.store.thread_mut(&new) {
                 t.draft = draft_of(&text_now);
@@ -170,6 +177,13 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_draft_is_gone_on_with_at_its_end() {
+        let mut composer = to_go_on("Sketch the tide\ntable");
+        composer.perform(text_editor::Action::Edit(text_editor::Edit::Insert('s')));
+        assert_eq!(draft_of(&composer.text()), "Sketch the tide\ntables");
+    }
 
     #[test]
     fn drafts_drop_blank_text() {

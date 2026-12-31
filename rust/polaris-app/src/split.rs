@@ -321,7 +321,7 @@ impl App {
     pub(crate) fn split_words(&mut self) {
         let Some(draft) = self.beside_thread().map(|th| th.draft.clone()) else { return };
         if let Some(beside) = self.beside.as_mut().filter(|b| !same(&b.words.text(), &draft)) {
-            beside.words = text_editor::Content::with_text(&draft);
+            beside.words = crate::app::to_go_on(&draft);
         }
     }
 

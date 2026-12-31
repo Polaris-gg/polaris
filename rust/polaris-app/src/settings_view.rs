@@ -221,6 +221,7 @@ impl App {
                     toggle("Write thread titles", "A small model finds a title for each new thread. Otherwise the first words of its message are the title.", st.write_titles, Flag::WriteTitles),
                 ]
             ),
+            self.voice_card(t),
             self.keywords_card(t),
             self.projects_card(t),
             card(
@@ -740,6 +741,9 @@ pub const SEARCHABLE: &[(&str, Section)] = &[
     ("Proactive panels", Section::General),
     #[cfg(target_os = "linux")]
     ("Test windows", Section::General),
+    ("Voice input", Section::General),
+    ("Dictation", Section::General),
+    ("Microphone", Section::General),
     ("Keywords", Section::General),
     ("Offer words I type often", Section::General),
     ("Keyword shortcuts", Section::General),
@@ -840,6 +844,8 @@ pub const SEARCHABLE: &[(&str, Section)] = &[
 /// while something else is on.
 const PLACES: &[(&str, &[&str])] = &[
     ("Agent for new threads", &["Agent"]),
+    ("Dictation", &["Voice input"]),
+    ("Microphone", &["Voice input"]),
     ("Offer words I type often", &["Keywords"]),
     ("Keyword shortcuts", &["Keywords"]),
     ("Version", &["Polaris Rust"]),

@@ -461,6 +461,8 @@ pub enum Msg {
     /// The list a word in the composer asks for (`@`, `/`, `$`).
     Mention(crate::mention::MentionMsg),
     Keyword(crate::keywords::KeywordMsg),
+    /// Talking into the composer, and its settings.
+    Voice(crate::voice::VoiceMsg),
     /// Where the composer's card stands in the window.
     ComposerAt(iced::Rectangle),
     Stash(crate::stash::StashMsg),

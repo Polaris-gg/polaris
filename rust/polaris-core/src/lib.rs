@@ -96,5 +96,6 @@ pub mod todo;
 pub mod unseen;
 pub mod update;
 pub mod usage;
+pub mod voice;
 pub mod worktree;
 pub mod writing;

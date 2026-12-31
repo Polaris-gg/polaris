@@ -482,11 +482,11 @@ impl App {
             PanelMsg::Maximize => self.panel.maximized = !self.panel.maximized,
             PanelMsg::Drag(held) => {
                 self.panel.dragging = held;
-                // The same button lets go of the terminals' edge, and of a thread.
+                // The same button lets go of the terminals' edge, of a thread, and of the microphone.
                 if !held {
                     self.terms.let_go();
                     self.board_drop();
-                    return self.split_drop();
+                    return Task::batch([self.voice_let_go(), self.split_drop()]);
                 }
             }
             PanelMsg::DragTo(x) => {

@@ -477,6 +477,9 @@ pub struct Settings {
     pub worktree_from_remote: bool,
     #[serde(default)]
     pub worktree_submodules: Submodules,
+    /// Speaking into the composer.
+    #[serde(default, skip_serializing_if = "crate::voice::Voice::is_default")]
+    pub voice: crate::voice::Voice,
     /// What Polaris puts away by itself.
     #[serde(default, skip_serializing_if = "crate::storage::Rules::is_default")]
     pub cleanup: crate::storage::Rules,
