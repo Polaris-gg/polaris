@@ -236,12 +236,13 @@ pub fn numbers<B: Borrow<Block>>(blocks: &[B]) -> Vec<u32> {
 fn counted<B: Borrow<Block>>(blocks: &[B]) -> Vec<(u32, bool)> {
     // The last number at each depth of the lists that go on.
     let mut counts: Vec<Option<u32>> = Vec::new();
-    let mut quote = false;
-    let count = |block: &B| {
+    let mut quote = None;
+    let count = |(block, bar): (&B, Option<usize>)| {
         let block = block.borrow();
-        if block.quote != quote {
-            counts.clear();
-            quote = block.quote;
+        if bar != quote {
+            // Lists in a quote and those around it are not the same; the ones it stands under go on.
+            counts.truncate(quote.into_iter().chain(bar).min().unwrap_or(0));
+            quote = bar;
         }
         counts.resize(block.depth + 1, None);
         let last = &mut counts[block.depth];
@@ -252,21 +253,19 @@ fn counted<B: Borrow<Block>>(blocks: &[B]) -> Vec<(u32, bool)> {
         };
         (last.unwrap_or(0), begins)
     };
-    blocks.iter().map(count).collect()
+    blocks.iter().zip(bars(blocks)).map(count).collect()
 }
 
-/// For each quoted block the depth at which its quote stands: that of the shallowest block of the
-/// ones quoted together. A list may be in a quote, and a quote under an item.
+/// For each quoted block the depth at which its quote stands: that of the quote's first block. A
+/// list may be in a quote, and a quote under an item; a block less deep begins a quote of its own.
 pub fn bars<B: Borrow<Block>>(blocks: &[B]) -> Vec<Option<usize>> {
-    let mut out = vec![None; blocks.len()];
-    let mut from = 0;
-    while from < blocks.len() {
-        let together = blocks[from..].iter().take_while(|b| (*b).borrow().quote).count();
-        let depth = blocks[from..from + together].iter().map(|b| b.borrow().depth).min();
-        out[from..from + together].fill(depth);
-        from += together.max(1);
-    }
-    out
+    let mut bar: Option<usize> = None;
+    let next = |block: &B| {
+        let block = block.borrow();
+        bar = block.quote.then(|| bar.map_or(block.depth, |bar| bar.min(block.depth)));
+        bar
+    };
+    blocks.iter().map(next).collect()
 }
 
 #[cfg(test)]

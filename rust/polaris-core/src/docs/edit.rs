@@ -1,6 +1,6 @@
 //! What the keys and the mouse do to a page.
 
-use super::{Block, Kind, Look, Mark, Run, counted, markdown, menu, numbers};
+use super::{Block, Kind, Look, Mark, Run, bars, counted, markdown, menu, numbers};
 use std::borrow::Borrow;
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -549,8 +549,12 @@ impl Stand {
     /// has no looks and a heading no second line, only the first of a list has a number of its
     /// own, and at the end there is a paragraph.
     fn settle(&mut self) {
-        let mut most = 0;
+        let (mut most, mut bar) = (0, None);
         for block in &mut self.blocks {
+            if !block.quote {
+                // Nothing behind a quote stands under what is in it.
+                most = bar.map_or(most, |bar: usize| most.min(bar));
+            }
             let odd = match block.kind {
                 Kind::Code(_) => block.runs.iter().any(|r| r.look != Look::default()),
                 Kind::Heading(_) => block.runs.iter().any(|r| r.text.contains('\n')),
@@ -569,9 +573,10 @@ impl Stand {
                 block.tidy();
             }
             most = block.depth + usize::from(block.kind.is_item());
+            bar = block.quote.then(|| bar.map_or(block.depth, |bar| bar.min(block.depth)));
         }
         for (i, (_, first)) in counted(&self.blocks).into_iter().enumerate() {
-            if !first && !matches!(self.blocks[i].kind, Kind::Number(1)) {
+            if !first && matches!(self.blocks[i].kind, Kind::Number(n) if n != 1) {
                 Arc::make_mut(&mut self.blocks[i]).kind = Kind::Number(1);
             }
         }
@@ -583,7 +588,9 @@ impl Stand {
 
     /// How deep block `i` can stand.
     fn most(&self, i: usize) -> usize {
-        i.checked_sub(1).map_or(0, |k| self.blocks[k].depth + usize::from(self.blocks[k].kind.is_item()))
+        let Some(above) = i.checked_sub(1).map(|k| &self.blocks[k]) else { return 0 };
+        let bar = bars(&self.blocks[..i]).pop().flatten().filter(|_| !self.blocks[i].quote);
+        bar.unwrap_or(above.depth + usize::from(above.kind.is_item()))
     }
 
     /// The end of what stands under block `i`.
@@ -813,10 +820,12 @@ impl Stand {
         self.at(At { block: i + 1, byte: 0 });
     }
 
+    /// The marked blocks go into a quote, or out of it, with what stands under them.
     fn quote(&mut self) {
         let (a, b) = self.meant();
         let all = self.blocks[a..=b].iter().all(|b| b.quote);
-        for block in &mut self.blocks[a..=b] {
+        let end = self.under(b);
+        for block in &mut self.blocks[a..end] {
             Arc::make_mut(block).quote = !all;
         }
     }

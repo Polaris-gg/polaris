@@ -3,7 +3,8 @@
 //! from before there were blocks are plain text.
 
 use super::{Block, Kind, Look, Mark, Run, bars, numbers};
-use std::borrow::Borrow;
+use std::borrow::{Borrow, Cow};
+use std::ops::Range;
 use std::sync::Arc;
 
 // ------------------------------------------------------------------ writing
@@ -32,17 +33,34 @@ pub fn file_name(title: &str) -> String {
     format!("{}.md", if name.is_empty() { "Untitled doc" } else { name })
 }
 
+/// An empty paragraph; one of line breaks is one, too.
+fn blank(block: &Block) -> bool {
+    block.kind == Kind::Text && block.runs.iter().all(|r| r.text.trim_matches('\n').is_empty())
+}
+
 fn page<B: Borrow<Block>>(blocks: &[B], empties: bool) -> String {
-    let (numbers, bars) = (numbers(blocks), bars(blocks));
-    let blocks: Vec<&Block> = blocks.iter().map(Borrow::borrow).collect();
-    // (A paragraph of line breaks is an empty one.)
-    let blank = |b: &Block| b.kind == Kind::Text && b.runs.iter().all(|r| r.text.trim_matches('\n').is_empty());
+    let mut blocks: Vec<Cow<Block>> = blocks.iter().map(|b| Cow::Borrowed(b.borrow())).collect();
     let end = blocks.iter().rposition(|b| !blank(b)).map_or(0, |i| i + 1);
+    blocks.truncate(end);
+    // Empty paragraphs are in a quote only when it goes on behind them.
+    let (quotes, mut from) = (bars(&blocks), 0);
+    while from < end {
+        let to = from + blocks[from..].iter().take_while(|b| blank(b)).count();
+        if to > from && !(from > 0 && quotes[from - 1..=to].iter().all(|q| q.is_some() && *q == quotes[from])) {
+            for (block, bar) in blocks[from..to].iter_mut().zip(&quotes[from..to]) {
+                if let Some(depth) = *bar {
+                    *block = Cow::Owned(Block { depth, ..Block::new(Kind::Text, "") });
+                }
+            }
+        }
+        from = to + 1;
+    }
+    let (numbers, bars) = (numbers(&blocks), bars(&blocks));
     let mut out = String::new();
     // How wide the signs of the items are that a block stands under.
     let mut widths: Vec<usize> = Vec::new();
     let mut above: Option<usize> = None;
-    for (i, block) in blocks[..end].iter().enumerate() {
+    for (i, block) in blocks.iter().enumerate() {
         let (sign, width) = match block.kind {
             Kind::Bullet => ("- ".to_owned(), 2),
             Kind::Todo(done) => (format!("- [{}] ", if done { "x" } else { " " }), 2),
@@ -58,9 +76,9 @@ fn page<B: Borrow<Block>>(blocks: &[B], empties: bool) -> String {
             continue;
         }
         if let Some(k) = above {
-            let line = if block.quote && blocks[k..=i].iter().all(|b| b.quote) { lead.trim_end() } else { "" };
+            let line = if bars[i].is_some() && bars[k..i].iter().all(|b| *b == bars[i]) { lead.trim_end() } else { "" };
             out.push('\n');
-            if !close(&blocks, k, i) {
+            if bars[k] != bars[i] || !close(&blocks, k, i) {
                 out.push_str(if line.trim_end().ends_with('>') { line } else { "" });
                 out.push('\n');
             }
@@ -82,13 +100,10 @@ fn page<B: Borrow<Block>>(blocks: &[B], empties: bool) -> String {
     out
 }
 
-/// Block `i` follows `above` without an empty line between them: the items of one list, and code
-/// under its item.
-fn close(blocks: &[&Block], above: usize, i: usize) -> bool {
-    let (up, block) = (blocks[above], blocks[i]);
-    if up.quote != block.quote {
-        return false;
-    }
+/// Block `i` follows `above` in the same quote without an empty line between them: the items of
+/// one list, and code under its item.
+fn close(blocks: &[Cow<Block>], above: usize, i: usize) -> bool {
+    let (up, block) = (&blocks[above], &blocks[i]);
     if matches!(block.kind, Kind::Code(_)) {
         return up.kind.is_item() && block.depth == up.depth + 1;
     }
@@ -100,23 +115,30 @@ fn body(block: &Block) -> String {
     match &block.kind {
         Kind::Divider => "---".into(),
         Kind::Heading(level) => heading(*level, &block.runs),
-        Kind::Code(language) => {
+        Kind::Code(name) => {
             let code = block.text();
             let fence = "`".repeat((longest(&code, '`') + 1).max(3));
-            let language: String = language.trim().chars().filter(|c| *c != '`' && !c.is_control()).collect();
-            format!("{fence}{language}\n{code}\n{fence}")
+            format!("{fence}{}\n{code}\n{fence}", language(name))
         }
         _ => words(&block.runs),
     }
 }
 
+/// What may stand behind the signs that open code.
+fn language(name: &str) -> String {
+    name.chars().filter(|c| *c != '`' && !c.is_control()).collect::<String>().trim().to_owned()
+}
+
 fn heading(level: u8, runs: &[Run]) -> String {
     let signs = "#".repeat(level.into());
-    let words = line_words(&runs.iter().map(|r| (r.text.as_str(), &r.look)).collect::<Vec<_>>()).replace('\n', " ");
-    let words = words.trim();
+    let mut line = Block::of(Kind::Text, runs.iter().map(|r| Run::new(r.text.replace('\n', " "), r.look.clone())).collect());
+    let text = line.text();
+    line.cut(text.trim_end().len(), usize::MAX);
+    line.cut(0, text.len() - text.trim_start().len());
+    let words = line_words(&line.runs.iter().map(|r| (r.text.as_str(), &r.look)).collect::<Vec<_>>(), links(&line.runs));
     // (A heading may be closed with signs of its own: these are words.)
     let ends = words.trim_end_matches('#');
-    let words = if ends.len() < words.len() && (ends.is_empty() || ends.ends_with(' ')) { format!("{ends}\\{}", &words[ends.len()..]) } else { words.to_owned() };
+    let words = if ends.len() < words.len() && (ends.is_empty() || ends.ends_with([' ', '\t'])) { format!("{ends}\\{}", &words[ends.len()..]) } else { words };
     if words.is_empty() { signs } else { format!("{signs} {words}") }
 }
 
@@ -141,7 +163,14 @@ fn words(runs: &[Run]) -> String {
     while lines.len() > 1 && lines.last().is_some_and(Vec::is_empty) {
         lines.pop();
     }
-    lines.iter().map(|line| guarded(&line_words(line))).collect::<Vec<_>>().join("\\\n")
+    let links = links(runs);
+    lines.iter().map(|line| guarded(&line_words(line, links))).collect::<Vec<_>>().join("\\\n")
+}
+
+/// Somewhere in the words there is a link, or what looks like the end of one: a bracket before it
+/// could be taken for its beginning.
+fn links(runs: &[Run]) -> bool {
+    runs.iter().any(|r| r.look.link.is_some()) || runs.iter().map(|r| r.text.as_str()).collect::<String>().contains("](")
 }
 
 /// A line of a paragraph that would be the beginning of another block, kept from being one.
@@ -155,7 +184,7 @@ fn guarded(line: &str) -> String {
         Some(' ') => format!("&#32;{}", &line[1..]),
         Some('\t') => format!("&#9;{}", &line[1..]),
         Some('-' | '+' | '*') if ends(1) => format!("\\{line}"),
-        Some('-') if only('-') => format!("\\{line}"),
+        Some('-') if only('-') || divider(line) => format!("\\{line}"),
         Some('=') if only('=') => format!("\\{line}"),
         Some('#') if signs <= 6 && ends(signs) => format!("\\{line}"),
         Some('>' | '|') => format!("\\{line}"),
@@ -164,27 +193,45 @@ fn guarded(line: &str) -> String {
     }
 }
 
-/// One line of runs. Where marks overlap within a word, Markdown can take their signs for others:
-/// it is read back, and written in another way until it says the same. The words always do.
-fn line_words(line: &[(&str, &Look)]) -> String {
+/// One line of runs. Where marks change within a word, Markdown can take their signs for others:
+/// it is read back, and written in another way until it says the same. The words always do; at
+/// last only whole words keep their marks.
+fn line_words(line: &[(&str, &Look)], links: bool) -> String {
     let letters = |runs: &mut dyn Iterator<Item = (&str, &Look)>| -> Vec<(char, Look)> {
         let look = |c: char, look: &Look| if c.is_whitespace() { Look::default() } else { look.clone() };
         runs.flat_map(|(text, l)| text.chars().map(move |c| (c, look(c, l)))).collect()
     };
     let meant = letters(&mut line.iter().copied());
     for italic in ["*", "_"] {
-        let out = with_signs(line, italic);
+        let out = with_signs(line, italic, links);
         if letters(&mut inline(&out).iter().map(|r| (r.text.as_str(), &r.look))) == meant {
             return out;
         }
     }
-    let bare: Vec<(&str, Look)> = line.iter().map(|(text, look)| (*text, Look { code: look.code, link: look.link.clone(), ..Look::default() })).collect();
-    with_signs(&bare.iter().map(|(text, look)| (*text, look)).collect::<Vec<_>>(), "*")
+    let mut bare = Block::of(Kind::Text, line.iter().map(|(text, look)| Run::new(*text, (*look).clone())).collect());
+    let text = bare.text();
+    let mut from = 0;
+    for word in text.split_inclusive(char::is_whitespace) {
+        let to = from + word.trim_end().len();
+        for mark in [Mark::Bold, Mark::Italic, Mark::Strike] {
+            if !bare.within(from, to).all(|(_, look)| look.has(mark)) {
+                bare.dress(from, to, |look| look.set(mark, false));
+            }
+        }
+        from += word.len();
+    }
+    let write = |block: &Block| with_signs(&block.runs.iter().map(|r| (r.text.as_str(), &r.look)).collect::<Vec<_>>(), "*", links);
+    let out = write(&bare);
+    if letters(&mut inline(&out).iter().map(|r| (r.text.as_str(), &r.look))) == letters(&mut bare.runs.iter().map(|r| (r.text.as_str(), &r.look))) {
+        return out;
+    }
+    bare.dress(0, usize::MAX, |look| *look = Look { code: look.code, link: look.link.clone(), ..Look::default() });
+    write(&bare)
 }
 
 /// A link goes round the marks of its words; the others are closed as late as they can be, and
 /// stand close to their words, as Markdown wants it.
-fn with_signs(line: &[(&str, &Look)], italic: &'static str) -> String {
+fn with_signs(line: &[(&str, &Look)], italic: &'static str, links: bool) -> String {
     let marks = [(Mark::Bold, "**"), (Mark::Italic, italic), (Mark::Strike, "~~")];
     // The pieces of the line: blanks at the end of a run are pieces of their own.
     let mut pieces: Vec<(&str, Look)> = vec![];
@@ -194,26 +241,26 @@ fn with_signs(line: &[(&str, &Look)], italic: &'static str) -> String {
         pieces.extend([&text[..from], core, &text[from + core.len()..]].into_iter().filter(|p| !p.is_empty()).map(|p| (p, (*look).clone())));
     }
     let blank = |(text, look): &(&str, Look)| !look.code && text.trim().is_empty();
-    for i in 0..pieces.len() {
-        if blank(&pieces[i]) {
-            // Blanks have the marks that both of their neighbours in the same link have.
-            let beside = |k: Option<usize>| k.and_then(|k| pieces.get(k)).filter(|p| p.1.link == pieces[i].1.link).map(|p| p.1.clone());
-            let before = beside(i.checked_sub(1));
-            let after = beside((i + 1..pieces.len()).find(|k| !blank(&pieces[*k])));
-            for (mark, _) in marks {
-                let on = pieces[i].1.has(mark) && [&before, &after].iter().all(|l| l.as_ref().is_some_and(|l| l.has(mark)));
-                pieces[i].1.set(mark, on);
-            }
+    let mut from = 0;
+    while from < pieces.len() {
+        // Blanks have the marks that the words on both sides of them in the same link have, too.
+        let link = pieces[from].1.link.clone();
+        let to = from + pieces[from..].iter().take_while(|p| blank(p) && p.1.link == link).count();
+        let beside = |k: Option<usize>, mark| k.and_then(|k| pieces.get(k)).is_some_and(|p| !blank(p) && p.1.link == link && p.1.has(mark));
+        let kept = marks.map(|(mark, _)| (mark, beside(from.checked_sub(1), mark) && beside(Some(to), mark) && pieces[from..to].iter().all(|p| p.1.has(mark))));
+        for (_, look) in &mut pieces[from..to] {
+            kept.iter().for_each(|(mark, on)| look.set(*mark, *on));
         }
+        from = to + usize::from(to == from);
     }
     let whole: String = pieces.iter().map(|p| p.0).collect();
     let mut out = String::new();
-    let (mut i, mut at) = (0, 0);
-    while i < pieces.len() {
-        let link = pieces[i].1.link.clone();
-        let group = pieces[i..].iter().take_while(|p| p.1.link == link).count();
-        let group = &pieces[i..i + group];
-        i += group.len();
+    let (mut next, mut at) = (0, 0);
+    while next < pieces.len() {
+        let first = next;
+        let link = pieces[first].1.link.clone();
+        next += pieces[first..].iter().take_while(|p| p.1.link == link).count();
+        let group = &pieces[first..next];
         // Blanks alone are no link.
         let link = link.filter(|_| !group.iter().all(blank));
         let text: String = group.iter().map(|p| p.0).collect();
@@ -232,7 +279,9 @@ fn with_signs(line: &[(&str, &Look)], italic: &'static str) -> String {
                 out.push_str(open.pop().map_or("", |(_, sign)| sign));
             }
             let reach = |mark: Mark| group[k..].iter().take_while(|p| p.1.has(mark)).count();
-            let mut fresh: Vec<(Mark, &str)> = marks.into_iter().filter(|(mark, _)| look.has(*mark) && !open.iter().any(|(m, _)| m == mark)).collect();
+            // (None opens before blanks.)
+            let blanks = blank(&group[k]);
+            let mut fresh: Vec<(Mark, &str)> = marks.into_iter().filter(|(mark, _)| !blanks && look.has(*mark) && !open.iter().any(|(m, _)| m == mark)).collect();
             fresh.sort_by_key(|(mark, _)| std::cmp::Reverse(reach(*mark)));
             for (mark, sign) in fresh {
                 out.push_str(sign);
@@ -241,7 +290,10 @@ fn with_signs(line: &[(&str, &Look)], italic: &'static str) -> String {
             if look.code {
                 out.push_str(&code(text));
             } else {
-                escape(&mut out, &whole, at, text.len(), look);
+                // Whether signs of ours stand before these letters and behind them.
+                let edge = |beside: Option<&(&str, Look)>| beside.map_or(*look != Look::default(), |(_, other)| other != look);
+                let edges = (edge((first + k).checked_sub(1).and_then(|k| pieces.get(k))), edge(pieces.get(first + k + 1)));
+                escape(&mut out, &whole, at..at + text.len(), edges, look.link.is_some(), links);
             }
             at += text.len();
         }
@@ -279,33 +331,33 @@ fn target(address: &str) -> String {
     format!("<{inner}>")
 }
 
-/// Letters of a line (`len` bytes of `whole` from `at` on) that say something else in Markdown
-/// get a backslash, but only where they would.
-fn escape(out: &mut String, whole: &str, at: usize, len: usize, look: &Look) {
+/// Letters of a line (`part` of `whole`) that say something else in Markdown get a backslash, but
+/// only where they would. `edges`: signs of ours stand before them, and behind them.
+fn escape(out: &mut String, whole: &str, part: Range<usize>, edges: (bool, bool), linked: bool, links: bool) {
     let blank = |c: Option<char>| c.is_none_or(char::is_whitespace);
-    let linked = look.link.is_some();
-    let marked = linked || look.bold || look.italic || look.strike;
-    for (k, c) in whole[at..at + len].char_indices() {
-        let here = at + k;
+    for (k, c) in whole[part.clone()].char_indices() {
+        let here = part.start + k;
+        // (Behind a sign of ours a word begins, too.)
+        let begins = |word: &str| [&whole[..here], &whole[part.start..here]].iter().any(|text| ends_with_word(text, word));
         let (before, rest) = (whole[..here].chars().next_back(), &whole[here..]);
         let after = rest.chars().nth(1);
-        // Beside a letter at the end of these there may be a sign of ours.
-        let ends = k + c.len_utf8() == len && (marked || at + len < whole.len());
-        let edge = ends || (k == 0 && (marked || at > 0));
+        let ends = edges.1 && here + c.len_utf8() == part.end;
+        let edge = ends || (edges.0 && k == 0);
         let says = match c {
             '\\' => ends || after.is_none_or(|a| a.is_ascii_punctuation()),
             '`' => true,
             '!' => ends,
-            '*' => edge || !(blank(before) && blank(after)),
+            // (At the end of a line the backslash of a break may follow.)
+            '*' => edge || !(blank(before) && after.is_some_and(char::is_whitespace)),
             '_' => edge || !(before.is_some_and(char::is_alphanumeric) && after.is_some_and(char::is_alphanumeric)),
             '~' => edge || whole.matches('~').count() > 1,
-            '[' => linked || here == 0 || rest.contains("](") || before == Some('!'),
+            '[' => linked || links || here == 0 || before == Some('!'),
             ']' => linked,
             '<' => after.is_some_and(|a| a.is_ascii_alphabetic() || matches!(a, '/' | '!' | '?')),
             '&' => entity(rest).is_some(),
             // An address that is no link is not to become one.
-            ':' => !linked && rest.starts_with("://") && ["http", "https"].iter().any(|s| ends_with_word(&whole[..here], s)),
-            '.' => !linked && ends_with_word(&whole[..here], "www"),
+            ':' => !linked && rest.starts_with("://") && (begins("http") || begins("https")),
+            '.' => !linked && begins("www"),
             _ => false,
         };
         if says {
@@ -352,9 +404,9 @@ struct Fence {
 #[derive(Default)]
 struct Reader {
     blocks: Vec<Block>,
-    /// The columns of the signs of the items that are open, and how many of them are outside of
-    /// the quote.
-    items: Vec<usize>,
+    /// The items that are open: the column of their sign, and that of their words; and how many of
+    /// them are outside of the quote.
+    items: Vec<(usize, usize)>,
     outside: usize,
     quoted: bool,
     /// The words of the last block, which may go on.
@@ -378,10 +430,18 @@ fn inset(line: &str) -> (usize, &str) {
     (column, "")
 }
 
-/// The line without its first `columns` blank ones.
+/// The line without its first `columns` blank ones. (Of a tab that reaches further, blanks stay.)
 fn without(line: &str, columns: usize) -> String {
-    let (have, rest) = inset(line);
-    if have <= columns { rest.to_owned() } else { format!("{}{rest}", " ".repeat(have - columns)) }
+    let mut column = 0;
+    for (i, c) in line.char_indices() {
+        match c {
+            _ if column >= columns => return " ".repeat(column - columns) + &line[i..],
+            ' ' => column += 1,
+            '\t' => column += 4 - column % 4,
+            _ => return line[i..].to_owned(),
+        }
+    }
+    " ".repeat(column.saturating_sub(columns))
 }
 
 /// The sign of an item at the beginning of a line: its kind, and the rest of the line.
@@ -396,17 +456,25 @@ fn item(line: &str) -> Option<(Kind, usize, &str)> {
     if !rest.is_empty() && !rest.starts_with([' ', '\t']) {
         return None;
     }
-    let rest = rest.trim_start();
+    let rest = inset(rest).1;
     let ticked = [("[ ]", false), ("[x]", true), ("[X]", true)].into_iter().find_map(|(sign, done)| Some((done, rest.strip_prefix(sign)?)));
     Some(match ticked.filter(|(_, after)| after.is_empty() || after.starts_with(' ')) {
-        Some((done, after)) if kind == Kind::Bullet => (Kind::Todo(done), sign, after.trim_start()),
+        Some((done, after)) if kind == Kind::Bullet => (Kind::Todo(done), sign, inset(after).1),
         _ => (kind, sign, rest),
     })
 }
 
 /// Three or more of the same sign, with nothing but blanks between them.
 fn divider(line: &str) -> bool {
-    ['-', '*', '_'].iter().any(|sign| line.matches(*sign).count() >= 3 && line.chars().all(|c| c == *sign || c.is_whitespace()))
+    ['-', '*', '_'].iter().any(|sign| line.matches(*sign).count() >= 3 && line.chars().all(|c| c == *sign || matches!(c, ' ' | '\t')))
+}
+
+/// The signs that open code: which, and how many.
+fn ticks(line: &str) -> Option<(char, usize)> {
+    ['`', '~'].into_iter().find_map(|sign| {
+        let len = line.chars().take_while(|c| *c == sign).count();
+        (len >= 3 && !(sign == '`' && line[len..].contains('`'))).then_some((sign, len))
+    })
 }
 
 /// The row under a table's head: `|---|:--:|`.
@@ -432,14 +500,14 @@ impl Reader {
             let column = inset(&line).0;
             if !self.quoted {
                 self.shut();
-                self.items.retain(|sign| column >= sign + 2);
+                self.items.retain(|(sign, _)| column >= sign + 2);
                 (self.quoted, self.outside) = (true, self.items.len());
             }
             // Quotes in a quote are one quote.
             let mut rest = rest;
             while let Some(inner) = rest.strip_prefix('>') {
                 line = inner.strip_prefix(' ').unwrap_or(inner).to_owned();
-                rest = inner.trim_start();
+                rest = inset(inner).1;
             }
             if rest.is_empty() {
                 self.blank();
@@ -523,12 +591,13 @@ impl Reader {
         }
     }
 
-    /// The next block, after the empty paragraphs that the empty lines before it stand for.
+    /// The next block, after the empty paragraphs that the empty lines before it stand for. (They
+    /// stand as deep as it does: it is not to fall out of its item.)
     fn add(&mut self, block: Block) {
         self.shut();
         let quote = !std::mem::take(&mut self.bare) && block.quote && self.blocks.last().is_none_or(|b| b.quote);
         for _ in 0..std::mem::take(&mut self.blanks) / 2 {
-            self.blocks.push(Block { quote, ..Block::new(Kind::Text, "") });
+            self.blocks.push(Block { quote, depth: block.depth, ..Block::new(Kind::Text, "") });
         }
         self.blocks.push(block);
     }
@@ -542,7 +611,7 @@ impl Reader {
     fn block(&mut self, line: &str, next: Option<&str>) {
         let from = if self.quoted { self.outside } else { 0 };
         let (column, rest) = inset(line);
-        let level = from + self.items[from..].iter().take_while(|sign| column >= **sign + 2).count();
+        let level = from + self.items[from..].iter().take_while(|(sign, _)| column >= sign + 2).count();
         let (last, depth) = self.blocks.last().map_or((Kind::Text, 0), |b| (b.kind.clone(), b.depth));
         let in_text = self.open.is_some() && last == Kind::Text;
 
@@ -555,13 +624,9 @@ impl Reader {
             self.shut();
             return;
         }
-        let ticks = ['`', '~'].into_iter().find_map(|sign| {
-            let len = rest.chars().take_while(|c| *c == sign).count();
-            (len >= 3 && !(sign == '`' && rest[len..].contains('`'))).then_some((sign, len))
-        });
-        if let Some((sign, len)) = ticks {
+        if let Some((sign, len)) = ticks(rest) {
             self.items.truncate(level);
-            let language = rest[len..].trim().to_owned();
+            let language = language(&rest[len..]);
             self.fence = Some(Fence { sign: Some((sign, len)), column, language, depth: level, quote: self.quoted, lines: vec![] });
             self.shut();
             return;
@@ -589,9 +654,10 @@ impl Reader {
             if list && !deep {
                 self.items.truncate(level);
                 self.begin(kind, words);
-                self.items.push(column);
+                let blanks = inset(&rest[sign..]).0;
+                self.items.push((column, column + sign + if blanks > 4 { 1 } else { blanks.max(1) }));
                 // Code may begin right behind the sign.
-                if words.starts_with("```") || words.starts_with("~~~") {
+                if ticks(words).is_some() {
                     self.open = Some(String::new());
                     self.block(&format!("{}{words}", " ".repeat(column + sign + 1)), next);
                 }
@@ -607,10 +673,11 @@ impl Reader {
         }
         self.items.truncate(level);
         let table = rest.contains('|') && next.is_some_and(under_head);
-        let code = column >= self.items.last().map_or(0, |sign| sign + 2) + 4;
+        let further = self.items.last().map_or(0, |(_, words)| *words) + 4;
+        let code = column >= further;
         if table || code {
             self.shut();
-            let column = if code { self.items.last().map_or(0, |sign| sign + 2) + 4 } else { 0 };
+            let column = if code { further } else { 0 };
             self.fence = Some(Fence { sign: None, column, language: String::new(), depth: level, quote: self.quoted, lines: vec![without(line, if code { column } else { usize::MAX })] });
             return;
         }
@@ -644,7 +711,12 @@ const FAR: usize = 4096;
 
 /// The words of a block, with its marks.
 pub(super) fn inline(raw: &str) -> Vec<Run> {
-    let mut bits = scan(raw);
+    marked(raw, false)
+}
+
+/// The same, also for the words of a link: an address in them is no other link.
+fn marked(raw: &str, linked: bool) -> Vec<Run> {
+    let mut bits = scan(raw, linked);
     pair(&mut bits);
     let mut block = Block::of(Kind::Text, bits.into_iter().map(|b| Run::new(b.text, b.look)).collect());
     // A break at the end is none.
@@ -655,7 +727,7 @@ pub(super) fn inline(raw: &str) -> Vec<Run> {
     block.runs
 }
 
-fn scan(raw: &str) -> Vec<Bit> {
+fn scan(raw: &str, in_link: bool) -> Vec<Bit> {
     let mut bits: Vec<Bit> = vec![];
     let mut words = String::new();
     // Rows of backticks so long are not closed any more.
@@ -738,7 +810,7 @@ fn scan(raw: &str) -> Vec<Bit> {
                     Some((inner, address, len)) => {
                         put(&mut bits, &mut words);
                         let to: Arc<str> = address.into();
-                        let runs = if inner.trim().is_empty() { vec![Run::new(to.to_string(), Look::default())] } else { inline(inner) };
+                        let runs = if inner.trim().is_empty() { vec![Run::new(to.to_string(), Look::default())] } else { marked(inner, true) };
                         bits.extend(runs.into_iter().map(|run| Bit { text: run.text, look: Look { link: Some(to.clone()).filter(|to| !to.is_empty()), ..run.look }, sign: None }));
                         i += picture + len;
                     }
@@ -765,7 +837,7 @@ fn scan(raw: &str) -> Vec<Bit> {
                 }
                 i += len;
             }
-            'h' | 'H' | 'w' | 'W' if !before.is_some_and(char::is_alphanumeric) => match address(rest) {
+            'h' | 'H' | 'w' | 'W' if !in_link && !before.is_some_and(char::is_alphanumeric) => match address(rest) {
                 Some(len) => {
                     put(&mut bits, &mut words);
                     bits.push(linked(&rest[..len], &whole_address(&rest[..len])));
@@ -877,7 +949,7 @@ fn link(text: &str) -> Option<(&str, String, usize)> {
     if let Some(inside) = rest.strip_prefix('<') {
         let mut chars = inside.char_indices().peekable();
         let end = loop {
-            match chars.next()? {
+            match chars.next().filter(|(i, _)| *i < FAR)? {
                 (i, '>') => break i,
                 (_, '\n') => return None,
                 (_, c) if plain(c, chars.peek().map(|n| n.1)) => address.extend(chars.next().map(|n| n.1)),
@@ -888,7 +960,7 @@ fn link(text: &str) -> Option<(&str, String, usize)> {
     } else {
         let (mut chars, mut open) = (rest.char_indices().peekable(), 0);
         let end = loop {
-            match chars.next()? {
+            match chars.next().filter(|(i, _)| *i < FAR)? {
                 (i, ')') if open == 0 => break i,
                 (i, c) if c.is_whitespace() => break i,
                 (_, c) if plain(c, chars.peek().map(|n| n.1)) => address.extend(chars.next().map(|n| n.1)),
