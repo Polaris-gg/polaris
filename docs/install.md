@@ -18,7 +18,13 @@ The installer puts Polaris into your user folder, with shortcuts in the Start me
 
 ## macOS
 
-Drag **Polaris Rust** to Applications, right-click it and choose **Open**. If macOS says it is damaged, run:
+One line in the Terminal is the shortest way. It puts **Polaris Rust** into Applications, and macOS does not ask whether you trust it:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/polaris-gg/polaris/main/rust/packaging/install.sh | sh
+```
+
+With the disk image, drag **Polaris Rust** to Applications and open it. macOS says that it cannot check the app. Close that message, open **System Settings → Privacy & Security**, scroll down and click **Open Anyway**. (Before macOS 15 it is enough to right-click the app and choose **Open**.) If macOS says the app is damaged, run:
 
 ```sh
 xattr -dr com.apple.quarantine "/Applications/Polaris Rust.app"
@@ -26,13 +32,11 @@ xattr -dr com.apple.quarantine "/Applications/Polaris Rust.app"
 
 ## Linux
 
-One line installs the latest release as `polaris` in `~/.local/bin`:
+The same line installs the latest release as `polaris` in `~/.local/bin`:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/polaris-gg/polaris/main/rust/packaging/install.sh | sh
 ```
-
-It takes options after `sh -s --`: `--deb`, `--appimage`, `--dir DIR`, `--version TAG` (`rust-latest` is the newest build of `main`) and `--uninstall`. The script is [`rust/packaging/install.sh`](../rust/packaging/install.sh).
 
 The builds need glibc 2.35 or later. An AppImage has to be made executable first (`chmod +x`). A working graphics driver helps, but Polaris also draws without one.
 
@@ -40,13 +44,34 @@ When you start `polaris` for the first time, it adds itself to your app menu (`~
 
 If typing `polaris` in a terminal starts a different app, run `type -a polaris`: another `polaris` earlier in your `PATH` wins. Use `~/.cargo/bin/polaris`, or open it from the menu entry.
 
+## The line for macOS and Linux
+
+![The install script on a terminal: the star of Polaris, then a line for every step](screenshots/install.webp)
+
+It downloads the latest release from GitHub, compares its checksum and puts it in place. Run it again to update. Options go behind it, after `-s --`:
+
+| | |
+| --- | --- |
+| `--version 0.2.0` | this release; `rust-latest` is the newest build of `main` |
+| `--dir DIR` | another folder than `~/.local/bin`, or on a Mac than Applications |
+| `--deb`, `--appimage` | on Linux: this package instead of the plain program |
+| `--uninstall` | removes Polaris; your threads and settings stay in `~/.polaris` |
+
+For example, to remove it:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/polaris-gg/polaris/main/rust/packaging/install.sh | sh -s -- --uninstall
+```
+
+It writes over nothing that is not Polaris, and it needs no `sudo` (only `--deb` asks for it). You can read it first: [`rust/packaging/install.sh`](../rust/packaging/install.sh).
+
 ## Updating
 
 **Settings → Updates** does it for you: when a newer version is ready, press **Update**, then **Restart now**. A small sign at the foot of the sidebar tells you when there is one. Your threads and settings stay.
 
 - You get the numbered releases. If you want every change as soon as it is in, set _Updates from_ to _Every change_.
-- The `.deb` and installations for all users belong to your system, so Polaris cannot replace them itself. Download the new one and install it over the old one, or run the line for Linux again.
-- Version 0.1.0 and builds from before 31 December 2026 cannot do this yet: download the new one once by hand.
+- The `.deb` and installations for all users belong to your system, so Polaris cannot replace them itself. Download the new one and install it over the old one, or run the line above again with `-s -- --deb`.
+- Version 0.1.0 and the builds of `main` before 0.2.0 cannot do this yet, or not everywhere: download the new one once by hand, or run the line above.
 - With Rust on your computer you can also build the newest state yourself, together with open pull requests: _Build it yourself_ on the same page.
 
 ## What differs between systems

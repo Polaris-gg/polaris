@@ -41,9 +41,9 @@ Built from \`main\` at [\`$short\`](https://github.com/$repo/commit/$commit) ($(
 | macOS 11 or later | \`Polaris-macos-universal.dmg\` or \`.zip\` (Intel and Apple silicon) |
 | Linux, x86_64 and ARM64 | \`.AppImage\`, \`.deb\` or \`.tar.gz\` |
 
-Linux in one line: \`curl -fsSL https://raw.githubusercontent.com/polaris-gg/polaris/main/rust/packaging/install.sh | sh\`
+macOS and Linux in one line: \`curl -fsSL https://raw.githubusercontent.com/polaris-gg/polaris/main/rust/packaging/install.sh | sh\`
 
-Nothing is signed by Apple or Microsoft. On Windows, SmartScreen shows "Windows protected your PC": click **More info**, then **Run anyway**. On macOS, right-click the app and choose **Open**; if macOS says it is damaged, run \`xattr -dr com.apple.quarantine "/Applications/Polaris Rust.app"\`. Each file has its SHA-256 beside it.
+Nothing is signed by Apple or Microsoft. On Windows, SmartScreen shows "Windows protected your PC": click **More info**, then **Run anyway**. On macOS, the line above spares you the question; an app from the disk image is let in under **System Settings → Privacy & Security → Open Anyway**, and if macOS says it is damaged, run \`xattr -dr com.apple.quarantine "/Applications/Polaris Rust.app"\`. Each file has its SHA-256 beside it.
 
 NOTES
 

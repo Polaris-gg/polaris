@@ -12,6 +12,7 @@ repo=${POLARIS_REPO:-polaris-gg/polaris}
 tag=${POLARIS_TAG:-latest}
 mode=tar
 dir=
+asked=
 uninstall=0
 removed=0
 placed=0
@@ -134,14 +135,22 @@ headline() {
 short() { # a path, with ~ for your home folder where a person reads it
   case $tty$1 in 1"$HOME"/*) printf '~%s' "${1#"$HOME"}" ;; *) printf '%s' "$1" ;; esac
 }
+# There is one already: the latest updates it, a release by its name may be an older one.
+replaces() {
+  was=Updated
+  [ "$asked" = latest ] || was=Replaced
+}
 # The last words: how to go on after the first time, or the little that an update needs.
 finish() { # how to start it, to update it, to remove it
-  if [ "$was" = Updated ]; then
-    headline "Polaris is up to date"
+  case $was in
+    Installed) headline "Polaris is ready" ;;
+    Updated) headline "Polaris is up to date" ;;
+    *) headline "$name is in place" ;;
+  esac
+  if [ "$was" != Installed ]; then
     more "If it is open, quit it and open it again."
     return
   fi
-  headline "Polaris is ready"
   row Start "$1"
   row Agents "Settings $arrow Providers finds the ones you have and signs you in"
   row Updates "$2"
@@ -264,6 +273,7 @@ loaders() {
 # The release's own name instead of "latest", so that a package and its checksum come from
 # the same one. A bare number is a numbered release.
 release() {
+  asked=$tag
   case $tag in
     latest)
       if [ -z "${POLARIS_DOWNLOAD_BASE:-}" ] && [ "$loader" = curl ]; then
@@ -323,7 +333,7 @@ get_shown() {
   fi
   all=$(size "$1")
   # As `exec`, so that the number of the job is the loader's own.
-  into=exec
+  into='exec'
   get "$1" "$2" &
   job=$!
   into=
@@ -391,7 +401,7 @@ linux() {
   [ ! -d "$dest" ] || die "$dest is a folder" "Choose another place with --dir."
   was=Installed
   if [ -e "$dest" ]; then
-    was=Updated
+    replaces
     ours "$dest" || die "there is another program at $dest" "It stays as it is. Choose another folder with --dir."
   fi
   download "$asset"
@@ -409,7 +419,6 @@ linux() {
   fi
   new='' placed=1
   step "$was: $(short "$dest")"
-  libraries "$dest"
   starts "$dest"
 
   run=$dest other=
@@ -432,32 +441,13 @@ linux() {
 }
 
 in_path() {
-  note "To start it by typing polaris, add its folder to your PATH:"
+  note "To start it by typing polaris, add its folder to your PATH and open a new terminal:"
   case ${SHELL:-} in
     */fish) more "fish_add_path \"$dir\"" ;;
     */zsh) more "echo 'export PATH=\"$dir:\$PATH\"' >> ~/.zshrc" ;;
     */bash) more "echo 'export PATH=\"$dir:\$PATH\"' >> ~/.bashrc" ;;
     *) more "export PATH=\"$dir:\$PATH\"" ;;
   esac
-}
-
-# What a build needs from the system, by the names this system has for it.
-libraries() { # program
-  command -v ldd >/dev/null 2>&1 || return 0
-  gone=$(ldd "$1" 2>/dev/null | awk '/not found/ { print $1 }' | sort -u | tr '\n' ' ' || true)
-  [ -n "$gone" ] || return 0
-  note "Polaris cannot start yet: this system lacks ${gone% }. Install it with"
-  if command -v apt-get >/dev/null 2>&1; then
-    more "sudo apt install libfontconfig1 libxkbcommon0 libwayland-client0 libvulkan1"
-  elif command -v dnf >/dev/null 2>&1; then
-    more "sudo dnf install fontconfig libxkbcommon libwayland-client vulkan-loader"
-  elif command -v pacman >/dev/null 2>&1; then
-    more "sudo pacman -S fontconfig libxkbcommon wayland vulkan-icd-loader"
-  elif command -v zypper >/dev/null 2>&1; then
-    more "sudo zypper install libfontconfig1 libxkbcommon0 libwayland-client0 libvulkan1"
-  else
-    more "your package manager: fontconfig, libxkbcommon, libwayland-client, vulkan-loader"
-  fi
 }
 
 # Asks the program for its version: without a screen, with a data folder of its own and for
@@ -480,6 +470,9 @@ starts() { # program
       if [ "$mode" = appimage ] && grep -qi fuse "$tmp/why"; then
         note "AppImages need FUSE, which this system lacks. Without it, start Polaris with"
         more "$1 --appimage-extract-and-run"
+      elif grep -q "shared librar" "$tmp/why"; then
+        note "Polaris cannot start here yet:"
+        more "$(tail -n 1 "$tmp/why")"
       fi
       ;;
   esac
@@ -498,7 +491,7 @@ run_root() {
 deb() {
   asset=Polaris-linux-$arch.deb
   if command -v apt-get >/dev/null 2>&1; then
-    with="apt-get install -y"
+    with="env DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 apt-get install -y"
   elif command -v dpkg >/dev/null 2>&1; then
     with="dpkg -i"
   else
@@ -509,13 +502,13 @@ deb() {
   chmod 755 "$tmp"
   chmod 644 "$tmp/$asset"
   was=Installed
-  if dpkg -s polaris-rust >/dev/null 2>&1; then was=Updated; fi
+  if dpkg -s polaris-rust >/dev/null 2>&1; then replaces; fi
   [ "$(id -u)" = 0 ] || more "Installing the package. sudo may ask for your password."
   placed=1
   # shellcheck disable=SC2086 # a command and its options
   if ! run_root $with "$tmp/$asset" >"$tmp/log"; then
     cat "$tmp/log" >&2
-    die "${with%% *} could not install the package"
+    die "the package could not be installed"
   fi
   step "$was: the package polaris-rust"
   finish "polaris-rust, or Polaris in your app menu" \
@@ -571,7 +564,10 @@ mac() {
   dest=$dir/$app
   version=$(inside "$from" CFBundleShortVersionString)
   was=Installed before=
-  if [ -d "$dest" ]; then was=Updated before=$(inside "$dest" CFBundleShortVersionString); fi
+  if [ -d "$dest" ]; then
+    replaces
+    before=$(inside "$dest" CFBundleShortVersionString)
+  fi
   mkdir -p "$dir" || die "could not make the folder $dir"
   # The new app lies ready beside the old one before that one goes.
   new=$dir/.polaris-new.$$
@@ -589,7 +585,7 @@ mac() {
     old=
   fi
   if [ -n "$before" ] && [ "$before" != "$version" ]; then
-    step "$was from $before to $version: $(short "$dest")"
+    step "$was: $(short "$dest") ($before $arrow $version)"
   else
     step "$was: $(short "$dest")${version:+ ($version)}"
   fi
@@ -627,7 +623,7 @@ main() {
       more "Your threads, projects and settings are still in $(short "${POLARIS_HOME:-$HOME/.polaris}")."
       more "Delete that folder, too, if you do not want them any more."
     else
-      more "Found nothing to remove in $dir."
+      more "Found nothing to remove in $(short "$dir")."
     fi
     exit 0
   fi

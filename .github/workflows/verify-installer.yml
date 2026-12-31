@@ -74,6 +74,22 @@ jobs:
           Start-Sleep -Seconds 2
           if (Test-Path (Join-Path $target "polaris.exe")) { throw "polaris.exe still present after uninstall" }
 
+  macos:
+    name: macOS install script
+    runs-on: macos-15
+    env:
+      RELEASE_TAG: ${{ inputs.release }}
+    steps:
+      - name: Install, start and uninstall with the live script
+        run: |
+          live() { curl -fsSL https://raw.githubusercontent.com/polaris-gg/polaris/main/rust/packaging/install.sh | sh -s -- --dir "$RUNNER_TEMP/apps" "$@"; }
+          app="$RUNNER_TEMP/apps/Polaris Rust.app"
+          live --version "$RELEASE_TAG"
+          codesign --verify --strict "$app"
+          "$app/Contents/MacOS/polaris" --version
+          live --uninstall
+          test ! -e "$app"
+
   linux:
     name: Linux install script
     runs-on: ubuntu-22.04

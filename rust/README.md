@@ -12,7 +12,7 @@ Polaris builds from source into one binary, `polaris`, and needs no Node or webv
 curl -fsSL https://raw.githubusercontent.com/polaris-gg/polaris/main/rust/packaging/install.sh | sh
 ```
 
-That downloads the latest release and puts `polaris` in `~/.local/bin`; `--version rust-latest` takes the newest build of `main`. `sh -s -- --help` lists `--deb`, `--appimage`, `--dir DIR`, `--version TAG` and `--uninstall`; `POLARIS_DOWNLOAD_BASE` points it at a mirror. The script is [`packaging/install.sh`](./packaging/install.sh), served at that URL on the Polaris server; it only downloads from GitHub releases otherwise.
+On Linux that puts `polaris` into `~/.local/bin`, on a Mac the app into Applications; the same line again updates it. `sh -s -- --help` lists `--version TAG` (a number such as `0.2.0`, or `rust-latest` for the newest build of `main`), `--dir DIR`, `--deb`, `--appimage` and `--uninstall`; `POLARIS_DOWNLOAD_BASE` points it at a mirror. The script is [`packaging/install.sh`](./packaging/install.sh): plain POSIX `sh` with everything in functions, so one that is cut off on its way does nothing. The star, the colors and the bar are for a terminal only; in a pipe the same words come without them. [`packaging/install-test.sh`](./packaging/install-test.sh) tries it with a made-up release in a temporary folder, in CI on Linux and macOS.
 
 **Or build from source**
 

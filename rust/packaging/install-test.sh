@@ -3,6 +3,7 @@
 #   sh rust/packaging/install-test.sh          (SH=bash tries it with another shell)
 # Everything lies in a temporary folder, also the home folder: nothing is loaded from the
 # net, and nothing of yours is touched.
+# shellcheck disable=SC2086 # $SH may be a command with an option
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -90,6 +91,9 @@ says Updated
 says "Polaris is up to date."
 # Nothing is left lying beside it.
 [ "$(find "$folder" -mindepth 1 -maxdepth 1 | wc -l | tr -d ' ')" = 1 ] || fail "there is something beside $installed"
+
+run --dir "$folder" --version rust-latest || fail "installing one by its name"
+says "Replaced: $installed"
 
 # A damaged download changes nothing.
 pack 9.9.3
