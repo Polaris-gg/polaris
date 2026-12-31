@@ -497,7 +497,7 @@ impl Tokens {
 }
 
 /// WCAG contrast of `over` (flattened) on `under`.
-fn contrast(over: Color, under: Color) -> f32 {
+pub(crate) fn contrast(over: Color, under: Color) -> f32 {
     let lum = |c: Color| {
         let f = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
         0.2126 * f(c.r) + 0.7152 * f(c.g) + 0.0722 * f(c.b)

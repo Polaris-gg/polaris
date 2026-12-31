@@ -729,6 +729,82 @@ pub fn idle() -> Option<std::time::Duration> {
     None
 }
 
+/// How full the battery is, in percent, while the computer runs on it.
+#[cfg(windows)]
+pub fn on_battery() -> Option<u8> {
+    #[repr(C)]
+    #[derive(Default)]
+    struct PowerStatus {
+        plugged_in: u8,
+        kind: u8,
+        percent: u8,
+        saver: u8,
+        secs_left: u32,
+        secs_full: u32,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetSystemPowerStatus(out: *mut PowerStatus) -> i32;
+    }
+    let mut now = PowerStatus::default();
+    // SAFETY: it only fills the struct it is given, laid out as SYSTEM_POWER_STATUS.
+    let told = unsafe { GetSystemPowerStatus(&mut now) } != 0;
+    (told && now.plugged_in == 0 && now.percent <= 100).then_some(now.percent)
+}
+
+/// How full the battery is, in percent, while the computer runs on it.
+#[cfg(not(windows))]
+pub fn on_battery() -> Option<u8> {
+    if cfg!(target_os = "macos") { battery_said(&said("pmset", &["-g", "batt"])?) } else { battery_in(Path::new("/sys/class/power_supply")) }
+}
+
+/// What a Mac says of its power: "Now drawing from 'Battery Power'", and "42%; discharging".
+#[cfg(any(test, not(windows)))]
+fn battery_said(words: &str) -> Option<u8> {
+    let (before, _) = words.contains("'Battery Power'").then(|| words.split_once('%'))??;
+    before.rsplit(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
+}
+
+/// The same on Linux, where each battery is a folder. (Those of mice and headsets say "Device".)
+#[cfg(any(test, not(windows)))]
+fn battery_in(folder: &Path) -> Option<u8> {
+    std::fs::read_dir(folder).ok()?.flatten().find_map(|supply| {
+        let read = |name: &str| std::fs::read_to_string(supply.path().join(name)).unwrap_or_default().trim().to_owned();
+        let runs_on_it = read("type") == "Battery" && read("scope") != "Device" && read("status") == "Discharging";
+        runs_on_it.then(|| read("capacity").parse().ok())?
+    })
+}
+
+/// Whether the system is set to less motion.
+#[cfg(windows)]
+pub fn less_motion() -> bool {
+    const SPI_GETCLIENTAREAANIMATION: u32 = 0x1042;
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SystemParametersInfoW(action: u32, number: u32, out: *mut std::ffi::c_void, save: u32) -> i32;
+    }
+    let mut moves: i32 = 1;
+    // SAFETY: for this question it writes one BOOL.
+    let told = unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&raw mut moves).cast(), 0) } != 0;
+    told && moves == 0
+}
+
+/// Whether the system is set to less motion. (Of the desktops on Linux only GNOME is asked.)
+#[cfg(not(windows))]
+pub fn less_motion() -> bool {
+    if cfg!(target_os = "macos") {
+        said("defaults", &["read", "com.apple.universalaccess", "reduceMotion"]).is_some_and(|words| words.trim() == "1")
+    } else {
+        said("gsettings", &["get", "org.gnome.desktop.interface", "enable-animations"]).is_some_and(|words| words.trim() == "false")
+    }
+}
+
+#[cfg(not(windows))]
+fn said(program: &str, args: &[&str]) -> Option<String> {
+    let out = cmd(program).args(args).stdin(std::process::Stdio::null()).output().ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
 /// Local time minus UTC, in seconds.
 #[cfg(windows)]
 pub fn local_offset() -> i64 {
@@ -1204,6 +1280,30 @@ fn signal_targets(pid: u32, inspect: &dyn Fn(u32) -> (bool, Vec<u32>)) -> Vec<u3
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_battery_counts_only_while_the_computer_runs_on_it() {
+        let mac = |from: &str, left: &str| battery_said(&format!("Now drawing from '{from}'\n -InternalBattery-0 (id=21561443)\t{left} present: true\n"));
+        assert_eq!(mac("Battery Power", "18%; discharging; 2:10 remaining"), Some(18));
+        assert_eq!(mac("AC Power", "18%; charging; 1:02 remaining"), None);
+        assert_eq!(battery_said("Now drawing from 'AC Power'\n"), None, "one that has none");
+
+        let supplies = std::env::temp_dir().join(format!("polaris-power-{}", std::process::id()));
+        let supply = |name: &str, says: &[(&str, &str)]| {
+            std::fs::create_dir_all(supplies.join(name)).unwrap();
+            for (file, words) in says {
+                std::fs::write(supplies.join(name).join(file), format!("{words}\n")).unwrap();
+            }
+        };
+        assert_eq!(battery_in(&supplies), None);
+        supply("AC", &[("type", "Mains"), ("online", "0")]);
+        supply("hidpp_battery_0", &[("type", "Battery"), ("scope", "Device"), ("status", "Discharging"), ("capacity", "5")]);
+        supply("BAT0", &[("type", "Battery"), ("status", "Charging"), ("capacity", "17")]);
+        assert_eq!(battery_in(&supplies), None, "a mouse is none, and this one is being charged");
+        supply("BAT0", &[("status", "Discharging")]);
+        assert_eq!(battery_in(&supplies), Some(17));
+        std::fs::remove_dir_all(&supplies).unwrap();
+    }
 
     #[test]
     fn a_folder_of_windows_is_written_as_everybody_does() {

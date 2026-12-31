@@ -1,18 +1,18 @@
 //! Settings → Appearance: your own themes (editable, shared as the Electron
-//! app's theme files) and a picture behind the window.
+//! app's theme files), the sidebar's banner and a see-through window.
 
 use crate::app::*;
+use crate::backdrop::{Backdrop, Shown};
 use crate::theme::Tokens;
 use crate::uifont::text;
 use crate::view::*;
-use iced::widget::{Column, column, container, image, row, slider, space};
+use iced::widget::{Column, column, container, row, slider, space};
 use iced::{Alignment, Background, Border, Color, Length, Task};
 use polaris_core::themes::{CustomTheme, parse_color, parse_file, serialize_file};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-pub const DIM: std::ops::RangeInclusive<u32> = 30..=90;
-const BLUR_MAX: u32 = 24;
 /// How solid a transparent window may be, percent: never so thin that text is lost.
 const OPACITY: std::ops::RangeInclusive<u32> = 20..=95;
 pub(crate) const MATUGEN_THEME_ID: &str = "matugen-live";
@@ -52,6 +52,8 @@ pub enum LookMsg {
     ExportTheme,
     PickImage,
     ImageFile(Option<PathBuf>),
+    /// It is in Polaris's folder now, under this name.
+    Kept(Result<String, String>),
     RemoveImage,
     Show(bool),
     Dim(u32),
@@ -61,7 +63,9 @@ pub enum LookMsg {
     Transparent(bool),
     Opacity(u32),
     GlassBlur(bool),
-    Ready(Option<image::Handle>),
+    Ready(Result<Arc<Shown>, String>),
+    /// Whether a video should hold still.
+    Spared(polaris_core::film::Sparing),
     /// Your own sidebar banner.
     PickBanner,
     BannerFile(Option<PathBuf>),
@@ -70,34 +74,19 @@ pub enum LookMsg {
 
 #[derive(Default)]
 pub struct Looks {
-    pub backdrop: Option<image::Handle>,
+    pub backdrop: Backdrop,
     /// Half-typed color fields.
     pub typed: HashMap<&'static str, String>,
     pub note: Option<String>,
     pub matugen: Option<CustomTheme>,
 }
 
-fn background_path(name: &str) -> PathBuf {
+/// A file of Polaris's own folder.
+pub(crate) fn home_path(name: &str) -> PathBuf {
     polaris_core::store::home_dir().join(name)
 }
 
-/// Decodes, shrinks and blurs the picture off the UI thread.
-fn prepare(path: PathBuf, blur: u32) -> Task<Msg> {
-    let work = move || {
-        let picture = ::image::ImageReader::open(&path).ok()?.with_guessed_format().ok()?.decode().ok()?;
-        let width = if blur > 0 { 960 } else { 1920 };
-        let picture = if picture.width() > width { picture.resize(width, u32::MAX, ::image::imageops::FilterType::Triangle) } else { picture };
-        let mut pixels = picture.to_rgba8();
-        if blur > 0 {
-            pixels = ::image::imageops::fast_blur(&pixels, blur as f32 * 0.6);
-        }
-        let (w, h) = pixels.dimensions();
-        Some(image::Handle::from_rgba(w, h, pixels.into_raw()))
-    };
-    Task::perform(async move { tokio::task::spawn_blocking(work).await.ok().flatten() }, |h| Msg::Look(LookMsg::Ready(h)))
-}
-
-async fn dialog(title: &'static str, extensions: &'static [&'static str]) -> Option<PathBuf> {
+pub(crate) async fn dialog(title: &'static str, extensions: &'static [&'static str]) -> Option<PathBuf> {
     polaris_core::platform::pick(polaris_core::platform::Pick::File, title, extensions).await.into_iter().next()
 }
 
@@ -128,25 +117,10 @@ impl App {
         }
     }
 
-    /// The picture to draw behind the window, when one should show. Transparent mode shows the
-    /// desktop there instead.
-    pub fn backdrop(&self) -> Option<&image::Handle> {
-        let st = self.settings();
-        self.looks.backdrop.as_ref().filter(|_| st.background_enabled && !st.calm && !st.transparent)
-    }
-
     /// How solid the window is (0 to 1) in transparent mode; `None` when the mode is off.
     pub fn glass(&self) -> Option<f32> {
         let st = self.settings();
         st.transparent.then(|| st.transparent_opacity.clamp(*OPACITY.start(), *OPACITY.end()) as f32 / 100.0)
-    }
-
-    pub fn load_backdrop(&self) -> Task<Msg> {
-        let st = self.settings();
-        match &st.background {
-            Some(name) if st.background_enabled => prepare(background_path(name), st.background_blur),
-            _ => Task::none(),
-        }
     }
 
     fn free_id(&self, wanted: &str) -> String {
@@ -162,7 +136,9 @@ impl App {
     }
 
     pub fn look_update(&mut self, msg: LookMsg) -> Task<Msg> {
-        self.looks.note = None;
+        if !matches!(msg, LookMsg::Spared(_)) {
+            self.looks.note = None;
+        }
         match msg {
             LookMsg::Customize => {
                 let from = self.settings().theme.clone();
@@ -236,35 +212,6 @@ impl App {
                     });
                 }
             }
-            LookMsg::PickImage => {
-                return Task::perform(dialog("Choose a background", &["png", "jpg", "jpeg", "webp", "gif"]), |p| Msg::Look(LookMsg::ImageFile(p)));
-            }
-            LookMsg::ImageFile(Some(path)) => match self.keep_background(&path) {
-                Ok(()) => return self.load_backdrop(),
-                Err(e) => self.looks.note = Some(format!("{e:#}")),
-            },
-            LookMsg::RemoveImage => {
-                if let Some(name) = self.store.state.settings.background.take() {
-                    std::fs::remove_file(background_path(&name)).ok();
-                }
-                self.store.state.settings.background_enabled = false;
-                self.looks.backdrop = None;
-                self.persist();
-            }
-            LookMsg::Show(on) => {
-                self.store.state.settings.background_enabled = on;
-                self.persist();
-                return self.load_backdrop();
-            }
-            LookMsg::Dim(v) => {
-                self.store.state.settings.background_dim = v.clamp(*DIM.start(), *DIM.end());
-                self.persist();
-            }
-            LookMsg::Blur(v) => self.store.state.settings.background_blur = v.min(BLUR_MAX),
-            LookMsg::ApplyBlur => {
-                self.persist();
-                return self.load_backdrop();
-            }
             LookMsg::Transparent(on) => {
                 self.store.state.settings.transparent = on;
                 self.persist();
@@ -277,12 +224,6 @@ impl App {
                 self.store.state.settings.transparent_blur = on;
                 self.persist();
             }
-            LookMsg::Ready(handle) => {
-                if handle.is_none() {
-                    self.looks.note = Some("That picture could not be read.".into());
-                }
-                self.looks.backdrop = handle;
-            }
             LookMsg::PickBanner => {
                 return Task::perform(dialog("Choose a sidebar banner", &["png", "jpg", "jpeg", "webp", "gif"]), |p| Msg::Look(LookMsg::BannerFile(p)));
             }
@@ -293,33 +234,14 @@ impl App {
             }
             LookMsg::RemoveBanner => {
                 if let Some(name) = self.store.state.settings.banner.take() {
-                    std::fs::remove_file(background_path(&name)).ok();
+                    std::fs::remove_file(home_path(&name)).ok();
                 }
                 self.persist();
             }
-            LookMsg::ThemeFile(None) | LookMsg::ImageFile(None) | LookMsg::BannerFile(None) => {}
+            LookMsg::ThemeFile(None) | LookMsg::BannerFile(None) => {}
+            msg => return self.backdrop_update(msg),
         }
         Task::none()
-    }
-
-    /// Copies the picked picture into Polaris's folder.
-    fn keep_background(&mut self, from: &Path) -> anyhow::Result<()> {
-        let ext = from.extension().and_then(|x| x.to_str()).unwrap_or_default().to_ascii_lowercase();
-        anyhow::ensure!(["png", "jpg", "jpeg", "webp", "gif"].contains(&ext.as_str()), "Pick a PNG, JPEG, WebP or GIF picture. Video backgrounds are not supported.");
-        let size = std::fs::metadata(from)?.len();
-        anyhow::ensure!(size > 0 && size <= IMAGE_MAX_BYTES, "The picture must be under 25 MB.");
-        let name = format!("background.{ext}");
-        let home = polaris_core::store::home_dir();
-        polaris_core::store::private_dir(&home)?;
-        let bytes = std::fs::read(from)?;
-        if let Some(old) = self.store.state.settings.background.take() {
-            std::fs::remove_file(background_path(&old)).ok();
-        }
-        polaris_core::store::write_private(&home.join(&name), &bytes)?;
-        self.store.state.settings.background = Some(name);
-        self.store.state.settings.background_enabled = true;
-        self.persist();
-        Ok(())
     }
 
     /// Copies the picked banner into Polaris's folder. A new name each time, so the picture is not served from cache.
@@ -333,7 +255,7 @@ impl App {
         let name = format!("banner-{}.{ext}", polaris_core::model::now_secs());
         polaris_core::store::write_private(&home.join(&name), &std::fs::read(from)?)?;
         if let Some(old) = self.store.state.settings.banner.replace(name) {
-            std::fs::remove_file(background_path(&old)).ok();
+            std::fs::remove_file(home_path(&old)).ok();
         }
         self.store.state.settings.sidebar_artwork = true;
         self.persist();
@@ -358,7 +280,7 @@ impl App {
 
     /// The sidebar banner: your picture if you chose one.
     pub fn banner_path(&self) -> Option<PathBuf> {
-        self.settings().banner.as_ref().map(|n| background_path(n)).filter(|p| p.is_file())
+        self.settings().banner.as_ref().map(|n| home_path(n)).filter(|p| p.is_file())
     }
 
     pub fn s_custom_themes(&self, t: Tokens) -> El<'_> {
@@ -414,27 +336,5 @@ impl App {
             rows.push(setting_row(t, "Blur what is behind", BLUR_NOTE, sw(t, st.transparent_blur, |on| Msg::Look(LookMsg::GlassBlur(on)))));
         }
         crate::settings_view::card(t, Some("Transparency"), rows)
-    }
-
-    pub fn s_background(&self, t: Tokens) -> El<'_> {
-        let st = self.settings();
-        let small = |label: &'static str, msg: LookMsg, danger: bool| crate::settings_view::small_button(t, label, Msg::Look(msg), danger);
-        let mut buttons = row![small(if st.background.is_some() { "Change…" } else { "Choose picture…" }, LookMsg::PickImage, false)].spacing(8);
-        if st.background.is_some() {
-            buttons = buttons.push(small("Remove", LookMsg::RemoveImage, true));
-        }
-        let mut rows: Vec<El<'_>> = self.paused_note(t).into_iter().collect();
-        rows.push(crate::settings_view::setting_row(t, "Picture", "Your own image behind the whole window. It stays on this computer.", buttons.into()));
-        if st.background.is_some() {
-            rows.push(crate::settings_view::setting_row(t, "Show it", "", crate::settings_view::sw(t, st.background_enabled, |on| Msg::Look(LookMsg::Show(on)))));
-            let dim = slider(DIM, st.background_dim, |v| Msg::Look(LookMsg::Dim(v))).width(220);
-            rows.push(crate::settings_view::setting_row(t, "Dim", &format!("{}% of the page color over the picture.", st.background_dim), dim.into()));
-            let blur = slider(0..=BLUR_MAX, st.background_blur, |v| Msg::Look(LookMsg::Blur(v))).on_release(Msg::Look(LookMsg::ApplyBlur)).width(220);
-            rows.push(crate::settings_view::setting_row(t, "Blur", &format!("{} px", st.background_blur), blur.into()));
-        }
-        if let Some(note) = &self.looks.note {
-            rows.push(container(text(note.clone()).size(t.s(12.0)).color(t.muted_foreground)).padding([12, 16]).into());
-        }
-        crate::settings_view::card(t, Some("Background"), rows)
     }
 }

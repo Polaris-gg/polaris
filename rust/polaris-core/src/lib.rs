@@ -27,6 +27,7 @@ pub mod docs;
 pub mod editors;
 pub mod file_links;
 pub mod files;
+pub mod film;
 pub mod find_file;
 pub mod find_said;
 pub mod find_text;
