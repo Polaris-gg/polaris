@@ -64,6 +64,16 @@ fn act(tab: &Tab, deed: Deed) -> Msg {
     Msg::Web(WebMsg::Do(tab.id, deed))
 }
 
+/// Takes a picture of the page, or records it.
+fn camera(t: Tokens, tab: &Tab, there: bool) -> El<'_> {
+    let face = IconBtn::new("camera").small().active(tab.filmed).on((there || tab.filmed).then(|| act(tab, Deed::Shoot)));
+    if !tab.filmed {
+        return face.el(t, "Screenshot \u{b7} Shift-click to record", None, Position::Bottom);
+    }
+    let dot = container(anim::pulse(t.s(6.0), t.error, true)).align_right(t.s(24.0)).padding(t.s(2.0));
+    stack![face.ink(t.error).el(t, "Stop recording", None, Position::Bottom), dot].into()
+}
+
 /// A site's sign, or a globe where none is known.
 pub fn sign_view<'a>(t: Tokens, sign: Option<&Sign>, size: f32, ink: Color) -> El<'a> {
     match sign {
@@ -119,7 +129,7 @@ impl App {
             steps,
             self.address(t, tab),
             mark,
-            button("camera", "Screenshot", there.then_some(Deed::Shoot)),
+            camera(t, tab, there),
             anim::probe(more, move |r| Msg::PillAt(kind, r)),
         ]
         .spacing(4)

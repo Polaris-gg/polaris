@@ -84,6 +84,8 @@ pub enum MenuMsg {
     Archive(String, bool),
     /// Keeps the thread on top of the sidebar, or no longer.
     Pin(String, bool),
+    /// No thread has a place of its own any more.
+    ByTime,
     /// Throws away what waits in its composer.
     Discard(String),
     /// Another thread where this one works: in its worktree, or on the project's branch.
@@ -153,6 +155,11 @@ impl App {
                 return self.pin(&id, first.as_deref());
             }
             MenuMsg::Pin(id, false) => return self.unpin(&id),
+            MenuMsg::ByTime => {
+                self.thread_menu = None;
+                self.store.state.placed.clear();
+                self.persist();
+            }
             MenuMsg::Discard(id) => return self.discard_draft(&id),
             MenuMsg::NewLike(id) => {
                 self.thread_menu = None;
@@ -341,6 +348,9 @@ impl App {
         } else {
             item("pin", "Pin thread", on(MenuMsg::Pin(lead.to_owned(), true))).el(t)
         });
+        if !pinned && self.store.state.place_of(lead) > 0 {
+            rows.push(item("arrow-down-wide-narrow", "Sort by time again", on(MenuMsg::ByTime)).el(t));
+        }
         rows.push(match place {
             Place::Settled => item("undo-2", "Un-settle", Msg::Settle(id(), false)).el(t),
             _ => item("check", "Settle", Msg::Settle(id(), true)).el(t),

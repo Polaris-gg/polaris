@@ -20,11 +20,13 @@ use std::time::{Duration, Instant};
 
 mod addresses;
 mod marks;
+mod recording;
 mod still;
 mod talk;
 
 pub use addresses::*;
 pub use marks::*;
+pub use recording::*;
 pub use talk::*;
 
 /// A tab, by the number the window gave it. 0 is the browser itself.
@@ -136,6 +138,9 @@ pub enum News {
     Unmarked,
     /// What [`Browser::take_marks`] asked for. `None`: the page did not say.
     Marked(Option<Box<Marked>>),
+    /// The recording of the page is over ([`Browser::record`]): the file it is in, if there is one,
+    /// and what went wrong.
+    Recorded(Option<PathBuf>, Option<String>),
     /// The page wanted to save a file with this name. It was not let.
     Download(String),
     /// The page closed itself.
@@ -327,29 +332,30 @@ impl Browser {
             while from.read_until(0, &mut line).is_ok_and(|n| n > 0) {
                 line.pop();
                 if let Ok(said) = serde_json::from_slice(&line) {
-                    let (news, started) = {
+                    let (news, started, looked) = {
                         let mut talk = hearing.lock().unwrap();
-                        (talk.hear(said), talk.started)
+                        (talk.hear(said), talk.started, talk.looked.take())
                     };
                     if started && let Some(up) = up.take() {
                         let _ = up.send(());
                     }
-                    for (tab, news) in news {
-                        if matches!(news, News::Picture(_)) {
-                            let _ = still.send(tab);
-                        }
-                        tell(tab, news);
+                    if let Some(looked) = looked {
+                        let _ = still.send(looked);
                     }
+                    news.into_iter().for_each(|(tab, news)| tell(tab, news));
                     hearing.lock().unwrap().next_pictures();
                 }
                 line.clear();
             }
+            let left = hearing.lock().unwrap().films_left();
+            left.into_iter().for_each(|(tab, news)| tell(tab, news));
         });
         Browser { talk, over: None }
     }
 
     /// Ends it and waits until it is gone, for a few seconds at the most.
     pub fn end(mut self) {
+        self.finish();
         let over = self.over.take();
         drop(self);
         if let Some((over, waits)) = over {
@@ -373,6 +379,7 @@ impl Browser {
 
     pub fn close(&self, tab: Tab) {
         self.with(|t| {
+            t.film_left(tab);
             if let Some(page) = t.pages.remove(&tab)
                 && !page.target.is_empty()
             {
