@@ -39,6 +39,7 @@ pub fn run_with_curl(test: &str) {
 }
 
 /// Finds a program of this computer, and on Unix puts it into the only folder that is on the path.
+#[cfg_attr(not(unix), allow(unused_variables))]
 fn put_on_path(home: &Path, program: &str) -> PathBuf {
     let name = format!("{program}{}", std::env::consts::EXE_SUFFIX);
     let found = std::env::split_paths(&std::env::var_os("PATH").unwrap()).map(|dir| dir.join(&name)).find(|file| file.is_file());
