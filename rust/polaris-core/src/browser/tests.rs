@@ -328,6 +328,71 @@ fn a_list_is_shown_where_its_field_was_pressed() {
 }
 
 #[test]
+fn parts_of_a_page_are_pointed_at_beside_it() {
+    let mut other = Other::with_a_page();
+    let world = |id: u32, frame: &str| json!({"context": {"id": id, "name": "polaris", "auxData": {"frameId": frame}}});
+    // Nothing is there yet that could do it.
+    assert!(!other.talk.mark(1, Some(json!({"tool": "select"}))));
+    assert!(other.lines().is_empty());
+    other.event("Runtime.executionContextCreated", world(7, "T1"));
+    other.event("Runtime.executionContextCreated", world(8, "a frame in it"));
+    let told = |n: u32| json!({"name": "polarisTells", "payload": format!("{{\"marks\":{{\"at\":[10,20,30,40],\"n\":{n}}}}}")});
+    assert!(other.event("Runtime.bindingCalled", told(1)).is_empty(), "nobody asked for them");
+    assert!(other.talk.mark(1, Some(json!({"tool": "select"}))));
+    let line = &other.lines()[0]["params"];
+    assert_eq!((line["contextId"].as_i64(), line["expression"].as_str()), (Some(7), Some("polarisMark({\"tool\":\"select\"})")));
+    assert_eq!(other.event("Runtime.bindingCalled", told(1)), [News::Marks(Some([10.0, 20.0, 30.0, 40.0]), 1)]);
+
+    // Three questions, one answer. Then the marks go.
+    other.talk.take_marks(1);
+    let asked = other.lines();
+    assert_eq!(methods(&asked), ["Runtime.evaluate", "Runtime.evaluate", "Page.captureScreenshot"]);
+    let part = json!({"tag": "button", "name": "button#save", "selector": "#save", "html": "<button id=\"save\">\n  Save</button>", "styles": ["color: red"]});
+    let answers = [
+        json!({"result": {"value": {"url": "http://localhost:3000/", "title": "Harbor", "at": [10, 20, 30, 40], "areas": 0, "lines": 0, "parts": [part]}}}),
+        json!({"result": {"value": [{"n": 0, "name": "SaveButton", "file": "src/Save.tsx", "line": 4, "column": 7}, {"n": 9, "name": "Nobody"}]}}),
+        json!({"data": "aGk="}),
+    ];
+    let mut news = vec![];
+    for (line, result) in asked.iter().zip(answers) {
+        news.extend(other.talk.hear(json!({"id": line["id"], "result": result})));
+    }
+    // It is told when they are gone, not before.
+    let goes = other.lines();
+    assert!(news.is_empty() && goes.len() == 1 && goes[0]["params"]["expression"] == "polarisMark(null)", "{news:?}");
+    let mut news = other.talk.hear(json!({"id": goes[0]["id"], "result": {}}));
+    let Some((1, News::Marked(Some(marked)))) = news.pop() else { panic!("{news:?}") };
+    assert!(news.is_empty() && marked.picture == b"hi");
+    assert_eq!((marked.parts[0].component.as_str(), marked.parts[0].source.as_str()), ("SaveButton", "src/Save.tsx:4:7"));
+    let quote = marked.quote(" Wider,\nplease ");
+    let whole = "<preview_annotation>\nPage: http://localhost:3000/\nTitle: Harbor\nComment: Wider,\n  please\nTargets: button#save\n<element_context>\n- <SaveButton>:\n  selector: #save\n  source: src/Save.tsx:4:7\n  html:\n    <button id=\"save\">\n      Save</button>\n  styles:\n    color: red\n</element_context>\n</preview_annotation>";
+    assert_eq!(String::from(quote), whole);
+    let some = Marked { parts: vec![Part::default(), Part::default()], areas: 1, lines: 2, ..Marked::default() };
+    assert_eq!(some.quote("").lines.unwrap().range, "2 selected elements, 1 marked region, 2 drawings");
+
+    // The page goes somewhere else.
+    other.talk.mark(1, Some(json!({"tool": "draw"})));
+    other.talk.take_marks(1);
+    let asked = other.lines();
+    assert_eq!(other.event("Runtime.executionContextsCleared", json!({})), [News::Unmarked]);
+    assert!(other.event("Runtime.executionContextsCleared", json!({})).is_empty());
+    // What was asked before is answered all the same.
+    let last = asked.last().unwrap();
+    assert_eq!(other.talk.hear(json!({"id": last["id"], "error": {"message": "gone"}})), [(1, News::Marked(None))]);
+    assert!(other.lines().is_empty());
+}
+
+#[test]
+fn a_picture_shows_what_was_marked_with_some_of_the_page_around_it() {
+    let at = |at: [f32; 4]| Marked { at, ..Marked::default() };
+    assert_eq!(at([100.0, 50.0, 40.0, 20.0]).cut((800, 600), 1.0), [76, 26, 88, 68]);
+    assert_eq!(at([100.0, 50.0, 40.0, 20.0]).cut((1600, 1200), 2.0), [152, 52, 176, 136]);
+    // Not beyond the picture, also of what was scrolled out of it.
+    assert_eq!(at([-10.0, 590.0, 2000.0, 40.0]).cut((800, 600), 1.0), [0, 566, 800, 34]);
+    assert_eq!(at([900.0, -300.0, 10.0, 10.0]).cut((800, 600), 1.0), [799, 0, 1, 1]);
+}
+
+#[test]
 fn addresses_as_people_type_them() {
     for (typed, meant) in [
         ("localhost:5173", "http://localhost:5173"),
@@ -438,6 +503,7 @@ fn a_browser_is_asked_to_end_and_its_pipe_closed() {
 fn a_browser_of_this_computer_shows_a_page_that_can_be_used() {
     let Some(program) = find() else { return eprintln!("there is no browser here") };
     let page = r#"<!doctype html><title>Harbor</title><body style="margin:0;font:16px sans-serif"><button style="position:absolute;left:0;top:0;width:200px;height:100px" onclick="document.title='Pressed'">Press</button>
+<script>document.querySelector('button').__reactFiber$x={type:'button',_debugSource:{fileName:'src/Press.tsx',lineNumber:4,columnNumber:7},return:{type:function PressButton(){}}}</script>
 <select style="position:absolute;left:0;top:120px;width:200px;height:40px" onchange="document.title=this.value"><option>One<option>Two</select><input style="position:absolute;left:0;top:200px;width:200px;height:40px" oninput="document.title=this.value">
 <p style="position:absolute;left:0;top:260px;width:380px">Some words to select</p><button style="position:absolute;left:220px;top:0;width:100px;height:40px" onclick="navigator.clipboard.writeText('by a button')">Copy</button>
 <button style="position:absolute;left:220px;top:60px;width:100px;height:40px" onclick="getSelection().selectAllChildren(document.querySelector('p'));document.execCommand('copy')">Copy</button><a style="position:absolute;left:220px;top:120px;width:100px;height:40px" href="/other" target="_blank">Another</a><div style="height:3000px">"#;
@@ -459,6 +525,7 @@ fn a_browser_of_this_computer_shows_a_page_that_can_be_used() {
     let mut size = (0, 0);
     let mut wait = |what: &str, until: &mut dyn FnMut(&News) -> bool| {
         let end = Instant::now() + Duration::from_secs(30);
+        let mut others = vec![];
         loop {
             match told.recv_timeout(end.saturating_duration_since(Instant::now())) {
                 Ok((_, n)) => {
@@ -469,8 +536,11 @@ fn a_browser_of_this_computer_shows_a_page_that_can_be_used() {
                     if until(&n) {
                         return size;
                     }
+                    if !matches!(n, News::Picture(_) | News::Shot(_)) {
+                        others.push(n);
+                    }
                 }
-                Err(_) => panic!("{what} did not happen"),
+                Err(_) => panic!("{what} did not happen, but {others:?}"),
             }
         }
     };
@@ -511,6 +581,31 @@ fn a_browser_of_this_computer_shows_a_page_that_can_be_used() {
     wait("a copy by the page's script", &mut |n| *n == News::Copied("by a button".into()));
     click(270.0, 80.0);
     wait("a copy of the page's selection", &mut |n| *n == News::Copied("Some words to select".into()));
+    // Parts of it are pointed at. The page hears nothing of that: its button is not pressed.
+    browser.mark(1, Some(Tool::Select), "rgb(0, 128, 96)", "white");
+    wait("the first tool", &mut |n| *n == News::Pointer("crosshair".into()));
+    click(100.0, 50.0);
+    wait("a button that is marked", &mut |n| *n == News::Marks(Some([0.0, 0.0, 200.0, 100.0]), 1));
+    browser.mark(1, Some(Tool::Area), "rgb(0, 128, 96)", "white");
+    wait("the second tool", &mut |n| *n == News::Pointer("crosshair".into()));
+    for (does, x, y) in [(Mouse::Moved, 230.0, 180.0), (Mouse::Pressed(Button::Left, 1), 230.0, 180.0), (Mouse::Moved, 330.0, 230.0), (Mouse::Released(Button::Left, 1), 330.0, 230.0)] {
+        browser.mouse(1, does, (x * 1.5, y * 1.5), Held::default());
+    }
+    wait("a place that is marked", &mut |n| *n == News::Marks(Some([0.0, 0.0, 330.0, 230.0]), 2));
+    browser.take_marks(1);
+    let mut marked = None;
+    wait("what was marked", &mut |n| {
+        if let News::Marked(m) = n {
+            marked = m.clone();
+        }
+        marked.is_some()
+    });
+    let marked = marked.unwrap();
+    assert_eq!((marked.parts.len(), marked.areas, marked.lines, marked.title.as_str(), marked.at), (1, 1, 0, "ab \u{fc}", [0.0, 0.0, 330.0, 230.0]));
+    let part = &marked.parts[0];
+    assert_eq!((part.selector.as_str(), part.component.as_str(), part.source.as_str()), ("button:nth-of-type(1)", "PressButton", "src/Press.tsx:4:7"));
+    assert!(part.html.starts_with("<button style=") && !part.html.contains("data-polaris") && part.styles.contains(&"width: 200px".to_owned()), "{part:?}");
+    assert!(marked.picture.starts_with(b"\x89PNG"));
     // A page that this one opens may be there before it is heard of.
     click(270.0, 140.0);
     let mut target = String::new();
@@ -539,4 +634,94 @@ fn a_browser_of_this_computer_shows_a_page_that_can_be_used() {
     drop(browser);
     wait("its end", &mut |n| *n == News::Ended);
     let _ = std::fs::remove_dir_all(profile);
+}
+
+/// A page of this computer's own, at the address that comes back.
+fn served(page: String) -> String {
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = server.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        // Browsers open more connections than they use at once: none may keep the others waiting.
+        for mut stream in server.incoming().flatten() {
+            let page = page.clone();
+            std::thread::spawn(move || {
+                let mut ask = [0; 4096];
+                let _ = stream.read(&mut ask);
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{page}", page.len());
+            });
+        }
+    });
+    format!("http://127.0.0.1:{port}/")
+}
+
+/// Once it is said what was marked, a press is the page's again: also when the page is so busy that
+/// the press and the word that the marks are to go wait for it side by side.
+#[test]
+#[ignore = "starts a browser"]
+fn a_browser_of_this_computer_is_rid_of_marks_when_it_tells_them() {
+    let Some(program) = find() else { return eprintln!("there is no browser here") };
+    let page = r#"<!doctype html><title>Busy</title><body style="margin:0"><button style="width:400px;height:300px" onclick="document.title='Pressed '+ ++n">Press</button><script>
+let n=0;setInterval(()=>{const from=performance.now();while(performance.now()-from<90);},100)</script>"#;
+    let profile = std::env::temp_dir().join(format!("polaris-browser-marks-{}", std::process::id()));
+    let (news, told) = mpsc::channel();
+    let browser = Browser::start(&program, &profile, move |tab, n| drop(news.send((tab, n)))).unwrap();
+    let wait = |what: &str, is: &mut dyn FnMut(&News) -> bool| {
+        let end = Instant::now() + Duration::from_secs(10);
+        while !is(&told.recv_timeout(end.saturating_duration_since(Instant::now())).unwrap_or_else(|_| panic!("{what} did not happen")).1) {}
+    };
+    browser.open(1, &served(page.to_owned()), VIEW);
+    browser.show(1, true);
+    wait("the page", &mut |n| matches!(n, News::Place(p) if p.title == "Busy"));
+    for round in 1..=6 {
+        browser.mark(1, Some(Tool::Area), "teal", "white");
+        wait("the tool", &mut |n| *n == News::Pointer("crosshair".into()));
+        browser.take_marks(1);
+        wait("what was marked", &mut |n| matches!(n, News::Marked(Some(_))));
+        for does in [Mouse::Moved, Mouse::Pressed(Button::Left, 1), Mouse::Released(Button::Left, 1)] {
+            browser.mouse(1, does, (150.0, 150.0), Held::default());
+        }
+        let title = format!("Pressed {round}");
+        wait(&title, &mut |n| matches!(n, News::Place(p) if p.title == title));
+    }
+    browser.end();
+    let _ = std::fs::remove_dir_all(&profile);
+}
+
+/// A browser leaves out the pictures of what happens while two are on their way. What a page looks
+/// like in the end is to be seen all the same.
+#[test]
+#[ignore = "starts a browser"]
+fn a_browser_of_this_computer_shows_how_a_page_ends_up() {
+    let Some(program) = find() else { return eprintln!("there is no browser here") };
+    // Noise makes large pictures. At the end the page is empty, and its picture tiny.
+    let page = r#"<!doctype html><title>Noise</title><body style="margin:0"><canvas width="1000" height="700"></canvas><script>
+const c=document.querySelector('canvas').getContext('2d'),d=c.createImageData(1000,700),w=new Uint32Array(d.data.buffer);
+let n=0;onclick=()=>{n=20;const step=()=>{if(--n>0){let s=n*7919+1;for(let i=0;i<w.length;i++){s=s*1664525+1013904223|0;w[i]=s|0xff000000}c.putImageData(d,0,0);setTimeout(step,8)}else c.clearRect(0,0,1000,700)};step()}</script>"#;
+    let profile = std::env::temp_dir().join(format!("polaris-browser-end-{}", std::process::id()));
+    let (news, told) = mpsc::channel();
+    let browser = Browser::start(&program, &profile, move |tab, n| drop(news.send((tab, n)))).unwrap();
+    browser.open(1, &served(page.to_owned()), View::filling((1000, 700), 1.0));
+    browser.show(1, true);
+    // The size of the last picture, once there was none for a while.
+    let last = |wait: Duration| {
+        let mut size = None;
+        while let Ok((_, n)) = told.recv_timeout(wait) {
+            if let News::Picture(png) = n {
+                size = Some(png.len());
+            }
+        }
+        size
+    };
+    assert!(last(Duration::from_secs(3)).is_some_and(|size| size < 40_000), "the page is empty");
+    let ends: Vec<usize> = (0..10)
+        .map(|_| {
+            for does in [Mouse::Moved, Mouse::Pressed(Button::Left, 1), Mouse::Released(Button::Left, 1)] {
+                browser.mouse(1, does, (300.0, 300.0), Held::default());
+            }
+            last(Duration::from_millis(900)).unwrap_or_default()
+        })
+        .collect();
+    browser.end();
+    let _ = std::fs::remove_dir_all(&profile);
+    assert!(ends.iter().all(|size| (1..40_000).contains(size)), "{ends:?}");
 }

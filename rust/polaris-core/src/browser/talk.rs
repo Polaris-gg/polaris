@@ -36,6 +36,11 @@ pub(super) enum Then {
     Icon,
     Pasted(String),
     Shot,
+    Marked,
+    Makers,
+    Pictured,
+    /// The marks are gone, and this is what was marked.
+    Unmarked(Option<Box<Marked>>),
 }
 
 #[derive(Default)]
@@ -72,6 +77,11 @@ pub(super) struct Page {
     /// The field that wants files, and where the list that is open can be picked from.
     pub(super) wants: Option<i64>,
     pub(super) listing: Option<i64>,
+    /// Where the scripts beside the page itself run, not those of the frames in it.
+    pub(super) beside: Option<i64>,
+    /// Parts of it are pointed at, and what is known so far of those that were asked for.
+    pub(super) marking: bool,
+    pub(super) marked: Option<Marked>,
 }
 
 impl Page {
@@ -216,6 +226,14 @@ impl Talk {
             self.tell(tab, "Page.startScreencast", json!({"format": "png", "maxWidth": 16384, "maxHeight": 16384, "everyNthFrame": 1}));
         } else {
             self.tell(tab, "Page.stopScreencast", json!({}));
+        }
+    }
+
+    /// Takes a picture of a page as it is now.
+    pub(super) fn renew(&mut self, tab: Tab) {
+        if self.pages.get(&tab).is_some_and(|page| page.shown && page.is_there()) {
+            self.pictures(tab, false);
+            self.pictures(tab, true);
         }
     }
 
@@ -427,8 +445,20 @@ impl Talk {
                 let words = p["payload"].as_str().filter(|words| !words.is_empty() && page.pressed.is_some_and(|at| at.elapsed() < PRESSED));
                 words.map(|words| (tab, News::Copied(words.to_owned()))).into_iter().collect()
             }
+            "Runtime.executionContextCreated" if p["context"]["name"] == "polaris" && p["context"]["auxData"]["frameId"].as_str() == Some(&page.target) => {
+                page.beside = p["context"]["id"].as_i64();
+                Vec::new()
+            }
+            "Runtime.executionContextsCleared" => {
+                (page.beside, page.marked) = (None, None);
+                std::mem::take(&mut page.marking).then_some((tab, News::Unmarked)).into_iter().collect()
+            }
             "Runtime.bindingCalled" if p["name"] == "polarisTells" => {
                 let said: Value = p["payload"].as_str().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();
+                if said["marks"].is_object() {
+                    let at = serde_json::from_value(said["marks"]["at"].clone()).unwrap_or_default();
+                    return if page.marking { vec![(tab, News::Marks(at, said["marks"]["n"].as_u64().unwrap_or_default() as usize))] } else { Vec::new() };
+                }
                 if let Some(look) = said["pointer"].as_str() {
                     return vec![(tab, News::Pointer(look.to_owned()))];
                 }
@@ -568,6 +598,17 @@ impl Talk {
                 Vec::new()
             }
             Then::Shot => r["data"].as_str().and_then(unbase64).map(|png| (tab, News::Shot(png))).into_iter().collect(),
+            Then::Marked | Then::Makers => {
+                if let Some(page) = self.pages.get_mut(&tab) {
+                    match &mut page.marked {
+                        Some(marked) if matches!(then, Then::Makers) => marked.made(value.clone()),
+                        marked => *marked = serde_json::from_value(value.clone()).ok(),
+                    }
+                }
+                Vec::new()
+            }
+            Then::Pictured => self.all_marked(tab, r["data"].as_str().and_then(unbase64)),
+            Then::Unmarked(marked) => vec![(tab, News::Marked(marked))],
         }
     }
 
@@ -599,7 +640,9 @@ impl Talk {
         for name in ["polarisTells", "polarisCopies"] {
             self.tell(tab, "Runtime.addBinding", json!({"name": name, "executionContextName": "polaris"}));
         }
-        self.tell(tab, "Page.addScriptToEvaluateOnNewDocument", json!({"source": SCRIPT, "worldName": "polaris", "runImmediately": true}));
+        for source in [MARKS, SCRIPT] {
+            self.tell(tab, "Page.addScriptToEvaluateOnNewDocument", json!({"source": source, "worldName": "polaris", "runImmediately": true}));
+        }
         self.tell(tab, "Page.addScriptToEvaluateOnNewDocument", json!({"source": COPIES, "runImmediately": true}));
         self.tell(tab, "Page.setInterceptFileChooserDialog", json!({"enabled": true}));
         self.tell(tab, "Input.setInterceptDrags", json!({"enabled": true}));
@@ -748,6 +791,7 @@ c.write=function(all){try{for(const i of all)if(i.types.includes('text/plain'))i
 pub(super) const SCRIPT: &str = r#"(()=>{
 const tell=w=>polarisTells(JSON.stringify(w));
 let last='',title='',open=null;
+globalThis.polarisAnew=()=>{last=''};
 const name=()=>{if(document.title!==title){title=document.title;tell({title})}};
 if(top===self)addEventListener('DOMContentLoaded',()=>{name();if(document.head)new MutationObserver(name).observe(document.head,{childList:true,subtree:true,characterData:true})});
 const typed=e=>e instanceof HTMLTextAreaElement||e.isContentEditable||e instanceof HTMLInputElement&&!/^(button|submit|reset|checkbox|radio|range|file|color|image)$/.test(e.type);

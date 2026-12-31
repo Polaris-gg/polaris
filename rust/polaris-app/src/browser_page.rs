@@ -5,7 +5,7 @@
 
 use crate::anim;
 use crate::app::*;
-use crate::browser_tab::{ANSWER_ID, DEVICES, Deed, Device, Sign, Tab, Trouble, WebMsg, ZOOM_SAID, address_id};
+use crate::browser_tab::{ANSWER_ID, DEVICES, Deed, Device, Sign, Tab, Trouble, WebMsg, ZOOM_SAID, address_id, tools};
 use crate::chat::quiet;
 use crate::fields;
 use crate::fit::fit;
@@ -109,13 +109,17 @@ impl App {
             again
         ]
         .spacing(2);
+        let (there, marking) = (shown && tab.place.failed.is_none(), tab.marks.is_some());
+        let hint = if marking { "Cancel annotation (Esc)" } else { "Annotate elements, regions, and drawings" };
+        let mark = IconBtn::new("mouse-pointer-click").small().active(marking).on(there.then(|| act(tab, Deed::Mark))).el(t, hint, None, Position::Bottom);
         let kind = PopupKind::Page(tab.id);
         let open = self.popup.as_ref().is_some_and(|p| p.kind == kind);
         let more = IconBtn::new("ellipsis-vertical").small().active(open).on(shown.then_some(Msg::OpenPopup(kind))).el(t, "More", None, Position::Bottom);
         let line = row![
             steps,
             self.address(t, tab),
-            button("camera", "Screenshot", (shown && tab.place.failed.is_none()).then_some(Deed::Shoot)),
+            mark,
+            button("camera", "Screenshot", there.then_some(Deed::Shoot)),
             anim::probe(more, move |r| Msg::PillAt(kind, r)),
         ]
         .spacing(4)
@@ -152,8 +156,11 @@ impl App {
 
     /// The page, and what stands over it.
     fn web_view<'a>(&'a self, t: Tokens, tab: &'a Tab) -> El<'a> {
-        let page = PageView { t, id: tab.id, browser: self.web.browser(), stage: &tab.stage, fit: tab.fit(), pointer: tab.pointer, tell: |id, act| Msg::Web(WebMsg::Act(id, act)) };
+        let page = PageView { t, id: tab.id, browser: self.web.browser(), stage: &tab.stage, fit: tab.fit(), pointer: tab.pointer, marks: tab.marks.is_some(), tell: |id, act| Msg::Web(WebMsg::Act(id, act)) };
         let mut all = stack![page];
+        if let Some(marks) = &tab.marks {
+            all = all.push(tools(t, tab, marks));
+        }
         if tab.zoomed.is_some_and(|at| at.elapsed() < ZOOM_SAID) {
             let words = text(format!("{:.0}%", tab.zoom * 100.0)).size(t.s(12.0)).line_height(iced::Pixels(t.s(16.0))).font(uifont::medium()).color(t.foreground);
             let pill = container(words).padding([4, 10]).style(move |_| container::Style {

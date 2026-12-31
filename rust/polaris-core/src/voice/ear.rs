@@ -333,11 +333,11 @@ mod machine {
         packet_count: u32,
     }
 
-    type Call = extern "C" fn(*const Mutex<Heard>, *mut c_void, *mut Buffer, *const c_void, u32, *const c_void);
+    type Call = extern "C" fn(*const c_void, *mut c_void, *mut Buffer, *const c_void, u32, *const c_void);
 
     #[link(name = "AudioToolbox", kind = "framework")]
     unsafe extern "C" {
-        fn AudioQueueNewInput(format: *const Format, call: Call, user: *const Mutex<Heard>, run_loop: *mut c_void, mode: *const c_void, flags: u32, queue: *mut *mut c_void) -> i32;
+        fn AudioQueueNewInput(format: *const Format, call: Call, user: *const c_void, run_loop: *mut c_void, mode: *const c_void, flags: u32, queue: *mut *mut c_void) -> i32;
         fn AudioQueueAllocateBuffer(queue: *mut c_void, size: u32, buffer: *mut *mut Buffer) -> i32;
         fn AudioQueueEnqueueBuffer(queue: *mut c_void, buffer: *mut Buffer, packets: u32, descriptions: *const c_void) -> i32;
         fn AudioQueueStart(queue: *mut c_void, at: *const c_void) -> i32;
@@ -402,7 +402,7 @@ mod machine {
             let heard = Arc::into_raw(heard.clone());
             let mut queue = std::ptr::null_mut();
             // SAFETY: the format lives until the call is over, `heard` until the queue is gone.
-            if unsafe { AudioQueueNewInput(&format, hear, heard, std::ptr::null_mut(), std::ptr::null(), 0, &mut queue) } != 0 {
+            if unsafe { AudioQueueNewInput(&format, hear, heard.cast(), std::ptr::null_mut(), std::ptr::null(), 0, &mut queue) } != 0 {
                 drop(unsafe { Arc::from_raw(heard) });
                 return Err(Deaf::NoMicrophone);
             }
@@ -429,11 +429,11 @@ mod machine {
         }
     }
 
-    extern "C" fn hear(heard: *const Mutex<Heard>, queue: *mut c_void, buffer: *mut Buffer, _: *const c_void, _: u32, _: *const c_void) {
+    extern "C" fn hear(heard: *const c_void, queue: *mut c_void, buffer: *mut Buffer, _: *const c_void, _: u32, _: *const c_void) {
         // SAFETY: the system hands over a buffer it filled, and `heard` is there as long as the queue.
         unsafe {
             let samples = std::slice::from_raw_parts((*buffer).data, (*buffer).size as usize / 2);
-            (*heard).lock().unwrap_or_else(std::sync::PoisonError::into_inner).take(samples);
+            (*heard.cast::<Mutex<Heard>>()).lock().unwrap_or_else(std::sync::PoisonError::into_inner).take(samples);
             AudioQueueEnqueueBuffer(queue, buffer, 0, std::ptr::null());
         }
     }

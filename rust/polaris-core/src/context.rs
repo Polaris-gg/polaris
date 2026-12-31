@@ -354,7 +354,8 @@ pub fn readable(prompt: &str) -> Cow<'_, str> {
 pub fn headline(prompt: &str) -> Cow<'_, str> {
     let (quotes, words) = split_quotes(prompt);
     match quotes.first().filter(|_| words.trim().is_empty()) {
-        Some(Quote { lines: Some(lines), .. }) if lines.in_terminal() => lines.label().into(),
+        Some(Quote { lines: Some(lines), comment, .. }) if lines.on_page() && !comment.is_empty() => comment.clone().into(),
+        Some(Quote { lines: Some(lines), .. }) if lines.in_terminal() || lines.on_page() => lines.label().into(),
         Some(Quote { lines: Some(lines), .. }) => format!("Review: {}", lines.label()).into(),
         Some(quote) => quote.label().to_owned().into(),
         None => words.into(),
