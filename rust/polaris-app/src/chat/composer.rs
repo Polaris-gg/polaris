@@ -480,7 +480,7 @@ impl App {
             })
             .into();
         if t.dark {
-            card = stack![card, crate::still::still(Sheen(Color { a: 0.031, ..Color::WHITE }, COMPOSER_RADIUS))].into();
+            card = stack![card, crate::still::still(Sheen(Color { a: 0.031, ..Color::WHITE }, COMPOSER_RADIUS)).height(COMPOSER_RADIUS + 2.0)].into();
         }
         // The border's beam (`ComposerFx.tsx`): the running turn's reasoning level, a quieter
         // preview of it while a message is written, the low-usage flash, or the idle beam.
