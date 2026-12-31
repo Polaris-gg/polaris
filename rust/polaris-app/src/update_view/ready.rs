@@ -259,6 +259,8 @@ mod tests {
             return;
         }
         let (mut app, _) = App::new();
+        // Whatever these tests were built as.
+        app.updater.packages.came_as = None;
         assert_eq!(app.update_line(), None, "built here: nothing is asked for");
         app.ticks = FIRST;
         drop(app.update_beat());
