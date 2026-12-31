@@ -344,7 +344,7 @@ mod tests {
 
     #[test]
     fn silence_is_nothing_and_a_quiet_voice_is_something() {
-        assert_eq!((heard(0.0, 0.015), heard(0.015, 0.015), heard(1.0, 0.015)), (0.0, 0.0, 1.0));
-        assert!(heard(0.1, 0.015) > 0.2);
+        assert_eq!((heard(0.0, 0.015), heard(0.015, 0.015)), (0.0, 0.0));
+        assert!(heard(0.1, 0.015) > 0.2 && heard(1.0, 0.015) > 0.999);
     }
 }

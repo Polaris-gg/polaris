@@ -106,8 +106,8 @@ fn bend(x: f32) -> f32 {
     let last = exp(-pow(1.0 / wide, 1.75));
     let bell = max((exp(-pow(abs(l) / wide, 1.75)) - last) / (1.0 - last), 0.0);
     let room = t + 15.0;
-    let from = room * 0.67;
-    let tail = 0.59 * pow(clamp((abs(x - t) - from) / (room - from), 0.0, 1.0), 2.4);
+    let rise = room * 0.67;
+    let tail = 0.59 * pow(clamp((abs(x - t) - rise) / (room - rise), 0.0, 1.0), 2.4);
     return high + 27.0 - peak * (bell + tail);
 }
 

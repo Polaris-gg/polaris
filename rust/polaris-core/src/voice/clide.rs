@@ -24,6 +24,11 @@ pub enum Dictation {
 /// Tells what Clide does, for as long as somebody wants to hear it (`tell` says so). It waits for
 /// one that is not running.
 pub async fn follow(port: u16, key: &str, mut tell: impl FnMut(Dictation) -> bool) {
+    // It goes into a line of the request.
+    if !key.chars().all(|c| c.is_ascii_graphic()) {
+        tell(Dictation::Refused);
+        return;
+    }
     let mut wait = SOON;
     loop {
         match listen(port, key, &mut tell, &mut wait).await {
@@ -121,6 +126,12 @@ mod tests {
         })
         .await;
         assert_eq!(*told.lock().unwrap(), [Dictation::Listens, Dictation::Level(1.0), Dictation::Writes, Dictation::Rests, Dictation::Refused]);
+        follow(port, "clide_1\r\nX: 1", |news| {
+            told.lock().unwrap().push(news);
+            true
+        })
+        .await;
+        assert_eq!(told.lock().unwrap().len(), 6, "a token with a line break in it is none, and nobody is asked");
         let asked = clide.await.unwrap();
         assert_eq!(asked[0], "GET /v1/events HTTP/1.0");
         assert!(asked.contains(&"Authorization: Bearer clide_1".to_owned()));

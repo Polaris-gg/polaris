@@ -245,10 +245,12 @@ mod tests {
         // A plan's menu is under the dialogs, and the dialog that saves a plan over them.
         assert_eq!(topmost(|l| matches!(l, Layer::PlanMenu | Layer::ThreadMenu)), Some(Layer::PlanMenu));
         assert_eq!(topmost(|l| matches!(l, Layer::PlanSave | Layer::Add | Layer::PlanMenu)), Some(Layer::PlanSave));
-        // A thread on its way beside another one is let go of before anything else.
-        assert_eq!(topmost(|_| true), Some(Layer::Drag));
+        // Escape throws away what somebody is saying, wherever the keyboard is; a thread on its way
+        // beside another one is let go of before anything else.
+        assert_eq!(topmost(|_| true), Some(Layer::Voice));
         // While Settings listens for a shortcut, Escape ends that next.
-        let open = |but: &'static [Layer]| topmost(move |l| !but.contains(&l));
+        let open = |but: &'static [Layer]| topmost(move |l| l != Layer::Voice && !but.contains(&l));
+        assert_eq!(open(&[]), Some(Layer::Drag));
         assert_eq!(open(&[Layer::Drag]), Some(Layer::KeywordListen));
         // So does the dialog of a project's action, which stays open after that.
         assert_eq!(open(&[Layer::Drag, Layer::KeywordListen]), Some(Layer::ScriptListen));
