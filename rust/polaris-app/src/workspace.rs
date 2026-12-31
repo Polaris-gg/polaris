@@ -32,6 +32,9 @@ const CARDS: f32 = 1024.0;
 const CARD: f32 = 240.0;
 const GAP: f32 = 12.0;
 
+/// The menu of a document.
+const MENU: f32 = 210.0;
+
 /// The rows of the list of blocks.
 const LIST: f32 = 256.0;
 const LIST_TALL: f32 = 320.0;
@@ -221,7 +224,12 @@ impl App {
     pub(crate) fn doc_update(&mut self, msg: DocMsg) -> Task<Msg> {
         match msg {
             DocMsg::Search(words) => self.workspace.search = words,
-            DocMsg::Menu(id) => self.workspace.menu = Some((id, self.cursor)),
+            // The one of the document on the page hangs from the bar, under its button.
+            DocMsg::Menu(id) => {
+                let t = self.tokens();
+                let at = if self.workspace.open.is_some() { Point::new(self.cursor.x + t.s(12.0 - MENU), t.s(BAR - 2.0)) } else { self.cursor };
+                self.workspace.menu = Some((id, at));
+            }
             DocMsg::Close => {
                 if self.workspace.dialog.take().is_none() {
                     self.workspace.menu = None;
@@ -463,8 +471,7 @@ impl App {
         } else {
             (vec![on("Rename…", "text-cursor-input", DocMsg::AskRename(id.clone())).el(t), delete], 2.0 * 28.0 + 8.0)
         };
-        const WIDTH: f32 = 210.0;
-        Some(ui::floating(t, self.window, ui::menu(t, WIDTH, rows), *at, Size::new(t.s(WIDTH), t.s(height)), Msg::Doc(DocMsg::Close)))
+        Some(ui::floating(t, self.window, ui::menu(t, MENU, rows), *at, Size::new(t.s(MENU), t.s(height)), Msg::Doc(DocMsg::Close)))
     }
 
     pub(crate) fn doc_dialog(&self, t: Tokens) -> Option<El<'_>> {
@@ -515,7 +522,8 @@ fn card<'a>(t: Tokens, doc: &Doc) -> El<'a> {
     .spacing(2);
     let content = container(column![tile(t, 32.0), words].spacing(12)).padding(Padding { top: 16.0, right: 44.0, bottom: 16.0, left: 16.0 }).width(Length::Fill).clip(true);
     let more = ui::icon_btn_small(t, "ellipsis", "More", Msg::Doc(DocMsg::Menu(doc.id.clone())));
-    stack![face(t, content, Msg::OpenDoc(doc.id.clone())), container(more).padding(12).align_right(Length::Fill)].width(Length::Fill).into()
+    let card = stack![face(t, content, Msg::OpenDoc(doc.id.clone())), container(more).padding(12).align_right(Length::Fill)].width(Length::Fill);
+    mouse_area(card).on_right_press(Msg::Doc(DocMsg::Menu(doc.id.clone()))).into()
 }
 
 /// The blocks to pick from for what was typed behind a "/", and how many there are
