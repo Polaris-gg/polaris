@@ -253,7 +253,7 @@ fn saturation(shape: Shape, dark: bool) -> f32 {
 }
 
 /// CSS `hue-rotate(deg)`.
-fn hue_rotate(c: Color, deg: f32) -> Color {
+pub(crate) fn hue_rotate(c: Color, deg: f32) -> Color {
     if deg == 0.0 {
         return c;
     }
@@ -417,7 +417,7 @@ fn blobs_at(list: &[Blob; 9], p: Point) -> [f32; 4] {
 }
 
 /// CSS `brightness()` then `saturate()` on a premultiplied colour (the shader's `filtered`).
-fn filtered(c: [f32; 4], brightness: f32, saturation: f32) -> [f32; 4] {
+pub(crate) fn filtered(c: [f32; 4], brightness: f32, saturation: f32) -> [f32; 4] {
     if c[3] <= 0.0 || (brightness == 1.0 && saturation == 1.0) {
         return c;
     }

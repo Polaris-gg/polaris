@@ -93,6 +93,11 @@ impl Voice {
         *self == Voice::default()
     }
 
+    /// What has to be said in the settings before anybody can write something down.
+    pub fn missing(&self) -> Option<String> {
+        self.address().err().map(|e| e.to_string())
+    }
+
     /// Where a recording goes, or what is missing for that.
     fn address(&self) -> Result<String> {
         if self.clide {

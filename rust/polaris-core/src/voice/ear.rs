@@ -60,6 +60,12 @@ pub struct Ear {
     machine: Option<Box<dyn std::any::Any + Send + Sync>>,
 }
 
+impl std::fmt::Debug for Ear {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Ear")
+    }
+}
+
 impl Ear {
     /// Begins to listen. The first time that can take as long as the system asks for leave, and
     /// always a moment: this is nothing for the window's thread.
@@ -93,9 +99,10 @@ impl Ear {
         Ear { heard, machine: Some(Box::new(stays)) }
     }
 
-    /// How loud it is now, from 0 to 1.
-    pub fn level(&self) -> f32 {
-        open(&self.heard).level
+    /// Says how loud it is, from 0 to 1, whenever it is asked.
+    pub fn level(&self) -> impl Fn() -> f32 + Send + Sync + use<> {
+        let heard = self.heard.clone();
+        move || open(&heard).level
     }
 
     /// There is no room for more.
@@ -499,10 +506,11 @@ mod tests {
         let loud: Vec<i16> = (0..RATE as i32 / 2).map(|n| ((n % 40 - 20) * 300) as i16).collect();
         let ear = Ear::played(loud.clone());
         let since = Instant::now();
-        while ear.level() == 0.0 && since.elapsed() < Duration::from_secs(5) {
+        let level = ear.level();
+        while level() == 0.0 && since.elapsed() < Duration::from_secs(5) {
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(ear.level() > 0.3 && !ear.full());
+        assert!(level() > 0.3 && !ear.full());
         let heard = ear.close();
         assert!(!heard.is_empty() && heard.len() % PIECE == 0);
         assert_eq!(heard[..PIECE], loud[..PIECE]);

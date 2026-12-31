@@ -390,6 +390,7 @@ impl App {
         if self.settings().snapshots {
             right = right.push(IconBtn::new("camera").on(Msg::Snap(crate::snapshots::SnapMsg::Take(polaris_core::snapshot::Mode::Region))).el(t, "Take a snapshot", None, Position::Top));
         }
+        right = right.push(self.voice_button(t, &thread.id));
         if !tight || (asking.is_none() && answer.is_none()) {
             right = right.push(IconBtn::new("paperclip").on(Msg::PickAttachments).el(t, "Attach files", None, Position::Top));
         }
@@ -477,7 +478,12 @@ impl App {
         let st = self.settings();
         let now = std::time::Instant::now();
         let flash = self.quota_low.flashing(now).filter(|_| here);
-        let glow = crate::shot::forced_glow().or_else(|| {
+        // Somebody's voice comes before all of them.
+        let voice = self.voice_sound(&thread.id, here);
+        let glow = crate::shot::forced_glow().filter(|_| voice.is_none()).or_else(|| {
+            if voice.is_some() {
+                return None;
+            }
             // What the running turn was asked, or else what is being written.
             let keyword = st.composer_beam && (running || ready) && {
                 let asked = thread.messages.iter().rev().filter(|_| running).find_map(|m| match m {
@@ -494,7 +500,7 @@ impl App {
         let look = glow.and_then(|g| fx::glow_look(g, t.dark, t.error, since));
         let heat = glow.and_then(|g| if let fx::Glow::Keyword(heat) = g { Some(heat) } else { None });
         // Always mounted, so a beam fades in and out instead of popping, and fire does.
-        card = stack![card, crate::beam::beam(look, COMPOSER_RADIUS), crate::flames::flames(heat, t.dark, COMPOSER_RADIUS)].into();
+        card = stack![card, crate::beam::beam(look, COMPOSER_RADIUS), crate::flames::flames(heat, t.dark, COMPOSER_RADIUS), crate::voice_glow::glow(voice, t.dark, COMPOSER_RADIUS)].into();
         // The list a typed `@`, `/` or `$` opens stands on this card's top edge.
         card = crate::anim::probe(card, Msg::ComposerAt);
 

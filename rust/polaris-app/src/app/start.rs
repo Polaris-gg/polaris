@@ -215,6 +215,7 @@ impl App {
             model_menu: None,
             recall: None,
             keywords: Default::default(),
+            talk: crate::voice::Talk::new(),
             keys: Default::default(),
             choosing: None,
             bench: Default::default(),
