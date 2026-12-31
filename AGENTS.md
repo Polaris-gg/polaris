@@ -15,7 +15,7 @@ Run from `rust/`. Rust 1.95 or later (`merman`, which draws diagrams, needs it).
 | `cargo run -p polaris-app --release`     | Run the app (see "Dev isolation") |
 | `cargo build --release -p polaris-app`   | The one binary, `polaris`         |
 
-CI is `.github/workflows/rust.yml`: check, clippy, test, build and package on Linux, macOS and Windows. Keep platform differences in `polaris-core/src/platform.rs` or a clearly gated block.
+CI is `.github/workflows/rust.yml`: clippy, test, build and package on Linux, macOS and Windows. A pull request is tested everywhere but on Windows on ARM and packaged for Linux only; the rest follows after the merge. Linux and Windows run on Blacksmith's machines, macOS on GitHub's: the repository variable `RUNNERS` set to `blacksmith` moves macOS there too, `github` brings everything back. Keep platform differences in `polaris-core/src/platform.rs` or a clearly gated block.
 
 ## Layout
 
