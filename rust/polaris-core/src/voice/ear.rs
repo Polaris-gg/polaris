@@ -84,19 +84,41 @@ impl Ear {
     /// Hears these samples as if they were spoken now, and then nothing.
     #[cfg(any(debug_assertions, test))]
     fn played(samples: Vec<i16>) -> Ear {
-        use std::sync::mpsc::{RecvTimeoutError, channel};
-        let heard = Shared::default();
+        use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
+        use std::thread::JoinHandle;
+        use std::time::{Duration, Instant};
+        /// Dropped, it ends once it has played what was due by then.
+        struct Player(Option<Sender<()>>, Option<JoinHandle<()>>);
+        impl Drop for Player {
+            fn drop(&mut self) {
+                self.0 = None;
+                if let Some(thread) = self.1.take() {
+                    thread.join().ok();
+                }
+            }
+        }
+        const EACH: Duration = Duration::from_millis(50);
+        let (heard, begun) = (Shared::default(), Instant::now());
         let (stays, ended) = channel::<()>();
-        std::thread::spawn({
+        let thread = std::thread::spawn({
             let heard = heard.clone();
             move || {
                 let mut pieces = samples.chunks(PIECE).chain(std::iter::repeat(&[0; PIECE][..]));
-                while ended.recv_timeout(std::time::Duration::from_millis(50)) == Err(RecvTimeoutError::Timeout) {
-                    open(&heard).take(pieces.next().unwrap_or_default());
+                let mut played = 0;
+                loop {
+                    let goes_on = ended.recv_timeout(EACH) == Err(RecvTimeoutError::Timeout);
+                    // By the clock, also when the computer was busy with other things.
+                    while played < begun.elapsed().as_millis() / EACH.as_millis() {
+                        open(&heard).take(pieces.next().unwrap_or_default());
+                        played += 1;
+                    }
+                    if !goes_on {
+                        return;
+                    }
                 }
             }
         });
-        Ear { heard, machine: Some(Box::new(stays)) }
+        Ear { heard, machine: Some(Box::new(Player(Some(stays), Some(thread)))) }
     }
 
     /// Says how loud it is, from 0 to 1, whenever it is asked.
@@ -503,7 +525,7 @@ mod tests {
 
     #[test]
     fn what_is_heard_is_handed_over_and_ends_with_the_ear() {
-        let loud: Vec<i16> = (0..RATE as i32 / 2).map(|n| ((n % 40 - 20) * 300) as i16).collect();
+        let loud: Vec<i16> = (0..RATE as i32 * 10).map(|n| ((n % 40 - 20) * 300) as i16).collect();
         let ear = Ear::played(loud.clone());
         let since = Instant::now();
         let level = ear.level();
@@ -512,7 +534,7 @@ mod tests {
         }
         assert!(level() > 0.3 && !ear.full());
         let heard = ear.close();
-        assert!(!heard.is_empty() && heard.len() % PIECE == 0);
+        assert!(!heard.is_empty() && heard.len().is_multiple_of(PIECE));
         assert_eq!(heard[..PIECE], loud[..PIECE]);
 
         let mut full = Heard { samples: vec![0; LONGEST - 3], level: 0.0 };

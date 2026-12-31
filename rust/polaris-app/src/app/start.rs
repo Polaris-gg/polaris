@@ -522,7 +522,7 @@ impl App {
             t.draft = polaris_core::questions::carry(&std::mem::take(&mut t.put_by), &t.draft);
         }
         if let Some(t) = app.active_thread.as_deref().and_then(|id| app.thread(id)) {
-            app.editor = text_editor::Content::with_text(&t.draft);
+            app.editor = to_go_on(&t.draft);
         }
         for id in app.store.state.threads.iter().filter(|t| !t.open_questions.is_empty()).map(|t| t.id.clone()).collect::<Vec<_>>() {
             app.reopen_questions(&id);

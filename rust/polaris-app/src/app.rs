@@ -51,6 +51,7 @@ pub use agents::*;
 pub use frost::*;
 pub(crate) use hearing::*;
 pub use msg::*;
+pub(crate) use places::to_go_on;
 pub(crate) use plans::download;
 use places::*;
 use projects::*;
