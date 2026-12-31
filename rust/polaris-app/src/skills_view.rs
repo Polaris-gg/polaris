@@ -554,7 +554,8 @@ impl App {
                         Starts::Anyone => None,
                     });
                 }
-                let command = format!("/{name}");
+                // Codex asks for its skills by a sign of its own. (The composer takes that for every agent.)
+                let command = format!("{}{name}", if agent == ProviderKind::Codex { '$' } else { '/' });
                 let copied = self.copied.as_deref() == Some(command.as_str());
                 let copy = if copied { "Copied".to_owned() } else { format!("Copy {command}") };
                 let mut buttons = vec![ui::btn(copy).icon(if copied { "check" } else { "copy" }).small().on(Msg::CopyText(command)).el(t)];

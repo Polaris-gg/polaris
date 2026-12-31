@@ -167,7 +167,7 @@ A skill is a folder with a `SKILL.md`: a few lines that say what it is for, and 
 - **What lies in the project can be written there**, as it stands in the file (_Source_), and looked at as a page (_Preview_). Ctrl+S or **Save** writes it. Skills with changes that are not saved have a dot; they wait while you look at others, and Polaris asks before it closes. When something else changed the file meanwhile, saving says so and writes over it only when you press it again; **Revert** takes what is in the file.
 - **Everything else is only shown**: yours, those of the repository above the project, and one that a link leads out of the project. (In the project _Computer_, and in one for your home folder, your own skills can be written.)
 - **New skill** makes one in the project, in `.claude/skills` or in `.agents/skills`, empty or from one of four templates of Polaris (`assets/skills/`).
-- _Copy /name_ is for the composer, where `$` lists the same skills. What Claude Code's settings switch off (`skillOverrides`) is marked _Off_, and one that says so in its file _You start it_ or _Agent only_. Those that are off or the agent's alone are not offered after `$`.
+- _Copy /name_ (for Codex _Copy $name_) is for the composer, where `$` lists the same skills. What Claude Code's settings switch off (`skillOverrides`) is marked _Off_, and one that says so in its file _You start it_ or _Agent only_. Those that are off or the agent's alone are not offered after `$`.
 
 Each agent looks in folders of its own (`polaris-core/src/skills.rs`):
 
