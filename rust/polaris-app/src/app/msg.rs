@@ -132,6 +132,7 @@ pub enum Flag {
     ComposerBeam,
     IdleBeam,
     FoldComposer,
+    LiquidMenu,
     Snow,
     Ice,
     UsageAlways,
@@ -461,6 +462,8 @@ pub enum Msg {
     /// The list a word in the composer asks for (`@`, `/`, `$`).
     Mention(crate::mention::MentionMsg),
     Keyword(crate::keywords::KeywordMsg),
+    /// A list of the composer opens (`plus.rs`).
+    PutSign(crate::plus::Put),
     /// Talking into the composer, and its settings.
     Voice(crate::voice::VoiceMsg),
     /// Where the composer's card stands in the window.

@@ -1,5 +1,5 @@
 //! What Polaris puts away by itself (`storageCleanup.ts`): worktrees that no thread needs any more,
-//! and old pictures of web pages. Every rule is off until somebody switches it on, and none takes
+//! and old pictures and recordings of web pages. Every rule is off until somebody switches it on, and none takes
 //! work away: a worktree only goes while everything in it is committed on a branch, and the branch
 //! stays. When its thread goes on, the folder is made again from there (`worktree::bring_back`).
 
@@ -27,7 +27,7 @@ pub struct Rules {
     pub merged: bool,
     /// Worktrees without a commit that the default branch lacks.
     pub unchanged: bool,
-    /// Pictures of web pages that are older than this many days.
+    /// Pictures and recordings of web pages that are older than this many days.
     pub pictures: Option<u32>,
 }
 

@@ -210,6 +210,7 @@ impl App {
         }
         all.snoozed.sort_by_key(|th| th.snoozed_until);
         all.pinned.sort_by_key(|th| pins.iter().position(|pin| *pin == th.id));
+        all.inbox.sort_by_key(|th| self.store.state.place_of(&th.id));
         all
     }
 
@@ -276,7 +277,7 @@ impl App {
         let flight = self.flight(t);
         let lands = flight.and_then(|flight| flight.lands);
         let first = Some((Landing::Pinned(0), Landing::Pinned(0)));
-        let active = Some((Landing::Active, Landing::Active));
+        let active = Some((Landing::Active(0), Landing::Active(0)));
         // While the keys for it are held, the first rows show the number that leads to each.
         let (numbered, mut numbers) = (self.leads.shown && !self.covered(), 0..);
         let mut keys = || numbers.next().filter(|_| numbered).and_then(|n| crate::keys::hint(crate::keys::Action::Nth(n)));
@@ -300,10 +301,10 @@ impl App {
             list = list.taking(key(th), Some((Landing::Pinned(at), Landing::Pinned(at + 1))), self.thread_row(t, th, keys()));
         }
         if flight.is_some() {
-            list = list.taking(7, active, landing::label(t, "Active", lands == Some(Landing::Active)));
+            list = list.taking(7, active, landing::label(t, "Active", matches!(lands, Some(Landing::Active(_)))));
         }
-        for th in &inbox {
-            list = list.taking(key(th), active, self.thread_row(t, th, keys()));
+        for (at, th) in inbox.iter().enumerate() {
+            list = list.taking(key(th), Some((Landing::Active(at), Landing::Active(at + 1))), self.thread_row(t, th, keys()));
         }
         let none = !drafted && pinned.is_empty() && inbox.is_empty() && snoozed.is_empty() && settled.is_empty();
         // A search looks through everything.

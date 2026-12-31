@@ -21,7 +21,7 @@ use iced::widget::operation::{focus, select_all};
 use iced::widget::text_editor;
 use iced::{Size, Task, mouse};
 pub(crate) use marks::{Kept, Marking, tool_of, tools};
-use polaris_core::browser::{self, Asks, Browser, List, Look, News, Place, Question, Tool, View, Visit};
+use polaris_core::browser::{self, Asks, Browser, List, Look, News, Place, Question, Recording, Tool, View, Visit};
 use polaris_core::model::{NewPage, now_secs};
 use polaris_core::platform::{self, Pick};
 use polaris_core::ports::{Scan, Site};
@@ -75,7 +75,8 @@ pub enum Deed {
     ReloadAll,
     /// Opens it in the system's browser.
     Outside,
-    /// Takes a picture of what is in view.
+    /// Takes a picture of what is in view. With Shift the page is recorded instead, until this is
+    /// done once more.
     Shoot,
     /// Parts of it are pointed at for the agent, or not any more. With this tool; and what was
     /// marked goes into the message, which is sent with `true`.
@@ -150,6 +151,8 @@ pub enum WebMsg {
     Links(bool),
     /// New tabs begin like this.
     Begin(NewPage),
+    /// Pages are recorded like this.
+    Films(Recording),
     /// Time has passed: look whether there is something to do.
     Look,
 }
@@ -292,6 +295,8 @@ pub struct Tab {
     pub list: Option<List>,
     /// Parts of it are pointed at.
     pub marks: Option<Marking>,
+    /// It is being recorded.
+    pub filmed: bool,
     /// What can be done about a page that is not there is in sight.
     pub details: bool,
     /// The browser has it.
@@ -320,6 +325,7 @@ impl Tab {
             asks: None,
             list: None,
             marks: None,
+            filmed: false,
             details: false,
             there: false,
             seen: false,
@@ -459,10 +465,15 @@ pub fn shot_mark(file: &Path) -> String {
     format!("picture:{}", file.display())
 }
 
+/// What a picture or a recording of a page is called: after its site, and when it was made.
+fn named(host: &str, at: u64) -> String {
+    let host: String = host.chars().map(|c| if c.is_alphanumeric() || c == '.' { c } else { '-' }).collect();
+    format!("{host}-{at}")
+}
+
 /// Writes a picture of a page into Polaris's folder.
 fn keep(dir: &Path, host: &str, at: u64, png: &[u8]) -> Result<PathBuf, String> {
-    let host: String = host.chars().map(|c| if c.is_alphanumeric() || c == '.' { c } else { '-' }).collect();
-    let file = dir.join(format!("{host}-{at}.png"));
+    let file = dir.join(named(host, at) + ".png");
     std::fs::create_dir_all(dir).and_then(|()| std::fs::write(&file, png)).map_err(|e| e.to_string())?;
     Ok(file)
 }
@@ -554,7 +565,7 @@ impl Web {
     /// The browser is gone: the tabs have to be opened anew.
     fn lost(&mut self) {
         for tab in &mut self.tabs {
-            (tab.there, tab.shown, tab.worn, tab.asks, tab.list, tab.marks) = (false, false, None, None, None, None);
+            (tab.there, tab.shown, tab.worn, tab.asks, tab.list, tab.marks, tab.filmed) = (false, false, None, None, None, None, false);
             tab.place.loading = false;
         }
     }
@@ -675,6 +686,7 @@ impl App {
         }
         let t = self.tokens();
         let (room, bar, inks) = (self.web_room(), t.s(DEVICE_BAR), [t.primary, t.primary_foreground].map(marks::css));
+        let (films, how) = (self.web_dir("recordings"), self.settings().recording);
         let Web { tabs, engine, .. } = &mut self.web;
         let Some(tab) = tabs.iter_mut().find(|tab| tab.id == id) else { return Task::none() };
         let running = if let Engine::On(browser) = engine { tab.there.then_some(&*browser) } else { None };
@@ -695,7 +707,13 @@ impl App {
             Deed::Restart => return self.web_start(),
             Deed::Outside => platform::open_url(&tab.place.url),
             Deed::Shoot => {
-                if let Some(browser) = running {
+                let Some(browser) = running else { return Task::none() };
+                if tab.filmed {
+                    // It counts as recorded until its file is there.
+                    browser.end_recording(id);
+                } else if crate::keys::shift_held() {
+                    tab.filmed = browser.record(id, films.join(named(browser::host(&tab.place.url), now_secs())), how, &inks[0]);
+                } else {
                     browser.shoot(id);
                 }
             }
@@ -886,6 +904,10 @@ impl App {
                 self.store.state.settings.new_page = page;
                 self.persist();
             }
+            WebMsg::Films(how) => {
+                self.store.state.settings.recording = how;
+                self.persist();
+            }
             WebMsg::Found(sites) => {
                 (self.web.sites, self.web.scanning, self.web.scanned) = (Some(sites), false, Some(Instant::now()));
             }
@@ -893,7 +915,27 @@ impl App {
         Task::none()
     }
 
+    /// A page was recorded. Its tab, or the whole browser, may be gone by now.
+    fn web_filmed(&mut self, id: u32, file: Option<PathBuf>, why: Option<String>) {
+        if let Some(tab) = self.web.get_mut(id) {
+            tab.filmed = false;
+        }
+        if let Some(why) = why {
+            self.failed(if file.is_some() { "The recording broke off" } else { "Could not record the page" }, why);
+        }
+        if let Some(file) = file {
+            self.show_film(file);
+        }
+    }
+
     fn web_news(&mut self, id: u32, news: News) -> Task<Msg> {
+        let news = match news {
+            News::Recorded(file, why) => {
+                self.web_filmed(id, file, why);
+                return Task::none();
+            }
+            news => news,
+        };
         let dots = crate::bot::scale().max(0.5) * self.tokens().scale;
         let Some(tab) = self.web.get_mut(id) else { return Task::none() };
         match news {
@@ -958,8 +1000,8 @@ impl App {
                 self.say(Tone::Warn, "Downloads are not saved here", format!("{what} can be saved from your own browser: open the page there."));
             }
             News::Closed => self.close_anywhere(Surface::Browser(id)),
-            // It is on its stage already, and the browser's end is heard of elsewhere.
-            News::Picture(_) | News::Ended => {}
+            // It is on its stage already, and of the others something was made before.
+            News::Picture(_) | News::Recorded(..) | News::Ended => {}
         }
         Task::none()
     }
@@ -1203,6 +1245,51 @@ mod tests {
         assert_eq!(file.file_name().unwrap(), "localhost-5173-12.png");
         assert_eq!(std::fs::read(&file).unwrap(), b"png");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_recording_is_told_when_its_page_is_gone_too() {
+        crate::alone::run("browser_tab::tests::a_page_is_recorded");
+    }
+
+    #[ignore = "`a_recording_is_told_when_its_page_is_gone_too` runs it, as a process of its own"]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_page_is_recorded() {
+        let Some(dir) = crate::alone::folder() else { return };
+        use crate::notes::What;
+        use polaris_core::model::ProviderKind;
+        let work = dir.join("harbor");
+        std::fs::create_dir_all(&work).unwrap();
+        let (mut app, _) = App::new();
+        let project = app.store.add_project(&work).unwrap();
+        let thread = app.store.add_thread(&project, ProviderKind::Claude).unwrap();
+        let tabs = [(); 2].map(|()| app.web.add(thread.clone(), project.clone()));
+        // Without a browser there is nothing to record.
+        drop(app.web_do(tabs[0], Deed::Shoot));
+        assert!(!app.web.get(tabs[0]).unwrap().filmed);
+        for &id in &tabs {
+            app.web.get_mut(id).unwrap().filmed = true;
+        }
+        app.web.close(tabs[1]);
+        let run = app.web.run;
+        let mut recorded = |id: u32, file: Option<&str>, why: Option<&str>| {
+            let before = app.notes.latest();
+            drop(app.update(Msg::Web(WebMsg::News(run, Some((id, News::Recorded(file.map(PathBuf::from), why.map(str::to_owned))))))));
+            let said = app.notes.list.iter().filter(|note| note.id > before).map(|note| match &note.what {
+                What::Film { file } => file.display().to_string(),
+                What::Word { title, .. } => title.clone(),
+                _ => String::new(),
+            });
+            (said.collect::<Vec<_>>(), app.web.get(id).map(|tab| tab.filmed))
+        };
+        assert_eq!(recorded(tabs[0], Some("one.mp4"), None), (vec!["one.mp4".to_owned()], Some(false)));
+        assert_eq!(recorded(tabs[1], Some("two.mp4"), Some("The browser ended.")), (vec!["The recording broke off".to_owned(), "two.mp4".to_owned()], None));
+        assert_eq!(recorded(tabs[0], None, Some("This browser does not make videos.")).0, ["Could not record the page"]);
+        // The settings of recordings are kept, and only when they are others than at first.
+        let kept = |app: &App| serde_json::to_value(&app.store.state.settings).unwrap()["recording"].clone();
+        assert!(kept(&app).is_null());
+        drop(app.update(Msg::Web(WebMsg::Films(Recording { keys: true, ..Recording::default() }))));
+        assert_eq!(kept(&app), serde_json::json!({"rate": 30, "keys": true, "presses": false}));
     }
 
     #[test]

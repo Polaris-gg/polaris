@@ -88,6 +88,8 @@ pub struct App {
     /// The thread whose composer is folded, and the threads that are away from their end
     /// (`feed.rs`).
     pub(crate) composer_folded: Option<String>,
+    /// What the composer's "+" offers is out of it (`plus.rs`).
+    pub(crate) drops_out: bool,
     pub(crate) away: Vec<String>,
     /// Replies quoted in the composer, and comments on lines: they go with the next prompt
     /// (`context::with_quotes`).
@@ -897,6 +899,7 @@ impl App {
             }
             Msg::Mention(m) => return self.mention_update(m),
             Msg::Keyword(m) => return self.keyword_update(m),
+            Msg::PutSign(put) => return self.put_sign(put),
             Msg::Voice(m) => return self.voice_update(m),
             Msg::ComposerAt(r) => self.composer_at = Some(r),
             Msg::Stash(m) => return self.stash_update(m),
@@ -955,6 +958,7 @@ impl App {
                 self.ticks += 1;
                 let threads = &self.store.state.threads;
                 self.scripts.keep(|id| threads.iter().any(|t| t.id == id));
+                self.forget_places();
                 self.refresh_matugen();
                 if std::mem::take(&mut self.save_soon) {
                     self.persist();

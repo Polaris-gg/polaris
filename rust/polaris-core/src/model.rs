@@ -204,6 +204,10 @@ pub struct State {
     /// The threads pinned to the top of the sidebar, in the user's order (`pins.rs`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pins: Vec<String>,
+    /// The active threads the user gave places among each other, in that order. They stand below
+    /// those that go by time.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub placed: Vec<String>,
 }
 
 /// How many clone URLs `recent_clones` keeps.

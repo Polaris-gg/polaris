@@ -125,6 +125,7 @@ impl App {
             opened_drafts: vec![],
             typed_went: false,
             composer_folded: None,
+            drops_out: false,
             away: vec![],
             quotes: vec![],
             comment: None,

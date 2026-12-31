@@ -12,6 +12,7 @@ use iced::widget::{Column, button, column, container, row, space, text_input};
 use crate::ui;
 use crate::uifont::{self, text};
 use iced::{Alignment, Background, Border, Color, Length, Padding};
+use polaris_core::browser::Recording;
 use polaris_core::clock::Hours;
 use polaris_core::model::*;
 
@@ -179,7 +180,7 @@ impl App {
             card(
                 t,
                 Some("Chat"),
-                vec![toggle("Collapse composer on scroll", "Fold the composer of a thread into a single line while you scroll its messages. Click it or start typing to unfold it.", st.fold_composer, Flag::FoldComposer), setting_row(t, "Send shortcut", "Choose when Enter sends a prompt or inserts a new line.", ghost_pick(t, SendKey::ALL.to_vec(), Some(st.send_key), Msg::SetSendKey).into()), setting_row(
+                vec![toggle("Collapse composer on scroll", "Fold the composer of a thread into a single line while you scroll its messages. Click it or start typing to unfold it.", st.fold_composer, Flag::FoldComposer), toggle("Liquid composer menu", "Swap the composer's paperclip for a “+” whose actions (files, commands and skills, file mentions) pop out as liquid chips. In Calm mode the paperclip stays.", st.liquid_menu, Flag::LiquidMenu), setting_row(t, "Send shortcut", "Choose when Enter sends a prompt or inserts a new line.", ghost_pick(t, SendKey::ALL.to_vec(), Some(st.send_key), Msg::SetSendKey).into()), setting_row(
                     t,
                     "Follow-up behavior",
                     // Where Ctrl + Enter is what sends, the button still does the opposite with it.
@@ -561,6 +562,20 @@ impl App {
         ]
     }
 
+    /// How web pages are recorded.
+    fn recordings(&self, t: Tokens) -> [El<'_>; 3] {
+        let now = self.settings().recording;
+        let set = |how: Recording| Msg::Web(WebMsg::Films(how));
+        let rates = Recording::RATES.map(|rate| crate::tasks::Choice(rate.to_string(), format!("{rate} fps")));
+        let picked = rates.iter().find(|choice| choice.0 == now.rate.to_string()).cloned();
+        let rate = ghost_pick(t, rates.to_vec(), picked, move |choice: crate::tasks::Choice| set(Recording { rate: choice.0.parse().unwrap_or(now.rate), ..now }));
+        [
+            setting_row(t, "Browser recording frame rate", "The most pictures a second. 30 fps saves work and space; 60 fps is smoother.", rate.into()),
+            setting_row(t, "Show key presses in recordings", "Write pressed keys and shortcuts into new recordings. Not what is typed into password fields.", sw(t, now.keys, move |keys| set(Recording { keys, ..now }))),
+            setting_row(t, "Show mouse presses in recordings", "Draw a ring where the mouse is pressed or held in new recordings.", sw(t, now.presses, move |presses| set(Recording { presses, ..now }))),
+        ]
+    }
+
     fn s_integrations(&self, t: Tokens) -> Column<'_, Msg> {
         let st = self.settings();
         let places = [("system", "Your default browser"), ("polaris", "Polaris")].map(|(id, name)| crate::tasks::Choice(id.into(), name.into())).to_vec();
@@ -571,8 +586,8 @@ impl App {
             &format!("Where links in the chat and in terminals open: in your default browser, or in a tab beside the chat. With {} held, a link in the chat opens in your default browser either way.", crate::keys::COMMAND),
             ghost_pick(t, places, Some(picked), |c: crate::tasks::Choice| Msg::Web(crate::browser_tab::WebMsg::Links(c.0 == "polaris"))).into(),
         );
-        let [size, zoom, look] = self.new_pages(t);
-        column![card(t, Some("Browser"), vec![links, size, zoom, look]), card(
+        let ([size, zoom, look], [rate, keys, presses]) = (self.new_pages(t), self.recordings(t));
+        column![card(t, Some("Browser"), vec![links, size, zoom, look, rate, keys, presses]), card(
             t,
             Some("Discord"),
             vec![
@@ -735,6 +750,7 @@ pub const SEARCHABLE: &[(&str, Section)] = &[
     ("Start from origin", Section::General),
     ("Submodules", Section::General),
     ("Collapse composer on scroll", Section::General),
+    ("Liquid composer menu", Section::General),
     ("Send shortcut", Section::General),
     ("Follow-up behavior", Section::General),
     ("Response streaming", Section::General),
@@ -813,6 +829,9 @@ pub const SEARCHABLE: &[(&str, Section)] = &[
     ("Default browser viewport", Section::Integrations),
     ("Default browser zoom", Section::Integrations),
     ("Default browser appearance", Section::Integrations),
+    ("Browser recording frame rate", Section::Integrations),
+    ("Show key presses in recordings", Section::Integrations),
+    ("Show mouse presses in recordings", Section::Integrations),
     ("Discord Rich Presence", Section::Integrations),
     ("Show the project on Discord", Section::Integrations),
     ("Show the thread on Discord", Section::Integrations),
@@ -829,7 +848,7 @@ pub const SEARCHABLE: &[(&str, Section)] = &[
     ("Delete inactive worktrees", Section::Storage),
     ("Delete merged worktrees", Section::Storage),
     ("Delete unchanged worktrees", Section::Storage),
-    ("Delete old page screenshots", Section::Storage),
+    ("Delete old screenshots and recordings", Section::Storage),
     ("Wipe data", Section::Storage),
     ("Your devices", Section::Connections),
     ("Pair a device", Section::Connections),

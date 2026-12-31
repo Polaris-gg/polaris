@@ -123,7 +123,7 @@ jobs:
       # Web pages, with the browser this machine has (where it has none, the test says so and ends).
       - name: Test with a real browser
         if: matrix.part == 'Test'
-        run: cargo test -p polaris-core --locked -- --ignored a_browser_of_this_computer
+        run: cargo test -p polaris-core --locked -- --ignored --nocapture a_browser_of_this_computer
 
       - name: Test with the notifications of Windows
         if: runner.os == 'Windows' && matrix.part == 'Test'
