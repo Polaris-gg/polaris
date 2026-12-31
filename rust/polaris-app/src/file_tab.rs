@@ -932,7 +932,7 @@ mod tests {
         // The window stays once for that.
         let before = app.notes.latest();
         drop(app.update(Msg::CloseWindow));
-        assert!(!app.closing && app.notes.latest() > before);
+        assert!(!app.closing && app.notes.latest() > before && crate::leave::STAYED.get() == 1);
         let theirs = ask(&mut app, FilesMsg::Theirs(id));
         see_through(&mut app, theirs).await;
         assert_eq!((text(&app).as_str(), clash(&app), app.files.get(id).unwrap().unsaved()), ("theirs\n", false, false));
@@ -971,7 +971,7 @@ mod tests {
         hand.press(&mut app, caret);
         hand.types(&mut app, "at ");
         drop(app.update(Msg::CloseWindow));
-        assert!(app.closing && now().starts_with("at first"));
+        assert!(app.closing && now().starts_with("at first") && crate::leave::STAYED.get() == 1);
     }
 
     /// The whole app: a box that is ticked in a page of Markdown is ticked in the file.

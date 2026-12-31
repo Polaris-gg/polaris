@@ -21,7 +21,16 @@ It also lets a window come to the front on Wayland, where that takes a token of 
   notification (`polaris-core/src/system_notes.rs`).
 - `src/platform_impl/linux/wayland/window/mod.rs`: `focus_window` uses it. Upstream does nothing.
 
-That function is the only change of the public API. The approach of the drops follows the
+And quitting a program on macOS (⌘Q, the menu, the Dock, the end of the session) asks its windows
+first. Upstream leaves `applicationShouldTerminate:` out, so AppKit ends the process on the spot:
+nothing is saved and nobody is told.
+
+- `src/platform_impl/macos/app_state.rs`: `applicationShouldTerminate:` sends every window a
+  `CloseRequested` and has the system wait. The program then ends its process itself (the event
+  loop cannot be left while the system waits), or says that it stays.
+- `src/platform/macos.rs`: `asked_to_quit` and `stay`, for the program's side of it.
+
+These three functions are the only change of the public API. The approach of the drops follows the
 `wl_data_device` patch for winit 0.30 described in storytold/photocraft#386 (Apache-2.0) and
 emilk/egui#8805; the code here is written against 0.30.13 and smithay-client-toolkit 0.19.2.
 

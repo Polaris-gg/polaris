@@ -4,6 +4,9 @@ use std::time::Duration;
 
 /// How long the program may go on without its window.
 const LIMIT: Duration = Duration::from_secs(5);
+/// The same for a Mac that waits for the end: iced's loop cannot be left then, so there is nothing
+/// to wait for either.
+const SOON: Duration = Duration::from_millis(500);
 
 /// Ends the program soon after `wait`, whatever still runs in it. Once the window is gone, iced
 /// waits for all that runs on the side, and a question to the system that gets no answer would
@@ -12,15 +15,39 @@ const LIMIT: Duration = Duration::from_secs(5);
 pub fn for_certain(wait: Duration) {
     // A test that closes the window goes on.
     if !cfg!(test) {
-        after(wait + LIMIT);
+        after(wait + if awaited() { SOON } else { LIMIT });
     }
+}
+
+/// Whether the system asked the program to quit and waits for its end: ⌘Q on a Mac, "Quit" in the
+/// menu or the Dock, the end of the session. Other systems only close the window.
+fn awaited() -> bool {
+    #[cfg(target_os = "macos")]
+    return winit::platform::macos::asked_to_quit();
+    #[cfg(not(target_os = "macos"))]
+    false
+}
+
+/// The window stays open, for something in it is not saved: whoever asked for the end of the
+/// program is told so.
+pub fn stays() {
+    #[cfg(test)]
+    STAYED.set(STAYED.get() + 1);
+    #[cfg(target_os = "macos")]
+    winit::platform::macos::stay();
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How often the window stayed.
+    pub static STAYED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn after(wait: Duration) {
     std::thread::spawn(move || {
         std::thread::sleep(wait);
         polaris_core::saving::all_written();
-        std::process::exit(0);
+        polaris_core::platform::end_now(0);
     });
 }
 

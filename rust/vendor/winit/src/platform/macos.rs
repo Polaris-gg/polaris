@@ -510,6 +510,18 @@ impl ActiveEventLoopExtMacOS for ActiveEventLoop {
     }
 }
 
+/// Polaris: whether the system asked the program to quit (⌘Q, the menu, the Dock, the end of the
+/// session) and waits for its end. Every window got a `CloseRequested` then. The program has to
+/// end its process itself: the event loop cannot be left while the system waits.
+pub fn asked_to_quit() -> bool {
+    crate::platform_impl::asked_to_quit()
+}
+
+/// Polaris: says that the program stays, although it was asked to quit. For the main thread.
+pub fn stay() {
+    crate::platform_impl::stay();
+}
+
 /// Option as alt behavior.
 ///
 /// The default is `None`.
