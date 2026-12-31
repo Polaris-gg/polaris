@@ -345,7 +345,9 @@ return !!e&&(e.tagName==='IFRAME'||e.tagName.includes('-')||(e.getAttribute('typ
 /// and the color of the rings, and gives back a function for words such as `{png, dots}`,
 /// `{at: [x, y], down}`, `{key, held}` and `{end}`. A page at rest is drawn twice a second, and every
 /// two seconds there is a picture that needs none before it: a browser gives the parts of an MP4 up
-/// to such a one, and by them a player finds its way. The pointer is that of the Electron app.
+/// to such a one, and by them a player finds its way. When a video ends, a browser drops the
+/// pictures its encoder still holds, on a Mac those of the last second: so the last one is written
+/// on for half a second, and what is dropped is of those. The pointer is that of the Electron app.
 const MAKER: &str = r#"async(width,height,rate,ink)=>{
 const type=['video/mp4;codecs=avc1','video/mp4;codecs=avc1.640028','video/mp4;codecs=avc1.42e01e','video/webm;codecs=vp9','video/webm;codecs=vp8','video/webm'].find(t=>MediaRecorder.isTypeSupported(t));
 if(!type)throw new Error('This browser does not make videos.');
@@ -373,7 +375,9 @@ if(w.png){const next=await createImageBitmap(await(await fetch('data:image/png;b
 if('at'in w){at=w.at;if(at&&'down'in w)ring=w.down?{at}:ring&&{at,up:now};else if(ring&&!ring.up)ring=at&&{at}}
 if('key'in w)key=w.key&&{words:w.key,until:w.held?0:now+900};
 if(w.up&&key&&!key.until)key.until=now+900;
-if(w.end){clearInterval(beat);await Promise.race([out.ready,new Promise(done=>setTimeout(done,1000))]);put();recorder.stop();await over;await told;tell({over:true})}}}}"#;
+if(w.end){clearInterval(beat);const rest=ms=>new Promise(done=>setTimeout(done,ms));
+for(let i=0;i<16&&performance.now()<now+1000;i++){await Promise.race([out.ready,rest(500)]);put();await rest(33)}
+recorder.stop();await over;await told;tell({over:true})}}}}"#;
 
 #[cfg(test)]
 mod tests {

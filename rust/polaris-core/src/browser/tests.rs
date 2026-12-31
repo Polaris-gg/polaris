@@ -902,14 +902,16 @@ fn a_browser_of_this_computer_records_a_page() {
     browser.end_recording(1);
     let took = start.elapsed().as_secs_f64();
     let file = recorded(&wait);
-    // How large it is, the color of a corner at some moments from its beginning to its end, and how
-    // long it is. A frame can be shown a little later than the browser says that it is there.
+    // How large it is, the color of a corner at its beginning and at its end, for how long it had
+    // the last one, and how long it is. A frame can be shown a little later than the browser says.
     let kind = file.extension().unwrap().to_string_lossy().into_owned();
     let play = r#"<!doctype html><title>…</title><video muted preload="auto"></video><script>
 const v=document.querySelector('video'),at=t=>new Promise(done=>{v.onseeked=()=>{v.requestVideoFrameCallback(done);setTimeout(done,400)};v.currentTime=t});
-const color=()=>{const c=document.createElement('canvas').getContext('2d',{willReadFrequently:true});c.drawImage(v,0,0,300,150);const [r,g]=c.getImageData(280,140,1,1).data;return r>150&&g<100?'red':g>150&&r<100?'green':'other '+r+' '+g};
+const color=()=>{const c=document.createElement('canvas').getContext('2d',{willReadFrequently:true});c.drawImage(v,0,0,300,150);const [r,g]=c.getImageData(280,140,1,1).data;return r>150&&g<100?'red':g>150&&r<100?'green':'other-'+r+'-'+g};
 v.onerror=()=>document.title='no video: '+v.error.message;
-v.onloadeddata=async()=>{v.onloadeddata=null;await at(1e6);const end=v.duration<1e5?v.duration:v.currentTime;const colors=[];for(let i=0;i<7;i++){await at(.2+(end-.5)*i/6);colors.push(color())}document.title=[v.videoWidth,v.videoHeight,...colors,end.toFixed(2)].join(' ')};
+v.onloadeddata=async()=>{v.onloadeddata=null;await at(1e6);const end=v.duration<1e5?v.duration:v.currentTime;let from=.2,to=end-.05;await at(from);const first=color();await at(to);const last=color();
+for(let i=0;i<7;i++){const half=(from+to)/2;await at(half);if(color()===last)to=half;else from=half}
+document.title=[v.videoWidth,v.videoHeight,first,last,(end-to).toFixed(2),end.toFixed(2)].join(' ')};
 v.src='data:video/KIND;base64,DATA'</script>"#;
     let play = play.replace("KIND", &kind).replace("DATA", &crate::attachment::base64(&std::fs::read(&file).unwrap()));
     browser.open(2, &served(play), View::filling((801, 601), 1.0));
@@ -921,10 +923,13 @@ v.src='data:video/KIND;base64,DATA'</script>"#;
         }
         seen.contains(' ')
     });
-    let (looks, length) = seen.rsplit_once(' ').unwrap();
-    eprintln!("a video of {length} s, made in {took:.2} s, pressed after {pressed:.2} s: {looks}");
-    assert!(looks.starts_with("800 600 red") && looks.ends_with("green"), "{seen}: {}", file.display());
-    assert!(length.parse().is_ok_and(|length: f64| length > 2.0 && length < took + 1.0), "{length} s in {took:.2} s: {}", file.display());
+    let looks: Vec<&str> = seen.split(' ').collect();
+    let [length, green] = [5, 4].map(|n| looks[n].parse::<f64>().unwrap());
+    let about = format!("a video of {length} s, made in {took:.2} s, pressed after {pressed:.2} s, the last color for {green} s: {seen}");
+    eprintln!("{about}");
+    assert_eq!(looks[..4], ["800", "600", "red", "green"], "{about}, {}", file.display());
+    // The second and a half after the press is there to its end.
+    assert!((1.0..2.6).contains(&green) && length > 2.0 && length < took + 1.5, "{about}, {}", file.display());
     // One that is still made when the browser is to end is finished first, also of a page out of sight.
     browser.show(1, false);
     assert!(browser.record(1, dir.join("more"), Recording::default(), "blue"));
