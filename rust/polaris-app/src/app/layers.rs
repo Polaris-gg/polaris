@@ -5,6 +5,8 @@ use super::*;
 /// What can be open over the window and closed with Escape.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Layer {
+    /// Somebody talks into the composer: Escape throws it away.
+    Voice,
     /// A thread on its way from the sidebar to one side of the chat.
     Drag,
     /// Settings is listening for a shortcut: Escape is its "never mind".
@@ -69,7 +71,7 @@ pub(super) enum Layer {
 /// closes.
 pub(super) fn topmost(open: impl Fn(Layer) -> bool) -> Option<Layer> {
     use Layer::*;
-    [Drag, KeywordListen, ScriptListen, Palette, Viewer, Fresh, ModelMenu, Popup, Script, Roblox, TermClose, Rewind, Icon, PlanSave, Ship, NewPull, Add, PlanMenu, Filter, PageList, TermMenu, FileMenu, LinkMenu, ThreadMenu, ProjectMenu, KeywordMenu, Skill, Doc, Comment, Stash, PageAsk, Naming, Picked, Arrange, KeywordField].into_iter().find(|layer| open(*layer))
+    [Voice, Drag, KeywordListen, ScriptListen, Palette, Viewer, Fresh, ModelMenu, Popup, Script, Roblox, TermClose, Rewind, Icon, PlanSave, Ship, NewPull, Add, PlanMenu, Filter, PageList, TermMenu, FileMenu, LinkMenu, ThreadMenu, ProjectMenu, KeywordMenu, Skill, Doc, Comment, Stash, PageAsk, Naming, Picked, Arrange, KeywordField].into_iter().find(|layer| open(*layer))
 }
 
 impl App {
@@ -88,6 +90,7 @@ impl App {
     /// Whether a layer is open over the window.
     pub(super) fn layer_open(&self, layer: Layer) -> bool {
         match layer {
+            Layer::Voice => self.talk.listens(),
             Layer::Drag => self.dragged.is_some(),
             Layer::KeywordListen => self.keywords.listening.is_some() || self.keys.listening.is_some(),
             Layer::Palette => self.palette.is_some(),
@@ -148,6 +151,7 @@ impl App {
     pub(super) fn escape(&self) -> Option<Msg> {
         let open = |layer| self.layer_open(layer);
         Some(match topmost(open)? {
+            Layer::Voice => Msg::Voice(crate::voice::VoiceMsg::Drop),
             Layer::Drag => Msg::Split(crate::split::SplitMsg::Cancel),
             Layer::KeywordListen if self.keys.listening.is_some() => Msg::Keys(crate::keys_view::KeysMsg::Listen(None)),
             Layer::KeywordListen => Msg::Keyword(crate::keywords::KeywordMsg::Listen(None)),
@@ -241,10 +245,12 @@ mod tests {
         // A plan's menu is under the dialogs, and the dialog that saves a plan over them.
         assert_eq!(topmost(|l| matches!(l, Layer::PlanMenu | Layer::ThreadMenu)), Some(Layer::PlanMenu));
         assert_eq!(topmost(|l| matches!(l, Layer::PlanSave | Layer::Add | Layer::PlanMenu)), Some(Layer::PlanSave));
-        // A thread on its way beside another one is let go of before anything else.
-        assert_eq!(topmost(|_| true), Some(Layer::Drag));
+        // Escape throws away what somebody is saying, wherever the keyboard is; a thread on its way
+        // beside another one is let go of before anything else.
+        assert_eq!(topmost(|_| true), Some(Layer::Voice));
         // While Settings listens for a shortcut, Escape ends that next.
-        let open = |but: &'static [Layer]| topmost(move |l| !but.contains(&l));
+        let open = |but: &'static [Layer]| topmost(move |l| l != Layer::Voice && !but.contains(&l));
+        assert_eq!(open(&[]), Some(Layer::Drag));
         assert_eq!(open(&[Layer::Drag]), Some(Layer::KeywordListen));
         // So does the dialog of a project's action, which stays open after that.
         assert_eq!(open(&[Layer::Drag, Layer::KeywordListen]), Some(Layer::ScriptListen));

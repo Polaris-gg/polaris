@@ -157,6 +157,7 @@ impl App {
             event::listen_with(hear_rest),
             iced::time::every(std::time::Duration::from_secs(5)).map(|_| Msg::Tick),
             self.notes.beats(),
+            self.voice_line(),
             // Only while a reply is being written.
             if self.streams.any() { iced::time::every(crate::streamed::LOOK).map(|_| Msg::Streaming) } else { Subscription::none() },
             if self.settings().snapshots {

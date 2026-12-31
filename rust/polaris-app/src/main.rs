@@ -142,6 +142,8 @@ mod usage_charts;
 mod usage_view;
 mod view;
 mod viewer;
+mod voice;
+mod voice_glow;
 mod web_links;
 mod winter;
 mod workspace;

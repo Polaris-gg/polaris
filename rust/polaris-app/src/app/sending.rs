@@ -206,7 +206,7 @@ impl App {
             quotes: std::mem::replace(&mut self.quotes, quotes),
             attachments: std::mem::replace(&mut self.attachments, attachments),
         };
-        self.editor = text_editor::Content::with_text(&text);
+        self.editor = to_go_on(&text);
         if save && let Some(slot) = self.store.thread_mut(&edit.thread_id).and_then(|t| t.queued.get_mut(edit.index)) {
             *slot = message;
         }

@@ -19,6 +19,7 @@ const HERE: &[(&str, &str, &str, &[&str])] = &[
     ("iced (selectable text)", "MIT", "https://github.com/iced-rs/iced", &["assets/iced-NOTICE.md"]),
     ("Lobe Icons", "MIT", "https://github.com/lobehub/lobe-icons", &["assets/models/NOTICE.md", "assets/providers/NOTICE.md", "assets/editors/NOTICE.md"]),
     ("Lucide", "ISC", "https://lucide.dev", &["assets/lucide-NOTICE.md"]),
+    ("voice-glow", "MIT", "https://github.com/Jakubantalik/Libraries.dev", &["assets/voice-glow-NOTICE.md"]),
     ("roblox-studio-mcp", "MIT", "https://github.com/Jecobe/roblox-mcp-on-vinegar", &["../polaris-core/assets/roblox/NOTICE.md", "../polaris-core/assets/roblox/LICENSE"]),
 ];
 
