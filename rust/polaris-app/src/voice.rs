@@ -466,7 +466,7 @@ mod tests {
 
     #[test]
     fn what_is_said_comes_into_the_composer() {
-        crate::alone::run("voice::tests::from_the_button_to_the_words");
+        crate::alone::run_with_curl("voice::tests::from_the_button_to_the_words");
     }
 
     /// A server that gives these answers, one after the other, and says what it was asked.

@@ -20,10 +20,7 @@ pub fn run(test: &str) {
 /// The same with git on its path, but without what else is there: that can be an agent.
 pub fn run_with_git(test: &str) {
     run_with(test, |home| {
-        let name = format!("git{}", std::env::consts::EXE_SUFFIX);
-        let git = std::env::split_paths(&std::env::var_os("PATH").unwrap()).map(|dir| dir.join(&name)).find(|git| git.is_file()).expect("git is on the path");
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&git, home.join(name)).unwrap();
+        let git = put_on_path(home, "git");
         if cfg!(unix) {
             return home.into();
         }
@@ -31,6 +28,24 @@ pub fn run_with_git(test: &str) {
         let shell = git.ancestors().map(|dir| dir.join("bin")).find(|dir| dir.join("sh.exe").is_file());
         std::env::join_paths(git.parent().map(Path::to_owned).into_iter().chain(shell)).unwrap()
     });
+}
+
+/// The same with `curl` on its path. Windows finds its own there without one.
+pub fn run_with_curl(test: &str) {
+    run_with(test, |home| {
+        put_on_path(home, "curl");
+        home.into()
+    });
+}
+
+/// Finds a program of this computer, and on Unix puts it into the only folder that is on the path.
+fn put_on_path(home: &Path, program: &str) -> PathBuf {
+    let name = format!("{program}{}", std::env::consts::EXE_SUFFIX);
+    let found = std::env::split_paths(&std::env::var_os("PATH").unwrap()).map(|dir| dir.join(&name)).find(|file| file.is_file());
+    let found = found.unwrap_or_else(|| panic!("{program} is not on the path"));
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&found, home.join(name)).unwrap();
+    found
 }
 
 fn run_with(test: &str, path: impl Fn(&Path) -> OsString) {
