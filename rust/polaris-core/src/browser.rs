@@ -332,19 +332,17 @@ impl Browser {
             while from.read_until(0, &mut line).is_ok_and(|n| n > 0) {
                 line.pop();
                 if let Ok(said) = serde_json::from_slice(&line) {
-                    let (news, started) = {
+                    let (news, started, looked) = {
                         let mut talk = hearing.lock().unwrap();
-                        (talk.hear(said), talk.started)
+                        (talk.hear(said), talk.started, talk.looked.take())
                     };
                     if started && let Some(up) = up.take() {
                         let _ = up.send(());
                     }
-                    for (tab, news) in news {
-                        if matches!(news, News::Picture(_)) {
-                            let _ = still.send(tab);
-                        }
-                        tell(tab, news);
+                    if let Some(looked) = looked {
+                        let _ = still.send(looked);
                     }
+                    news.into_iter().for_each(|(tab, news)| tell(tab, news));
                     hearing.lock().unwrap().next_pictures();
                 }
                 line.clear();

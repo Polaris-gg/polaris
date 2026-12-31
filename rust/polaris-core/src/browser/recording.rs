@@ -343,14 +343,15 @@ return !!e&&(e.tagName==='IFRAME'||e.tagName.includes('-')||(e.getAttribute('typ
 
 /// What makes the video, in a page of its own. It is given the video's size, the pictures a second
 /// and the color of the rings, and gives back a function for words such as `{png, dots}`,
-/// `{at: [x, y], down}`, `{key, held}` and `{end}`. A page at rest is drawn twice a second, so that
-/// parts of the video come all the time. The pointer is that of the Electron app.
+/// `{at: [x, y], down}`, `{key, held}` and `{end}`. A page at rest is drawn twice a second, and every
+/// two seconds there is a picture that needs none before it: a browser gives the parts of an MP4 up
+/// to such a one, and by them a player finds its way. The pointer is that of the Electron app.
 const MAKER: &str = r#"async(width,height,rate,ink)=>{
 const type=['video/mp4;codecs=avc1','video/mp4;codecs=avc1.640028','video/mp4;codecs=avc1.42e01e','video/webm;codecs=vp9','video/webm;codecs=vp8','video/webm'].find(t=>MediaRecorder.isTypeSupported(t));
 if(!type)throw new Error('This browser does not make videos.');
 const tell=w=>polarisRecords(JSON.stringify(w)),canvas=new OffscreenCanvas(width,height),c=canvas.getContext('2d',{alpha:false});
 const track=new MediaStreamTrackGenerator({kind:'video'}),out=track.writable.getWriter();
-const recorder=new MediaRecorder(new MediaStream([track]),{mimeType:type,videoBitsPerSecond:Math.min(5e7,Math.max(2.5e6,width*height*rate*.05))});
+const recorder=new MediaRecorder(new MediaStream([track]),{mimeType:type,videoKeyFrameIntervalDuration:2000,videoBitsPerSecond:Math.min(5e7,Math.max(2.5e6,width*height*rate*.05))});
 const arrow=new Path2D('M1 1v18l4-4 4 8 3-1.5-4-8H15Z'),kind=type.includes('webm')?'webm':'mp4',over=new Promise(done=>recorder.onstop=done);
 let told=Promise.resolve(),picture=null,dots=1,at=null,ring=null,key=null,anew=false,last=0;
 recorder.onerror=e=>tell({failed:String(e.error&&e.error.message||'The video could not be made.')});
