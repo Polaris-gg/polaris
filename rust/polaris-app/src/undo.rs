@@ -229,7 +229,7 @@ impl App {
         let words = |words: String, ink: Color| text(words).size(t.s(11.0)).line_height(iced::widget::text::LineHeight::Absolute(t.s(16.0).into())).color(ink).wrapping(uifont::Wrapping::None);
         let what = if deed == Deed::Discarded { "draft" } else { "thread" };
         let said = format!("{} {many} {what}{},", deed.word(), if many == 1 { "" } else { "s" });
-        let back = button(words(format!("{}+Z to undo", crate::keys::COMMAND), t.sidebar_foreground).font(uifont::medium())).padding([0, 3]).on_press(Msg::Undo(UndoMsg::Back)).style(|_, _| button::Style::default());
+        let back = button(words(format!("{} to undo", Combo::of("z", true, false, false).label(crate::keys::COMMAND)), t.sidebar_foreground).font(uifont::medium())).padding([0, 3]).on_press(Msg::Undo(UndoMsg::Back)).style(|_, _| button::Style::default());
         let line = row![words(said, t.sidebar_muted), crate::anim::hover(back, t.row_hover, 4.0)].spacing(1).align_y(Alignment::Center);
         let edge = t.sidebar_line;
         let notice = container(line).padding([6, 8]).width(iced::Length::Fill).style(move |_| surface(Color::TRANSPARENT, edge, 8.0));

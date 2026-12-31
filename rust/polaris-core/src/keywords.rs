@@ -73,6 +73,19 @@ const NAMED: [(&str, &str); 14] = [
     ("backspace", "Backspace"),
 ];
 
+/// The command key of a Mac, by its sign. Where that is the command key, Alt and Shift have their
+/// signs as well.
+pub const MAC_COMMAND: &str = "⌘";
+
+/// A key as it is written where the command key is called `command`.
+pub fn cap<'a>(name: &'a str, command: &str) -> &'a str {
+    match name {
+        "Alt" if command == MAC_COMMAND => "⌥",
+        "Shift" if command == MAC_COMMAND => "⇧",
+        name => name,
+    }
+}
+
 /// Whether a key is called F1 to F24. Those are shortcuts without a modifier, too.
 pub fn is_function(key: &str) -> bool {
     key.strip_prefix('f').and_then(|number| number.parse().ok()).is_some_and(|number: u8| (1..=24).contains(&number))
@@ -86,25 +99,18 @@ impl Combo {
     }
 
     /// Its keys one by one, for key caps: `["Ctrl", "Alt", "K"]`. `command` is what this
-    /// system calls its command key ("Ctrl", or "Cmd" on a Mac).
+    /// system calls its command key ("Ctrl", or [`MAC_COMMAND`], which comes last there).
     pub fn caps(&self, command: &str) -> Vec<String> {
-        let mut caps = Vec::new();
-        if self.command {
-            caps.push(command.to_owned());
-        }
-        if self.alt {
-            caps.push("Alt".to_owned());
-        }
-        if self.shift {
-            caps.push("Shift".to_owned());
-        }
+        let first = command != MAC_COMMAND;
+        let held = [(self.command && first, command), (self.alt, "Alt"), (self.shift, "Shift"), (self.command && !first, command)];
+        let mut caps: Vec<String> = held.into_iter().filter(|(on, _)| *on).map(|(_, name)| cap(name, command).to_owned()).collect();
         caps.push(NAMED.iter().find(|(key, _)| *key == self.key).map_or_else(|| self.key.to_uppercase(), |(_, shown)| (*shown).to_owned()));
         caps
     }
 
-    /// "Ctrl+Alt+K".
+    /// "Ctrl+Alt+K", and "⌥⌘K" on a Mac.
     pub fn label(&self, command: &str) -> String {
-        self.caps(command).join("+")
+        self.caps(command).join(if command == MAC_COMMAND { "" } else { "+" })
     }
 
     /// What is wrong with it as a shortcut by itself, whatever else is bound: it must be a key
@@ -116,7 +122,7 @@ impl Combo {
         if !one && !function && !NAMED.iter().any(|(key, _)| *key == self.key) {
             return Some("A shortcut is one key, with its modifiers.".to_owned());
         }
-        (!self.command && !self.alt && !function).then(|| format!("A shortcut needs {command} or Alt held with the key."))
+        (!self.command && !self.alt && !function).then(|| format!("A shortcut needs {command} or {} held with the key.", cap("Alt", command)))
     }
 }
 
@@ -309,7 +315,9 @@ mod tests {
         let combo = Combo::of("K", true, true, false);
         assert_eq!(combo.key, "k", "the key is kept in lower case, however it was pressed");
         assert_eq!(combo.caps("Ctrl"), ["Ctrl", "Alt", "K"]);
-        assert_eq!(combo.label("Cmd"), "Cmd+Alt+K");
+        // As the Electron app writes them on a Mac (`formatShortcutLabel`).
+        assert_eq!((combo.label(MAC_COMMAND), combo.caps(MAC_COMMAND).len()), ("⌥⌘K".to_owned(), 3));
+        assert_eq!(Combo::of("enter", true, true, true).label(MAC_COMMAND), "⌥⇧⌘Enter");
         assert_eq!(Combo::of("1", false, true, true).label("Ctrl"), "Alt+Shift+1");
     }
 
@@ -319,7 +327,7 @@ mod tests {
         assert_eq!(Combo::of("k", true, false, true).fault("Ctrl"), None);
         // Shift alone types the capital; no modifier at all types the letter.
         assert_eq!(Combo::of("k", false, false, true).fault("Ctrl").as_deref(), Some("A shortcut needs Ctrl or Alt held with the key."));
-        assert_eq!(Combo::of("k", false, false, false).fault("Cmd").as_deref(), Some("A shortcut needs Cmd or Alt held with the key."));
+        assert_eq!(Combo::of("k", false, false, false).fault(MAC_COMMAND).as_deref(), Some("A shortcut needs ⌘ or ⌥ held with the key."));
         // One key, and one that shows.
         assert!(Combo::of("", true, false, false).fault("Ctrl").is_some());
         assert!(Combo::of("ab", true, false, false).fault("Ctrl").is_some());

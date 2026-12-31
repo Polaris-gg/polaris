@@ -10,7 +10,7 @@ use crate::uifont::{self, Wrapping, text};
 use crate::view::*;
 use iced::widget::{Column, Row, button, column, container, mouse_area, row, space};
 use iced::{Alignment, Length, Task};
-use polaris_core::keywords::Combo;
+use polaris_core::keywords::{Combo, MAC_COMMAND, cap};
 
 /// The list's search field.
 const SEARCH: &str = "keys-search";
@@ -129,15 +129,19 @@ impl App {
     pub(crate) fn keys_page(&self, t: Tokens) -> Column<'_, Msg> {
         let typed = self.keys.search.as_deref().unwrap_or_default().to_lowercase();
         let wanted = |what: &str, caps: &[String]| {
-            let hay = format!("{what} {}", caps.join("+")).to_lowercase();
+            // On a Mac by the names of the signs, too: "cmd+shift+m".
+            let name = |cap: &String| [(MAC_COMMAND, "cmd"), ("⌥", "alt"), ("⇧", "shift")].into_iter().find(|(sign, _)| sign == cap).map_or(cap.clone(), |(_, name)| name.to_owned());
+            let mut names: Vec<String> = caps.iter().map(name).collect();
+            names.sort_by_key(|name| name != "cmd");
+            let hay = format!("{what} {} {}", caps.join("+"), names.join("+")).to_lowercase();
             typed.split_whitespace().all(|word| hay.contains(word))
         };
-        let own = |keys: &[&str]| keys.iter().map(|key| (*key).to_owned()).collect::<Vec<_>>();
+        let own = |keys: &[&str]| keys.iter().map(|key| cap(key, COMMAND).to_owned()).collect::<Vec<_>>();
         let of = |keys: &Combo| keys.caps(COMMAND);
         // While a terminal or a page has the keys, only a few of the app's shortcuts hold.
         let everywhere = || SHORTCUTS.iter().enumerate().filter(|(_, s)| keys::EVERYWHERE.contains(&s.action)).filter_map(|(at, s)| Some((s.what.to_owned(), of(&keys::keys_of(at)?))));
-        let terminal = crate::term_keys::OWN.iter().map(|(own, .., what)| ((*what).to_owned(), crate::term_keys::caps(*own))).chain(everywhere());
-        let page = crate::page_keys::OWN.iter().map(|(own, .., what)| ((*what).to_owned(), crate::page_keys::caps(*own))).chain(everywhere());
+        let terminal = crate::term_keys::OWN.iter().map(|(own, .., what)| ((*what).to_owned(), of(&crate::term_keys::keys(*own)))).chain(everywhere());
+        let page = crate::page_keys::OWN.iter().map(|(own, .., what)| ((*what).to_owned(), of(&crate::page_keys::keys(*own)))).chain(everywhere());
         let typing = [
             ("Send the message", own(&["Enter"])),
             ("Send it the other way: at once, or into the queue", own(&[COMMAND, "Enter"])),
@@ -235,7 +239,7 @@ fn caps<'a>(t: Tokens, keys: &[String]) -> El<'a> {
 /// what to press stands there. Without keys it says what it is for.
 pub(crate) fn keys_button<'a>(t: Tokens, keys: Option<&Combo>, listening: bool, listen: impl Fn(bool) -> Msg) -> El<'a> {
     if listening {
-        let ask = container(text(format!("Press {COMMAND} or Alt with a key…")).size(t.s(12.0)).color(t.primary_text).wrapping(Wrapping::None)).center_y(t.s(24.0)).padding([0, 8]);
+        let ask = container(text(format!("Press {COMMAND} or {} with a key…", cap("Alt", COMMAND))).size(t.s(12.0)).color(t.primary_text).wrapping(Wrapping::None)).center_y(t.s(24.0)).padding([0, 8]);
         let ask = ask.style(move |_| surface(fade(t.primary, 0.1), fade(t.primary_text, 0.55), 6.0));
         return row![ask, ui::btn("Cancel").small().ghost().on(listen(false)).el(t)].spacing(6).align_y(Alignment::Center).into();
     }
@@ -282,16 +286,16 @@ mod tests {
         // While a row listens the keys are its answer, and do nothing else.
         page(&mut app, KeysMsg::Listen(Some(sidebar)));
         press(&mut app, "U");
-        assert_eq!((clash(&app), app.keys.listening), (Some((with("U"), Some(usage))), Some(sidebar)));
-        assert!(app.page == settings && label(sidebar) == Some(with("B")));
+        assert_eq!((clash(&app), app.keys.listening), (Some((keys::said("U"), Some(usage))), Some(sidebar)));
+        assert!(app.page == settings && label(sidebar) == Some(keys::said("B")));
         // What a text field does with them nobody can give up. The next ones may be free.
         press(&mut app, "C");
-        assert_eq!(clash(&app), Some((with("C"), None)));
+        assert_eq!(clash(&app), Some((keys::said("C"), None)));
         page(&mut app, KeysMsg::Take);
-        assert_eq!((clash(&app), app.keys.listening, label(sidebar)), (None, Some(sidebar), Some(with("B"))));
+        assert_eq!((clash(&app), app.keys.listening, label(sidebar)), (None, Some(sidebar), Some(keys::said("B"))));
         press(&mut app, "U");
         page(&mut app, KeysMsg::Take);
-        assert_eq!((app.keys.listening, label(sidebar), label(usage)), (None, Some(with("U")), None));
+        assert_eq!((app.keys.listening, label(sidebar), label(usage)), (None, Some(keys::said("U")), None));
         let closed = app.sidebar_closed;
         press(&mut app, "B");
         assert_eq!(app.sidebar_closed, closed, "they do nothing any more");
@@ -300,12 +304,12 @@ mod tests {
 
         // The row that gave them up asks for them again. Escape leaves things as they are.
         page(&mut app, KeysMsg::Reset(usage));
-        assert_eq!((clash(&app), app.keys.listening), (Some((with("U"), Some(sidebar))), Some(usage)));
+        assert_eq!((clash(&app), app.keys.listening), (Some((keys::said("U"), Some(sidebar))), Some(usage)));
         crate::alone::keys(&mut app, "escape", false);
         assert_eq!((app.keys.listening, app.page, label(usage)), (None, settings, None));
         page(&mut app, KeysMsg::Reset(sidebar));
         page(&mut app, KeysMsg::Reset(usage));
-        assert_eq!((label(sidebar), label(usage)), (Some(with("B")), Some(with("U"))));
+        assert_eq!((label(sidebar), label(usage)), (Some(keys::said("B")), Some(keys::said("U"))));
         assert!(app.settings().shortcuts.is_empty(), "all as they came");
 
         // A function key does without another key, but not while something else has a use for it.
@@ -322,7 +326,7 @@ mod tests {
         // The next start has them.
         app.store.save().unwrap();
         keys::bind(&Default::default(), &[]);
-        assert_eq!(label(usage), Some(with("U")));
+        assert_eq!(label(usage), Some(keys::said("U")));
         let (mut app, _) = App::new();
         assert_eq!((label(usage).as_deref(), label(pin)), (Some("F9"), None));
 
@@ -334,7 +338,7 @@ mod tests {
         page(&mut app, KeysMsg::ResetAll);
         assert_eq!(app.settings().shortcuts.len(), 2);
         page(&mut app, KeysMsg::ResetAll);
-        assert_eq!((app.settings().shortcuts.len(), label(usage), label(pin)), (0, Some(with("U")), Some(with("Shift+P"))));
+        assert_eq!((app.settings().shortcuts.len(), label(usage), label(pin)), (0, Some(keys::said("U")), Some(keys::said("Shift+P"))));
 
         // A keyword that had the keys before the app came to use them keeps them.
         drop(app.update(Msg::SelectThread(thread)));
@@ -345,12 +349,12 @@ mod tests {
         crate::alone::keys(&mut app, &with("Shift+P"), false);
         assert_eq!(app.editor.text().trim(), "the outer pier");
         page(&mut app, KeysMsg::Reset(pin));
-        assert_eq!(clash(&app), Some((with("Shift+P"), None)));
+        assert_eq!(clash(&app), Some((keys::said("Shift+P"), None)));
         // Another page ends the listening.
         drop(app.update(Msg::GoHome));
         assert!(app.keys.listening.is_none() && app.keys.clash.is_none());
         drop(app.update(Msg::Keyword(KeywordMsg::Remove(0))));
-        assert_eq!(label(pin), Some(with("Shift+P")));
+        assert_eq!(label(pin), Some(keys::said("Shift+P")));
     }
 
     #[test]

@@ -6,6 +6,7 @@ use iced::keyboard::key::{Named, Physical};
 use iced::keyboard::{Key, Modifiers};
 use iced::mouse;
 use polaris_core::browser::{self, Held};
+use polaris_core::keywords::Combo;
 
 /// The app's own keys while a page has the focus. Every other one is the page's, but for the few
 /// shortcuts that hold everywhere (`keys::EVERYWHERE`).
@@ -41,10 +42,9 @@ pub fn own(key: &Key, held: Modifiers) -> Option<Own> {
     }
 }
 
-/// Its keys, as they are written on them.
-pub fn caps(own: Own) -> Vec<String> {
+pub fn keys(own: Own) -> Combo {
     let (_, key, shift, _) = OWN.iter().find(|(o, ..)| *o == own).expect("all are in the list");
-    [crate::keys::COMMAND].into_iter().chain(shift.then_some("Shift")).chain([*key]).map(str::to_owned).collect()
+    Combo::of(key, true, false, *shift)
 }
 
 pub fn held(keys: Modifiers) -> Held {
@@ -245,7 +245,7 @@ mod tests {
         for (k, held) in [("r", command | Modifiers::SHIFT), ("r", Modifiers::empty()), ("J", command | Modifiers::SHIFT), ("j", command), ("k", command), ("c", command), ("0", command | Modifiers::ALT)] {
             assert_eq!(own(&key(k), held), None, "{k}");
         }
-        assert_eq!((caps(Own::Reload), caps(Own::Larger)), (vec![crate::keys::COMMAND.into(), "R".into()], vec![crate::keys::COMMAND.into(), "+".into()]));
+        assert_eq!([Own::Reload, Own::Larger].map(|own| keys(own).caps(crate::keys::COMMAND)), [[crate::keys::COMMAND, "R"], [crate::keys::COMMAND, "+"]]);
     }
 
     #[test]
