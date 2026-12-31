@@ -223,3 +223,148 @@ pub(crate) fn tools<'a>(t: Tokens, tab: &Tab, marks: &Marking) -> El<'a> {
     });
     container(solid(bar)).center_x(Length::Fill).padding(10).into()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::alone::{Hand, see_through};
+    use polaris_core::browser::Part;
+    use polaris_core::model::{Message, ProviderKind};
+
+    fn picture(width: u32, height: u32) -> Vec<u8> {
+        let mut png = std::io::Cursor::new(vec![]);
+        image::RgbaImage::from_pixel(width, height, image::Rgba([10, 120, 200, 255])).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        png.into_inner()
+    }
+
+    fn marked() -> Marked {
+        let part = Part { tag: "button".into(), name: "button#save".into(), selector: "#save".into(), html: "<button id=\"save\">Save</button>".into(), ..Part::default() };
+        Marked { url: "http://localhost:3000/".into(), title: "Shop".into(), at: [30.0, 40.0, 20.0, 10.0], parts: vec![part], picture: picture(200, 100), ..Marked::default() }
+    }
+
+    #[test]
+    fn the_card_stands_where_the_page_has_room_for_it() {
+        let page = Rectangle { x: 100.0, y: 50.0, width: 1000.0, height: 600.0 };
+        let stands = |x: f32, y: f32, width: f32, height: f32| {
+            let at = stands(Size::new(360.0, 48.0), Rectangle { x: 100.0 + x, y: 50.0 + y, width, height }, page);
+            (at.x - 100.0, at.y - 50.0)
+        };
+        assert_eq!(stands(40.0, 100.0, 200.0, 50.0), (248.0, 100.0), "on the right");
+        assert_eq!(stands(700.0, 100.0, 200.0, 50.0), (332.0, 100.0), "on the left");
+        assert_eq!(stands(50.0, 100.0, 900.0, 50.0), (590.0, 158.0), "under it");
+        assert_eq!(stands(50.0, 500.0, 900.0, 90.0), (590.0, 444.0), "over it");
+        assert_eq!(stands(0.0, 0.0, 1000.0, 600.0), (632.0, 544.0), "on it, where nothing else is left");
+        // Something that is scrolled out of sight.
+        assert_eq!(stands(40.0, -300.0, 200.0, 50.0), (248.0, 8.0));
+    }
+
+    #[test]
+    fn the_tools_have_keys() {
+        assert_eq!(['v', 'R', 'd', 'e', 'x'].map(tool_of), [Some(Tool::Select), Some(Tool::Area), Some(Tool::Draw), Some(Tool::Erase), None]);
+        assert_eq!(TOOLS.map(|(tool, ..)| tool), Tool::ALL);
+        assert_eq!(css(Color::from_rgb8(1, 20, 255)), "rgb(1, 20, 255)");
+    }
+
+    #[test]
+    fn the_picture_is_of_the_marks_and_what_is_around_them() {
+        let dir = std::env::temp_dir().join(format!("polaris-page-marks-{}", std::process::id()));
+        let file = cut(&marked(), 1.0, &dir).unwrap();
+        // 24 around it: from 6 to 74, and from 16 to 74.
+        assert_eq!((file.name.as_str(), image::image_dimensions(&file.path).unwrap()), ("annotation.png", (68, 58)));
+        // The picture has two pixels for one of the page, and ends before the marks do.
+        let file = cut(&marked(), 2.0, &dir).unwrap();
+        assert_eq!(image::image_dimensions(&file.path).unwrap(), (136, 68));
+        assert!(cut(&Marked { picture: vec![], ..marked() }, 1.0, &dir).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_comment_grows_with_its_lines_to_four() {
+        let lines = |words: &str| Marking { words: text_editor::Content::with_text(words), ..Marking::default() }.lines();
+        assert_eq!([lines(""), lines("Wider"), lines("Wider\nand taller"), lines(&"wider ".repeat(9)), lines(&"a\n".repeat(9))], [1, 1, 2, 2, 4]);
+    }
+
+    #[test]
+    fn what_is_marked_goes_into_the_message() {
+        crate::alone::run("browser_tab::marks::tests::from_the_page_to_the_message");
+    }
+
+    #[ignore = "`what_is_marked_goes_into_the_message` runs it, as a process of its own"]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn from_the_page_to_the_message() {
+        let Some(dir) = crate::alone::folder() else { return };
+        let work = dir.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let (mut app, _) = App::new();
+        let app = &mut app;
+        app.window = Size::new(1366.0, 768.0);
+        let project = app.store.add_project(&work).unwrap();
+        let [one, two] = [(); 2].map(|()| app.store.add_thread(&project, ProviderKind::Claude).unwrap());
+        drop(app.update(Msg::SelectThread(one.clone())));
+        let page = app.web.add(one.clone(), project);
+        app.web.get_mut(page).unwrap().place.url = "http://localhost:3000/".into();
+        app.show_surface(Surface::Browser(page));
+        drop(app.update(Msg::Nothing));
+        let mut hand = Hand::new().await;
+        let begin = |app: &mut App| app.web.get_mut(page).unwrap().marks = Some(Marking::default());
+        let words = |app: &App| app.web.get(page).unwrap().marks.as_ref().unwrap().words.text();
+
+        // Keys on the page are the tools', and nobody else's.
+        begin(app);
+        hand.look(app);
+        assert!(app.web.marking().is_some() && app.marks_layer(app.tokens()).is_none(), "nothing is marked yet");
+        hand.focus(app, page_view::id(page));
+        hand.types(app, "x ");
+        assert_eq!((app.editor.text().trim(), app.web.marking().is_some()), ("", true));
+        hand.keys(app, "escape");
+        assert!(app.web.marking().is_none());
+
+        // Something is marked, and said about it. Without words it goes, too.
+        begin(app);
+        drop(app.web_news(page, News::Marks(Some([30.0, 40.0, 20.0, 10.0]), 1)));
+        assert!(app.marks_layer(app.tokens()).is_some());
+        hand.focus(app, FIELD.into());
+        hand.types(app, "wider");
+        hand.keys(app, "shift+enter");
+        hand.types(app, "please");
+        assert_eq!(words(app).trim_end(), "wider\nplease");
+        hand.keys(app, "enter");
+        assert_eq!(app.web.get(page).unwrap().marks.as_ref().unwrap().taken, Some(false));
+        hand.keys(app, "ctrl+enter");
+        assert_eq!(app.web.get(page).unwrap().marks.as_ref().unwrap().taken, Some(false), "it is on its way already");
+        let task = app.web_news(page, News::Marked(Some(Box::new(marked()))));
+        assert!(app.web.marking().is_none());
+        see_through(app, task).await;
+        let quote = &app.quotes_in(&one)[0];
+        assert_eq!((quote.comment.as_str(), quote.lines.as_ref().unwrap().label().as_str()), ("wider\nplease", "button#save on localhost:3000"));
+        assert_eq!(app.attachments.iter().map(|file| file.name.as_str()).collect::<Vec<_>>(), ["annotation.png"]);
+
+        // The browser made no picture. The rest is kept, and it is said.
+        begin(app);
+        drop(app.web_news(page, News::Marks(Some([30.0, 40.0, 20.0, 10.0]), 2)));
+        drop(app.web_do(page, Deed::Take(false)));
+        let task = app.web_news(page, News::Marked(Some(Box::new(Marked { picture: vec![], ..marked() }))));
+        see_through(app, task).await;
+        assert_eq!((app.quotes_in(&one).len(), app.attachments.len()), (2, 1));
+        assert!(app.notes.title_after(0).is_some_and(|title| title.contains("without the screenshot")));
+
+        // Another thread is on screen by the time it is there.
+        begin(app);
+        drop(app.web_news(page, News::Marks(Some([30.0, 40.0, 20.0, 10.0]), 1)));
+        drop(app.web_do(page, Deed::Take(true)));
+        drop(app.update(Msg::SelectThread(two.clone())));
+        let task = app.web_news(page, News::Marked(Some(Box::new(marked()))));
+        see_through(app, task).await;
+        assert_eq!((app.quotes_in(&one).len(), app.quotes_in(&two).len(), app.attachments.len()), (3, 0, 0));
+        assert!(app.thread(&one).unwrap().messages.is_empty(), "what nobody sees is not sent");
+        drop(app.update(Msg::SelectThread(one.clone())));
+        assert_eq!(app.attachments.len(), 2);
+
+        // With Ctrl it is sent, with all that waits in the composer.
+        let kept = Kept { thread: one.clone(), quote: marked().quote("go"), picture: Err("none".into()), send: true };
+        drop(app.update(Msg::Web(WebMsg::Marked(Box::new(kept)))));
+        let Some(Message::User { text, attachments, .. }) = app.thread(&one).unwrap().messages.first() else { panic!("it was not sent") };
+        assert_eq!((text.matches("<preview_annotation>").count(), attachments.len()), (4, 2));
+        assert!(app.quotes_in(&one).is_empty());
+    }
+}

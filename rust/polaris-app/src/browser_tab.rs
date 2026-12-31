@@ -700,7 +700,10 @@ impl App {
                 }
             }
             Deed::Mark | Deed::Tool(_) => {
-                let Some(browser) = running else { return Task::none() };
+                let Some(browser) = running else {
+                    tab.marks = None;
+                    return Task::none();
+                };
                 let tool = if let Deed::Tool(tool) = deed { Some(tool) } else { tab.marks.is_none().then(Tool::default) };
                 let begun = browser.mark(id, tool, &inks[0], &inks[1]);
                 match tool.filter(|_| begun) {
