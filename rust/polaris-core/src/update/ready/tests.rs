@@ -169,6 +169,8 @@ async fn a_copy_is_replaced_with_what_lies_ready() {
             }
         }
         assert!(!form.place().with_extension("update").exists());
+        #[cfg(target_os = "macos")]
+        guarded(form.place(), &root.join("guarded.app")).await;
     }
     let gone = look_at(&serve(root.join("nothing")), Line::Newest, &forms[0], &build(OURS), "0.2.0").await;
     assert_eq!(gone.unwrap_err().to_string(), "GitHub answered 404");
@@ -182,4 +184,17 @@ fn the_checksum_is_the_usual_one() {
     std::fs::write(&file, "abc").unwrap();
     assert_eq!(sum_of(&file).unwrap(), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
     std::fs::remove_file(&file).unwrap();
+}
+
+/// An app that macOS lets nobody move: the words say where to allow it, and no copy stays beside it.
+#[cfg(target_os = "macos")]
+async fn guarded(app: &Path, new: &Path) {
+    let run = |program: &str, what: &std::ffi::OsStr, on: &Path| assert!(std::process::Command::new(program).arg(what).arg(on).status().unwrap().success());
+    run("/usr/bin/ditto", app.as_os_str(), new);
+    run("/usr/bin/chflags", "uchg".as_ref(), app);
+    let why = swap(new, app).await.unwrap_err().to_string();
+    run("/usr/bin/chflags", "nouchg".as_ref(), app);
+    assert!(why.contains("App Management"), "{why}");
+    let beside = std::fs::read_dir(app.parent().unwrap()).unwrap().count();
+    assert_eq!((app.exists(), beside), (true, 1));
 }

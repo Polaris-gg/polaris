@@ -307,6 +307,9 @@ async fn starts(program: &Path) -> Result<()> {
     bail!("The new version does not run on this computer, so nothing was changed: {why}")
 }
 
+/// `EPERM`.
+const NOT_PERMITTED: i32 = 1;
+
 /// Puts the new app where the old one is. The running one keeps the files it has open.
 async fn swap(new: &Path, app: &Path) -> Result<()> {
     let [next, old] = ["update", "old"].map(|end| app.with_extension(format!("app.{end}")));
@@ -319,7 +322,14 @@ async fn swap(new: &Path, app: &Path) -> Result<()> {
         let _ = std::fs::remove_dir_all(&next);
         bail!("Could not write next to {}: {}", app.display(), String::from_utf8_lossy(&copied.stderr).trim());
     }
-    std::fs::rename(app, &old).context("could not move the running app aside")?;
+    if let Err(e) = std::fs::rename(app, &old) {
+        let _ = std::fs::remove_dir_all(&next);
+        // The folder may be written to, or there would be no copy in it: macOS itself guards its apps.
+        if e.raw_os_error() == Some(NOT_PERMITTED) {
+            bail!("macOS does not let Polaris replace itself. Allow it in System Settings, under Privacy & Security, App Management, and press Update again.");
+        }
+        return Err(e).context("could not move the running app aside");
+    }
     if let Err(e) = std::fs::rename(&next, app) {
         let _ = std::fs::rename(&old, app);
         return Err(e).with_context(|| format!("could not replace {}", app.display()));
