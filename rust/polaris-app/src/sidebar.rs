@@ -412,7 +412,7 @@ impl App {
             }))
             .extend([
                 space::horizontal().into(),
-                refresh.into(),
+                refresh,
             ])
         };
         bottom = bottom.push(container(footer.spacing(4).align_y(Alignment::Center)).padding([4, 8]));
