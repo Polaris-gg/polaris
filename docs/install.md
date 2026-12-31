@@ -26,19 +26,25 @@ xattr -dr com.apple.quarantine "/Applications/Polaris Rust.app"
 
 ## Linux
 
-One line installs the newest build as `polaris` in `~/.local/bin`:
+One line installs the latest release as `polaris` in `~/.local/bin`:
 
 ```sh
-curl -fsSL https://polaris.sstarvfx.com/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/polaris-gg/polaris/main/rust/packaging/install.sh | sh
 ```
 
-It takes options after `sh -s --`: `--deb`, `--appimage`, `--dir DIR`, `--version TAG` and `--uninstall`. The script is [`rust/packaging/install.sh`](../rust/packaging/install.sh).
+It takes options after `sh -s --`: `--deb`, `--appimage`, `--dir DIR`, `--version TAG` (`rust-latest` is the newest build of `main`) and `--uninstall`. The script is [`rust/packaging/install.sh`](../rust/packaging/install.sh).
 
 The builds need glibc 2.35 or later. An AppImage has to be made executable first (`chmod +x`). A working graphics driver helps, but Polaris also draws without one.
 
 When you start `polaris` for the first time, it adds itself to your app menu (`~/.local/share/applications/polaris-rust.desktop`) with its icon, and the window carries the same app id (`polaris-rust`), so the launcher, the taskbar and the task manager show it as "Polaris" with its icon. No extra command is needed. After a move or update it rewrites the entry to point at the current binary. Set `POLARIS_NO_DESKTOP_ENTRY=1` to turn this off; builds run from a `target/` folder are skipped.
 
 If typing `polaris` in a terminal starts a different app, run `type -a polaris`: another `polaris` earlier in your `PATH` wins. Use `~/.cargo/bin/polaris`, or open it from the menu entry.
+
+## Updating
+
+Download the newest version and install it over the old one, or run the line for Linux again. Your threads and settings stay.
+
+If you have Rust on your computer, **Settings → Updates** does it for you: it shows what is new, builds it and restarts Polaris. The AppImage and the macOS app have to be downloaded again.
 
 ## What differs between systems
 

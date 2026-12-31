@@ -1,12 +1,12 @@
 #!/bin/sh
 # Installs Polaris (the native Rust app) on Linux from a GitHub release.
-#   curl -fsSL https://polaris.sstarvfx.com/install.sh | sh
-# The script installs the plain binary from the rolling `rust-latest` release
-# by default; --deb, --appimage and --version TAG pick another package.
+#   curl -fsSL https://raw.githubusercontent.com/polaris-gg/polaris/main/rust/packaging/install.sh | sh
+# The script installs the plain binary of the latest release by default; --deb,
+# --appimage and --version TAG pick another package.
 set -eu
 
 repo=${POLARIS_REPO:-polaris-gg/polaris}
-tag=${POLARIS_TAG:-rust-latest}
+tag=${POLARIS_TAG:-latest}
 mode=tar
 bin_dir=${POLARIS_BIN_DIR:-$HOME/.local/bin}
 uninstall=0
@@ -18,18 +18,17 @@ usage() {
   cat <<EOF
 Install Polaris (the native Rust app) on Linux.
 
-  curl -fsSL https://polaris.sstarvfx.com/install.sh | sh
+  curl -fsSL https://raw.githubusercontent.com/polaris-gg/polaris/main/rust/packaging/install.sh | sh
 
-Downloads the latest main build (the rust-latest release) and installs the
-plain binary as "polaris" in ~/.local/bin. Run it from the app menu or a
-terminal.
+Downloads the latest release and installs the plain binary as "polaris" in
+~/.local/bin. Run it from the app menu or a terminal.
 
 Options:
   --deb          install the .deb package instead (Debian/Ubuntu, uses sudo)
   --appimage     install the AppImage instead
   --dir DIR      install the binary in DIR (default ~/.local/bin)
-  --version TAG  install release TAG (default rust-latest; a rust-v* tag for a
-                 tagged release)
+  --version TAG  install release TAG: a rust-v* tag, or rust-latest for the
+                 newest build of main (default: the latest release)
   --uninstall    remove the installed binary and its menu entry
   --help         show this help
 
@@ -118,7 +117,11 @@ if command -v getconf >/dev/null 2>&1; then
   fi
 fi
 
-base=${POLARIS_DOWNLOAD_BASE:-https://github.com/$repo/releases/download/$tag}
+case $tag in
+  latest) from=latest/download ;;
+  *) from=download/$tag ;;
+esac
+base=${POLARIS_DOWNLOAD_BASE:-https://github.com/$repo/releases/$from}
 
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/polaris-install.XXXXXX") || die "could not make a temporary folder"
 cleanup() { rm -rf "$tmp"; }

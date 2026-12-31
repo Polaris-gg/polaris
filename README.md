@@ -10,7 +10,11 @@
 | --- | --- |
 | **Windows** | [Installer](https://github.com/polaris-gg/polaris/releases/latest/download/Polaris-windows-x86_64-setup.exe) · [Installer for ARM](https://github.com/polaris-gg/polaris/releases/latest/download/Polaris-windows-aarch64-setup.exe) |
 | **macOS 11 or later** | [Disk image](https://github.com/polaris-gg/polaris/releases/latest/download/Polaris-macos-universal.dmg) for Intel and Apple silicon |
-| **Linux** | `curl -fsSL https://polaris.sstarvfx.com/install.sh \| sh` or the [AppImage](https://github.com/polaris-gg/polaris/releases/latest/download/Polaris-linux-x86_64.AppImage) |
+| **Linux** | [AppImage](https://github.com/polaris-gg/polaris/releases/latest/download/Polaris-linux-x86_64.AppImage) · [`.deb`](https://github.com/polaris-gg/polaris/releases/latest/download/Polaris-linux-x86_64.deb) · or one line in a terminal: |
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/polaris-gg/polaris/main/rust/packaging/install.sh | sh
+```
 
 There is more on the [release page](https://github.com/polaris-gg/polaris/releases/latest): `.deb`, `.zip`, Linux on ARM, checksums. If you like living on the edge, take the [newest build of `main`](https://github.com/polaris-gg/polaris/releases/tag/rust-latest).
 
