@@ -633,7 +633,7 @@ fn signs_typed_into_a_plain_text_are_letters() {
     let mut sheet = Sheet::plain("");
     for line in ["# a", "- b", "/", "```sh", "**c** https://a.b ", "---"] {
         for c in line.chars() {
-            sheet.act(Act::Type(c.to_string().into()), now);
+            sheet.act(Act::Type(c.to_string()), now);
         }
         assert!(sheet.slash().is_none());
         sheet.act(Act::Enter, now);

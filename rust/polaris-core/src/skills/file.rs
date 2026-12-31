@@ -127,7 +127,7 @@ fn scalar(value: &str, below: &[&str]) -> String {
             text.split('\'').next().unwrap_or_default().replace('\0', "'").trim().to_owned()
         }
         _ => {
-            let bare = |line: &str| line.find(" #").map_or(line.len(), |i| i);
+            let bare = |line: &str| line.find(" #").unwrap_or(line.len());
             let first = if value.starts_with('#') { "" } else { &value[..bare(value)] };
             folded(&mut std::iter::once(first).chain(below.iter().map(|line| &line[..bare(line)])))
         }
