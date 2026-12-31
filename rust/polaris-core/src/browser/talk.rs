@@ -39,6 +39,8 @@ pub(super) enum Then {
     Marked,
     Makers,
     Pictured,
+    /// The marks are gone, and this is what was marked.
+    Unmarked(Option<Box<Marked>>),
     /// It has to do with the page's recording.
     Film(Step),
 }
@@ -617,6 +619,7 @@ impl Talk {
                 Vec::new()
             }
             Then::Pictured => self.all_marked(tab, r["data"].as_str().and_then(unbase64)),
+            Then::Unmarked(marked) => vec![(tab, News::Marked(marked))],
             Then::Film(step) => self.film_answered(tab, step, m),
         }
     }

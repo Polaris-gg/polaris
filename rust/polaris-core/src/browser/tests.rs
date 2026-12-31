@@ -359,10 +359,13 @@ fn parts_of_a_page_are_pointed_at_beside_it() {
     for (line, result) in asked.iter().zip(answers) {
         news.extend(other.talk.hear(json!({"id": line["id"], "result": result})));
     }
+    // It is told when they are gone, not before.
+    let goes = other.lines();
+    assert!(news.is_empty() && goes.len() == 1 && goes[0]["params"]["expression"] == "polarisMark(null)", "{news:?}");
+    let mut news = other.talk.hear(json!({"id": goes[0]["id"], "result": {}}));
     let Some((1, News::Marked(Some(marked)))) = news.pop() else { panic!("{news:?}") };
     assert!(news.is_empty() && marked.picture == b"hi");
     assert_eq!((marked.parts[0].component.as_str(), marked.parts[0].source.as_str()), ("SaveButton", "src/Save.tsx:4:7"));
-    assert_eq!(other.lines()[0]["params"]["expression"], "polarisMark(null)");
     let quote = marked.quote(" Wider,\nplease ");
     let whole = "<preview_annotation>\nPage: http://localhost:3000/\nTitle: Harbor\nComment: Wider,\n  please\nTargets: button#save\n<element_context>\n- <SaveButton>:\n  selector: #save\n  source: src/Save.tsx:4:7\n  html:\n    <button id=\"save\">\n      Save</button>\n  styles:\n    color: red\n</element_context>\n</preview_annotation>";
     assert_eq!(String::from(quote), whole);
@@ -371,8 +374,14 @@ fn parts_of_a_page_are_pointed_at_beside_it() {
 
     // The page goes somewhere else.
     other.talk.mark(1, Some(json!({"tool": "draw"})));
+    other.talk.take_marks(1);
+    let asked = other.lines();
     assert_eq!(other.event("Runtime.executionContextsCleared", json!({})), [News::Unmarked]);
     assert!(other.event("Runtime.executionContextsCleared", json!({})).is_empty());
+    // What was asked before is answered all the same.
+    let last = asked.last().unwrap();
+    assert_eq!(other.talk.hear(json!({"id": last["id"], "error": {"message": "gone"}})), [(1, News::Marked(None))]);
+    assert!(other.lines().is_empty());
 }
 
 #[test]
@@ -645,6 +654,39 @@ fn served(page: String) -> String {
         }
     });
     format!("http://127.0.0.1:{port}/")
+}
+
+/// Once it is said what was marked, a press is the page's again: also when the page is so busy that
+/// the press and the word that the marks are to go wait for it side by side.
+#[test]
+#[ignore = "starts a browser"]
+fn a_browser_of_this_computer_is_rid_of_marks_when_it_tells_them() {
+    let Some(program) = find() else { return eprintln!("there is no browser here") };
+    let page = r#"<!doctype html><title>Busy</title><body style="margin:0"><button style="width:400px;height:300px" onclick="document.title='Pressed '+ ++n">Press</button><script>
+let n=0;setInterval(()=>{const from=performance.now();while(performance.now()-from<90);},100)</script>"#;
+    let profile = std::env::temp_dir().join(format!("polaris-browser-marks-{}", std::process::id()));
+    let (news, told) = mpsc::channel();
+    let browser = Browser::start(&program, &profile, move |tab, n| drop(news.send((tab, n)))).unwrap();
+    let wait = |what: &str, is: &mut dyn FnMut(&News) -> bool| {
+        let end = Instant::now() + Duration::from_secs(10);
+        while !is(&told.recv_timeout(end.saturating_duration_since(Instant::now())).unwrap_or_else(|_| panic!("{what} did not happen")).1) {}
+    };
+    browser.open(1, &served(page.to_owned()), VIEW);
+    browser.show(1, true);
+    wait("the page", &mut |n| matches!(n, News::Place(p) if p.title == "Busy"));
+    for round in 1..=6 {
+        browser.mark(1, Some(Tool::Area), "teal", "white");
+        wait("the tool", &mut |n| *n == News::Pointer("crosshair".into()));
+        browser.take_marks(1);
+        wait("what was marked", &mut |n| matches!(n, News::Marked(Some(_))));
+        for does in [Mouse::Moved, Mouse::Pressed(Button::Left, 1), Mouse::Released(Button::Left, 1)] {
+            browser.mouse(1, does, (150.0, 150.0), Held::default());
+        }
+        let title = format!("Pressed {round}");
+        wait(&title, &mut |n| matches!(n, News::Place(p) if p.title == title));
+    }
+    browser.end();
+    let _ = std::fs::remove_dir_all(&profile);
 }
 
 /// A browser leaves out the pictures of what happens while two are on their way. What a page looks
